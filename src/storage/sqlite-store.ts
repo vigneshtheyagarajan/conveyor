@@ -1,10 +1,16 @@
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
+import { ConflictError, ValidationError } from "../core/errors.js";
 import type {
   ApiToken,
+  Dependency,
+  DependencyEdge,
+  FailurePolicy,
+  FlowOutcome,
   Job,
   JobEvent,
   JobFilter,
   JobState,
+  LinkedJob,
   Page,
   QueueCounts,
   QueueSettings,
@@ -13,6 +19,7 @@ import type {
   Webhook,
   WebhookDelivery,
 } from "../core/types.js";
+import { UNFINISHED_STATES } from "../core/types.js";
 import type { BackoffStrategy } from "../util/backoff.js";
 import { safeParse, type Json } from "../util/json.js";
 import { MIGRATIONS } from "./migrations.js";
@@ -22,10 +29,15 @@ import {
   type ExpireLeaseParams,
   type FireOutcome,
   type FireScheduleParams,
+  type FlowCancellation,
+  type InsertResult,
+  type ReconcileResult,
+  type JobTransition,
+  type NewFlow,
   type NewJobEvent,
   type SchedulePatch,
-  type StateChange,
   type Store,
+  type TransitionResult,
 } from "./store.js";
 
 type Row = Record<string, SQLInputValue>;
@@ -33,9 +45,12 @@ type Row = Record<string, SQLInputValue>;
 const MAX_PAGE = 500;
 const SQLITE_BUSY = 5;
 
-/** States in which a job holds its unique key (the partial unique index of migration 8). */
-const UNFINISHED = "('delayed', 'waiting', 'active')";
-const isUnfinished = (state: JobState) => state === "delayed" || state === "waiting" || state === "active";
+/** The states a dependency can end in other than completed. */
+const FAILED_STATES: JobState[] = ["dead", "cancelled"];
+
+const sqlList = (states: JobState[]) => states.map((st) => `'${st}'`).join(", ");
+const UNFINISHED_SQL = sqlList(UNFINISHED_STATES);
+const FAILED_SQL = sqlList(FAILED_STATES);
 
 export interface SqliteStoreOptions {
   /** Busy timeout for concurrent writers (other processes). */
@@ -102,34 +117,6 @@ export class SqliteStore implements Store {
   }
 
   /**
-   * Runs `fn` in a transaction that takes the write lock up front (BEGIN IMMEDIATE), so other
-   * connections and processes wait (up to busy_timeout) until it commits.
-   *
-   * `fn` must be synchronous: the connection is shared by all async code in this process, and
-   * anything that ran between BEGIN and COMMIT would become part of the transaction.
-   *
-   * IMMEDIATE rather than a deferred BEGIN: in WAL mode a deferred transaction that reads and
-   * then writes fails with SQLITE_BUSY_SNAPSHOT (which busy_timeout does not retry) if another
-   * connection committed in between. Taking the lock first means every read inside `fn` sees
-   * the latest data and nothing can change it before COMMIT.
-   */
-  private immediate<T>(fn: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const result = fn();
-      this.db.exec("COMMIT");
-      return result;
-    } catch (err) {
-      try {
-        this.db.exec("ROLLBACK");
-      } catch {
-        // SQLite already rolled back; report the original error.
-      }
-      throw err;
-    }
-  }
-
-  /**
    * Bring the schema up to date. Safe when several processes (say `serve` and workers starting
    * together on a new file) migrate at once: each migration runs in a BEGIN IMMEDIATE
    * transaction that re-reads the version under the write lock, so a process that waited for
@@ -140,7 +127,7 @@ export class SqliteStore implements Store {
     // Up to date (the usual case): no lock needed. A newer schema is refused before any write.
     if (this.assertKnownVersion() === latest) return latest;
     for (;;) {
-      const applied = this.immediate(() => {
+      const applied = this.tx(() => {
         const current = this.assertKnownVersion();
         if (current === latest) return false;
         this.db.exec(MIGRATIONS[current]!);
@@ -169,42 +156,174 @@ export class SqliteStore implements Store {
     this.db.close();
   }
 
+  /**
+   * Run `fn` in a write transaction and return its result.
+   *
+   * BEGIN IMMEDIATE takes the database's write lock before the first read, so the transaction
+   * reads the latest committed data and nothing can commit between its reads and its writes.
+   * (With a deferred BEGIN, a transaction that reads and then writes fails with SQLITE_BUSY if
+   * another connection committed in between; busy_timeout doesn't help with that.) Another
+   * process's transaction waits for the lock, up to busy_timeout.
+   *
+   * `fn` must be synchronous. This connection is shared by every caller in the process, and an
+   * await inside would let another caller's statements run inside this transaction.
+   */
+  private tx<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // SQLite already rolled back; report the original error.
+      }
+      throw err;
+    }
+  }
+
   async insertJob(job: Job): Promise<void> {
     this.insertJobRow(job);
   }
 
-  async insertJobs(jobs: Job[], events: NewJobEvent[]): Promise<Job[]> {
-    // The key check and the insert are in one transaction under the write lock, so no other
-    // connection or process can insert the same key in between. (The unique index would refuse
-    // it anyway; this turns that into "here is the existing job" instead of an error.)
-    return this.immediate(() => {
-      const notInserted = new Set<string>();
-      const stored = jobs.map((job) => {
-        const holder = job.uniqueKey !== null && isUnfinished(job.state) ? this.holderOfKey(job.queue, job.uniqueKey) : undefined;
-        if (holder) {
-          notInserted.add(job.id);
-          return holder;
-        }
-        this.insertJobRow(job);
-        return job;
+  async insertJobs(jobs: Job[], events: NewJobEvent[], dependencies: DependencyEdge[] = []): Promise<InsertResult> {
+    return this.tx(() => this.insertBatch(jobs, events, dependencies, true));
+  }
+
+  async insertFlow(flow: NewFlow): Promise<JobTransition[]> {
+    return this.tx(() => {
+      const position = new Map<string, number>();
+      const keys = new Set<string>();
+      flow.jobs.forEach((job, i) => {
+        if (job.flowId !== flow.id) throw new ValidationError(`job ${job.id} does not belong to flow ${flow.id}`);
+        if (job.flowKey === null || keys.has(job.flowKey)) throw new ValidationError(`flow keys must be present and unique (${job.flowKey})`);
+        keys.add(job.flowKey);
+        position.set(job.id, i);
       });
-      for (const e of events) if (!notInserted.has(e.jobId)) this.insertEventRow(e.jobId, e.type, e.data, e.at);
-      return stored;
+      for (const d of flow.dependencies) {
+        const child = position.get(d.childId);
+        if (child === undefined) throw new ValidationError(`dependency of ${d.childId}, which is not in flow ${flow.id}`);
+        const parent = position.get(d.parentId);
+        // An edge to a later (or the same) job means the order isn't a topological one, which
+        // is always the case when there is a cycle.
+        if (parent !== undefined && parent >= child) {
+          throw new ValidationError(`flow jobs are not in dependency order: ${d.childId} depends on ${d.parentId}`);
+        }
+      }
+      return this.insertBatch(flow.jobs, flow.events, flow.dependencies, false).settled;
     });
+  }
+
+  /**
+   * insertJobs' and insertFlow's work, inside their transaction. With `checkKeys`, a job whose
+   * unique key is held by an unfinished job isn't inserted (the key check and the insert are in
+   * one transaction under the write lock, so no other connection or process can insert the same
+   * key in between; the unique index would refuse it anyway, this turns that into "here is the
+   * existing job" instead of an error), and neither are its events and edges.
+   */
+  private insertBatch(jobs: Job[], events: NewJobEvent[], dependencies: DependencyEdge[], checkKeys: boolean): InsertResult {
+    const notInserted = new Set<string>();
+    const stored = jobs.map((job) => {
+      const holder =
+        checkKeys && job.uniqueKey !== null && UNFINISHED_STATES.includes(job.state) ? this.holderOfKey(job.queue, job.uniqueKey) : undefined;
+      if (holder) {
+        notInserted.add(job.id);
+        return holder;
+      }
+      this.insertJobRow(job);
+      return job;
+    });
+    for (const e of events) if (!notInserted.has(e.jobId)) this.insertEventRow(e.jobId, e.type, e.data, e.at);
+    const children = new Set<string>();
+    for (const d of dependencies) {
+      if (notInserted.has(d.childId)) continue;
+      // Read inside the transaction: a parent that finishes after this read can't commit
+      // until this insert has, and then it sees the new edge and settles the child itself.
+      const parent = this.get("SELECT state FROM jobs WHERE id = ?", d.parentId);
+      if (!parent) throw new ValidationError(`dependency ${d.parentId} not found`);
+      if (d.onFailure === "fail" && FAILED_STATES.includes(parent.state as JobState)) {
+        throw new ConflictError(`dependency ${d.parentId} is already ${parent.state}`);
+      }
+      this.run(
+        "INSERT INTO job_dependencies (child_id, parent_id, on_failure) VALUES (?, ?, ?)",
+        d.childId,
+        d.parentId,
+        d.onFailure,
+      );
+      children.add(d.childId);
+    }
+    const settled: JobTransition[] = [];
+    for (const id of children) {
+      const job = this.jobRow(id);
+      const t = job && this.settleChild(id, job.updatedAt, null);
+      if (t) settled.push(t);
+    }
+    return { jobs: stored, settled };
   }
 
   /** The unfinished job holding a queue's unique key, if any. */
   private holderOfKey(queue: string, uniqueKey: string): Job | undefined {
-    const row = this.get(`SELECT * FROM jobs WHERE queue = ? AND unique_key = ? AND state IN ${UNFINISHED} LIMIT 1`, queue, uniqueKey);
+    const row = this.get(
+      `SELECT * FROM jobs WHERE queue = ? AND unique_key = ? AND state IN (${UNFINISHED_SQL}) ORDER BY id LIMIT 1`,
+      queue,
+      uniqueKey,
+    );
     return row ? toJob(row) : undefined;
+  }
+
+  async cancelFlow(flowId: string, now: number): Promise<FlowCancellation | undefined> {
+    return this.tx(() => {
+      const jobs = this.all("SELECT * FROM jobs WHERE flow_id = ? ORDER BY id", flowId).map(toJob);
+      if (jobs.length === 0) return undefined;
+      const cancelled: JobTransition[] = [];
+      // Cancel every unfinished job directly first, so that none of them is instead cancelled
+      // (or released) by its dependency's cancellation.
+      for (const job of jobs.filter((j) => UNFINISHED_STATES.includes(j.state))) {
+        this.run(
+          `UPDATE jobs SET state = 'cancelled', finished_at = ?, updated_at = ?,
+             lease_token = NULL, lease_expires_at = NULL
+           WHERE id = ? AND state = ?`,
+          now,
+          now,
+          job.id,
+          job.state,
+        );
+        this.insertEventRow(job.id, "cancelled", { previousState: job.state, flowId }, now);
+        cancelled.push({ job: this.jobRow(job.id)!, from: job.state, cause: null });
+      }
+      const dependents = cancelled.flatMap((t) => this.settleDependents(t.job.id, now));
+      const flowOutcomes: FlowOutcome[] = [];
+      if (cancelled.length > 0) {
+        const own = this.insertFlowOutcome(flowId, "flow.failed", "cancelled", null, now);
+        if (own) flowOutcomes.push(own);
+      }
+      // Dependents outside the flow may have finished their own flows.
+      flowOutcomes.push(...this.recordFlowOutcomes(dependents.map((t) => t.job.id), now));
+      return { jobs: cancelled, dependents, flowOutcomes };
+    });
+  }
+
+  async listFlowJobs(flowId: string): Promise<Job[]> {
+    return this.all("SELECT * FROM jobs WHERE flow_id = ? ORDER BY id", flowId).map(toJob);
+  }
+
+  async listFlowDependencies(flowId: string): Promise<DependencyEdge[]> {
+    return this.all(
+      `SELECT d.child_id, d.parent_id, d.on_failure FROM job_dependencies d
+         JOIN jobs c ON c.id = d.child_id WHERE c.flow_id = ? ORDER BY d.child_id, d.parent_id`,
+      flowId,
+    ).map((r) => ({ childId: s(r.child_id), parentId: s(r.parent_id), onFailure: s(r.on_failure) as FailurePolicy }));
   }
 
   private insertJobRow(job: Job): void {
     this.run(
       `INSERT INTO jobs (id, queue, name, payload, state, priority, attempts, max_attempts, backoff,
         timeout_ms, run_at, created_at, updated_at, started_at, finished_at, worker_id, lease_token,
-        lease_expires_at, progress, result, last_error, unique_key, schedule_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key,
+        terminated_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       job.id,
       job.queue,
       job.name,
@@ -228,12 +347,56 @@ export class SqliteStore implements Store {
       job.lastError,
       job.uniqueKey,
       job.scheduleId,
+      job.flowId ?? null,
+      job.flowKey ?? null,
+      job.terminatedBy ?? null,
     );
   }
 
   async getJob(id: string): Promise<Job | undefined> {
+    return this.jobRow(id);
+  }
+
+  private jobRow(id: string): Job | undefined {
     const row = this.get("SELECT * FROM jobs WHERE id = ?", id);
     return row ? toJob(row) : undefined;
+  }
+
+  async listDependencies(jobId: string): Promise<Dependency[]> {
+    return this.all("SELECT parent_id, on_failure FROM job_dependencies WHERE child_id = ? ORDER BY parent_id", jobId).map(
+      (r) => ({ jobId: s(r.parent_id), onFailure: s(r.on_failure) as FailurePolicy }),
+    );
+  }
+
+  async listDependencyJobs(jobId: string, opts: { after?: string; limit?: number; visibleOnly?: boolean } = {}): Promise<LinkedJob[]> {
+    return this.all(
+      `SELECT d.on_failure AS edge_on_failure, p.* FROM job_dependencies d
+         JOIN jobs p ON p.id = d.parent_id
+        WHERE d.child_id = ? AND (? IS NULL OR d.parent_id > ?)
+          AND (? = 0 OR d.on_failure <> 'ignore' OR p.state NOT IN (${FAILED_SQL}))
+        ORDER BY d.parent_id LIMIT ?`,
+      jobId,
+      opts.after ?? null,
+      opts.after ?? null,
+      opts.visibleOnly ? 1 : 0,
+      opts.limit ?? -1,
+    ).map((r) => ({ onFailure: s(r.edge_on_failure) as FailurePolicy, job: toJob(r) }));
+  }
+
+  async listDependentJobs(jobId: string, page: { cursor?: string; limit?: number }): Promise<Page<LinkedJob>> {
+    const limit = Math.min(Math.max(page.limit ?? 50, 1), MAX_PAGE);
+    const rows = this.all(
+      `SELECT d.on_failure AS edge_on_failure, c.* FROM job_dependencies d
+         JOIN jobs c ON c.id = d.child_id
+        WHERE d.parent_id = ? AND (? IS NULL OR d.child_id < ?)
+        ORDER BY d.child_id DESC LIMIT ?`,
+      jobId,
+      page.cursor ?? null,
+      page.cursor ?? null,
+      limit + 1,
+    );
+    const items = rows.slice(0, limit).map((r) => ({ onFailure: s(r.edge_on_failure) as FailurePolicy, job: toJob(r) }));
+    return { items, nextCursor: rows.length > limit ? items[items.length - 1]!.job.id : null };
   }
 
   async listJobs(filter: JobFilter): Promise<Page<Job>> {
@@ -301,7 +464,7 @@ export class SqliteStore implements Store {
     // or paused) queues don't queue up for it. Only a hint: the decision is made again below,
     // inside the transaction, where nothing can change under it.
     if (this.pickClaimable(p) === undefined) return undefined;
-    return this.immediate(() => {
+    return this.tx(() => {
       const id = this.pickClaimable(p);
       if (id === undefined) return undefined;
       const row = this.get(
@@ -374,149 +537,385 @@ export class SqliteStore implements Store {
     );
   }
 
-  async completeJob(id: string, leaseToken: string, result: Json | null, now: number): Promise<boolean> {
-    return this.changed(
-      `UPDATE jobs SET state = 'completed', result = ?, finished_at = ?, updated_at = ?,
-         progress = 1, lease_token = NULL, lease_expires_at = NULL, last_error = NULL
-       WHERE id = ? AND state = 'active' AND lease_token = ?`,
-      result === null || result === undefined ? null : JSON.stringify(result),
-      now,
-      now,
-      id,
-      leaseToken,
-    );
-  }
-
-  async scheduleRetry(id: string, leaseToken: string, error: string, runAt: number, now: number): Promise<boolean> {
-    return this.changed(
-      `UPDATE jobs SET state = 'delayed', run_at = ?, last_error = ?, updated_at = ?,
-         worker_id = NULL, lease_token = NULL, lease_expires_at = NULL
-       WHERE id = ? AND state = 'active' AND lease_token = ?`,
-      runAt,
-      error,
-      now,
-      id,
-      leaseToken,
-    );
-  }
-
-  async markDead(id: string, leaseToken: string, error: string, now: number): Promise<boolean> {
-    return this.changed(
-      `UPDATE jobs SET state = 'dead', last_error = ?, finished_at = ?, updated_at = ?,
-         lease_token = NULL, lease_expires_at = NULL
-       WHERE id = ? AND state = 'active' AND lease_token = ?`,
-      error,
-      now,
-      now,
-      id,
-      leaseToken,
-    );
-  }
-
-  /** Hand the job back untouched: it keeps its place, and the claim's attempt is returned. */
-  async releaseLease(id: string, leaseToken: string, now: number): Promise<boolean> {
-    return this.changed(
-      `UPDATE jobs SET state = 'waiting', updated_at = ?, worker_id = NULL, lease_token = NULL,
-         lease_expires_at = NULL, attempts = MAX(attempts - 1, 0)
-       WHERE id = ? AND state = 'active' AND lease_token = ?`,
-      now,
-      id,
-      leaseToken,
-    );
-  }
-
   private changed(sql: string, ...params: SQLInputValue[]): boolean {
     return Number(this.run(sql, ...params).changes) > 0;
   }
 
-  async expireLease(p: ExpireLeaseParams): Promise<boolean> {
-    // Exactly the lease that was read: a heartbeat since then moved lease_expires_at, a new claim
-    // changed lease_token, and finishing, failing or cancelling changed the state.
-    const sameLease = "WHERE id = ? AND state = 'active' AND lease_token IS ? AND lease_expires_at = ?";
-    return this.immediate(() => {
-      const changed =
-        p.retryAt === null
-          ? this.changed(
-              `UPDATE jobs SET state = 'dead', last_error = ?, finished_at = ?, updated_at = ?,
-                 lease_token = NULL, lease_expires_at = NULL
-               ${sameLease}`,
-              p.error,
-              p.now,
-              p.now,
-              p.id,
-              p.leaseToken,
-              p.leaseExpiresAt,
-            )
-          : this.changed(
-              `UPDATE jobs SET state = 'delayed', run_at = ?, last_error = ?, updated_at = ?,
-                 worker_id = NULL, lease_token = NULL, lease_expires_at = NULL
-               ${sameLease}`,
-              p.retryAt,
-              p.error,
-              p.now,
-              p.id,
-              p.leaseToken,
-              p.leaseExpiresAt,
-            );
-      if (changed) this.insertEventRow(p.id, "lease_expired", p.event, p.now);
-      return changed;
+  async completeJob(id: string, leaseToken: string, result: Json | null, now: number): Promise<TransitionResult | undefined> {
+    return this.tx(() => {
+      const res = this.run(
+        `UPDATE jobs SET state = 'completed', result = ?, finished_at = ?, updated_at = ?,
+           progress = 1, lease_token = NULL, lease_expires_at = NULL, last_error = NULL
+         WHERE id = ? AND state = 'active' AND lease_token = ?`,
+        result === null || result === undefined ? null : JSON.stringify(result),
+        now,
+        now,
+        id,
+        leaseToken,
+      );
+      if (Number(res.changes) === 0) return undefined;
+      this.insertEventRow(id, "completed", null, now);
+      return this.transitioned(id, "active", this.settleDependents(id, now), now);
     });
   }
 
-  async cancelJob(id: string, now: number): Promise<StateChange | undefined> {
-    return this.guardedChange(
-      id,
-      `UPDATE jobs SET state = 'cancelled', finished_at = ?, updated_at = ?,
-         lease_token = NULL, lease_expires_at = NULL
-       WHERE id = ? AND state IN ('delayed', 'waiting', 'active')`,
-      [now, now, id],
-      "cancelled",
-      now,
-    );
+  async scheduleRetry(id: string, leaseToken: string, error: string, runAt: number, now: number): Promise<TransitionResult | undefined> {
+    return this.tx(() => {
+      const res = this.run(
+        `UPDATE jobs SET state = 'delayed', run_at = ?, last_error = ?, updated_at = ?,
+           worker_id = NULL, lease_token = NULL, lease_expires_at = NULL
+         WHERE id = ? AND state = 'active' AND lease_token = ?`,
+        runAt,
+        error,
+        now,
+        id,
+        leaseToken,
+      );
+      if (Number(res.changes) === 0) return undefined;
+      this.insertEventRow(id, "retry_scheduled", { error, delayMs: runAt - now }, now);
+      return this.transitioned(id, "active", []);
+    });
   }
 
-  async retryJob(id: string, now: number): Promise<StateChange | undefined> {
-    return this.guardedChange(
-      id,
-      `UPDATE jobs SET state = 'waiting', run_at = ?, updated_at = ?, finished_at = NULL,
-         worker_id = NULL, lease_token = NULL, lease_expires_at = NULL, attempts = 0
-       WHERE id = ? AND state IN ('dead', 'cancelled')`,
-      [now, now, id],
-      "retried",
-      now,
+  async markDead(id: string, leaseToken: string, error: string, now: number): Promise<TransitionResult | undefined> {
+    return this.tx(() => {
+      const res = this.run(
+        `UPDATE jobs SET state = 'dead', last_error = ?, finished_at = ?, updated_at = ?,
+           lease_token = NULL, lease_expires_at = NULL
+         WHERE id = ? AND state = 'active' AND lease_token = ?`,
+        error,
+        now,
+        now,
+        id,
+        leaseToken,
+      );
+      if (Number(res.changes) === 0) return undefined;
+      const attempts = Number(this.get("SELECT attempts FROM jobs WHERE id = ?", id)!.attempts);
+      this.insertEventRow(id, "dead", { error, attempts }, now);
+      return this.transitioned(id, "active", this.settleDependents(id, now), now);
+    });
+  }
+
+  async cancelJob(id: string, now: number): Promise<TransitionResult | undefined> {
+    return this.tx(() => {
+      const before = this.jobRow(id);
+      if (!before || !UNFINISHED_STATES.includes(before.state)) return undefined;
+      this.run(
+        `UPDATE jobs SET state = 'cancelled', finished_at = ?, updated_at = ?,
+           lease_token = NULL, lease_expires_at = NULL
+         WHERE id = ? AND state = ?`,
+        now,
+        now,
+        id,
+        before.state,
+      );
+      this.insertEventRow(id, "cancelled", { previousState: before.state }, now);
+      return this.transitioned(id, before.state, this.settleDependents(id, now), now);
+    });
+  }
+
+  async retryJob(id: string, now: number): Promise<TransitionResult | undefined> {
+    return this.tx(() => {
+      const before = this.jobRow(id);
+      if (!before || !FAILED_STATES.includes(before.state)) return undefined;
+      const parents = this.parentRows(id);
+      // A job never runs without a dependency it was created with.
+      const missing = parents.filter((p) => p.state === null).map((p) => p.id);
+      if (missing.length === 1) throw new ConflictError(`job ${id} can't be retried: its dependency ${missing[0]} no longer exists`);
+      if (missing.length > 1) throw new ConflictError(`job ${id} can't be retried: its dependencies ${missing.join(", ")} no longer exist`);
+      const failed = parents.find((p) => p.onFailure === "fail" && FAILED_STATES.includes(p.state!));
+      if (failed) {
+        throw new ConflictError(`dependency ${failed.id} is ${failed.state}; retry it first`);
+      }
       // Coming back would make it unfinished again: not while another unfinished job has its key.
-      (row) => {
-        if (row.unique_key === null || !["dead", "cancelled"].includes(String(row.state))) return undefined;
-        const holder = this.holderOfKey(String(row.queue), String(row.unique_key));
-        return holder ? { jobId: holder.id, uniqueKey: String(row.unique_key) } : undefined;
-      },
-    );
+      const holder = before.uniqueKey === null ? undefined : this.holderOfKey(before.queue, before.uniqueKey);
+      if (holder) {
+        throw new ConflictError(
+          `job ${id} cannot be retried: job ${holder.id} with the same unique key "${before.uniqueKey}" is unfinished`,
+        );
+      }
+      const state: JobState = parents.some((p) => UNFINISHED_STATES.includes(p.state!)) ? "blocked" : "waiting";
+      this.run(
+        `UPDATE jobs SET state = ?, run_at = ?, updated_at = ?, finished_at = NULL, worker_id = NULL,
+           lease_token = NULL, lease_expires_at = NULL, attempts = 0, terminated_by = NULL
+         WHERE id = ? AND state = ?`,
+        state,
+        now,
+        now,
+        id,
+        before.state,
+      );
+      this.insertEventRow(id, "retried", { previousState: before.state, state }, now);
+      return this.transitioned(id, before.state, this.reviveDependents(id, now));
+    });
   }
 
   /**
-   * Runs an UPDATE whose WHERE clause carries the allowed source states, so it can never apply
-   * to a job in any other state. In the same transaction, reads the job beforehand (to report
-   * its state, and for `blockedBy`, which can refuse the change) and records `eventType` when
-   * the update applied.
+   * Bring back, as blocked, the dependents that were cancelled because `id` failed, and theirs,
+   * transitively. Each is then settled: it stays blocked (`id` is unfinished again) unless
+   * another of its `fail` dependencies is still dead or cancelled, which cancels it again.
    */
-  private guardedChange(
-    id: string,
-    update: string,
-    params: SQLInputValue[],
-    eventType: string,
-    now: number,
-    blockedBy?: (row: Row) => StateChange["heldBy"],
-  ): StateChange | undefined {
-    return this.immediate(() => {
-      const row = this.get("SELECT state, queue, unique_key FROM jobs WHERE id = ?", id);
-      if (!row) return undefined;
-      const from = String(row.state) as JobState;
-      const heldBy = blockedBy?.(row);
-      if (heldBy) return { changed: false, from, heldBy };
-      const changed = this.changed(update, ...params);
-      if (changed) this.insertEventRow(id, eventType, { previousState: from }, now);
-      return { changed, from };
+  private reviveDependents(id: string, now: number): JobTransition[] {
+    const out: JobTransition[] = [];
+    const queue = [id];
+    for (let i = 0; i < queue.length; i++) {
+      const parentId = queue[i]!;
+      for (const r of this.all("SELECT id FROM jobs WHERE terminated_by = ? AND state = 'cancelled' ORDER BY id", parentId)) {
+        const childId = s(r.id);
+        const child = this.jobRow(childId)!;
+        // Its unique key was taken while it was cancelled: it stays cancelled (it can be retried
+        // once the other job finishes), and so do the jobs that were cancelled because of it.
+        if (child.uniqueKey !== null && this.holderOfKey(child.queue, child.uniqueKey)) continue;
+        this.run(
+          `UPDATE jobs SET state = 'blocked', updated_at = ?, finished_at = NULL, terminated_by = NULL,
+             last_error = NULL, attempts = 0
+           WHERE id = ? AND state = 'cancelled'`,
+          now,
+          childId,
+        );
+        this.insertEventRow(childId, "retried", { previousState: "cancelled", state: "blocked", dependencyId: parentId }, now);
+        out.push({ job: this.jobRow(childId)!, from: "cancelled", cause: parentId });
+        const settled = this.settleChild(childId, now, null);
+        if (settled) out.push(settled);
+        else queue.push(childId);
+      }
+    }
+    return out;
+  }
+
+  async expireLease(p: ExpireLeaseParams): Promise<TransitionResult | undefined> {
+    return this.tx(() => {
+      // Exactly the lease that was read: a heartbeat since then moved lease_expires_at, a new
+      // claim changed lease_token, and finishing, failing or cancelling changed the state.
+      const sameLease = "WHERE id = ? AND state = 'active' AND lease_token IS ? AND lease_expires_at = ?";
+      const dead = p.retryAt === null;
+      const changed = dead
+        ? this.changed(
+            `UPDATE jobs SET state = 'dead', last_error = ?, finished_at = ?, updated_at = ?,
+               lease_token = NULL, lease_expires_at = NULL
+             ${sameLease}`,
+            p.error,
+            p.now,
+            p.now,
+            p.id,
+            p.leaseToken,
+            p.leaseExpiresAt,
+          )
+        : this.changed(
+            `UPDATE jobs SET state = 'delayed', run_at = ?, last_error = ?, updated_at = ?,
+               worker_id = NULL, lease_token = NULL, lease_expires_at = NULL
+             ${sameLease}`,
+            p.retryAt,
+            p.error,
+            p.now,
+            p.id,
+            p.leaseToken,
+            p.leaseExpiresAt,
+          );
+      if (!changed) return undefined;
+      this.insertEventRow(p.id, "lease_expired", p.event, p.now);
+      // A dead job settles its dependents, like any other way of dying (markDead).
+      return this.transitioned(p.id, "active", dead ? this.settleDependents(p.id, p.now) : [], dead ? p.now : undefined);
     });
+  }
+
+  /** Hand the job back untouched: it keeps its place, and the claim's attempt is returned. */
+  async releaseLease(id: string, leaseToken: string, now: number): Promise<TransitionResult | undefined> {
+    return this.tx(() => {
+      const res = this.run(
+        `UPDATE jobs SET state = 'waiting', updated_at = ?, worker_id = NULL, lease_token = NULL,
+           lease_expires_at = NULL, attempts = MAX(attempts - 1, 0)
+         WHERE id = ? AND state = 'active' AND lease_token = ?`,
+        now,
+        id,
+        leaseToken,
+      );
+      if (Number(res.changes) === 0) return undefined;
+      this.insertEventRow(id, "released", null, now);
+      return this.transitioned(id, "active", []);
+    });
+  }
+
+  async reconcileBlocked(now: number, limit: number): Promise<ReconcileResult> {
+    return this.tx(() => {
+      const rows = this.all(
+        `SELECT j.id FROM jobs j WHERE j.state = 'blocked' AND (
+           NOT EXISTS (SELECT 1 FROM job_dependencies d JOIN jobs p ON p.id = d.parent_id
+                        WHERE d.child_id = j.id AND p.state IN (${UNFINISHED_SQL}))
+           OR EXISTS (SELECT 1 FROM job_dependencies d JOIN jobs p ON p.id = d.parent_id
+                       WHERE d.child_id = j.id AND d.on_failure = 'fail' AND p.state IN (${FAILED_SQL}))
+           OR EXISTS (SELECT 1 FROM job_dependencies d
+                       WHERE d.child_id = j.id AND NOT EXISTS (SELECT 1 FROM jobs p WHERE p.id = d.parent_id)))
+         ORDER BY j.id LIMIT ?`,
+        limit,
+      );
+      const out: JobTransition[] = [];
+      for (const r of rows) {
+        const t = this.settleChild(s(r.id), now, null);
+        if (!t) continue; // already settled by an earlier job's cascade in this batch
+        out.push(t);
+        if (t.job.state === "cancelled") out.push(...this.settleDependents(t.job.id, now));
+      }
+      return { jobs: out, flowOutcomes: this.recordFlowOutcomes(out.map((t) => t.job.id), now) };
+    });
+  }
+
+  /**
+   * The result of a transition of `id`. With `now`, the transition finished jobs (this one or
+   * dependents): record the verdicts of the flows they belong to, if that decides any.
+   */
+  private transitioned(id: string, from: JobState, dependents: JobTransition[], now?: number): TransitionResult {
+    const flowOutcomes = now === undefined ? [] : this.recordFlowOutcomes([id, ...dependents.map((t) => t.job.id)], now);
+    return { job: this.jobRow(id)!, from, dependents, flowOutcomes };
+  }
+
+  /** Decide and record the verdict of each flow these jobs belong to, where there is one to record. */
+  private recordFlowOutcomes(jobIds: string[], now: number): FlowOutcome[] {
+    const flows = new Set<string>();
+    for (const id of jobIds) {
+      const flowId = this.get("SELECT flow_id FROM jobs WHERE id = ?", id)?.flow_id;
+      if (flowId !== null && flowId !== undefined) flows.add(s(flowId));
+    }
+    return [...flows].flatMap((flowId) => this.decideFlowOutcome(flowId, now) ?? []);
+  }
+
+  /**
+   * flow.failed as soon as a job is dead (reason "dead") or cancelled (reason "cancelled"),
+   * flow.completed once every job has completed; otherwise no verdict yet.
+   */
+  private decideFlowOutcome(flowId: string, now: number): FlowOutcome | undefined {
+    if (this.get("SELECT 1 AS x FROM flow_events WHERE flow_id = ?", flowId)) return undefined;
+    const r = this.get(
+      `SELECT MIN(CASE WHEN state = 'dead' THEN id END) AS dead_id,
+              MIN(CASE WHEN state = 'cancelled' THEN id END) AS cancelled_id,
+              SUM(CASE WHEN state = 'completed' THEN 0 ELSE 1 END) AS not_completed
+         FROM jobs WHERE flow_id = ?`,
+      flowId,
+    )!;
+    if (r.dead_id !== null) return this.insertFlowOutcome(flowId, "flow.failed", "dead", s(r.dead_id), now);
+    if (r.cancelled_id !== null) return this.insertFlowOutcome(flowId, "flow.failed", "cancelled", s(r.cancelled_id), now);
+    if (Number(r.not_completed) === 0) return this.insertFlowOutcome(flowId, "flow.completed", null, null, now);
+    return undefined;
+  }
+
+  /**
+   * Record a verdict unless the flow has one. Inside a write transaction the check above already
+   * rules that out; the primary key makes sure of it.
+   */
+  private insertFlowOutcome(flowId: string, event: FlowOutcome["event"], reason: FlowOutcome["reason"], jobId: string | null, now: number): FlowOutcome | undefined {
+    const res = this.run(
+      "INSERT INTO flow_events (flow_id, event, reason, job_id, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (flow_id) DO NOTHING",
+      flowId,
+      event,
+      reason,
+      jobId,
+      now,
+    );
+    return Number(res.changes) === 0 ? undefined : { flowId, event, reason, jobId, at: now, dispatchedAt: null };
+  }
+
+  async getFlowOutcome(flowId: string): Promise<FlowOutcome | undefined> {
+    const row = this.get("SELECT * FROM flow_events WHERE flow_id = ?", flowId);
+    return row ? toFlowOutcome(row) : undefined;
+  }
+
+  async listPendingFlowOutcomes(limit: number): Promise<FlowOutcome[]> {
+    return this.all("SELECT * FROM flow_events WHERE dispatched_at IS NULL ORDER BY at, flow_id LIMIT ?", limit).map(toFlowOutcome);
+  }
+
+  async claimFlowOutcome(flowId: string, now: number, deliveries: WebhookDelivery[]): Promise<boolean> {
+    return this.tx(() => {
+      const res = this.run("UPDATE flow_events SET dispatched_at = ? WHERE flow_id = ? AND dispatched_at IS NULL", now, flowId);
+      if (Number(res.changes) === 0) return false;
+      for (const d of deliveries) this.insertDeliveryRow(d);
+      return true;
+    });
+  }
+
+  /** A job's dependencies with their current states; `state` is null for one that was deleted. */
+  private parentRows(childId: string): { id: string; onFailure: FailurePolicy; state: JobState | null; lastError: string | null }[] {
+    return this.all(
+      `SELECT d.parent_id, d.on_failure, p.state, p.last_error FROM job_dependencies d
+         LEFT JOIN jobs p ON p.id = d.parent_id WHERE d.child_id = ? ORDER BY d.parent_id`,
+      childId,
+    ).map((r) => ({
+      id: s(r.parent_id),
+      onFailure: s(r.on_failure) as FailurePolicy,
+      state: sn(r.state) as JobState | null,
+      lastError: sn(r.last_error),
+    }));
+  }
+
+  /**
+   * The child check. For a blocked job, compare its dependencies' current states with its
+   * policies: a `fail` dependency that is dead or cancelled cancels it at once; otherwise it
+   * stays blocked while any dependency is unfinished, and is released when none is. Returns the
+   * change, or undefined if there was none. Must run inside a transaction.
+   */
+  private settleChild(childId: string, now: number, cause: string | null): JobTransition | undefined {
+    const row = this.get("SELECT state FROM jobs WHERE id = ?", childId);
+    if (row?.state !== "blocked") return undefined;
+    const parents = this.parentRows(childId);
+    // A deleted dependency ends the job whatever its policy: it must never run without it.
+    // (Retention doesn't delete a job an unfinished job depends on, so only a deletion behind
+    // the store's back gets here.)
+    const failed =
+      parents.find((p) => p.state === null) ?? parents.find((p) => p.onFailure === "fail" && FAILED_STATES.includes(p.state!));
+    if (failed) {
+      const error =
+        failed.state === null
+          ? `dependency ${failed.id} no longer exists`
+          : failed.state === "dead"
+            ? `dependency ${failed.id} is dead${failed.lastError === null ? "" : `: ${failed.lastError}`}`
+            : `dependency ${failed.id} was cancelled`;
+      this.run(
+        `UPDATE jobs SET state = 'cancelled', finished_at = ?, updated_at = ?, terminated_by = ?, last_error = ?
+         WHERE id = ? AND state = 'blocked'`,
+        now,
+        now,
+        failed.id,
+        error,
+        childId,
+      );
+      this.insertEventRow(childId, "cancelled", { previousState: "blocked", dependencyId: failed.id, dependencyState: failed.state ?? "deleted" }, now);
+      return { job: this.jobRow(childId)!, from: "blocked", cause: failed.id };
+    }
+    if (parents.some((p) => UNFINISHED_STATES.includes(p.state!))) return undefined;
+    // Nothing updates a blocked job, so updated_at is when it became blocked.
+    const blockedSince = Number(this.get("SELECT updated_at FROM jobs WHERE id = ?", childId)!.updated_at);
+    // run_at becomes "now" (unless it is later): the queue orders by it, and queue lag and wait
+    // time are measured from it, so time spent blocked must not count as time spent waiting.
+    this.run(
+      `UPDATE jobs SET state = CASE WHEN run_at > ? THEN 'delayed' ELSE 'waiting' END,
+         run_at = MAX(run_at, ?), updated_at = ?
+       WHERE id = ? AND state = 'blocked'`,
+      now,
+      now,
+      now,
+      childId,
+    );
+    const job = this.jobRow(childId)!;
+    this.insertEventRow(childId, "unblocked", { state: job.state }, now);
+    return { job, from: "blocked", cause, blockedMs: Math.max(0, now - blockedSince) };
+  }
+
+  /**
+   * Settle every dependent of `parentId` after it finished; dependents that get cancelled
+   * settle theirs in turn. Must run inside the transaction that finished `parentId`.
+   */
+  private settleDependents(parentId: string, now: number): JobTransition[] {
+    const out: JobTransition[] = [];
+    const queue = [parentId];
+    for (let i = 0; i < queue.length; i++) {
+      const parent = queue[i]!;
+      for (const r of this.all("SELECT child_id FROM job_dependencies WHERE parent_id = ? ORDER BY child_id", parent)) {
+        const t = this.settleChild(s(r.child_id), now, parent);
+        if (!t) continue;
+        out.push(t);
+        if (t.job.state === "cancelled") queue.push(t.job.id);
+      }
+    }
+    return out;
   }
 
   async findExpiredLeases(now: number, limit: number): Promise<Job[]> {
@@ -539,14 +938,26 @@ export class SqliteStore implements Store {
     return Number(res.changes);
   }
 
-  /** Retention: deletes completed and cancelled jobs. Dead jobs are kept for inspection. */
+  /**
+   * Retention: deletes completed and cancelled jobs. Dead jobs are kept for inspection, and so is
+   * any job with an unfinished dependent, which may still read its result or state.
+   */
   async deleteFinishedBefore(ts: number, limit: number): Promise<number> {
     const res = this.run(
       `DELETE FROM jobs WHERE id IN (
-         SELECT id FROM jobs WHERE state IN ('completed', 'cancelled') AND finished_at < ?
-         LIMIT ?)`,
+         SELECT j.id FROM jobs j
+          WHERE j.state IN ('completed', 'cancelled') AND j.finished_at < ?
+            AND NOT EXISTS (SELECT 1 FROM job_dependencies d JOIN jobs c ON c.id = d.child_id
+                             WHERE d.parent_id = j.id AND c.state IN (${UNFINISHED_SQL}))
+          LIMIT ?)`,
       ts,
       limit,
+    );
+    // A verdict goes once its flow has no jobs left: while any remain, it must stay, or a later
+    // transition could record a second one.
+    this.run(
+      "DELETE FROM flow_events WHERE at < ? AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.flow_id = flow_events.flow_id)",
+      ts,
     );
     return Number(res.changes);
   }
@@ -649,7 +1060,7 @@ export class SqliteStore implements Store {
   }
 
   async fireSchedule(p: FireScheduleParams): Promise<FireOutcome> {
-    return this.immediate(() => {
+    return this.tx(() => {
       // Still this slot? Another scheduler may have fired it, or the schedule was disabled,
       // retimed or deleted since it was read. Either way, not ours to fire.
       const slot = "WHERE id = ? AND enabled = 1 AND next_run_at = ? AND cron = ? AND timezone = ?";
@@ -657,7 +1068,7 @@ export class SqliteStore implements Store {
       if (!row) return "stale";
       const skip =
         String(row.overlap) === "skip" &&
-        this.get(`SELECT 1 AS x FROM jobs WHERE schedule_id = ? AND state IN ${UNFINISHED} LIMIT 1`, p.scheduleId) !== undefined;
+        this.get(`SELECT 1 AS x FROM jobs WHERE schedule_id = ? AND state IN (${UNFINISHED_SQL}) LIMIT 1`, p.scheduleId) !== undefined;
       if (!skip) {
         this.insertJobRow(p.job);
         this.insertEventRow(p.job.id, "enqueued", { state: p.job.state }, p.now);
@@ -734,6 +1145,10 @@ export class SqliteStore implements Store {
   }
 
   async insertDelivery(d: WebhookDelivery): Promise<void> {
+    this.insertDeliveryRow(d);
+  }
+
+  private insertDeliveryRow(d: WebhookDelivery): void {
     this.run(
       `INSERT INTO webhook_deliveries (id, webhook_id, event, body, status, attempts, last_status_code,
          last_error, next_attempt_at, created_at, updated_at)
@@ -848,6 +1263,20 @@ function toJob(r: Row): Job {
     lastError: sn(r.last_error),
     uniqueKey: sn(r.unique_key),
     scheduleId: sn(r.schedule_id),
+    flowId: sn(r.flow_id),
+    flowKey: sn(r.flow_key),
+    terminatedBy: sn(r.terminated_by),
+  };
+}
+
+function toFlowOutcome(r: Row): FlowOutcome {
+  return {
+    flowId: s(r.flow_id),
+    event: s(r.event) as FlowOutcome["event"],
+    reason: sn(r.reason) as FlowOutcome["reason"],
+    jobId: sn(r.job_id),
+    at: n(r.at),
+    dispatchedAt: nn(r.dispatched_at),
   };
 }
 

@@ -7,13 +7,16 @@ export interface MaintenanceOptions {
   reaperIntervalMs?: number;
   promoteIntervalMs?: number;
   janitorIntervalMs?: number;
+  /** How often the dependency safety net runs. */
+  reconcileIntervalMs?: number;
   batchSize?: number;
   /** Jitter source for retry backoff (tests pass a fixed one). */
   random?: () => number;
 }
 
 // reaper: expired leases -> delayed (retry with backoff) or dead, promoter: delayed -> waiting,
-// janitor: retention for completed and cancelled jobs (dead jobs are kept)
+// janitor: retention for completed and cancelled jobs (dead jobs are kept),
+// reconciler: safety net for blocked jobs whose dependencies have settled
 export class Maintenance {
   private timers: NodeJS.Timeout[] = [];
   private running = false;
@@ -32,6 +35,7 @@ export class Maintenance {
     const cfg = this.conveyor.config;
     this.every(this.opts.reaperIntervalMs ?? cfg.reaperIntervalMs, () => this.reap());
     this.every(this.opts.promoteIntervalMs ?? 500, () => this.promote());
+    this.every(this.opts.reconcileIntervalMs ?? 5_000, () => this.reconcile());
     if (cfg.retentionMs > 0) {
       this.every(this.opts.janitorIntervalMs ?? 60_000, () => this.cleanup());
     }
@@ -84,7 +88,8 @@ export class Maintenance {
       retryAt = now + delay;
       error = `lease expired; worker ${job.workerId} may have crashed or stalled`;
     }
-    const ended = await store.expireLease({
+    // A dead job goes through the store's dead transition, so its dependents are settled.
+    const res = await store.expireLease({
       id: job.id,
       leaseToken: job.leaseToken,
       leaseExpiresAt: job.leaseExpiresAt!,
@@ -93,9 +98,9 @@ export class Maintenance {
       retryAt,
       event: { workerId: job.workerId, attempts: job.attempts, ...(dead ? { outcome: "dead" } : { outcome: "retry", delayMs: delay }) },
     });
-    if (!ended) return false;
+    if (!res) return false;
 
-    const updated = (await store.getJob(job.id))!;
+    const updated = res.job;
     events.emit("job.reaped", updated);
     events.emit("job.failed", updated, error);
     if (dead) {
@@ -105,12 +110,30 @@ export class Maintenance {
       this.logger.warn("lease expired, retry scheduled", { jobId: job.id, workerId: job.workerId, retryInMs: delay });
       events.emit("job.retrying", updated, error, delay);
     }
+    this.conveyor.announce(res.dependents);
+    this.conveyor.announceFlows(res.flowOutcomes);
     return true;
   }
 
   async promote(): Promise<number> {
     const { store, clock } = this.conveyor;
     return store.promoteDelayed(clock.now(), this.opts.batchSize ?? 500);
+  }
+
+  /**
+   * Settle blocked jobs whose dependencies no longer keep them blocked. Every transition
+   * already does this in its own transaction, so anything found here means some path missed
+   * it: it is logged as a warning. Returns the number of jobs changed.
+   */
+  async reconcile(): Promise<number> {
+    const { store, clock } = this.conveyor;
+    const { jobs, flowOutcomes } = await store.reconcileBlocked(clock.now(), this.opts.batchSize ?? 500);
+    if (jobs.length) {
+      this.logger.warn("settled blocked jobs that were missed", { jobIds: jobs.map((t) => t.job.id) });
+      this.conveyor.announce(jobs);
+      this.conveyor.announceFlows(flowOutcomes);
+    }
+    return jobs.length;
   }
 
   async cleanup(): Promise<number> {

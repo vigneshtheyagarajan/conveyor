@@ -54,7 +54,10 @@ This needs a cross-process event path, which is a design change rather than a te
    and HTTP workers) and recommend HTTP workers when webhooks matter.
 
 Option 1 or 2 matches the existing architecture (SQLite as the shared medium between
-processes) best. Metrics have the same limitation: counters only see events in their own process.
+processes) best. Flow verdicts (`flow.completed`, `flow.failed`) already work like option 2:
+they are recorded in `flow_events` in the transition's transaction and delivered from there by
+any dispatcher (see "Flow verdicts and webhooks" in docs/architecture.md), so they are not
+affected by this bug. Metrics have the same limitation: counters only see events in their own process.
 
 **KB-24. First token through the API.** `tokensExist()` caches "no tokens" for 2 seconds, and
 `POST /v1/tokens` doesn't clear that cache. So for up to 2 seconds after the first token is

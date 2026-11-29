@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
 import type { Broker, Lease } from "../broker/broker.js";
+import { dependencyOutput, isVisibleToDependent, type DependencyResult } from "../core/dependencies.js";
 import { LeaseLostError, UnrecoverableError } from "../core/errors.js";
 import type { Logger } from "../core/logger.js";
 import type { Json } from "../util/json.js";
@@ -102,14 +103,19 @@ export class Worker {
   start(): void {
     if (this.state !== "idle") throw new Error(`worker is ${this.state}`);
     this.state = "running";
-    // Wake every idle loop when there may be new work: a job enqueued into, or a resume of, one
-    // of our queues. Each loop tries to claim; those that find nothing go back to sleep. (These
-    // are in-process events: work appearing through another process is found by polling.)
+    // Wake every idle loop when there may be new work: a job enqueued into, unblocked in, or a
+    // resume of, one of our queues. Each loop tries to claim; those that find nothing go back to
+    // sleep. (These are in-process events: work appearing through another process is found by
+    // polling.)
     const events = this.broker.conveyor.events;
     const wakeFor = (queue: string) => {
       if (this.opts.queues.includes(queue)) for (const wake of [...this.idleLoops]) wake();
     };
-    this.unsubscribe = [events.on("job.enqueued", (job) => wakeFor(job.queue)), events.on("queue.resumed", wakeFor)];
+    this.unsubscribe = [
+      events.on("job.enqueued", (job) => wakeFor(job.queue)),
+      events.on("job.unblocked", (job) => wakeFor(job.queue)),
+      events.on("queue.resumed", wakeFor),
+    ];
     for (let i = 0; i < this.opts.concurrency; i++) {
       this.loops.push(this.loop(i));
     }
@@ -231,6 +237,16 @@ export class Worker {
       const handler = this.opts.handlers.get(job.name);
       if (!handler) throw new UnrecoverableError(`no handler registered for "${job.name}"`);
 
+      // Loaded on first use and shared by dependencies() and dependency(). A failed load is
+      // not cached, so a later call tries again.
+      let loaded: Promise<DependencyResult[]> | undefined;
+      const allDependencies = () => {
+        loaded ??= this.broker.conveyor.dependencyResults(job).catch((err: unknown) => {
+          loaded = undefined;
+          throw err;
+        });
+        return loaded;
+      };
       const ctx: JobContext = {
         job,
         signal: controller.signal,
@@ -239,6 +255,8 @@ export class Worker {
         heartbeat: async () => {
           await this.broker.heartbeat(job.id, token);
         },
+        dependencies: async () => (await allDependencies()).filter(isVisibleToDependent),
+        dependency: async <R>(key: string) => dependencyOutput(job.id, await allDependencies(), key) as R,
       };
 
       const run = Promise.resolve().then(() => handler(ctx));
