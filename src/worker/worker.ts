@@ -5,6 +5,8 @@ import { dependencyOutput, isVisibleToDependent, type DependencyResult } from ".
 import { LeaseLostError, UnrecoverableError } from "../core/errors.js";
 import type { Logger } from "../core/logger.js";
 import type { Json } from "../util/json.js";
+import { MAX_TIMER_MS } from "../util/limits.js";
+import type { QueueWatch } from "../storage/store.js";
 import type { HandlerRegistry, JobContext } from "./handlers.js";
 
 export interface WorkerOptions {
@@ -53,6 +55,10 @@ export class Worker {
   readonly id: string;
   private state: WorkerState = "idle";
   private loops: Promise<void>[] = [];
+  /** The store's wake-ups from other processes (PostgreSQL LISTEN), if it has them. */
+  private watch?: Promise<QueueWatch | undefined>;
+  /** How many wake-ups came from the store: a loop that got one while claiming looks again at once. */
+  private storeWakes = 0;
   /**
    * Runs in progress, by lease token. Not by job id: a job can be running twice in this worker
    * (its lease expired, the job was requeued and another loop claimed it), and each run must be
@@ -116,6 +122,25 @@ export class Worker {
       events.on("job.unblocked", (job) => wakeFor(job.queue)),
       events.on("queue.resumed", wakeFor),
     ];
+    // From other processes, where the store can tell (PostgreSQL's LISTEN/NOTIFY): a hint to
+    // look, for one of our queues, or for all of them after the store's connection came back
+    // (hints sent meanwhile were lost). Polling goes on regardless: if the hints stop, work is
+    // still found.
+    const storeWake = (queue?: string) => {
+      if (queue !== undefined && !this.opts.queues.includes(queue)) return;
+      this.storeWakes++;
+      for (const wake of [...this.idleLoops]) wake();
+    };
+    this.watch = this.broker.conveyor.store
+      .watchQueues?.({ onWake: (queue) => storeWake(queue), onReconnect: () => storeWake() })
+      .then((w) => {
+        if (w) this.logger.info("worker woken by the database when work arrives (LISTEN)");
+        return w;
+      })
+      .catch((err) => {
+        this.logger.warn("no wake-ups from the database; finding work by polling", { err });
+        return undefined;
+      });
     for (let i = 0; i < this.opts.concurrency; i++) {
       this.loops.push(this.loop(i));
     }
@@ -140,6 +165,7 @@ export class Worker {
     this.state = "stopping";
     this.stopController.abort(); // wakes every idle loop
     for (const off of this.unsubscribe) off();
+    await (await this.watch)?.close();
 
     const inFlight = [...this.running.values()].map((r) => r.done);
     let timer: NodeJS.Timeout | undefined;
@@ -165,12 +191,16 @@ export class Worker {
     let idleMs = this.opts.pollMs;
     while (this.state === "running") {
       let lease: Lease | undefined;
+      const storeWakes = this.storeWakes;
       try {
         lease = await this.broker.claim(this.opts.queues, this.id);
       } catch (err) {
         this.logger.error("claim failed", { err, loop: index });
       }
       if (!lease) {
+        // Woken by the store while claiming: the claim may have looked before that work was
+        // committed. Look again now rather than sleep through it.
+        if (this.storeWakes !== storeWakes) continue;
         await this.idle(idleMs);
         idleMs = Math.min(idleMs * 2, this.opts.maxPollMs);
         continue;
@@ -270,7 +300,9 @@ export class Worker {
         controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
       });
       if (job.timeoutMs > 0) {
-        timeout = setTimeout(() => controller.abort(new JobTimeoutError(job.timeoutMs)), job.timeoutMs);
+        // A job stored before timeouts were limited (was KB-29) can have a longer one than a
+        // timer can wait, which would fire at once; it waits the longest a timer can instead.
+        timeout = setTimeout(() => controller.abort(new JobTimeoutError(job.timeoutMs)), Math.min(job.timeoutMs, MAX_TIMER_MS));
       }
       const result: Json | void = await Promise.race([run, aborted]);
 

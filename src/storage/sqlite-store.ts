@@ -15,14 +15,41 @@ import type {
   QueueCounts,
   QueueSettings,
   Schedule,
-  Scope,
   Webhook,
   WebhookDelivery,
 } from "../core/types.js";
 import { UNFINISHED_STATES } from "../core/types.js";
-import type { BackoffStrategy } from "../util/backoff.js";
-import { safeParse, type Json } from "../util/json.js";
-import { MIGRATIONS } from "./migrations.js";
+import type { Json } from "../util/json.js";
+import { isDone, migrationStatus, runMigrations, type Migration, type MigrationState, type MigrationStatus } from "./migrate.js";
+import { SQLITE_SCHEMA_MIGRATIONS, sqliteMigrations } from "./migrations.js";
+import {
+  checkClaim,
+  checkFlow,
+  checkStorable,
+  errorText,
+  decideChild,
+  decideRelease,
+  decideFlowVerdict,
+  dependencyAlreadyFailed,
+  dependencyNotFound,
+  FAILED_STATES,
+  MAX_PAGE,
+  retryFailedDependency,
+  retryKeyHeld,
+  retryMissingDependencies,
+  SCHEDULE_COLUMNS,
+  str as s,
+  toDelivery,
+  toFlowOutcome,
+  toJob,
+  toJobEvent,
+  toParentState,
+  toQueue,
+  toSchedule,
+  toToken,
+  toWebhook,
+  type ParentState,
+} from "./shared.js";
 import {
   emptyCounts,
   type ClaimParams,
@@ -42,11 +69,7 @@ import {
 
 type Row = Record<string, SQLInputValue>;
 
-const MAX_PAGE = 500;
 const SQLITE_BUSY = 5;
-
-/** The states a dependency can end in other than completed. */
-const FAILED_STATES: JobState[] = ["dead", "cancelled"];
 
 const sqlList = (states: JobState[]) => states.map((st) => `'${st}'`).join(", ");
 const UNFINISHED_SQL = sqlList(UNFINISHED_STATES);
@@ -55,6 +78,11 @@ const FAILED_SQL = sqlList(FAILED_STATES);
 export interface SqliteStoreOptions {
   /** Busy timeout for concurrent writers (other processes). */
   busyTimeoutMs?: number;
+  /**
+   * Open the file read-only, changing nothing (not even switching it to WAL): for looking at a
+   * database, as `conveyor migrate --status` does. Every write fails.
+   */
+  readOnly?: boolean;
 }
 
 export class SqliteStore implements Store {
@@ -63,10 +91,10 @@ export class SqliteStore implements Store {
 
   constructor(path = ":memory:", options: SqliteStoreOptions = {}) {
     const busyTimeoutMs = options.busyTimeoutMs ?? 5000;
-    this.db = new DatabaseSync(path);
+    this.db = new DatabaseSync(path, options.readOnly ? { readOnly: true } : {});
     try {
       this.db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
-      if (path !== ":memory:") this.retryWhileBusy(() => this.db.exec("PRAGMA journal_mode = WAL"), busyTimeoutMs);
+      if (path !== ":memory:" && !options.readOnly) this.retryWhileBusy(() => this.db.exec("PRAGMA journal_mode = WAL"), busyTimeoutMs);
       this.db.exec("PRAGMA foreign_keys = ON");
       this.db.exec("PRAGMA synchronous = NORMAL");
     } catch (err) {
@@ -117,38 +145,67 @@ export class SqliteStore implements Store {
   }
 
   /**
-   * Bring the schema up to date. Safe when several processes (say `serve` and workers starting
-   * together on a new file) migrate at once: each migration runs in a BEGIN IMMEDIATE
-   * transaction that re-reads the version under the write lock, so a process that waited for
-   * the lock sees the migration another one just applied and skips it.
+   * Bring the schema up to date with the shared runner (see migrate.ts). Safe when several
+   * processes (say `serve` and workers starting together on a new file) migrate at once: each
+   * step runs in a BEGIN IMMEDIATE transaction that re-reads the version under the write lock,
+   * so a process that waited for the lock sees the migration another one just applied and skips
+   * it. The step's body is synchronous, like every transaction on this shared connection.
    */
   async migrate(): Promise<number> {
-    const latest = MIGRATIONS.length;
-    // Up to date (the usual case): no lock needed. A newer schema is refused before any write.
-    if (this.assertKnownVersion() === latest) return latest;
-    for (;;) {
-      const applied = this.tx(() => {
-        const current = this.assertKnownVersion();
-        if (current === latest) return false;
-        this.db.exec(MIGRATIONS[current]!);
-        this.db.exec(`PRAGMA user_version = ${current + 1}`);
-        return true;
-      });
-      if (!applied) return latest;
+    const migrations = sqliteMigrations();
+    return runMigrations(
+      {
+        // The version and the recorded rows must come from one snapshot: read one after the
+        // other outside a transaction, another process can commit a migration in between.
+        readState: async () => this.readTx(() => this.migrationState()),
+        step: async (plan) =>
+          this.tx(() => {
+            const p = plan(this.migrationState());
+            if (isDone(p)) return p;
+            this.db.exec(SQLITE_SCHEMA_MIGRATIONS);
+            for (const m of p.record) this.recordMigration(m, null);
+            if (p.apply) {
+              this.db.exec(p.apply.sql);
+              this.recordMigration(p.apply, Date.now());
+              this.db.exec(`PRAGMA user_version = ${p.apply.version}`);
+            }
+            return p;
+          }),
+      },
+      migrations,
+    );
+  }
+
+  async migrationStatus(): Promise<MigrationStatus> {
+    return migrationStatus(sqliteMigrations(), this.readTx(() => this.migrationState()));
+  }
+
+  private migrationState(): MigrationState {
+    const version = Number((this.db.prepare("PRAGMA user_version").get() as Row).user_version);
+    const table = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").get();
+    const recorded = table
+      ? (this.db.prepare("SELECT version, name, checksum, applied_at FROM schema_migrations ORDER BY version").all() as Row[]).map((r) => ({
+          version: Number(r.version),
+          checksum: String(r.checksum),
+          name: String(r.name),
+          appliedAt: r.applied_at === null ? null : Number(r.applied_at),
+        }))
+      : [];
+    return { version, recorded };
+  }
+
+  /** Run synchronous reads in one deferred transaction, so they all see one snapshot. */
+  private readTx<T>(fn: () => T): T {
+    this.db.exec("BEGIN");
+    try {
+      return fn();
+    } finally {
+      this.db.exec("COMMIT");
     }
   }
 
-  /** The schema version, refusing one written by a newer release. */
-  private assertKnownVersion(): number {
-    const current = Number((this.db.prepare("PRAGMA user_version").get() as Row).user_version);
-    if (current > MIGRATIONS.length) {
-      // Written by a newer release; running older code against it could corrupt data.
-      throw new Error(
-        `database schema version ${current} is newer than this version of Conveyor supports (${MIGRATIONS.length}); ` +
-          "upgrade Conveyor to open it",
-      );
-    }
-    return current;
+  private recordMigration(m: Migration, appliedAt: number | null): void {
+    this.db.prepare("INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)").run(m.version, m.name, m.checksum, appliedAt);
   }
 
   async close(): Promise<void> {
@@ -185,6 +242,7 @@ export class SqliteStore implements Store {
   }
 
   async insertJob(job: Job): Promise<void> {
+    checkStorable(job);
     this.insertJobRow(job);
   }
 
@@ -194,24 +252,7 @@ export class SqliteStore implements Store {
 
   async insertFlow(flow: NewFlow): Promise<JobTransition[]> {
     return this.tx(() => {
-      const position = new Map<string, number>();
-      const keys = new Set<string>();
-      flow.jobs.forEach((job, i) => {
-        if (job.flowId !== flow.id) throw new ValidationError(`job ${job.id} does not belong to flow ${flow.id}`);
-        if (job.flowKey === null || keys.has(job.flowKey)) throw new ValidationError(`flow keys must be present and unique (${job.flowKey})`);
-        keys.add(job.flowKey);
-        position.set(job.id, i);
-      });
-      for (const d of flow.dependencies) {
-        const child = position.get(d.childId);
-        if (child === undefined) throw new ValidationError(`dependency of ${d.childId}, which is not in flow ${flow.id}`);
-        const parent = position.get(d.parentId);
-        // An edge to a later (or the same) job means the order isn't a topological one, which
-        // is always the case when there is a cycle.
-        if (parent !== undefined && parent >= child) {
-          throw new ValidationError(`flow jobs are not in dependency order: ${d.childId} depends on ${d.parentId}`);
-        }
-      }
+      checkFlow(flow);
       return this.insertBatch(flow.jobs, flow.events, flow.dependencies, false).settled;
     });
   }
@@ -224,6 +265,7 @@ export class SqliteStore implements Store {
    * existing job" instead of an error), and neither are its events and edges.
    */
   private insertBatch(jobs: Job[], events: NewJobEvent[], dependencies: DependencyEdge[], checkKeys: boolean): InsertResult {
+    jobs.forEach(checkStorable);
     const notInserted = new Set<string>();
     const stored = jobs.map((job) => {
       const holder =
@@ -242,9 +284,9 @@ export class SqliteStore implements Store {
       // Read inside the transaction: a parent that finishes after this read can't commit
       // until this insert has, and then it sees the new edge and settles the child itself.
       const parent = this.get("SELECT state FROM jobs WHERE id = ?", d.parentId);
-      if (!parent) throw new ValidationError(`dependency ${d.parentId} not found`);
+      if (!parent) throw new ValidationError(dependencyNotFound(d.parentId));
       if (d.onFailure === "fail" && FAILED_STATES.includes(parent.state as JobState)) {
-        throw new ConflictError(`dependency ${d.parentId} is already ${parent.state}`);
+        throw new ConflictError(dependencyAlreadyFailed(d.parentId, parent.state as JobState));
       }
       this.run(
         "INSERT INTO job_dependencies (child_id, parent_id, on_failure) VALUES (?, ?, ?)",
@@ -460,6 +502,7 @@ export class SqliteStore implements Store {
   }
 
   async claimNext(p: ClaimParams): Promise<Job | undefined> {
+    checkClaim(p);
     // A cheap look without the write lock first, so that idle workers polling empty (or full,
     // or paused) queues don't queue up for it. Only a hint: the decision is made again below,
     // inside the transaction, where nothing can change under it.
@@ -559,7 +602,8 @@ export class SqliteStore implements Store {
     });
   }
 
-  async scheduleRetry(id: string, leaseToken: string, error: string, runAt: number, now: number): Promise<TransitionResult | undefined> {
+  async scheduleRetry(id: string, leaseToken: string, rawError: string, runAt: number, now: number): Promise<TransitionResult | undefined> {
+    const error = errorText(rawError);
     return this.tx(() => {
       const res = this.run(
         `UPDATE jobs SET state = 'delayed', run_at = ?, last_error = ?, updated_at = ?,
@@ -577,7 +621,8 @@ export class SqliteStore implements Store {
     });
   }
 
-  async markDead(id: string, leaseToken: string, error: string, now: number): Promise<TransitionResult | undefined> {
+  async markDead(id: string, leaseToken: string, rawError: string, now: number): Promise<TransitionResult | undefined> {
+    const error = errorText(rawError);
     return this.tx(() => {
       const res = this.run(
         `UPDATE jobs SET state = 'dead', last_error = ?, finished_at = ?, updated_at = ?,
@@ -621,19 +666,12 @@ export class SqliteStore implements Store {
       const parents = this.parentRows(id);
       // A job never runs without a dependency it was created with.
       const missing = parents.filter((p) => p.state === null).map((p) => p.id);
-      if (missing.length === 1) throw new ConflictError(`job ${id} can't be retried: its dependency ${missing[0]} no longer exists`);
-      if (missing.length > 1) throw new ConflictError(`job ${id} can't be retried: its dependencies ${missing.join(", ")} no longer exist`);
+      if (missing.length > 0) throw new ConflictError(retryMissingDependencies(id, missing));
       const failed = parents.find((p) => p.onFailure === "fail" && FAILED_STATES.includes(p.state!));
-      if (failed) {
-        throw new ConflictError(`dependency ${failed.id} is ${failed.state}; retry it first`);
-      }
+      if (failed) throw new ConflictError(retryFailedDependency(failed));
       // Coming back would make it unfinished again: not while another unfinished job has its key.
       const holder = before.uniqueKey === null ? undefined : this.holderOfKey(before.queue, before.uniqueKey);
-      if (holder) {
-        throw new ConflictError(
-          `job ${id} cannot be retried: job ${holder.id} with the same unique key "${before.uniqueKey}" is unfinished`,
-        );
-      }
+      if (holder) throw new ConflictError(retryKeyHeld(id, holder.id, before.uniqueKey!));
       const state: JobState = parents.some((p) => UNFINISHED_STATES.includes(p.state!)) ? "blocked" : "waiting";
       this.run(
         `UPDATE jobs SET state = ?, run_at = ?, updated_at = ?, finished_at = NULL, worker_id = NULL,
@@ -683,7 +721,8 @@ export class SqliteStore implements Store {
     return out;
   }
 
-  async expireLease(p: ExpireLeaseParams): Promise<TransitionResult | undefined> {
+  async expireLease(params: ExpireLeaseParams): Promise<TransitionResult | undefined> {
+    const p = { ...params, error: errorText(params.error) };
     return this.tx(() => {
       // Exactly the lease that was read: a heartbeat since then moved lease_expires_at, a new
       // claim changed lease_token, and finishing, failing or cancelling changed the state.
@@ -792,10 +831,12 @@ export class SqliteStore implements Store {
          FROM jobs WHERE flow_id = ?`,
       flowId,
     )!;
-    if (r.dead_id !== null) return this.insertFlowOutcome(flowId, "flow.failed", "dead", s(r.dead_id), now);
-    if (r.cancelled_id !== null) return this.insertFlowOutcome(flowId, "flow.failed", "cancelled", s(r.cancelled_id), now);
-    if (Number(r.not_completed) === 0) return this.insertFlowOutcome(flowId, "flow.completed", null, null, now);
-    return undefined;
+    const verdict = decideFlowVerdict({
+      deadId: r.dead_id === null ? null : s(r.dead_id),
+      cancelledId: r.cancelled_id === null ? null : s(r.cancelled_id),
+      notCompleted: Number(r.not_completed),
+    });
+    return verdict && this.insertFlowOutcome(flowId, verdict.event, verdict.reason, verdict.jobId, now);
   }
 
   /**
@@ -833,17 +874,12 @@ export class SqliteStore implements Store {
   }
 
   /** A job's dependencies with their current states; `state` is null for one that was deleted. */
-  private parentRows(childId: string): { id: string; onFailure: FailurePolicy; state: JobState | null; lastError: string | null }[] {
+  private parentRows(childId: string): ParentState[] {
     return this.all(
       `SELECT d.parent_id, d.on_failure, p.state, p.last_error FROM job_dependencies d
          LEFT JOIN jobs p ON p.id = d.parent_id WHERE d.child_id = ? ORDER BY d.parent_id`,
       childId,
-    ).map((r) => ({
-      id: s(r.parent_id),
-      onFailure: s(r.on_failure) as FailurePolicy,
-      state: sn(r.state) as JobState | null,
-      lastError: sn(r.last_error),
-    }));
+    ).map(toParentState);
   }
 
   /**
@@ -855,42 +891,31 @@ export class SqliteStore implements Store {
   private settleChild(childId: string, now: number, cause: string | null): JobTransition | undefined {
     const row = this.get("SELECT state FROM jobs WHERE id = ?", childId);
     if (row?.state !== "blocked") return undefined;
-    const parents = this.parentRows(childId);
-    // A deleted dependency ends the job whatever its policy: it must never run without it.
-    // (Retention doesn't delete a job an unfinished job depends on, so only a deletion behind
-    // the store's back gets here.)
-    const failed =
-      parents.find((p) => p.state === null) ?? parents.find((p) => p.onFailure === "fail" && FAILED_STATES.includes(p.state!));
-    if (failed) {
-      const error =
-        failed.state === null
-          ? `dependency ${failed.id} no longer exists`
-          : failed.state === "dead"
-            ? `dependency ${failed.id} is dead${failed.lastError === null ? "" : `: ${failed.lastError}`}`
-            : `dependency ${failed.id} was cancelled`;
+    // (A deleted dependency cancels the job. Retention doesn't delete a job an unfinished job
+    // depends on, so only a deletion behind the store's back gets there.)
+    const decision = decideChild(this.parentRows(childId));
+    if (decision.action === "stay") return undefined;
+    if (decision.action === "cancel") {
       this.run(
         `UPDATE jobs SET state = 'cancelled', finished_at = ?, updated_at = ?, terminated_by = ?, last_error = ?
          WHERE id = ? AND state = 'blocked'`,
         now,
         now,
-        failed.id,
-        error,
+        decision.dependency.id,
+        decision.error,
         childId,
       );
-      this.insertEventRow(childId, "cancelled", { previousState: "blocked", dependencyId: failed.id, dependencyState: failed.state ?? "deleted" }, now);
-      return { job: this.jobRow(childId)!, from: "blocked", cause: failed.id };
+      this.insertEventRow(childId, "cancelled", decision.event, now);
+      return { job: this.jobRow(childId)!, from: "blocked", cause: decision.dependency.id };
     }
-    if (parents.some((p) => UNFINISHED_STATES.includes(p.state!))) return undefined;
     // Nothing updates a blocked job, so updated_at is when it became blocked.
-    const blockedSince = Number(this.get("SELECT updated_at FROM jobs WHERE id = ?", childId)!.updated_at);
-    // run_at becomes "now" (unless it is later): the queue orders by it, and queue lag and wait
-    // time are measured from it, so time spent blocked must not count as time spent waiting.
+    const blocked = this.get("SELECT run_at, updated_at FROM jobs WHERE id = ?", childId)!;
+    const blockedSince = Number(blocked.updated_at);
+    const release = decideRelease(Number(blocked.run_at), blockedSince, now);
     this.run(
-      `UPDATE jobs SET state = CASE WHEN run_at > ? THEN 'delayed' ELSE 'waiting' END,
-         run_at = MAX(run_at, ?), updated_at = ?
-       WHERE id = ? AND state = 'blocked'`,
-      now,
-      now,
+      "UPDATE jobs SET state = ?, run_at = ?, updated_at = ? WHERE id = ? AND state = 'blocked'",
+      release.state,
+      release.runAt,
       now,
       childId,
     );
@@ -921,7 +946,7 @@ export class SqliteStore implements Store {
   async findExpiredLeases(now: number, limit: number): Promise<Job[]> {
     return this.all(
       `SELECT * FROM jobs WHERE state = 'active' AND lease_expires_at < ?
-        ORDER BY lease_expires_at LIMIT ?`,
+        ORDER BY lease_expires_at, id LIMIT ?`,
       now,
       limit,
     ).map(toJob);
@@ -930,7 +955,7 @@ export class SqliteStore implements Store {
   async promoteDelayed(now: number, limit: number): Promise<number> {
     const res = this.run(
       `UPDATE jobs SET state = 'waiting', updated_at = ?
-        WHERE id IN (SELECT id FROM jobs WHERE state = 'delayed' AND run_at <= ? LIMIT ?)`,
+        WHERE id IN (SELECT id FROM jobs WHERE state = 'delayed' AND run_at <= ? ORDER BY run_at, id LIMIT ?)`,
       now,
       now,
       limit,
@@ -949,7 +974,7 @@ export class SqliteStore implements Store {
           WHERE j.state IN ('completed', 'cancelled') AND j.finished_at < ?
             AND NOT EXISTS (SELECT 1 FROM job_dependencies d JOIN jobs c ON c.id = d.child_id
                              WHERE d.parent_id = j.id AND c.state IN (${UNFINISHED_SQL}))
-          LIMIT ?)`,
+          ORDER BY j.finished_at, j.id LIMIT ?)`,
       ts,
       limit,
     );
@@ -977,13 +1002,7 @@ export class SqliteStore implements Store {
   }
 
   async listJobEvents(jobId: string): Promise<JobEvent[]> {
-    return this.all("SELECT * FROM job_events WHERE job_id = ? ORDER BY id", jobId).map((r) => ({
-      id: Number(r.id),
-      jobId: String(r.job_id),
-      type: String(r.type),
-      data: safeParse<Json | null>(r.data as string | null, null),
-      at: Number(r.at),
-    }));
+    return this.all("SELECT * FROM job_events WHERE job_id = ? ORDER BY id", jobId).map(toJobEvent);
   }
 
   async getQueue(name: string): Promise<QueueSettings | undefined> {
@@ -1060,6 +1079,7 @@ export class SqliteStore implements Store {
   }
 
   async fireSchedule(p: FireScheduleParams): Promise<FireOutcome> {
+    checkStorable(p.job);
     return this.tx(() => {
       // Still this slot? Another scheduler may have fired it, or the schedule was disabled,
       // retimed or deleted since it was read. Either way, not ours to fire.
@@ -1112,7 +1132,7 @@ export class SqliteStore implements Store {
 
   async findDueSchedules(now: number, limit: number): Promise<Schedule[]> {
     return this.all(
-      "SELECT * FROM schedules WHERE enabled = 1 AND next_run_at <= ? ORDER BY next_run_at LIMIT ?",
+      "SELECT * FROM schedules WHERE enabled = 1 AND next_run_at <= ? ORDER BY next_run_at, id LIMIT ?",
       now,
       limit,
     ).map(toSchedule);
@@ -1132,7 +1152,7 @@ export class SqliteStore implements Store {
   }
 
   async listWebhooks(): Promise<Webhook[]> {
-    return this.all("SELECT * FROM webhooks ORDER BY created_at").map(toWebhook);
+    return this.all("SELECT * FROM webhooks ORDER BY created_at, id").map(toWebhook);
   }
 
   async getWebhook(id: string): Promise<Webhook | undefined> {
@@ -1183,7 +1203,7 @@ export class SqliteStore implements Store {
 
   async listDeliveries(webhookId: string, limit: number): Promise<WebhookDelivery[]> {
     return this.all(
-      "SELECT * FROM webhook_deliveries WHERE webhook_id = ? ORDER BY created_at DESC LIMIT ?",
+      "SELECT * FROM webhook_deliveries WHERE webhook_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
       webhookId,
       limit,
     ).map(toDelivery);
@@ -1216,7 +1236,7 @@ export class SqliteStore implements Store {
   }
 
   async listTokens(): Promise<ApiToken[]> {
-    return this.all("SELECT * FROM api_tokens ORDER BY created_at").map(toToken);
+    return this.all("SELECT * FROM api_tokens ORDER BY created_at, id").map(toToken);
   }
 
   async revokeToken(id: string, now: number): Promise<boolean> {
@@ -1233,142 +1253,8 @@ export class SqliteStore implements Store {
   }
 }
 
-const n = (v: unknown): number => Number(v);
-const nn = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
-const s = (v: unknown): string => String(v);
-const sn = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
-
-function toJob(r: Row): Job {
-  return {
-    id: s(r.id),
-    queue: s(r.queue),
-    name: s(r.name),
-    payload: safeParse<Json>(r.payload as string, null),
-    state: s(r.state) as JobState,
-    priority: n(r.priority),
-    attempts: n(r.attempts),
-    maxAttempts: n(r.max_attempts),
-    backoff: safeParse<BackoffStrategy | null>(r.backoff as string | null, null),
-    timeoutMs: n(r.timeout_ms),
-    runAt: n(r.run_at),
-    createdAt: n(r.created_at),
-    updatedAt: n(r.updated_at),
-    startedAt: nn(r.started_at),
-    finishedAt: nn(r.finished_at),
-    workerId: sn(r.worker_id),
-    leaseToken: sn(r.lease_token),
-    leaseExpiresAt: nn(r.lease_expires_at),
-    progress: n(r.progress),
-    result: safeParse<Json | null>(r.result as string | null, null),
-    lastError: sn(r.last_error),
-    uniqueKey: sn(r.unique_key),
-    scheduleId: sn(r.schedule_id),
-    flowId: sn(r.flow_id),
-    flowKey: sn(r.flow_key),
-    terminatedBy: sn(r.terminated_by),
-  };
-}
-
-function toFlowOutcome(r: Row): FlowOutcome {
-  return {
-    flowId: s(r.flow_id),
-    event: s(r.event) as FlowOutcome["event"],
-    reason: sn(r.reason) as FlowOutcome["reason"],
-    jobId: sn(r.job_id),
-    at: n(r.at),
-    dispatchedAt: nn(r.dispatched_at),
-  };
-}
-
-function toQueue(r: Row): QueueSettings {
-  return {
-    name: s(r.name),
-    paused: n(r.paused) === 1,
-    concurrency: n(r.concurrency),
-    rateLimitMax: n(r.rate_limit_max),
-    rateLimitIntervalMs: n(r.rate_limit_interval_ms),
-    defaultMaxAttempts: n(r.default_max_attempts),
-    createdAt: n(r.created_at),
-    updatedAt: n(r.updated_at),
-  };
-}
-
-const SCHEDULE_COLUMNS: Record<keyof SchedulePatch, string> = {
-  name: "name",
-  queue: "queue",
-  jobName: "job_name",
-  payload: "payload",
-  cron: "cron",
-  timezone: "timezone",
-  enabled: "enabled",
-  overlap: "overlap",
-  nextRunAt: "next_run_at",
-  lastRunAt: "last_run_at",
-  lastJobId: "last_job_id",
-  updatedAt: "updated_at",
-};
-
 function scheduleValue(key: keyof SchedulePatch, value: unknown): SQLInputValue {
   if (key === "payload") return JSON.stringify(value ?? null);
   if (key === "enabled") return value ? 1 : 0;
   return value as SQLInputValue;
-}
-
-function toSchedule(r: Row): Schedule {
-  return {
-    id: s(r.id),
-    name: s(r.name),
-    queue: s(r.queue),
-    jobName: s(r.job_name),
-    payload: safeParse<Json>(r.payload as string, null),
-    cron: s(r.cron),
-    timezone: s(r.timezone),
-    enabled: n(r.enabled) === 1,
-    overlap: s(r.overlap) as Schedule["overlap"],
-    nextRunAt: n(r.next_run_at),
-    lastRunAt: nn(r.last_run_at),
-    lastJobId: sn(r.last_job_id),
-    createdAt: n(r.created_at),
-    updatedAt: n(r.updated_at),
-  };
-}
-
-function toWebhook(r: Row): Webhook {
-  return {
-    id: s(r.id),
-    url: s(r.url),
-    secret: s(r.secret),
-    events: safeParse<string[]>(r.events as string, []),
-    queues: safeParse<string[]>(r.queues as string, []),
-    enabled: n(r.enabled) === 1,
-    createdAt: n(r.created_at),
-  };
-}
-
-function toDelivery(r: Row): WebhookDelivery {
-  return {
-    id: s(r.id),
-    webhookId: s(r.webhook_id),
-    event: s(r.event),
-    body: s(r.body),
-    status: s(r.status) as WebhookDelivery["status"],
-    attempts: n(r.attempts),
-    lastStatusCode: nn(r.last_status_code),
-    lastError: sn(r.last_error),
-    nextAttemptAt: nn(r.next_attempt_at),
-    createdAt: n(r.created_at),
-    updatedAt: n(r.updated_at),
-  };
-}
-
-function toToken(r: Row): ApiToken {
-  return {
-    id: s(r.id),
-    name: s(r.name),
-    hash: s(r.hash),
-    scopes: safeParse<Scope[]>(r.scopes as string, []),
-    createdAt: n(r.created_at),
-    lastUsedAt: nn(r.last_used_at),
-    revokedAt: nn(r.revoked_at),
-  };
 }

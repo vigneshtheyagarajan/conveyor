@@ -239,9 +239,17 @@ describe("a diamond whose middle jobs complete at the same moment in two process
     await conveyor.init();
     const broker = new Broker(conveyor, { leaseMs: 600_000 });
     const [p1, p2] = await Promise.all([startProcess(file), startProcess(file)]);
-    const rounds = 60;
+    // The test is only meaningful if the two completions really overlap often enough. How
+    // often they do depends on how busy the machine is (on a loaded CI runner, or with the rest
+    // of the suite running next to it, far less often), so instead of a fixed number of rounds
+    // it runs until it has seen enough overlaps: at least MIN_ROUNDS rounds, at most MAX_ROUNDS.
+    const MIN_ROUNDS = 60;
+    const MAX_ROUNDS = 600;
+    const NEEDED = 16;
     let overlapped = 0;
-    for (let round = 1; round <= rounds; round++) {
+    let rounds = 0;
+    for (let round = 1; round <= MAX_ROUNDS && (round <= MIN_ROUNDS || overlapped < NEEDED); round++) {
+      rounds = round;
       const flow = await conveyor.enqueueFlow({
         jobs: [
           { key: "A", queue: "q", name: "x" },
@@ -273,7 +281,7 @@ describe("a diamond whose middle jobs complete at the same moment in two process
       expect((await conveyor.getFlow(flow.id)).outcome?.event).toBe("flow.completed");
     }
     report("diamond across two processes: rounds where the two completions overlapped", `${overlapped}/${rounds}`);
-    expect(overlapped).toBeGreaterThan(rounds / 4);
+    expect(overlapped, `overlaps in ${rounds} rounds`).toBeGreaterThanOrEqual(NEEDED);
     await Promise.all([p1.send({ op: "stop" }), p2.send({ op: "stop" })]);
     await store.close();
   }, 120_000);

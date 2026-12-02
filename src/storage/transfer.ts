@@ -1,0 +1,326 @@
+// Moving a database from SQLite to PostgreSQL: `conveyor export` and `conveyor import`.
+//
+// The export is a stream of JSON lines:
+//   1. a header: the format, the source's schema version, and each table's columns;
+//   2. one line per row, table by table (parents before children), in primary key order, with the
+//      values as stored;
+//   3. a footer: each table's row count and a checksum of its content.
+// Nothing is held in memory but the row being written or a batch being inserted, so memory stays
+// flat however big the database is.
+//
+// The import writes everything into an empty PostgreSQL schema in one transaction, then reads
+// every table back and compares its row count and checksum with the export's (computed from the
+// source): any difference, or any failure on the way, rolls the whole import back.
+//
+// Checksums are of a canonical form of each row (values in column order; booleans as 1/0, since
+// SQLite stores them that way), in primary key order (byte order on both sides: SQLite's BINARY
+// collation, and "C" in PostgreSQL), so equal content gives equal checksums on both backends.
+import { createHash, type Hash } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { createInterface } from "node:readline";
+import type { Readable, Writable } from "node:stream";
+import { quoteIdent, type Queryable } from "./postgres/db.js";
+import type { PostgresStore } from "./postgres/postgres-store.js";
+import { SCHEMA_VERSION } from "./store.js";
+
+export const EXPORT_FORMAT = "conveyor-export";
+export const EXPORT_FORMAT_VERSION = 1;
+
+interface TableSpec {
+  name: string;
+  key: string[];
+  /** Columns that are booleans in PostgreSQL (0/1 in SQLite). */
+  booleans: string[];
+  /** A GENERATED ALWAYS identity column whose values are kept. */
+  identity?: string;
+}
+
+/** Every table, in the order rows are written and inserted (so foreign keys are satisfied). */
+export const TABLES: TableSpec[] = [
+  { name: "queues", key: ["name"], booleans: ["paused"] },
+  { name: "webhooks", key: ["id"], booleans: ["enabled"] },
+  { name: "api_tokens", key: ["id"], booleans: [] },
+  { name: "schedules", key: ["id"], booleans: ["enabled"] },
+  { name: "jobs", key: ["id"], booleans: [] },
+  { name: "job_dependencies", key: ["child_id", "parent_id"], booleans: [] },
+  { name: "job_events", key: ["id"], booleans: [], identity: "id" },
+  { name: "flow_events", key: ["flow_id"], booleans: [] },
+  { name: "webhook_deliveries", key: ["id"], booleans: [] },
+];
+
+export interface ExportHeader {
+  format: typeof EXPORT_FORMAT;
+  formatVersion: number;
+  schemaVersion: number;
+  source: "sqlite";
+  exportedAt: number;
+  tables: { name: string; columns: string[] }[];
+}
+
+export interface TableSummary {
+  rows: number;
+  checksum: string;
+}
+
+export interface ExportFooter {
+  end: true;
+  tables: Record<string, TableSummary>;
+  /** Jobs that were active (leased to a worker of the source) when exported. */
+  activeJobs: number;
+}
+
+type Value = string | number | boolean | bigint | null;
+
+/** A row's canonical form for the checksum. */
+function canonical(values: Value[], booleanAt: boolean[]): string {
+  return JSON.stringify(values.map((v, i) => (v === null ? null : booleanAt[i] ? (v === true || Number(v) === 1 ? 1 : 0) : typeof v === "bigint" ? Number(v) : v)));
+}
+
+class TableHasher {
+  rows = 0;
+  private hash: Hash = createHash("sha256");
+  constructor(private booleanAt: boolean[]) {}
+  add(values: Value[]): void {
+    this.rows++;
+    this.hash.update(canonical(values, this.booleanAt) + "\n");
+  }
+  summary(): TableSummary {
+    return { rows: this.rows, checksum: this.hash.digest("hex") };
+  }
+}
+
+const booleanMask = (spec: TableSpec, columns: string[]) => columns.map((c) => spec.booleans.includes(c));
+
+/** Write one line, waiting when the stream asks to (so memory stays flat with a slow reader). */
+async function writeLine(out: Writable, value: unknown): Promise<void> {
+  if (!out.write(JSON.stringify(value) + "\n")) await new Promise<void>((resolve) => out.once("drain", resolve));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Export (SQLite)
+
+/**
+ * Stream a SQLite database to `out`. Reads in one read transaction, so the export is one consistent
+ * snapshot even while other processes write. The connection must not be used for anything else
+ * meanwhile (the CLI opens its own).
+ */
+export async function exportSqlite(db: DatabaseSync, out: Writable, now = Date.now()): Promise<ExportFooter> {
+  db.exec("BEGIN");
+  try {
+    const schemaVersion = Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
+    const tables = TABLES.map((t) => ({ name: t.name, columns: (db.prepare(`PRAGMA table_info(${t.name})`).all() as { name: string }[]).map((c) => c.name) }));
+    const missing = tables.filter((t) => t.columns.length === 0).map((t) => t.name);
+    if (missing.length > 0) throw new Error(`the SQLite database has no ${missing.join(", ")} table: is it a Conveyor database at schema version ${SCHEMA_VERSION}?`);
+    const header: ExportHeader = { format: EXPORT_FORMAT, formatVersion: EXPORT_FORMAT_VERSION, schemaVersion, source: "sqlite", exportedAt: now, tables };
+    await writeLine(out, header);
+    const footer: ExportFooter = { end: true, tables: {}, activeJobs: 0 };
+    for (const spec of TABLES) {
+      const { columns } = tables.find((t) => t.name === spec.name)!;
+      const hasher = new TableHasher(booleanMask(spec, columns));
+      const stmt = db.prepare(`SELECT ${columns.join(", ")} FROM ${spec.name} ORDER BY ${spec.key.join(", ")}`);
+      stmt.setReturnArrays?.(true);
+      for (const raw of stmt.iterate()) {
+        const values = (Array.isArray(raw) ? raw : columns.map((c) => (raw as Record<string, Value>)[c])) as Value[];
+        hasher.add(values);
+        await writeLine(out, { t: spec.name, r: values });
+      }
+      footer.tables[spec.name] = hasher.summary();
+    }
+    footer.activeJobs = Number((db.prepare("SELECT count(*) AS n FROM jobs WHERE state = 'active'").get() as { n: number }).n);
+    await writeLine(out, footer);
+    return footer;
+  } finally {
+    db.exec("COMMIT");
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Import (PostgreSQL)
+
+export interface TableCheck {
+  table: string;
+  source: TableSummary;
+  /** What the file held (must equal the source: a damaged or truncated file doesn't). */
+  file: TableSummary;
+  target: TableSummary;
+  ok: boolean;
+}
+
+export interface ImportReport {
+  header: ExportHeader;
+  tables: TableCheck[];
+  ok: boolean;
+  activeJobs: number;
+}
+
+/** Thrown when the target's content doesn't match the export; the import was rolled back. */
+export class ImportMismatch extends Error {
+  constructor(readonly report: ImportReport) {
+    super(`the imported data doesn't match the export (${report.tables.filter((t) => !t.ok).map((t) => t.table).join(", ")}); nothing was imported`);
+    this.name = "ImportMismatch";
+  }
+}
+
+/** Read the export's lines one at a time. */
+async function* lines(input: Readable): AsyncGenerator<unknown> {
+  const rl = createInterface({ input, crlfDelay: Infinity });
+  let n = 0;
+  for await (const line of rl) {
+    n++;
+    if (line.trim() === "") continue;
+    try {
+      yield JSON.parse(line);
+    } catch {
+      throw new Error(`line ${n} of the export is not JSON: the file is damaged`);
+    }
+  }
+}
+
+function checkHeader(value: unknown): ExportHeader {
+  const h = value as ExportHeader;
+  if (!h || h.format !== EXPORT_FORMAT) throw new Error("not a Conveyor export (its first line is not an export header)");
+  if (h.formatVersion !== EXPORT_FORMAT_VERSION) throw new Error(`export format version ${h.formatVersion} is not supported (this release reads ${EXPORT_FORMAT_VERSION})`);
+  if (h.schemaVersion !== SCHEMA_VERSION) {
+    throw new Error(
+      `the export is of schema version ${h.schemaVersion}, and this release imports version ${SCHEMA_VERSION}: ` +
+        (h.schemaVersion < SCHEMA_VERSION ? "migrate the SQLite database first (conveyor migrate --db ...) and export it again" : "use the release that made the export"),
+    );
+  }
+  return h;
+}
+
+/** The target's columns of each table, which must be the export's, in the same order. */
+async function checkColumns(q: Queryable, schema: string, header: ExportHeader): Promise<void> {
+  for (const { name, columns } of header.tables) {
+    const target = (
+      await q.query<{ column_name: string }>("SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position", [schema, name])
+    ).rows.map((r) => r.column_name);
+    if (JSON.stringify(target) !== JSON.stringify(columns)) {
+      throw new Error(`table ${name} has columns ${target.join(", ")} in the target but ${columns.join(", ")} in the export`);
+    }
+  }
+}
+
+/** Count and checksum a target table, reading it in key order a page at a time (flat memory). */
+async function summarizeTarget(q: Queryable, qualified: string, spec: TableSpec, columns: string[]): Promise<TableSummary> {
+  const hasher = new TableHasher(booleanMask(spec, columns));
+  const keyIdx = spec.key.map((k) => columns.indexOf(k));
+  const keyList = spec.key.map(quoteIdent).join(", ");
+  let last: Value[] | undefined;
+  for (;;) {
+    const where = last ? `WHERE (${keyList}) > (${spec.key.map((_, i) => `$${i + 1}`).join(", ")})` : "";
+    const page = (await q.query(`SELECT ${columns.map(quoteIdent).join(", ")} FROM ${qualified} ${where} ORDER BY ${keyList} LIMIT 5000`, last ?? [])).rows;
+    for (const row of page) hasher.add(columns.map((c) => row[c] as Value));
+    if (page.length < 5000) return hasher.summary();
+    const lastRow = page.at(-1)!;
+    last = keyIdx.map((i) => lastRow[columns[i]!] as Value);
+  }
+}
+
+/** Insert one table's batch of rows. */
+async function insertBatch(q: Queryable, qualified: string, spec: TableSpec, columns: string[], rows: Value[][]): Promise<void> {
+  const boolAt = booleanMask(spec, columns);
+  const params: unknown[] = [];
+  const tuples = rows.map((r) => `(${r.map((v, i) => (params.push(v === null ? null : boolAt[i] ? Number(v) === 1 : v), `$${params.length}`)).join(", ")})`);
+  const overriding = spec.identity ? " OVERRIDING SYSTEM VALUE" : "";
+  try {
+    await q.query(`INSERT INTO ${qualified} (${columns.map(quoteIdent).join(", ")})${overriding} VALUES ${tuples.join(", ")}`, params);
+  } catch (err) {
+    const keys = rows.map((r) => spec.key.map((k) => r[columns.indexOf(k)]).join("/"));
+    throw new Error(`could not import ${spec.name} rows ${keys[0]} .. ${keys.at(-1)}: ${(err as Error).message}`, { cause: err });
+  }
+}
+
+/**
+ * Import an export into `store`'s schema, which must be empty (it is migrated first if it doesn't
+ * exist yet). One transaction: the tables are locked against other writers, filled, checked
+ * against the export, and committed only if everything matches. With `verifyOnly`, nothing is
+ * written: the target's current content is compared with the export.
+ */
+export async function importPostgres(store: PostgresStore, input: Readable, opts: { verifyOnly?: boolean } = {}): Promise<ImportReport> {
+  const it = lines(input)[Symbol.asyncIterator]();
+  const first = await it.next();
+  const header = checkHeader(first.value);
+  if (!opts.verifyOnly) {
+    const status = await store.migrationStatus();
+    if (status.version === 0) await store.migrate();
+  }
+  const status = await store.migrationStatus();
+  if (status.error) throw new Error(status.error);
+  if (status.version !== header.schemaVersion) {
+    throw new Error(`the target schema is at version ${status.version} and the export at ${header.schemaVersion}: they must be the same`);
+  }
+  const columnsOf = new Map(header.tables.map((t) => [t.name, t.columns]));
+  const qualified = (name: string) => `${quoteIdent(store.schema)}.${quoteIdent(name)}`;
+
+  const run = async (tx: Queryable): Promise<ImportReport> => {
+    // The one transaction that waits on something other than the database between statements:
+    // it reads the export as it goes (streaming). A slow input (a pipe) must not trip the
+    // idle-in-transaction backstop, so it is off for this transaction.
+    if (!opts.verifyOnly) await tx.query("SET LOCAL idle_in_transaction_session_timeout = 0");
+    await checkColumns(tx, store.schema, header);
+    if (!opts.verifyOnly) {
+      // No other writer until this commits; and the target must be empty.
+      await tx.exec(`LOCK TABLE ${TABLES.map((t) => qualified(t.name)).join(", ")} IN SHARE ROW EXCLUSIVE MODE`);
+      for (const spec of TABLES) {
+        const n = (await tx.query<{ n: number }>(`SELECT count(*) AS n FROM ${qualified(spec.name)}`)).rows[0]!.n;
+        if (n > 0) throw new Error(`the target is not empty: ${store.schema}.${spec.name} has ${n} rows. Import only into an empty schema`);
+      }
+    }
+    const fileHashers = new Map(TABLES.map((spec) => [spec.name, new TableHasher(booleanMask(spec, columnsOf.get(spec.name)!))]));
+    let footer: ExportFooter | undefined;
+    let batch: Value[][] = [];
+    let batchTable: string | undefined;
+    let batchBytes = 0;
+    const flush = async () => {
+      if (batch.length > 0 && !opts.verifyOnly) {
+        const spec = TABLES.find((t) => t.name === batchTable)!;
+        await insertBatch(tx, qualified(spec.name), spec, columnsOf.get(spec.name)!, batch);
+      }
+      batch = [];
+      batchBytes = 0;
+    };
+    const seen: string[] = [];
+    for (let next = await it.next(); !next.done; next = await it.next()) {
+      const line = next.value as { t?: string; r?: Value[]; end?: true };
+      if (line.end) {
+        footer = line as ExportFooter;
+        break;
+      }
+      const spec = TABLES.find((t) => t.name === line.t);
+      if (!spec || !Array.isArray(line.r)) throw new Error(`unexpected line in the export: ${JSON.stringify(line).slice(0, 100)}`);
+      if (spec.name !== batchTable) {
+        await flush();
+        if (seen.includes(spec.name)) throw new Error(`the export has ${spec.name} rows in two places: the file is damaged`);
+        seen.push(spec.name);
+        batchTable = spec.name;
+      }
+      fileHashers.get(spec.name)!.add(line.r);
+      batch.push(line.r);
+      batchBytes += JSON.stringify(line.r).length;
+      // At most 65535 parameters per statement; and keep batches small in memory.
+      if ((batch.length + 1) * line.r.length > 60_000 || batch.length >= 1000 || batchBytes > 4_000_000) await flush();
+    }
+    await flush();
+    if (!footer) throw new Error("the export ends without its footer: the file is truncated");
+    if (!opts.verifyOnly) {
+      // Keep the history's ids, and go on after the highest.
+      await tx.query(
+        `SELECT setval(pg_get_serial_sequence($1, 'id'), COALESCE((SELECT max(id) FROM ${qualified("job_events")}), 0) + 1, false)`,
+        [`${quoteIdent(store.schema)}.job_events`],
+      );
+    }
+    const tables: TableCheck[] = [];
+    for (const spec of TABLES) {
+      const source = footer.tables[spec.name] ?? { rows: -1, checksum: "(missing from the export)" };
+      const file = fileHashers.get(spec.name)!.summary();
+      const target = await summarizeTarget(tx, qualified(spec.name), spec, columnsOf.get(spec.name)!);
+      const same = (a: TableSummary, b: TableSummary) => a.rows === b.rows && a.checksum === b.checksum;
+      tables.push({ table: spec.name, source, file, target, ok: same(source, file) && same(source, target) });
+    }
+    const report: ImportReport = { header, tables, ok: tables.every((t) => t.ok), activeJobs: footer.activeJobs };
+    if (!report.ok) throw new ImportMismatch(report);
+    return report;
+  };
+  return opts.verifyOnly ? run(store.db) : store.db.transaction(run);
+}

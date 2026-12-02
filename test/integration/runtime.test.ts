@@ -12,6 +12,7 @@ describe("createRuntime", () => {
   beforeEach(() => {
     tmp = tempDir();
     vi.stubEnv("CONVEYOR_DB", "");
+    vi.stubEnv("CONVEYOR_DATABASE_URL", "");
     vi.stubEnv("CONVEYOR_PORT", "");
   });
 

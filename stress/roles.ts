@@ -2,6 +2,9 @@
 //
 //   roles.ts <worker|reaper|enqueuer> <db file> <log file> <options as JSON>
 //
+// With CONVEYOR_DATABASE_URL set, the database is PostgreSQL (schema CONVEYOR_DATABASE_SCHEMA)
+// instead of the file.
+//
 // Each process opens its own connection to the shared database, prints "ready", and starts
 // when it reads "go" on stdin. Workers and the reaper run until they read "stop" (then shut
 // down cleanly) or are killed; the enqueuer exits when it has enqueued everything.
@@ -26,7 +29,14 @@ if (!role || !dbPath || !logFile || !rawOptions) throw new Error("usage: roles.t
 const opts = JSON.parse(rawOptions) as StressOptions;
 const log = (line: StressLog) => appendFileSync(logFile, JSON.stringify(line) + "\n");
 
-const store = new SqliteStore(dbPath);
+// PostgreSQL's store is imported only when it is used, so this still runs against the baseline
+// commit (which doesn't have it) on SQLite.
+const store = process.env.CONVEYOR_DATABASE_URL
+  ? await (await import("../src/storage/postgres/postgres-store.js")).connectPostgresStore(process.env.CONVEYOR_DATABASE_URL, {
+      schema: process.env.CONVEYOR_DATABASE_SCHEMA,
+      poolSize: opts.concurrency + 2,
+    })
+  : new SqliteStore(dbPath);
 const conveyor = new Conveyor({ store, config: { leaseMs: opts.leaseMs, heartbeatMs: opts.heartbeatMs, retentionMs: 0 } });
 
 const commands = createInterface({ input: process.stdin });
@@ -72,7 +82,7 @@ if (role === "worker") {
   await go;
   maintenance.start();
   await stop;
-  maintenance.stop();
+  await maintenance.stop();
 } else if (role === "enqueuer") {
   // Its own stream of the seed, so the job mix doesn't depend on how many kills happen.
   const random = prng(opts.seed ^ 0x5eed);

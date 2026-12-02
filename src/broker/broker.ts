@@ -1,10 +1,12 @@
-import { assertDelay, type Conveyor } from "../core/conveyor.js";
+import { wholeDelay, type Conveyor } from "../core/conveyor.js";
 import { LeaseLostError, NotFoundError, UnrecoverableError, ValidationError } from "../core/errors.js";
+import { MAX_TIMER_MS } from "../util/limits.js";
 import type { Job } from "../core/types.js";
 import { LocalRateLimiter, type RateLimiter } from "../ratelimit/limiter.js";
 import { backoffDelay, DEFAULT_BACKOFF } from "../util/backoff.js";
 import { leaseToken } from "../util/ids.js";
 import type { Json } from "../util/json.js";
+import { withoutNul } from "../util/text.js";
 
 export interface Lease {
   job: Job;
@@ -37,6 +39,9 @@ export class Broker {
   ) {
     this.rateLimiter = opts.rateLimiter ?? new LocalRateLimiter(conveyor.clock);
     this.leaseMs = opts.leaseMs ?? conveyor.config.leaseMs;
+    if (!Number.isInteger(this.leaseMs) || this.leaseMs < 1 || this.leaseMs > MAX_TIMER_MS) {
+      throw new Error(`leaseMs must be an integer from 1 to ${MAX_TIMER_MS}, got ${this.leaseMs}`);
+    }
     this.random = opts.random ?? Math.random;
   }
 
@@ -58,6 +63,7 @@ export class Broker {
    * doesn't block the others. Tokens of queues that did not supply the job are given back.
    */
   async claim(queues: string[], workerId: string): Promise<Lease | undefined> {
+    checkWorkerId(workerId);
     const now = this.clock.now();
     const names = [...new Set(queues)];
     const token = leaseToken();
@@ -129,7 +135,8 @@ export class Broker {
   }
 
   async fail(jobId: string, token: string, error: unknown, opts: FailOptions = {}): Promise<Job> {
-    if (opts.retryInMs !== undefined) assertDelay(opts.retryInMs, "retryInMs");
+    // Rounded to a whole millisecond, like every delay.
+    const retryInMs = opts.retryInMs === undefined ? undefined : wholeDelay(opts.retryInMs, "retryInMs");
     const job = await this.owned(jobId, token);
     const message = errorMessage(error);
     const now = this.clock.now();
@@ -147,7 +154,7 @@ export class Broker {
       return res.job;
     }
 
-    const delay = opts.retryInMs ?? backoffDelay(job.backoff ?? DEFAULT_BACKOFF, job.attempts, this.random);
+    const delay = retryInMs ?? backoffDelay(job.backoff ?? DEFAULT_BACKOFF, job.attempts, this.random);
     const res = await this.store.scheduleRetry(jobId, token, message, now + delay, now);
     if (!res) throw await this.leaseError(jobId);
     this.conveyor.events.emit("job.failed", res.job, message);
@@ -168,8 +175,22 @@ export class Broker {
   }
 }
 
-/** A string describing any thrown value, so every failure can be recorded. */
+/** Throws a ValidationError for a worker id no backend can store. */
+export function checkWorkerId(workerId: string): void {
+  if (typeof workerId !== "string") throw new ValidationError("workerId must be a string");
+  // PostgreSQL can't store NUL in text, so no backend accepts it.
+  if (workerId.includes("\0")) throw new ValidationError("workerId must not contain NUL characters");
+}
+
+/**
+ * A string describing any thrown value, so every failure can be recorded. NUL characters are
+ * replaced with U+FFFD (see withoutNul), so the message recorded is the message reported.
+ */
 export function errorMessage(error: unknown): string {
+  return withoutNul(describe(error));
+}
+
+function describe(error: unknown): string {
   if (error instanceof Error) return error.message || error.name;
   if (typeof error === "string") return error;
   if (typeof error === "function") return error.name ? `[function ${error.name}]` : "[function]";

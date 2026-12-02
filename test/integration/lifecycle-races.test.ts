@@ -398,3 +398,31 @@ describe("scheduler", () => {
     }
   });
 });
+
+describe("queue settings", () => {
+  /**
+   * Change a queue's concurrency through the stale conveyor while a pause lands between its
+   * read of the settings and its write. Returns the settings stored afterwards.
+   */
+  async function pauseDuringSettingsChange() {
+    await conveyor.updateQueue("q", { concurrency: 1 });
+    interrupt.afterNextCall(async () => {
+      await conveyor.pause("q");
+    });
+    await stale.conveyor.updateQueue("q", { concurrency: 5 });
+    return { fired: interrupt.fired, stored: await conveyor.store.getQueue("q") };
+  }
+
+  it("a pause landing while another setting changes: the change itself is kept", async () => {
+    const { fired, stored } = await pauseDuringSettingsChange();
+    expect(fired).toBe(1); // the pause really landed between the read and the write
+    expect(stored).toMatchObject({ concurrency: 5 });
+  });
+
+  // BUG(KB-28): updateQueue reads every setting in one store call and writes them all back in
+  // another, so a change made in between (here the pause) is overwritten with what was read.
+  it.fails("a pause landing while another setting changes is kept [KB-28]", async () => {
+    const { stored } = await pauseDuringSettingsChange();
+    expect(stored).toMatchObject({ paused: true, concurrency: 5 });
+  });
+});

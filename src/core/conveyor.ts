@@ -1,7 +1,8 @@
 import { ConflictError, NotFoundError, QueuePausedError, ValidationError } from "./errors.js";
 import { EventBus } from "./events.js";
 import { silentLogger, type Logger } from "./logger.js";
-import { DEFAULT_CONFIG, type ConveyorConfig } from "./config.js";
+import { DEFAULT_CONFIG, validateConfig, type ConveyorConfig } from "./config.js";
+import { MAX_TIMER_MS } from "../util/limits.js";
 import { randomUUID } from "node:crypto";
 import { dependencyResult, type DependencyResult } from "./dependencies.js";
 import { flowStatus, MAX_DEPENDENCIES, planFlow, stateCounts } from "./flow.js";
@@ -21,6 +22,7 @@ import type {
   QueueStats,
 } from "./types.js";
 import { FAILURE_POLICIES } from "./types.js";
+import { assertUpToDate } from "../storage/migrate.js";
 import type { JobTransition, Store } from "../storage/store.js";
 import { systemClock, type Clock } from "../util/clock.js";
 import { jobId } from "../util/ids.js";
@@ -55,14 +57,31 @@ export const MAX_RUN_AT = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
  */
 export const MAX_DELAY_MS = 100 * 365.25 * 24 * 60 * 60 * 1000;
 
+/**
+ * Longest `timeoutMs`: the longest a timer can wait (2^31 - 1 ms, about 24.8 days). A longer
+ * timer would fire at once (was KB-29).
+ */
+export const MAX_TIMEOUT_MS = MAX_TIMER_MS;
+
 const RUN_AT_RANGE = `between ${new Date(0).toISOString()} and ${new Date(MAX_RUN_AT).toISOString()}`;
 
-/** Throws a ValidationError unless `value` is a delay between 0 and MAX_DELAY_MS. */
-export function assertDelay(value: unknown, name: string): void {
+/**
+ * A delay in ms, rounded to a whole millisecond (every backend stores whole milliseconds).
+ * Throws a ValidationError unless `value` is a finite, non-negative number that rounds to at most
+ * MAX_DELAY_MS.
+ */
+export function wholeDelay(value: unknown, name: string): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
     throw new ValidationError(`${name} must be a non-negative number`);
   }
-  if (value > MAX_DELAY_MS) throw new ValidationError(`${name} must be at most ${MAX_DELAY_MS} (100 years)`);
+  const ms = wholeMs(value);
+  if (ms > MAX_DELAY_MS) throw new ValidationError(`${name} must be at most ${MAX_DELAY_MS} (100 years)`);
+  return ms;
+}
+
+/** Round to a whole millisecond (Math.round, so .5 goes up), never giving -0. */
+function wholeMs(value: number): number {
+  return Math.round(value) || 0;
 }
 
 // Producer-side API
@@ -76,13 +95,20 @@ export class Conveyor {
   constructor(opts: ConveyorOptions) {
     this.store = opts.store;
     this.config = { ...DEFAULT_CONFIG, ...opts.config };
+    validateConfig(this.config);
     this.clock = opts.clock ?? systemClock;
     this.logger = opts.logger ?? silentLogger;
     this.events = opts.events ?? new EventBus();
   }
 
+  /**
+   * Prepare the store: migrate it (the default), or with `autoMigrate: false` only check that it
+   * is up to date, refusing to start if it is behind. A database newer than this code, or one
+   * whose applied migrations were edited, is refused either way.
+   */
   async init(): Promise<void> {
-    await this.store.migrate();
+    if (this.config.autoMigrate) await this.store.migrate();
+    else assertUpToDate(await this.store.migrationStatus());
   }
 
   async enqueue(req: EnqueueRequest): Promise<Job> {
@@ -100,12 +126,13 @@ export class Conveyor {
   }
 
   private async enqueueMany(reqs: EnqueueRequest[]): Promise<Job[]> {
-    const deps = reqs.map((r) => this.validate(r));
+    const checked = reqs.map((r) => this.validate(r));
+    const deps = checked.map((c) => c.deps);
     const now = this.clock.now();
     const queues = new Map<string, QueueSettings>();
     const jobs: Job[] = [];
     const edges: DependencyEdge[] = [];
-    for (const [i, req] of reqs.entries()) {
+    for (const [i, { req }] of checked.entries()) {
       let queue = queues.get(req.queue);
       if (!queue) queues.set(req.queue, (queue = await this.queueSettings(req.queue)));
       const job = this.newJob(req, queue, now, deps[i]!.length > 0);
@@ -134,8 +161,9 @@ export class Conveyor {
    * store the job themselves as part of a larger atomic step (the scheduler), and then call
    * announceEnqueued().
    */
-  async buildJob(req: EnqueueRequest): Promise<Job> {
-    if (this.validate(req).length > 0) throw new ValidationError("this job can't have dependencies");
+  async buildJob(request: EnqueueRequest): Promise<Job> {
+    const { req, deps } = this.validate(request);
+    if (deps.length > 0) throw new ValidationError("this job can't have dependencies");
     return this.newJob(req, await this.queueSettings(req.queue), this.clock.now(), false);
   }
 
@@ -210,9 +238,12 @@ export class Conveyor {
    */
   async enqueueFlow(req: FlowRequest): Promise<Flow> {
     const plan = planFlow(req);
+    // Each job's request as validate() normalised it (times rounded to whole milliseconds).
+    const checked = new Map<string, EnqueueRequest>();
     for (const node of plan.jobs) {
+      const { key, dependsOn: _deps, ...request } = node;
       try {
-        this.validate({ ...node, dependsOn: undefined });
+        checked.set(key, this.validate(request).req);
       } catch (err) {
         // validate() only throws ValidationErrors; name the job it was about.
         throw new ValidationError(`job ${node.key}: ${(err as Error).message}`);
@@ -227,9 +258,9 @@ export class Conveyor {
     for (const node of plan.jobs) {
       let queue = queues.get(node.queue);
       if (!queue) queues.set(node.queue, (queue = await this.queueSettings(node.queue)));
-      const { key, dependsOn: _deps, ...req } = node;
+      const key = node.key;
       // Created in dependency order, so ids (which sort by creation) do too.
-      const job = { ...this.newJob(req, queue, now, blocked.has(key)), flowId, flowKey: key };
+      const job = { ...this.newJob(checked.get(key)!, queue, now, blocked.has(key)), flowId, flowKey: key };
       ids.set(key, job.id);
       jobs.push(job);
     }
@@ -404,13 +435,18 @@ export class Conveyor {
     if (!NAME_PATTERN.test(name)) throw new ValidationError("invalid queue name");
     const current = await this.queueSettings(name);
     const next: QueueSettings = { ...current, ...patch, updatedAt: this.clock.now() };
-    if (next.concurrency < 0 || next.rateLimitMax < 0 || next.rateLimitIntervalMs < 0) {
-      throw new ValidationError("queue limits must be non-negative");
+    // Whole numbers only: a fractional concurrency or rate limit has no meaning, and every
+    // backend stores these in integer columns. 0 means "no limit" for the first three.
+    for (const key of ["concurrency", "rateLimitMax", "rateLimitIntervalMs"] as const) {
+      if (!Number.isSafeInteger(next[key]) || next[key] < 0) throw new ValidationError(`${key} must be a non-negative integer`);
+    }
+    if (!Number.isSafeInteger(next.defaultMaxAttempts) || next.defaultMaxAttempts < 1) {
+      throw new ValidationError("defaultMaxAttempts must be a positive integer");
     }
     if (next.rateLimitMax > 0 && next.rateLimitIntervalMs === 0) {
       throw new ValidationError("rateLimitIntervalMs is required when rateLimitMax is set");
     }
-    if (next.defaultMaxAttempts < 1) throw new ValidationError("defaultMaxAttempts must be >= 1");
+    if (typeof next.paused !== "boolean") throw new ValidationError("paused must be true or false");
     await this.store.upsertQueue(next);
     if (patch.paused !== undefined && patch.paused !== current.paused) {
       this.events.emit(patch.paused ? "queue.paused" : "queue.resumed", name);
@@ -446,38 +482,48 @@ export class Conveyor {
     if (q.paused) throw new QueuePausedError(queue);
   }
 
-  /** Check a request; returns its dependencies in normal form. */
-  private validate(req: EnqueueRequest): { jobId: string; onFailure: FailurePolicy }[] {
+  /**
+   * Check a request. Returns it with its times (delayMs, runAt, timeoutMs, backoff) rounded to
+   * whole milliseconds, and its dependencies in normal form.
+   */
+  private validate(req: EnqueueRequest): { req: EnqueueRequest; deps: { jobId: string; onFailure: FailurePolicy }[] } {
     if (!req.queue || !NAME_PATTERN.test(req.queue)) throw new ValidationError("invalid queue name");
     if (!req.name || !NAME_PATTERN.test(req.name)) throw new ValidationError("invalid job name");
     if (req.priority !== undefined && (!Number.isInteger(req.priority) || Math.abs(req.priority) > MAX_PRIORITY)) {
       throw new ValidationError(`priority must be an integer between -${MAX_PRIORITY} and ${MAX_PRIORITY}`);
     }
-    if (req.maxAttempts !== undefined && (!Number.isInteger(req.maxAttempts) || req.maxAttempts < 1)) {
+    // Safe integers only: 1e300 is an integer too, but no database column can hold it.
+    if (req.maxAttempts !== undefined && (!Number.isSafeInteger(req.maxAttempts) || req.maxAttempts < 1)) {
       throw new ValidationError("maxAttempts must be a positive integer");
     }
+    const out: EnqueueRequest = { ...req };
     if (req.runAt !== undefined) {
       if (!Number.isFinite(req.runAt)) throw new ValidationError("runAt must be a finite timestamp (ms since epoch)");
-      if (req.runAt < 0 || req.runAt > MAX_RUN_AT) throw new ValidationError(`runAt must be ${RUN_AT_RANGE}`);
+      out.runAt = wholeMs(req.runAt);
+      if (req.runAt < 0 || out.runAt > MAX_RUN_AT) throw new ValidationError(`runAt must be ${RUN_AT_RANGE}`);
     }
-    if (req.delayMs !== undefined) assertDelay(req.delayMs, "delayMs");
+    if (req.delayMs !== undefined) out.delayMs = wholeDelay(req.delayMs, "delayMs");
     if (req.backoff) {
-      const b = req.backoff as unknown as Record<string, unknown>;
+      const b: Record<string, unknown> = { ...req.backoff };
       for (const key of ["delayMs", "stepMs", "baseMs", "maxMs"]) {
-        if (key in b) assertDelay(b[key], `backoff.${key}`);
+        if (key in b) b[key] = wholeDelay(b[key], `backoff.${key}`);
       }
+      out.backoff = b as unknown as EnqueueRequest["backoff"];
     }
-    if (req.timeoutMs !== undefined && (!Number.isFinite(req.timeoutMs) || req.timeoutMs < 0)) {
-      throw new ValidationError("timeoutMs must be a non-negative number");
+    if (req.timeoutMs !== undefined) {
+      out.timeoutMs = wholeDelay(req.timeoutMs, "timeoutMs");
+      if (out.timeoutMs > MAX_TIMEOUT_MS) throw new ValidationError(`timeoutMs must be at most ${MAX_TIMEOUT_MS} (about 24.8 days)`);
     }
     if (req.uniqueKey !== undefined && (req.uniqueKey.length === 0 || req.uniqueKey.length > 256)) {
       throw new ValidationError("uniqueKey must be 1-256 characters");
     }
+    // PostgreSQL can't store NUL in text, so no backend accepts it.
+    if (req.uniqueKey?.includes("\0")) throw new ValidationError("uniqueKey must not contain NUL characters");
     const size = Buffer.byteLength(JSON.stringify(req.payload ?? null));
     if (size > this.config.maxPayloadBytes) {
       throw new ValidationError(`payload is ${size} bytes; limit is ${this.config.maxPayloadBytes}`);
     }
-    return parseDependencies(req.dependsOn);
+    return { req: out, deps: parseDependencies(req.dependsOn) };
   }
 }
 

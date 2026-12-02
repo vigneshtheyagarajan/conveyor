@@ -36,3 +36,12 @@ describe("errorMessage", () => {
     expect(errorMessage(value)).toBe(expected);
   });
 });
+
+describe("errorMessage and NUL", () => {
+  // PostgreSQL can't store NUL in text; every backend stores the same text.
+  it("replaces NUL with U+FFFD, whatever the thrown value", () => {
+    expect(errorMessage(new Error("a\0b"))).toBe("a\uFFFDb");
+    expect(errorMessage("\0")).toBe("\uFFFD");
+    expect(errorMessage({ msg: "x\0" })).toBe('{"msg":"x\\u0000"}'); // JSON already escapes it
+  });
+});

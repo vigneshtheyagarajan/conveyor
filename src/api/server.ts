@@ -38,6 +38,8 @@ export interface ApiServerOptions {
 export class ApiServer {
   readonly router = new Router();
   private server?: Server;
+  /** Requests being handled, so that close() can let them finish. */
+  private inflight = new Set<Promise<void>>();
   private auth: Authenticator;
   private logger: Logger;
   private maxBodyBytes: number;
@@ -170,7 +172,9 @@ export class ApiServer {
 
   listen(port: number, host = "127.0.0.1"): Promise<AddressInfo> {
     this.server = createServer((req, res) => {
-      void this.handle(req, res);
+      const p = this.handle(req, res);
+      this.inflight.add(p);
+      void p.finally(() => this.inflight.delete(p));
     });
     return new Promise((resolve, reject) => {
       this.server!.once("error", reject);
@@ -178,12 +182,18 @@ export class ApiServer {
     });
   }
 
-  close(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      if (!this.server) return resolve();
-      this.server.close((err) => (err ? reject(err) : resolve()));
-      this.server.closeAllConnections?.();
-    });
+  /**
+   * Stop accepting connections, let the requests in progress finish (their handlers may be using
+   * the store, which is closed next), then close what is left (idle keep-alive connections).
+   */
+  async close(): Promise<void> {
+    const server = this.server;
+    if (!server) return;
+    const closed = new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    server.closeIdleConnections();
+    await Promise.allSettled([...this.inflight]);
+    server.closeAllConnections();
+    await closed;
   }
 }
 

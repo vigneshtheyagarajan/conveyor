@@ -8,7 +8,8 @@ npm run stress -- [--seed n] [--workers 4] [--concurrency 4] [--jobs 3000] [--en
                   [--heartbeat-ms 300] [--deadline-ms 180000] [--keep]
 ```
 
-What runs, all on one SQLite file (`stress/roles.ts`, one process each):
+What runs, all on one SQLite file, or with `--backend postgres` (and `CONVEYOR_DATABASE_URL`) on
+a PostgreSQL schema made for the run (`stress/roles.ts`, one process each):
 
 - `--workers` worker processes, each a real `Worker` with `--concurrency` loops and no reaper of
   its own.
@@ -42,7 +43,8 @@ checks:
 | No job completed twice | At most one `completed` event per job, in the database and in the workers' logs |
 | No duplicate runs | No two runs of the same job with the same attempt number (two workers holding one claim) |
 | No overlapping runs | A job's runs don't overlap in time. A run in a killed process ends at the kill. |
-| Unique keys hold | No two jobs with the same queue and key were unfinished at the same time |
+| Unique keys hold | No two jobs with the same queue and key were unfinished at the same time: judged by the order history was written (a newer job's `enqueued` event before the older one's terminal event), not by timestamps, which each process takes before its transaction runs |
+| Queue concurrency holds (`--queue-concurrency n`) | Never more than n active jobs in the queue (sampled from the database throughout the run), and never more than n handler runs in progress at once |
 | Outcomes match the design | A job designed to fail every attempt is dead. A job designed to succeed completed, or died only of expired leases (it was killed on its last attempts). |
 
 It prints the numbers (enqueues, jobs by outcome, runs, kills and restarts, reaped leases,
@@ -88,3 +90,21 @@ Its higher jobs/s comes from recording timeouts at once instead of waiting for t
 and from running work twice. "Completed twice" did not show up in that run: the race behind it
 (the old reaper reviving a job that completed between its read and its write) has a narrow
 window. `test/integration/lifecycle-races.test.ts` forces it deterministically.
+
+### Both backends, with and without a queue concurrency limit
+
+Same machine; PostgreSQL 16 on the same host (`scripts/pg-dev.sh`), each run against a fresh
+schema. Run one after the other in one session:
+
+| Run | Backend | Limit | Enqueues (created / existing) | Completed / dead | Runs (cut short) | Kills / restarts | Reaped | Elapsed | Most active at once (DB sample / handler runs) | Result |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| seed 4242 | PostgreSQL | 6 | 2459 / 541 | 2184 / 275 | 4274 (89) | 117 / 116 | 127 | 158.0s | 6 / 6 | all checks pass |
+| seed 777 | PostgreSQL | none | 2488 / 512 | 2199 / 289 | 4395 (106) | 50 / 50 | 149 | 62.4s | 19 / 15 | all checks pass |
+| seed 4242 | SQLite | 6 | 2455 / 545 | 2180 / 275 | 4251 (83) | 70 / 69 | 84 | 86.0s | 6 / 6 | all checks pass |
+| seed 777 | SQLite | none | 2479 / 521 | 2188 / 291 | 4367 (90) | 28 / 28 | 95 | 34.5s | 24 / 16 | all checks pass |
+
+"All checks" includes, with a limit, that no database sample saw more than 6 active jobs in the
+queue and no more than 6 handlers ran at once. Runs take longer on PostgreSQL because claims are
+slower (see `bench/README.md`), and longer runs see more kills. "Most active" without a limit
+can exceed 16 (4 × 4 loops) because a killed worker's jobs stay active until their leases are
+reaped.

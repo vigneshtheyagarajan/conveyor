@@ -22,7 +22,7 @@
 | `src/core/events.ts` | Typed in-process event bus |
 | `src/core/flow.ts` | Flow validation and ordering (`planFlow`), flow status |
 | `src/core/dependencies.ts` | What a running job sees of its dependencies (`dependencyResult`, `isVisibleToDependent`, `DependencyError`) |
-| `src/storage/` | `Store` interface, SQLite implementation, migrations |
+| `src/storage/` | `Store` interface, SQLite implementation, migrations, and the logic every backend shares (`shared.ts`: the child check, flow verdicts, flow-order validation, error texts, row mapping) |
 | `src/broker/broker.ts` | Lease protocol used by every kind of worker |
 | `src/broker/maintenance.ts` | Reaper (expired leases), promoter (delayed → waiting), janitor (deletes old completed and cancelled jobs; dead jobs are kept), reconcile sweep (blocked jobs whose dependencies settled) |
 | `src/worker/` | In-process worker, handler registry, worker-thread runner |
@@ -93,16 +93,21 @@ could leave wrong.
 ### The blocked state
 
 A job with dependencies is inserted `blocked`. `blocked` is not terminal and not claimable
-(`claimNext` only takes `waiting` jobs). The *child check* (`settleChild` in
-`sqlite-store.ts`) decides what a blocked job does next:
+(`claimNext` only takes `waiting` jobs). The *child check* decides what a blocked job does next.
+The decision is `decideChild` in `src/storage/shared.ts`, so every backend decides alike; a
+store runs it inside the transaction that changed the job's dependencies (`settleChild` in
+`sqlite-store.ts`):
 
 1. If a dependency was deleted, or a `fail` dependency ended `dead` or `cancelled`, the job is
    cancelled without running. `terminatedBy` names that dependency, and the job's own
    dependents are checked in turn.
 2. Otherwise, if any dependency is unfinished, it stays blocked.
-3. Otherwise it is released: `waiting`, or `delayed` if it was given a later run time. Its
-   `run_at` becomes the release time (or stays later), so time spent blocked doesn't count as
-   queue lag or wait time.
+3. Otherwise it is released: `waiting`, or `delayed` if it was given a later run time (a
+   `run_at` after the moment it became blocked, still ahead). Its `run_at` becomes the release
+   time (or stays later), so time spent blocked doesn't count as queue lag or wait time. The
+   release time is the clock of the process that releases it, which can be a little behind the
+   clock that stamped the job (`decideRelease` in `src/storage/shared.ts`); a job that was due
+   when it was created is released as `waiting` all the same.
 
 So a job is blocked exactly when one of its dependencies is unfinished and none has failed in a
 way its policy treats as fatal. A dependency that is retrying (in backoff) is unfinished, not
@@ -337,9 +342,61 @@ runs at 01:00 and then 03:00. On 1 November 2026 01:00-01:59 happens twice:
 `SqliteStore` uses `node:sqlite` in WAL mode, so several processes (for example
 one `serve` and several `worker` processes) can share one database file.
 
-Every process migrates on start. Each migration runs in a `BEGIN IMMEDIATE`
-transaction that re-reads `user_version`, so processes starting together on a
-new file all succeed.
+Every process migrates on start (unless `CONVEYOR_AUTO_MIGRATE=false`, which makes a process whose
+schema is behind refuse to start; `conveyor migrate` then upgrades it, and `--status` and
+`--dry-run` show what it would do), with the runner both backends share
+(`src/storage/migrate.ts`). Its decisions are one pure function, `planMigration`: what to apply
+next, and what to refuse (a newer database, a migration edited after it was applied, a history
+that doesn't match the version). Each backend reads its state and carries out a plan in a
+transaction that holds its migration lock and re-reads the state, so processes starting together
+take turns and all succeed: SQLite in `BEGIN IMMEDIATE` (the version is still `user_version`),
+PostgreSQL under a transaction-scoped advisory lock for its schema. Applied migrations are recorded
+in `schema_migrations` with the SHA-256 of their SQL. A SQLite database migrated by an earlier
+release, which has only `user_version`, gets its history recorded (without applied times) the first
+time a release with the runner opens it.
+
+Both backends are at the same `SCHEMA_VERSION`. SQLite has its full history (migrations 1-9);
+PostgreSQL starts at a baseline that creates the version-9 schema in one step, and from then on
+every migration is added to both (`schema-parity.test.ts` compares the two schemas).
+
+### PostgreSQL
+
+`PostgresStore` (`src/storage/postgres/`) keeps every table in its own schema (`conveyor` by
+default) and qualifies every name, so nothing depends on `search_path`. Times are `bigint`
+milliseconds, read back as numbers (a value outside JavaScript's safe integers is an error, not a
+rounded number). It passes the same store contract as `SqliteStore`.
+
+PostgreSQL runs transactions at the same time, under READ COMMITTED: each statement sees what was
+committed when it started. So where SQLite relies on its single writer, `PostgresStore` takes a
+lock, and every decision that reads and then writes happens under it:
+
+| Guarantee | SQLite | PostgreSQL |
+| --- | --- | --- |
+| A job is leased to one worker at a time | The claim's read and update run in one `BEGIN IMMEDIATE` transaction; no other writer can run in between. | The claim picks the job with `FOR NO KEY UPDATE SKIP LOCKED` (a job another claim is taking is skipped, not waited for) and activates it with an `UPDATE` that repeats `state = 'waiting'`, which PostgreSQL re-checks against the latest row. |
+| Queue concurrency limits | Counting a queue's active jobs and activating one happen under the write lock. | Claims take a per-queue advisory lock: exclusive for a queue with a limit, so counting its active jobs and activating one can't interleave with another claim; shared for a queue without one. |
+| Pause is strict (once `pauseQueue` returns, no claim from that queue commits) | Pausing waits for the write lock, so a claim that read the queue as running has already committed. | Changing a queue's settings takes the queue's advisory lock exclusively, so it waits for every claim holding it (even shared); a later claim reads the queue paused. |
+| Stale leases change nothing | Every lease call's `UPDATE` carries `state = 'active' AND lease_token = $token`, under the write lock. | The same `UPDATE`; after waiting for a concurrent change PostgreSQL re-checks the condition on the new row (the reaper's also repeats the expiry it read), so of a holder and a reaper exactly one changes the job. |
+| One unfinished job per unique key | The partial unique index, and the holder check in the same transaction as the insert or retry. | The same index, plus a transaction-scoped advisory lock per `(queue, key)` taken by everything that makes a keyed job unfinished (insert, retry, revived dependent) before it touches the index; inserts take theirs sorted, up front. Without it an `INSERT ... ON CONFLICT` and a retry's `UPDATE` could wait on each other's uncommitted index entry (a deadlock). A unique violation on retry still runs the transaction again, and the check then refuses. |
+| A dependent is settled once (no lost wakeup) | A transition and the settling of its dependents are one write transaction, so the second parent to finish sees the first finished. | A transition updates its own job, then locks each blocked dependent `FOR UPDATE` and reads its parents in a new statement: of two parents finishing at once, the second to lock the dependent sees both finished. Inserting or retrying a dependent locks its existing parents `FOR SHARE` first (a retry before it locks the job itself: parents first, like every other transaction), so a parent finishing at the same time is either seen finished or waits and then sees the new edge. |
+| A flow gets one verdict | Reading the flow's states and recording the verdict share the write lock; primary key on `flow_events`. | An advisory lock per flow before reading the flow's states, and the same primary key. |
+| A schedule slot fires once; overlap "skip" is atomic | The slot is compared and moved in the same write transaction. | The schedule row is locked `FOR UPDATE` with the slot in the `WHERE`: a second scheduler waits, then finds the slot moved on (stale). The overlap check, the insert and the move happen under that lock. |
+| The promoter and retention don't undo other changes | They select and update under the write lock. | They pick rows in a locking CTE (once; an `IN (subquery ... LIMIT)` can be rescanned per row) and repeat their conditions in the `UPDATE`/`DELETE`; retention re-checks for unfinished dependents in a second statement. |
+| Migrations run once when processes start together | `BEGIN IMMEDIATE`, then the version is read again. | A transaction-scoped advisory lock per schema, then the history is read again. |
+| Idle workers hear about new work | Polling (`minPollMs` to `maxPollMs`), plus in-process wake-ups. | `NOTIFY` in the same transaction as the change (delivered only on commit) on a channel per schema, `LISTEN` on one dedicated connection that reconnects and then wakes everything once, because notifications sent while it was down are lost. Polling stays as the fallback. |
+| A crashed client can't hold locks forever | A writer's lock ends with its process. | Locks end with the transaction; a session that stays idle inside one for `CONVEYOR_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS` (60 s by default) is ended by the server, which rolls it back. No store transaction waits on anything but the database while open (`transaction-audit.test.ts` checks this); `conveyor import`, which reads its file inside its one transaction, turns the timeout off for it. |
+
+Lock order: parents before children, and several rows of a kind in id order (a dependent is
+created after its dependencies, and ids increase with creation time), so concurrent transitions
+don't deadlock. Unique-key locks are the exception: an insert takes them first, a retry after the
+job's row. A retry racing an insert of a job that has the same key *and* depends on the retried
+job can therefore deadlock; PostgreSQL detects that after `deadlock_timeout` (1 s), and, as for
+any deadlock or serialization failure, the transaction is rolled back and run again (up to 5
+times). `test/integration/postgres-races.test.ts` runs each of these races between separate
+connections on a real server, and its tests fail when the lock they are about is removed, with
+one exception: removing only the unique-key lock leaves them green, because the unique index and
+the retry's re-run still keep one holder (the lock is there to avoid the deadlock and its 1 s
+wait; the race suite logs how many transactions were re-run). PGlite (used by `npm test` without a server)
+has a single connection, so it can't show any of these races.
 
 Unique keys are enforced by the database: a partial unique index allows one
 unfinished job per `(queue, unique_key)`. `insertJobs` checks keys in the same
@@ -353,7 +410,7 @@ a single connection. All of them may act on the same job at the same moment.
 
 One rule keeps that safe: **the decision and the write are one atomic step.** Either the
 operation is a store method that runs synchronously inside `BEGIN IMMEDIATE` (see
-`SqliteStore.immediate`), or it is a single `UPDATE` whose `WHERE` clause repeats the
+`SqliteStore.tx`), or it is a single `UPDATE` whose `WHERE` clause repeats the
 precondition, with the changed-row count checked. Two details make this work:
 
 - The transaction must not span an `await`, because every async task in the process shares
@@ -411,17 +468,28 @@ finishes.
 
 ### Not enforced across processes
 
+- **Queue settings are read, changed and written back in two steps** (KB-28). A change to a
+  queue's settings that lands while another is being made, in any process, can be lost; for
+  example a pause can be undone by a concurrent concurrency change.
+
 - **Rate limits are per process.** Each process has its own in-memory token buckets, so N
   processes can together claim up to N times `rateLimitMax` per interval. A limited queue does
   not block the other queues in the same claim.
-- **Wake-ups are per process.** `job.enqueued` and `queue.resumed` are in-process events. A
-  worker notices jobs enqueued, or queues resumed, through another process (for example
-  `conveyor enqueue`, or the API of a separate `serve`) only by polling, within `pollMs` to
-  `maxPollMs` (5s by default).
+- **Wake-ups from other processes need PostgreSQL.** `job.enqueued` and `queue.resumed` are
+  in-process events. With SQLite, a worker notices work that appears through another process (for
+  example `conveyor enqueue`, or the API of a separate `serve`) only by polling, within `pollMs` to
+  `maxPollMs` (5s by default). With PostgreSQL, every change that can make a job claimable sends a
+  NOTIFY on the schema's channel (payload: the queue) in its own transaction, so it is delivered
+  only on commit; each process LISTENs on one connection outside the pool, and a worker wakes all
+  its idle loops for one of its queues. A notification is only a hint (workers still poll, and
+  after the listening connection comes back they look once, since notifications sent meanwhile
+  were lost).
 - **Events are per process** (webhooks, metrics). Jobs finished by a `conveyor worker` process
   produce no webhooks (KB-23).
 - **Lost leases are signalled, not enforced.** Conveyor can't stop a handler that ignores
   `LeaseLostError`; it only makes sure such a handler can no longer change the job.
-- **One host.** Lease expiry compares times taken by different processes, and SQLite's WAL
-  mode needs every process on the same machine (not a network filesystem), so all processes
-  share one clock.
+- **One clock.** Lease expiry, run times and schedule slots compare times taken by different
+  processes. With SQLite they are on one machine (WAL mode needs every process there, not on a
+  network filesystem), so they share a clock. With PostgreSQL, processes can run on several hosts:
+  their clocks must be synchronized (NTP). A host whose clock runs ahead by more than the time a
+  lease has left can have its reaper end a live lease, and the job then runs twice.

@@ -1,0 +1,365 @@
+// Races between connections, on a real PostgreSQL server (CONVEYOR_TEST_DATABASE_URL).
+//
+// Each "process" is a PostgresStore with its own pool, so its own server connections, as
+// `serve` and `conveyor worker` processes have. In every round the competing calls start
+// together, and every statement inside their transactions first waits a random 0-2 ms: that
+// widens the gap between a read and the write that depends on it, while locks are held, so the
+// windows in which a missing lock would let two transactions interleave are wide open. Each test
+// counts the rounds in which the competing calls really overlapped in time, and fails if that
+// didn't happen often enough to mean anything.
+//
+// None of this can show a race on PGlite: it has a single connection, and its transaction()
+// holds it until the transaction ends, so transactions run one after another there.
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { Job } from "../../src/core/types.js";
+import type { Db, Queryable } from "../../src/storage/postgres/db.js";
+import { connectPg } from "../../src/storage/postgres/pg-db.js";
+import { PostgresStore } from "../../src/storage/postgres/postgres-store.js";
+import { TEST_DATABASE_URL } from "../store-specs.js";
+import { makeJob, makeQueue, makeSchedule, T } from "./store-contract.js";
+import { testSchema } from "../pg-schemas.js";
+
+const ROUNDS = Number(process.env.CONVEYOR_RACE_ROUNDS ?? 50);
+/** Rounds in which the competing calls must have overlapped, at least. */
+const MIN_OVERLAPPING = Math.ceil(ROUNDS / 5);
+
+/** Every statement in a transaction waits a random 0-maxMs first (see the header). */
+function jittered(db: Db, maxMs = 2): Db {
+  const wait = () => new Promise((r) => setTimeout(r, Math.random() * maxMs));
+  const slow = (tx: Queryable): Queryable => ({
+    query: async (sql, params) => (await wait(), tx.query(sql, params)),
+    exec: async (sql) => (await wait(), tx.exec(sql)),
+  });
+  return { ...db, transaction: (fn) => db.transaction((tx) => fn(slow(tx))) };
+}
+
+/** A call's result and when it ran. */
+async function timed<T>(fn: () => Promise<T>): Promise<{ value: T; start: number; end: number }> {
+  const start = performance.now();
+  const value = await fn();
+  return { value, start, end: performance.now() };
+}
+const overlapping = (calls: { start: number; end: number }[]) => {
+  const latestStart = Math.max(...calls.map((c) => c.start));
+  return calls.every((c) => c.end > latestStart);
+};
+
+describe.runIf(TEST_DATABASE_URL)(`races between connections on a PostgreSQL server (${ROUNDS} rounds each)`, () => {
+  let admin: Db;
+  let n = 0;
+  let retries = 0;
+  const schemas: string[] = [];
+  const open: PostgresStore[] = [];
+  const report: string[] = [];
+
+  /** `count` stores ("processes") on a new schema, migrated. */
+  async function processes(count: number): Promise<PostgresStore[]> {
+    const schema = testSchema("race");
+    schemas.push(schema);
+    const stores: PostgresStore[] = [];
+    for (let i = 0; i < count; i++) {
+      const db = await connectPg(TEST_DATABASE_URL!, { poolSize: 2, onRetry: () => retries++ });
+      stores.push(new PostgresStore({ db: jittered(db), schema }));
+    }
+    await stores[0]!.migrate();
+    open.push(...stores);
+    return stores;
+  }
+
+  beforeAll(async () => {
+    admin = await connectPg(TEST_DATABASE_URL!, { poolSize: 2 });
+  });
+
+  afterAll(async () => {
+    for (const s of open) await s.close();
+    for (const s of schemas) await admin.exec(`DROP SCHEMA IF EXISTS "${s}" CASCADE`);
+    await admin.close();
+    // Shown with --reporter=verbose or in the console output.
+    console.log(`[races] ${report.join(" | ")} | deadlock/serialization retries: ${retries}`);
+  });
+
+  it("two parents completing at the same moment on separate connections release their dependent exactly once", async () => {
+    const [setup, a, b] = await processes(3);
+    let overlapped = 0;
+    for (let round = 0; round < ROUNDS; round++) {
+      const [p1, p2] = [makeJob({ state: "active", leaseToken: "t1" }), makeJob({ state: "active", leaseToken: "t2" })];
+      const kid = makeJob({ state: "blocked", queue: `kids-${round}` });
+      await setup!.insertJobs([p1, p2, kid], [], [
+        { childId: kid.id, parentId: p1.id, onFailure: "fail" },
+        { childId: kid.id, parentId: p2.id, onFailure: "fail" },
+      ]);
+      const calls = await Promise.all([timed(() => a!.completeJob(p1.id, "t1", null, T + 1)), timed(() => b!.completeJob(p2.id, "t2", null, T + 1))]);
+      if (overlapping(calls)) overlapped++;
+      const released = calls.flatMap((c) => c.value!.dependents.map((t) => t.job.id));
+      expect({ round, released, state: (await setup!.getJob(kid.id))!.state, events: (await setup!.listJobEvents(kid.id)).map((e) => e.type) }).toEqual({
+        round,
+        released: [kid.id],
+        state: "waiting",
+        events: ["unblocked"],
+      });
+    }
+    report.push(`unblock-once overlapped ${overlapped}/${ROUNDS}`);
+    expect(overlapped).toBeGreaterThanOrEqual(MIN_OVERLAPPING);
+  }, 120_000);
+
+  it("a dependent inserted on one connection while its parent completes on another is released exactly once", async () => {
+    const [setup, a, b] = await processes(3);
+    let overlapped = 0;
+    for (let round = 0; round < ROUNDS; round++) {
+      const parent = makeJob({ state: "active", leaseToken: "p" });
+      await setup!.insertJob(parent);
+      const kid = makeJob({ state: "blocked", queue: `late-${round}` });
+      const calls = await Promise.all([
+        timed(() => a!.insertJobs([kid], [], [{ childId: kid.id, parentId: parent.id, onFailure: "fail" }]).then((r) => r.settled)),
+        timed(() => b!.completeJob(parent.id, "p", null, T + 1).then((r) => r!.dependents)),
+      ]);
+      if (overlapping(calls)) overlapped++;
+      const released = calls.flatMap((c) => c.value.map((t) => t.job.id));
+      expect({ round, released, state: (await setup!.getJob(kid.id))!.state, events: (await setup!.listJobEvents(kid.id)).map((e) => e.type) }).toEqual({
+        round,
+        released: [kid.id],
+        state: "waiting",
+        events: ["unblocked"],
+      });
+    }
+    report.push(`insert vs completion overlapped ${overlapped}/${ROUNDS}`);
+    expect(overlapped).toBeGreaterThanOrEqual(MIN_OVERLAPPING);
+  }, 120_000);
+
+  it("the last two jobs of a flow finishing at the same moment on separate connections record one verdict", async () => {
+    const [setup, a, b] = await processes(3);
+    let overlapped = 0;
+    for (let round = 0; round < ROUNDS; round++) {
+      const flowId = `flow-${round}`;
+      const jobs = ["x", "y"].map((flowKey, i) => makeJob({ flowId, flowKey, state: "active", leaseToken: `t${i}` }));
+      await setup!.insertFlow({ id: flowId, jobs, dependencies: [], events: [] });
+      // Both complete (even rounds): each needs the other's completion to decide flow.completed,
+      // so without the flow's lock both can see the other still running and neither records it.
+      // One completes and one dies (odd rounds): the death decides flow.failed on its own.
+      const bothComplete = round % 2 === 0;
+      const calls = await Promise.all([
+        timed(() => a!.completeJob(jobs[0]!.id, "t0", null, T + 1)),
+        timed(() => (bothComplete ? b!.completeJob(jobs[1]!.id, "t1", null, T + 1) : b!.markDead(jobs[1]!.id, "t1", "boom", T + 1))),
+      ]);
+      if (overlapping(calls)) overlapped++;
+      const expected = bothComplete ? "flow.completed" : "flow.failed";
+      const verdicts = calls.flatMap((c) => c.value!.flowOutcomes.map((o) => o.event));
+      expect({ round, verdicts, stored: (await setup!.getFlowOutcome(flowId))?.event }).toEqual({ round, verdicts: [expected], stored: expected });
+    }
+    report.push(`flow verdict overlapped ${overlapped}/${ROUNDS}`);
+    expect(overlapped).toBeGreaterThanOrEqual(MIN_OVERLAPPING);
+  }, 120_000);
+
+  it("two schedulers firing the same slot on separate connections fire it once", async () => {
+    const [setup, a, b] = await processes(3);
+    let overlapped = 0;
+    for (let round = 0; round < ROUNDS; round++) {
+      const schedule = makeSchedule({ nextRunAt: T, overlap: round % 2 === 0 ? "allow" : "skip" });
+      await setup!.insertSchedule(schedule);
+      const fire = (store: PostgresStore) => {
+        const job = makeJob({ scheduleId: schedule.id });
+        return timed(async () => ({ job, outcome: await store.fireSchedule({ scheduleId: schedule.id, slot: T, cron: schedule.cron, timezone: schedule.timezone, nextRunAt: T + 60_000, now: T + 1, job }) }));
+      };
+      const calls = await Promise.all([fire(a!), fire(b!)]);
+      if (overlapping(calls)) overlapped++;
+      const outcomes = calls.map((c) => c.value.outcome);
+      const winner = calls.find((c) => c.value.outcome === "fired")?.value.job;
+      const jobs = (await setup!.listJobs({ scheduleId: schedule.id })).items.map((j) => j.id);
+      expect({ round, outcomes: outcomes.toSorted(), jobs, lastJobId: (await setup!.getSchedule(schedule.id))!.lastJobId }).toEqual({
+        round,
+        outcomes: ["fired", "stale"],
+        jobs: [winner!.id],
+        lastJobId: winner!.id,
+      });
+    }
+    report.push(`schedule fires once overlapped ${overlapped}/${ROUNDS}`);
+    expect(overlapped).toBeGreaterThanOrEqual(MIN_OVERLAPPING);
+  }, 120_000);
+
+  it("enqueues with the same unique key on separate connections store one job, and every caller gets it back", async () => {
+    const stores = await processes(4);
+    let overlapped = 0;
+    for (let round = 0; round < ROUNDS; round++) {
+      const key = `user:${round}`;
+      const calls = await Promise.all(
+        stores.map((store) => {
+          const job = makeJob({ uniqueKey: key, queue: "uq" });
+          // Each with an unrelated job in the same batch, which must be stored either way.
+          const other = makeJob({ queue: "other" });
+          return timed(() => store.insertJobs([job, other], [{ jobId: job.id, type: "enqueued", data: null, at: T }]));
+        }),
+      );
+      if (overlapping(calls)) overlapped++;
+      const holders = new Set(calls.map((c) => c.value.jobs[0]!.id));
+      const stored = (await stores[0]!.listJobs({ queue: "uq", limit: 500 })).items.filter((j) => j.uniqueKey === key);
+      expect({ round, holders: [...holders], stored: stored.map((j) => j.id), enqueuedEvents: (await stores[0]!.listJobEvents(stored[0]!.id)).length }).toEqual({
+        round,
+        holders: [stored[0]!.id],
+        stored: [stored[0]!.id],
+        enqueuedEvents: 1,
+      });
+    }
+    expect((await stores[0]!.countJobs("other")).waiting).toBe(ROUNDS * stores.length);
+    report.push(`unique keys overlapped ${overlapped}/${ROUNDS}`);
+    expect(overlapped).toBeGreaterThanOrEqual(MIN_OVERLAPPING);
+  }, 120_000);
+
+  it("claims from several connections never take a queue over its concurrency limit, and never lease a job twice", async () => {
+    const stores = await processes(6);
+    let overlapped = 0;
+    for (let round = 0; round < ROUNDS; round++) {
+      const queue = `lim-${round}`;
+      const limit = 1 + (round % 3);
+      await stores[0]!.upsertQueue(makeQueue({ name: queue, concurrency: limit }));
+      for (let i = 0; i < 10; i++) await stores[0]!.insertJob(makeJob({ queue }));
+      // Two claims per connection, twelve in all, for ten jobs and a limit of 1-3.
+      const calls = await Promise.all(
+        stores.flatMap((store, i) =>
+          [0, 1].map((k) => timed(() => store.claimNext({ queues: [queue], workerId: `w${i}.${k}`, leaseToken: `${round}-${i}-${k}`, leaseExpiresAt: T + 1000, now: T }))),
+        ),
+      );
+      if (overlapping(calls)) overlapped++;
+      const leased = calls.map((c) => c.value).filter((j): j is Job => j !== undefined);
+      expect({ round, leased: leased.length, distinct: new Set(leased.map((j) => j.id)).size, active: await stores[0]!.countActive(queue) }).toEqual({
+        round,
+        leased: limit,
+        distinct: limit,
+        active: limit,
+      });
+      for (const j of leased) expect((await stores[0]!.listJobEvents(j.id)).map((e) => e.type)).toEqual(["claimed"]);
+    }
+    report.push(`concurrency limit overlapped ${overlapped}/${ROUNDS}`);
+    expect(overlapped).toBeGreaterThanOrEqual(MIN_OVERLAPPING);
+  }, 120_000);
+
+  it("a reaper and the lease holder at the same moment on separate connections: exactly one changes the job", async () => {
+    const [setup, worker, reaper] = await processes(3);
+    let overlapped = 0;
+    const wins = { completed: 0, reaped: 0 };
+    for (let round = 0; round < ROUNDS; round++) {
+      const job = makeJob({ state: "active", leaseToken: "tok", leaseExpiresAt: T - 1, attempts: 1 });
+      await setup!.insertJob(job);
+      const calls = await Promise.all([
+        timed(() => worker!.completeJob(job.id, "tok", { round }, T)),
+        timed(() => reaper!.expireLease({ id: job.id, leaseToken: "tok", leaseExpiresAt: T - 1, now: T, error: "lease expired", retryAt: T + 100, event: null })),
+      ]);
+      if (overlapping(calls)) overlapped++;
+      const [completed, reaped] = calls.map((c) => c.value);
+      expect({ round, winners: [completed, reaped].filter(Boolean).length }).toEqual({ round, winners: 1 });
+      const winner = (completed ?? reaped)!;
+      wins[completed ? "completed" : "reaped"]++;
+      // The job is exactly as the winner left it, with the winner's history entry only.
+      expect(await setup!.getJob(job.id)).toEqual(winner.job);
+      expect((await setup!.listJobEvents(job.id)).map((e) => e.type)).toEqual([completed ? "completed" : "lease_expired"]);
+    }
+    report.push(`stale lease overlapped ${overlapped}/${ROUNDS} (completed ${wins.completed}, reaped ${wins.reaped})`);
+    expect(overlapped).toBeGreaterThanOrEqual(MIN_OVERLAPPING);
+  }, 120_000);
+
+  it("a pause on one connection while claims run on others: once it has returned, no claim takes a job from the queue", async () => {
+    const [pauser, ...claimers] = await processes(7);
+    let overlapped = 0;
+    let raced = 0;
+    for (let round = 0; round < ROUNDS; round++) {
+      const queue = `pause-${round}`;
+      await pauser!.upsertQueue(makeQueue({ name: queue }));
+      for (let i = 0; i < 30; i++) await pauser!.insertJob(makeJob({ queue }));
+      const claim = (store: PostgresStore, tag: string) => timed(() => store.claimNext({ queues: [queue], workerId: tag, leaseToken: `${round}-${tag}`, leaseExpiresAt: T + 1000, now: T }));
+      // Claims in flight on six connections; the pause lands somewhere among them.
+      const inFlight = claimers.flatMap((store, i) => [claim(store, `a${i}`), claim(store, `b${i}`)]);
+      await new Promise((r) => setTimeout(r, Math.random() * 4));
+      const paused = await timed(() => pauser!.upsertQueue(makeQueue({ name: queue, paused: true })));
+      const activeAtPause = await pauser!.countActive(queue);
+      const after = await Promise.all(claimers.map((store, i) => claim(store, `c${i}`)));
+      const calls = await Promise.all(inFlight);
+      if (overlapping([...calls, paused])) overlapped++;
+      if (activeAtPause > 0 && activeAtPause < calls.length) raced++; // some claims before the pause, some refused
+      expect({ round, after: after.filter((c) => c.value).length, activeAtEnd: await pauser!.countActive(queue) }).toEqual({ round, after: 0, activeAtEnd: activeAtPause });
+    }
+    report.push(`strict pause overlapped ${overlapped}/${ROUNDS} (pause between claims in ${raced})`);
+    expect(overlapped).toBeGreaterThanOrEqual(MIN_OVERLAPPING);
+  }, 120_000);
+
+  it("a retry of a dependent while its dependency completes on another connection: never left blocked behind a completed dependency", async () => {
+    const [setup, a, b] = await processes(3);
+    let overlapped = 0;
+    const outcomes = { blockedThenReleased: 0, waitingAtOnce: 0 };
+    for (let round = 0; round < ROUNDS; round++) {
+      const parent = makeJob({ state: "active", leaseToken: "p" });
+      const kid = makeJob({ state: "blocked", queue: `rk-${round}` });
+      await setup!.insertJobs([parent, kid], [], [{ childId: kid.id, parentId: parent.id, onFailure: "fail" }]);
+      await setup!.cancelJob(kid.id, T); // cancelled directly, so it can be retried while the parent runs
+      // A random head start for one side, so that both orders happen.
+      const head = Math.random() * 4;
+      const [ra, rb] = round % 2 ? [head, 0] : [0, head];
+      const calls = await Promise.all([
+        timed(async () => (await new Promise((r) => setTimeout(r, ra)), a!.retryJob(kid.id, T + 1))),
+        // The retry takes more statements before it reaches the dependency: the completion waits longer.
+        timed(async () => (await new Promise((r) => setTimeout(r, rb * 3)), b!.completeJob(parent.id, "p", null, T + 1))),
+      ]);
+      if (overlapping(calls)) overlapped++;
+      const retried = calls[0].value!;
+      const final = (await setup!.getJob(kid.id))!;
+      // Whichever landed first, the dependent ends up released, and its dependency completed.
+      expect({ round, state: final.state, parent: (await setup!.getJob(parent.id))!.state }).toEqual({ round, state: "waiting", parent: "completed" });
+      outcomes[retried.job.state === "blocked" ? "blockedThenReleased" : "waitingAtOnce"]++;
+    }
+    report.push(`retry vs dependency overlapped ${overlapped}/${ROUNDS} (retry first ${outcomes.blockedThenReleased}, completion first ${outcomes.waitingAtOnce})`);
+    expect(overlapped).toBeGreaterThanOrEqual(MIN_OVERLAPPING);
+  }, 120_000);
+
+  it("a retry and an enqueue with the same unique key on separate connections: exactly one unfinished job holds the key", async () => {
+    const [setup, a, b] = await processes(3);
+    let overlapped = 0;
+    const outcomes = { retried: 0, refused: 0 };
+    for (let round = 0; round < ROUNDS; round++) {
+      const key = `rk:${round}`;
+      const old = makeJob({ state: "dead", uniqueKey: key, queue: "ru", finishedAt: T });
+      await setup!.insertJob(old);
+      const fresh = makeJob({ uniqueKey: key, queue: "ru" });
+      // A random head start for one side, so that both orders happen.
+      const head = Math.random() * 4;
+      const [ra, rb] = round % 2 ? [head, 0] : [0, head];
+      const calls = await Promise.all([
+        timed(async () => {
+          await new Promise((r) => setTimeout(r, ra));
+          return a!.retryJob(old.id, T + 1).then((r) => ({ ok: r !== undefined, err: null as unknown }), (err: unknown) => ({ ok: false, err }));
+        }),
+        // The retry takes more statements before it reaches the key: the insert waits longer.
+        timed(async () => (await new Promise((r) => setTimeout(r, rb * 3)), b!.insertJobs([fresh], []))),
+      ]);
+      if (overlapping(calls)) overlapped++;
+      const [retry, insert] = [calls[0].value, calls[1].value];
+      const holders = (await setup!.listJobs({ queue: "ru", limit: 500 })).items.filter((j) => j.uniqueKey === key && j.state === "waiting").map((j) => j.id);
+      if (retry.ok) {
+        outcomes.retried++;
+        expect({ round, holders, got: insert.jobs[0]!.id }).toEqual({ round, holders: [old.id], got: old.id });
+      } else {
+        outcomes.refused++;
+        expect({ round, holders, got: insert.jobs[0]!.id, error: (retry.err as Error).constructor.name }).toEqual({ round, holders: [fresh.id], got: fresh.id, error: "ConflictError" });
+      }
+    }
+    report.push(`retry vs unique key overlapped ${overlapped}/${ROUNDS} (retried ${outcomes.retried}, refused ${outcomes.refused})`);
+    expect(overlapped).toBeGreaterThanOrEqual(MIN_OVERLAPPING);
+  }, 120_000);
+
+  it("claims from several connections with no limit lease every job exactly once", async () => {
+    const stores = await processes(6);
+    let overlapped = 0;
+    for (let round = 0; round < ROUNDS; round++) {
+      const queue = `free-${round}`;
+      const jobs = Array.from({ length: 8 }, () => makeJob({ queue }));
+      for (const j of jobs) await stores[0]!.insertJob(j);
+      const calls = await Promise.all(
+        stores.flatMap((store, i) =>
+          [0, 1].map((k) => timed(() => store.claimNext({ queues: [queue], workerId: `w${i}.${k}`, leaseToken: `${round}-${i}-${k}`, leaseExpiresAt: T + 1000, now: T }))),
+        ),
+      );
+      if (overlapping(calls)) overlapped++;
+      const leased = calls.map((c) => c.value?.id).filter((id): id is string => id !== undefined);
+      expect({ round, leased: leased.toSorted() }).toEqual({ round, leased: jobs.map((j) => j.id).toSorted() });
+    }
+    report.push(`no double claim overlapped ${overlapped}/${ROUNDS}`);
+    expect(overlapped).toBeGreaterThanOrEqual(MIN_OVERLAPPING);
+  }, 120_000);
+});

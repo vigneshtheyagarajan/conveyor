@@ -2,6 +2,56 @@
 
 ## Unreleased
 
+New: PostgreSQL. `CONVEYOR_DATABASE_URL=postgres://...` makes every process (`serve`, `worker`,
+the CLI) use `PostgresStore`, a PostgreSQL backend behind the same `Store` interface that passes
+the same store contract as `SqliteStore`; without it, SQLite works exactly as before. Tables live
+in their own schema (`CONVEYOR_DATABASE_SCHEMA`, default `conveyor`); also
+`CONVEYOR_DATABASE_POOL_SIZE`, `CONVEYOR_DATABASE_CONNECT_TIMEOUT_MS` and
+`CONVEYOR_DATABASE_STATEMENT_TIMEOUT_MS`. The URL wins over `CONVEYOR_DB` (with a warning); `--db`
+with a URL is an error. It needs `pg`, an optional peer dependency that SQLite users don't
+install; without it, startup fails saying what to install. Exported: `PostgresStore`,
+`connectPostgresStore`, `createStore`, `chooseStore`. See docs/postgres.md.
+
+New: instant wake-ups on PostgreSQL. Enqueues, retries, releases, unblocked dependents, delayed
+jobs becoming due, resumed queues and freed concurrency slots wake idle workers in every process at
+once with LISTEN/NOTIFY (6 ms p50 enqueue-to-start across processes, against 1.7 s by polling). The
+notification is part of the change's transaction; a listener connection of its own per process
+(outside the pool) reconnects with backoff and triggers a catch-up poll. `CONVEYOR_DATABASE_LISTEN=false`
+turns it off. `Store` gains an optional `watchQueues()`. SQLite is unchanged.
+
+New: `conveyor export` (a SQLite database, streamed to a file) and `conveyor import` (into an empty
+PostgreSQL schema, in one transaction, verified by per-table row counts and checksums; exit 1 on
+any mismatch; `--verify-only`). See docs/postgres.md, "Moving from SQLite".
+
+New: `conveyor migrate --status` (applied and pending migrations, with checksums) and
+`--dry-run` (the SQL that would run, changing nothing). `CONVEYOR_AUTO_MIGRATE=false` makes a
+process whose schema is behind refuse to start instead of migrating. `Store` gains
+`migrationStatus()` (breaking for `Store` implementations).
+
+Stopping: `runtime.stop()` (and so `serve` on SIGTERM) lets requests being handled, a scheduler
+tick and maintenance tasks finish before closing the store, instead of cutting connections and
+closing the store under them; `Maintenance.stop()` and `Scheduler.stop()` now return promises that
+resolve once their work in progress is done. docs/architecture.md ("PostgreSQL") explains what keeps each guarantee across
+connections. A connection lost in the middle of a transaction (server restart, failover) fails
+that transaction and is replaced; it doesn't crash the process (`onError` receives it).
+
+PostgreSQL: `CONVEYOR_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS` (default 60000, `0` turns it off)
+makes the server end a connection left idle inside a transaction, so a stuck client can't hold
+row or advisory locks indefinitely (`conveyor import` turns it off for its one long transaction).
+
+PostgreSQL: a retry that raced a dependency completing at the same moment could deadlock (it
+locked the job, then its dependencies; a completion locks in the other order). It now locks the
+dependencies first. Unique keys also take a per-key advisory lock (inserts in sorted order, up
+front), so a retry and an insert of the same key take turns instead of deadlocking on the unique
+index. Both were found by new race tests; PostgreSQL broke the deadlocks after 1 s and the
+transaction was re-run, so no result was wrong, only slow.
+
+Tests against a PostgreSQL server (`CONVEYOR_TEST_DATABASE_URL`) use schemas named
+`cvt_<run>_...`, drop them when the run ends, and drop those of runs older than 6 hours (left by
+a killed run). `npm run stress` and `npm run bench` take `--backend postgres`
+(with `CONVEYOR_DATABASE_URL`); stress also takes `--queue-concurrency n` and checks the limit
+held. CI runs the suite against PostgreSQL 14, 16 and 17 as well as SQLite/PGlite.
+
 New: job dependencies. `enqueue({ ..., dependsOn: [id, { jobId, onFailure }] })` makes a job
 wait for other jobs in the new `blocked` state. When a dependency ends dead or cancelled, the
 edge's policy decides: `fail` (default) cancels the dependent without running it (with
@@ -47,6 +97,9 @@ still returns the count). `conveyor dlq --retry` lists them.
 Known limitations: see docs/architecture.md ("retry the whole flow" is not built).
 
 Breaking changes for `Store` implementations:
+
+- `SCHEMA_VERSION` (in `storage/store.ts`) is the schema version every backend's `migrate()` ends at and returns.
+- Stores replace NUL with U+FFFD in the error text given to `scheduleRetry`, `markDead` and `expireLease`, and refuse a job whose `uniqueKey` contains NUL with a ValidationError (`checkStorable` and `errorText` in `storage/shared.ts`, which also holds the child check, flow verdicts, flow-order validation, error texts and row mappers every backend shares).
 
 - Transitions are guarded and return what they changed: `completeJob(id, leaseToken, result, now)`,
   `scheduleRetry(id, leaseToken, error, runAt, now)`, `markDead(id, leaseToken, error, now)`,
@@ -104,6 +157,15 @@ Behaviour changes:
 - `Worker.stop()` always finishes within `shutdownTimeoutMs`: jobs whose handlers ignore the abort signal are handed back, and a job claimed while stopping is handed back without running.
 - CLI: `--help` exits 0; number options must be integers (`--delay abc` is an error, not NaN); `token-revoke` of an unknown or revoked token exits 1; `cancel` and `retry` now actually cancel/retry without `--json` (they used to only print a message) and exit 1 when nothing changed; `jobs --state` rejects unknown states.
 - Limits: `runAt` must be between 1970-01-01 and 9999-12-31T23:59:59.999Z, and every delay (`delayMs`, `retryInMs`, backoff settings) is at most 100 years (`MAX_RUN_AT`, `MAX_DELAY_MS`). Larger values are a 400 instead of a stored job that could not be displayed.
+- Times are whole milliseconds, on every storage backend: `delayMs`, `runAt`, `timeoutMs`, the backoff settings and `retryInMs` are rounded with `Math.round` before they are checked and stored (a library caller passing `delayMs: 1.5` now gets a job with `runAt` = now + 2, where it used to be stored as given). Negative values are refused even if they would round to 0. `maxAttempts` must be a safe integer (1e300 used to be accepted). The HTTP API and CLI already only took integers, so only library callers see a difference.
+- Job timeouts are limited to 2147483647 ms (about 24.8 days), the longest a Node.js timer can wait; a longer `timeoutMs` is a ValidationError. Before, such a timeout fired at once, on every attempt (fixes KB-29). A job stored with a longer timeout by an earlier version waits the longest a timer can.
+- Queue settings must be whole numbers: `concurrency`, `rateLimitMax` and `rateLimitIntervalMs` non-negative, `defaultMaxAttempts` positive (a library caller could set `concurrency: 1.5` before). Error messages name the setting ("concurrency must be a non-negative integer"; was "queue limits must be non-negative", and "defaultMaxAttempts must be a positive integer"; was ">= 1").
+- Numeric settings must be whole numbers in range, from the environment and in code: `CONVEYOR_LEASE_MS=1500.5`, `1e3`, `0` or a value over 2147483647 for a timer setting is refused at startup ("CONVEYOR_LEASE_MS must be an integer from 1 to 2147483647, got 1500.5"; was "must be a non-negative number"). `CONVEYOR_PORT` and `CONVEYOR_RETENTION_MS` still accept 0, and a blank value still means "unset". The `Broker`'s `leaseMs` option is checked the same way.
+- Behaviour change in releasing dependents: a job whose dependencies have all settled is released as `waiting` unless it was given a later run time, which now means a `run_at` after the moment it became blocked (that is still ahead). Before, it was `delayed` whenever its `run_at` was ahead of the releasing process's clock, so when that process read its clock slightly before the one that created the job (seen in `dependency-races.test.ts` under load, and more likely across hosts), a job that was due was released as `delayed` and waited for the promoter (up to 500 ms). A job with a genuine later run time is still released as `delayed`.
+- Lists with equal sort keys are ordered the same way on every backend, by id last: webhooks and API tokens by `(created_at, id)`, a webhook's deliveries by `(created_at, id)` newest first, expired leases by `(lease_expires_at, id)`, due schedules by `(next_run_at, id)`. The promoter and retention take their batches in `(run_at, id)` and `(finished_at, id)` order. (Before, SQLite returned equal keys in insertion order, and batches in no particular order.)
+- A `workerId` containing NUL is refused with a ValidationError (400 from `POST /v1/leases`); stores refuse such a claim too.
+- Migrations are recorded in a new `schema_migrations` table with the SHA-256 of their SQL, and a database whose applied migration was edited since is refused at startup. An existing SQLite database gets the table, and its history recorded, the first time this version opens it (its `user_version` is unchanged). The runner is shared with the PostgreSQL store.
+- NUL characters: a `uniqueKey` containing NUL is refused with a ValidationError (the store refuses it too), and error messages recorded for failed jobs (`lastError`, the history entry and the emitted event) have every NUL replaced with U+FFFD.
 - API: a body over the size limit is answered with 413 instead of a dropped connection; `GET /v1/schedules/:id` computes `upcoming` from Conveyor's clock.
 - Claims are atomic: `Store.claimNext()` replaces `findClaimCandidate()` + `activateJob()` and picks and leases a job in one `BEGIN IMMEDIATE` transaction. Concurrent claims (worker loops, HTTP workers, several processes) no longer lease the same job twice, and queue concurrency limits hold across processes.
 - Lease calls are conditional on the lease token: `extendLease`, `updateProgress`, `completeJob`, `scheduleRetry`, `markDead` and `releaseLease` take the token and return whether they changed the job. A worker whose lease was lost between its check and its write now gets `LeaseLostError` instead of overwriting the job's new holder.

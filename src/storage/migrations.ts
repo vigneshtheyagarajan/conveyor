@@ -1,4 +1,9 @@
-// Applied in order, tracked with PRAGMA user_version. Append only.
+// SQLite's migrations, applied in order by the shared runner (migrate.ts). The version is the
+// position in this list (1-based) and is kept in PRAGMA user_version, as it always has been; each
+// applied migration is also recorded in schema_migrations with its checksum. Append only: an
+// edited entry is refused on every database that applied it.
+import { defineMigrations, type Migration } from "./migrate.js";
+
 export const MIGRATIONS: string[] = [
   // 1 - jobs
   `
@@ -200,3 +205,30 @@ export const MIGRATIONS: string[] = [
   CREATE INDEX idx_flow_events_pending ON flow_events (at) WHERE dispatched_at IS NULL;
   `,
 ];
+
+const NAMES = [
+  "jobs",
+  "queues",
+  "unique keys and job history",
+  "schedules",
+  "webhooks",
+  "api tokens",
+  "pending webhook deliveries index",
+  "one unfinished job per unique key",
+  "job dependencies and flows",
+];
+
+/** MIGRATIONS as the runner takes them, read at call time (tests append to MIGRATIONS). */
+export function sqliteMigrations(): Migration[] {
+  return defineMigrations(MIGRATIONS.map((sql, i) => ({ version: i + 1, name: NAMES[i] ?? `migration ${i + 1}`, sql })));
+}
+
+/** Where the runner records applied migrations. Not a migration itself: the runner creates it. */
+export const SQLITE_SCHEMA_MIGRATIONS = `
+  CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    checksum TEXT NOT NULL,
+    -- ms since the epoch; NULL for a migration applied before this table existed
+    applied_at INTEGER
+  )`;

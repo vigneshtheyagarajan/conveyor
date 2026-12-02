@@ -25,6 +25,16 @@ import { tempDir } from "../helpers.js";
 
 const THREAD = fileURLToPath(new URL("../fixtures/race-thread.mjs", import.meta.url));
 const ROUNDS = 150;
+/**
+ * Whether the races happened often enough for a test to mean something depends on how busy the
+ * machine is (on a loaded CI runner, or next to the rest of the suite, much less often). So each
+ * test runs at least its usual number of rounds and then goes on, up to 8 times as many, until
+ * its counts reach their thresholds. The thresholds are the ones the fixed rounds used to have.
+ */
+const MAX_FACTOR = 8;
+const NEEDED_OVERLAPS = 16; // was: more than ROUNDS / 10
+const NEEDED_EACH_ORDER = 8; // was: more than ROUNDS / 20
+const more = (round: number, rounds: number, enough: boolean) => round <= rounds || (!enough && round <= rounds * MAX_FACTOR);
 
 let tmp: ReturnType<typeof tempDir>;
 let threads: Worker[];
@@ -34,16 +44,34 @@ let broker: Broker;
 async function startThread(file: string, barrier: SharedArrayBuffer): Promise<Worker> {
   const w = new Worker(THREAD, { workerData: { file, barrier } });
   await new Promise<void>((resolve, reject) => {
-    w.once("error", reject);
-    w.once("message", (m) => (m === "ready" ? resolve() : reject(new Error(`unexpected ${String(m)}`))));
+    const onError = (err: Error) => reject(err);
+    w.once("error", onError);
+    w.once("message", (m) => {
+      w.off("error", onError);
+      if (m === "ready") resolve();
+      else reject(new Error(`unexpected ${String(m)}`));
+    });
   });
   return w;
 }
 
+/**
+ * Send one operation and wait for its reply. Both listeners are removed as soon as either fires:
+ * left in place, one error listener per round piled up on the thread (Node's
+ * MaxListenersExceededWarning after ten rounds).
+ */
 function send(w: Worker, op: RaceOp): Promise<RaceResult> {
   return new Promise((resolve, reject) => {
-    w.once("error", reject);
-    w.once("message", resolve);
+    const onMessage = (m: RaceResult) => {
+      w.off("error", onError);
+      resolve(m);
+    };
+    const onError = (err: Error) => {
+      w.off("message", onMessage);
+      reject(err);
+    };
+    w.once("error", onError);
+    w.once("message", onMessage);
     w.postMessage(op);
   });
 }
@@ -72,10 +100,11 @@ afterEach(async () => {
   tmp.cleanup();
 });
 
-describe("two connections, one database file", () => {
+// Rounds may be extended under load (see MAX_FACTOR), so tests get more than the default 10 s.
+describe("two connections, one database file", { timeout: 120_000 }, () => {
   it("two dependencies completing at the same moment release their dependent exactly once", async () => {
     let concurrent = 0;
-    for (let round = 1; round <= ROUNDS; round++) {
+    for (let round = 1; more(round, ROUNDS, concurrent >= NEEDED_OVERLAPS); round++) {
       await conveyor.enqueue({ queue: "q", name: "parent" });
       await conveyor.enqueue({ queue: "q", name: "parent" });
       const [a, b] = [await claim(), await claim()];
@@ -93,13 +122,13 @@ describe("two connections, one database file", () => {
       expect(unblocked, `round ${round}`).toHaveLength(1);
     }
     // The rounds must really have run side by side, or this test proves nothing.
-    expect(concurrent).toBeGreaterThan(ROUNDS / 10);
+    expect(concurrent).toBeGreaterThanOrEqual(NEEDED_OVERLAPS);
   });
 
   it("a new dependent inserted while its dependency completes is never left blocked", async () => {
     let concurrent = 0;
     const seen = { insertedFirst: 0, completedFirst: 0 };
-    for (let round = 1; round <= ROUNDS; round++) {
+    for (let round = 1; more(round, ROUNDS, concurrent >= NEEDED_OVERLAPS && seen.insertedFirst >= NEEDED_EACH_ORDER && seen.completedFirst >= NEEDED_EACH_ORDER); round++) {
       await conveyor.enqueue({ queue: "q", name: "parent" });
       const p = await claim();
 
@@ -121,14 +150,14 @@ describe("two connections, one database file", () => {
       if (events[0]!.id < completion.id) seen.insertedFirst++;
       else seen.completedFirst++;
     }
-    expect(concurrent).toBeGreaterThan(ROUNDS / 10);
-    expect(seen.insertedFirst).toBeGreaterThan(ROUNDS / 20);
-    expect(seen.completedFirst).toBeGreaterThan(ROUNDS / 20);
+    expect(concurrent).toBeGreaterThanOrEqual(NEEDED_OVERLAPS);
+    expect(seen.insertedFirst).toBeGreaterThanOrEqual(NEEDED_EACH_ORDER);
+    expect(seen.completedFirst).toBeGreaterThanOrEqual(NEEDED_EACH_ORDER);
   });
 
   it("a dependency cancelled while another completes cancels the dependent, with neither call failing", async () => {
     let concurrent = 0;
-    for (let round = 1; round <= ROUNDS; round++) {
+    for (let round = 1; more(round, ROUNDS, concurrent >= NEEDED_OVERLAPS); round++) {
       await conveyor.enqueue({ queue: "q", name: "parent" });
       const a = await claim();
       const b = await conveyor.enqueue({ queue: "other", name: "parent" });
@@ -142,13 +171,13 @@ describe("two connections, one database file", () => {
       if (overlapped(rc, rx)) concurrent++;
       expect(await conveyor.getJob(child.id), `round ${round}`).toMatchObject({ state: "cancelled", terminatedBy: b.id });
     }
-    expect(concurrent).toBeGreaterThan(ROUNDS / 10);
+    expect(concurrent).toBeGreaterThanOrEqual(NEEDED_OVERLAPS);
   });
 
   it("a flow whose jobs depend on an existing job that completes during the insert is settled correctly", async () => {
     let concurrent = 0;
     const seen = { insertedFirst: 0, completedFirst: 0 };
-    for (let round = 1; round <= ROUNDS; round++) {
+    for (let round = 1; more(round, ROUNDS, concurrent >= NEEDED_OVERLAPS && seen.insertedFirst >= NEEDED_EACH_ORDER && seen.completedFirst >= NEEDED_EACH_ORDER); round++) {
       await conveyor.enqueue({ queue: "q", name: "parent" });
       const p = await claim();
       const request = {
@@ -178,9 +207,9 @@ describe("two connections, one database file", () => {
       if (enqueued.id < completion.id) seen.insertedFirst++;
       else seen.completedFirst++;
     }
-    expect(concurrent).toBeGreaterThan(ROUNDS / 10);
-    expect(seen.insertedFirst).toBeGreaterThan(ROUNDS / 20);
-    expect(seen.completedFirst).toBeGreaterThan(ROUNDS / 20);
+    expect(concurrent).toBeGreaterThanOrEqual(NEEDED_OVERLAPS);
+    expect(seen.insertedFirst).toBeGreaterThanOrEqual(NEEDED_EACH_ORDER);
+    expect(seen.completedFirst).toBeGreaterThanOrEqual(NEEDED_EACH_ORDER);
   });
 
   describe.each<[string, ["complete" | "fail", "complete" | "fail"], string]>([
@@ -199,12 +228,15 @@ describe("two connections, one database file", () => {
         enabled: true,
         createdAt: Date.now(),
       });
-      const rounds = 100;
+      const ROUNDS_HERE = 100;
+      const NEEDED_HERE = 11; // was: more than rounds / 10
+      let rounds = 0;
       let concurrentFinish = 0;
       let concurrentDeliver = 0;
       let sentBefore = [0, 0];
       let barrier = 0;
-      for (let round = 1; round <= rounds; round++) {
+      for (let round = 1; more(round, ROUNDS_HERE, concurrentFinish >= NEEDED_HERE && concurrentDeliver >= NEEDED_HERE); round++) {
+        rounds = round;
         const flow = await conveyor.enqueueFlow({
           jobs: [
             { key: "a", queue: "q", name: "x", maxAttempts: 1 },
@@ -231,8 +263,8 @@ describe("two connections, one database file", () => {
       }
       const deliveries = store.db.prepare("SELECT event, COUNT(*) AS n FROM webhook_deliveries GROUP BY event").all();
       expect(deliveries).toEqual([{ event: expected, n: rounds }]);
-      expect(concurrentFinish).toBeGreaterThan(rounds / 10);
-      expect(concurrentDeliver).toBeGreaterThan(rounds / 10);
+      expect(concurrentFinish).toBeGreaterThanOrEqual(NEEDED_HERE);
+      expect(concurrentDeliver).toBeGreaterThanOrEqual(NEEDED_HERE);
     });
   });
 });

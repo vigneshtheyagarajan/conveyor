@@ -22,7 +22,12 @@ const [dbPath, rawOptions] = process.argv.slice(2);
 if (!dbPath || !rawOptions) throw new Error("usage: worker.ts <db> <options json>");
 const opts = JSON.parse(rawOptions) as BenchWorkerOptions;
 
-const store = new SqliteStore(dbPath);
+const store = process.env.CONVEYOR_DATABASE_URL
+  ? await (await import("../src/storage/postgres/postgres-store.js")).connectPostgresStore(process.env.CONVEYOR_DATABASE_URL, {
+      schema: process.env.CONVEYOR_DATABASE_SCHEMA,
+      poolSize: opts.concurrency + 1,
+    })
+  : new SqliteStore(dbPath);
 const conveyor = new Conveyor({ store });
 let runs = 0;
 const handlers = new HandlerRegistry();

@@ -1,7 +1,8 @@
-// Throughput benchmark: several worker processes drain one queue in a shared SQLite file.
+// Throughput benchmark: several worker processes drain one queue in a shared SQLite file, or
+// (--backend postgres, with CONVEYOR_DATABASE_URL) in a PostgreSQL schema made for each run.
 // Opt-in, not part of `npm test`:
 //
-//   npm run bench -- [--processes 4] [--jobs 5000] [--concurrency 1] [--runs 3]
+//   npm run bench -- [--processes 4] [--jobs 5000] [--concurrency 1] [--runs 3] [--backend sqlite|postgres]
 //
 // Each run uses a fresh database with `--jobs` no-op jobs already waiting, starts `--processes`
 // child processes (bench/worker.ts, one real Worker each with `--concurrency` loops), releases
@@ -28,8 +29,13 @@ const { values } = parseArgs({
     jobs: { type: "string", default: "5000" },
     concurrency: { type: "string", default: "1" },
     runs: { type: "string", default: "3" },
+    backend: { type: "string", default: "sqlite" },
   },
 });
+const backend = values.backend;
+if (backend !== "sqlite" && backend !== "postgres") throw new Error("--backend must be sqlite or postgres");
+if (backend === "postgres" && !process.env.CONVEYOR_DATABASE_URL) throw new Error("--backend postgres needs CONVEYOR_DATABASE_URL");
+if (backend === "sqlite") delete process.env.CONVEYOR_DATABASE_URL;
 const positive = (name: string, raw: string | undefined) => {
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 1) throw new Error(`--${name} must be a positive integer`);
@@ -50,7 +56,12 @@ async function once(): Promise<Result> {
   const dir = mkdtempSync(join(tmpdir(), "conveyor-bench-"));
   try {
     const db = join(dir, "bench.db");
-    const store = new SqliteStore(db);
+    const schema = `bench_${process.pid}_${Date.now().toString(36)}`;
+    process.env.CONVEYOR_DATABASE_SCHEMA = schema; // the worker processes inherit it
+    const store =
+      backend === "postgres"
+        ? await (await import("../src/storage/postgres/postgres-store.js")).connectPostgresStore(process.env.CONVEYOR_DATABASE_URL!, { schema, poolSize: 2 })
+        : new SqliteStore(db);
     const conveyor = new Conveyor({ store });
     await conveyor.init();
     for (let i = 0; i < jobs; i += 1000) {
@@ -87,6 +98,7 @@ async function once(): Promise<Result> {
     while ((await store.countJobs(QUEUE)).completed < jobs) await new Promise((r) => setTimeout(r, 5));
     const seconds = (performance.now() - started) / 1000;
     const handlerRuns = (await Promise.all(children.map((c) => c.exited))).reduce((a, b) => a + b, 0);
+    if (backend === "postgres") await (store as unknown as { db: { exec(s: string): Promise<void> } }).db.exec(`DROP SCHEMA "${schema}" CASCADE`);
     await store.close();
     return { seconds, jobsPerSecond: jobs / seconds, handlerRuns };
   } finally {
@@ -94,7 +106,7 @@ async function once(): Promise<Result> {
   }
 }
 
-console.log(`conveyor throughput: ${processes} processes x concurrency ${concurrency}, ${jobs} no-op jobs, ${runs} runs`);
+console.log(`conveyor throughput (${backend}): ${processes} processes x concurrency ${concurrency}, ${jobs} no-op jobs, ${runs} runs`);
 console.log(`node ${process.version}, ${cpus().length} CPUs`);
 const results: Result[] = [];
 for (let i = 0; i < runs; i++) {
