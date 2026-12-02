@@ -1,21 +1,13 @@
 import { spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { Job } from "../../src/core/types.js";
 import { SqliteStore } from "../../src/storage/sqlite-store.js";
 import { tempDir } from "../helpers.js";
-import { describeStoreContract, makeJob, T } from "./store-contract.js";
+import { sqliteFileSpec } from "../store-specs.js";
+import { describeStoreContract, makeJob, makeSchedule, T } from "./store-contract.js";
 
-describeStoreContract("SqliteStore (temp file)", async () => {
-  const tmp = tempDir();
-  const store = new SqliteStore(tmp.file());
-  return {
-    store,
-    cleanup: async () => {
-      await store.close();
-      tmp.cleanup();
-    },
-  };
-});
+describeStoreContract(sqliteFileSpec);
 
 describe("SqliteStore on a file", () => {
   let tmp: ReturnType<typeof tempDir>;
@@ -269,5 +261,41 @@ describe("SqliteStore.reconcileBlocked", () => {
       [a, p.id],
       [b, p.id],
     ]);
+  });
+});
+
+// A SqliteStore runs each call to the end before the next one starts, in the order they were
+// made, so of two calls started together the first one always wins. The store contract allows
+// either order (another backend may run them at the same time); this pins SQLite's.
+describe("SqliteStore runs calls started together in call order", () => {
+  let s: SqliteStore;
+
+  beforeEach(async () => {
+    s = new SqliteStore();
+    await s.migrate();
+  });
+
+  afterEach(async () => {
+    await s.close();
+  });
+
+  it("of two fires of one slot, the first fires and the second is stale", async () => {
+    const schedule = makeSchedule({ nextRunAt: T });
+    await s.insertSchedule(schedule);
+    const [first, second] = [makeJob({ scheduleId: schedule.id }), makeJob({ scheduleId: schedule.id })];
+    const fire = (job: Job) =>
+      s.fireSchedule({ scheduleId: schedule.id, slot: T, cron: schedule.cron, timezone: schedule.timezone, nextRunAt: T + 60_000, now: T + 5, job });
+    expect(await Promise.all([fire(first!), fire(second!)])).toEqual(["fired", "stale"]);
+    expect((await s.listJobs({ scheduleId: schedule.id })).items.map((j) => j.id)).toEqual([first!.id]);
+    expect((await s.getSchedule(schedule.id))?.lastJobId).toBe(first!.id);
+  });
+
+  it("of two reapers ending one lease, the first ends it", async () => {
+    const job = makeJob({ state: "active", attempts: 2, workerId: "w1", leaseToken: "tok", leaseExpiresAt: T - 1 });
+    await s.insertJob(job);
+    const params = { id: job.id, leaseToken: "tok", leaseExpiresAt: T - 1, now: T, error: "x", retryAt: T + 1, event: null };
+    const results = await Promise.all([s.expireLease(params), s.expireLease(params)]);
+    expect(results.map(Boolean)).toEqual([true, false]);
+    expect(await s.listJobEvents(job.id)).toHaveLength(1);
   });
 });

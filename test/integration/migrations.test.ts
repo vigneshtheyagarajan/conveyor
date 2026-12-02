@@ -1,10 +1,12 @@
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Job } from "../../src/core/types.js";
-import { MIGRATIONS } from "../../src/storage/migrations.js";
+import { checksumOf } from "../../src/storage/migrate.js";
+import { MIGRATIONS, sqliteMigrations } from "../../src/storage/migrations.js";
 import { Broker } from "../../src/broker/broker.js";
 import { Conveyor } from "../../src/core/conveyor.js";
 import { SqliteStore } from "../../src/storage/sqlite-store.js";
+import { SCHEMA_VERSION } from "../../src/storage/store.js";
 import { ManualClock } from "../../src/util/clock.js";
 import { tempDir } from "../helpers.js";
 
@@ -272,8 +274,9 @@ describe("migrations", () => {
     tmp.cleanup();
   });
 
-  it("has one entry per schema version", () => {
+  it("has one entry per schema version, ending at the version every backend shares", () => {
     expect(LATEST).toBe(9);
+    expect(LATEST).toBe(SCHEMA_VERSION);
     for (const m of MIGRATIONS) expect(m.trim().length).toBeGreaterThan(0);
   });
 
@@ -485,6 +488,89 @@ describe("migrations", () => {
     // From now on the database itself refuses a second unfinished job with a key.
     await expect(store.insertJob({ ...EXPECTED_OLD_JOB, id: "j7", state: "waiting", uniqueKey: "k1", queue: "q" })).rejects.toThrow(/UNIQUE/);
     await store.insertJob({ ...EXPECTED_OLD_JOB, id: "j8", state: "completed", uniqueKey: "k1", queue: "q" });
+  });
+
+  describe("history (schema_migrations)", () => {
+    const historyOf = (db: DatabaseSync) =>
+      db.prepare("SELECT version, name, checksum, applied_at FROM schema_migrations ORDER BY version").all() as {
+        version: number;
+        name: string;
+        checksum: string;
+        applied_at: number | null;
+      }[];
+
+    it("records every migration with its name, the checksum of its SQL and when it was applied", async () => {
+      store = new SqliteStore(tmp.file());
+      const before = Date.now();
+      await store.migrate();
+      const rows = historyOf(store.db);
+      expect(rows.map((r) => [r.version, r.name, r.checksum])).toEqual(sqliteMigrations().map((m) => [m.version, m.name, checksumOf(MIGRATIONS[m.version - 1]!)]));
+      for (const r of rows) expect(r.applied_at).toBeGreaterThanOrEqual(before);
+      expect(userVersion(store.db)).toBe(LATEST);
+    });
+
+    // Databases migrated before this table existed only have PRAGMA user_version. Their history
+    // is recorded as it is (with no applied time) and the rest is applied as always.
+    it.each([3, LATEST])("records the history of a database left at version %i by an older release, then upgrades it", async (version) => {
+      const file = tmp.file();
+      const old = createAtVersion(file, version);
+      seed(old, version);
+      old.close();
+      store = new SqliteStore(file);
+      expect(await store.migrate()).toBe(LATEST);
+      const rows = historyOf(store.db);
+      expect(rows.map((r) => r.version)).toEqual(Array.from({ length: LATEST }, (_, i) => i + 1));
+      expect(rows.filter((r) => r.applied_at === null).map((r) => r.version)).toEqual(Array.from({ length: version }, (_, i) => i + 1));
+      await expectSeededData(store, version);
+      expect(await store.migrate()).toBe(LATEST);
+      expect(historyOf(store.db)).toEqual(rows);
+    });
+
+    // SQLite users see nothing change but the new table: a database an older release left at
+    // version 9 (MIGRATIONS are byte-identical to that release's) has exactly the same schema
+    // objects afterwards, plus schema_migrations, and the same user_version and data.
+    it("changes nothing in a version-9 database but adding schema_migrations", async () => {
+      const file = tmp.file();
+      const old = createAtVersion(file, LATEST);
+      seed(old, LATEST);
+      const before = schemaOf(old);
+      const rowsBefore = old.prepare("SELECT * FROM jobs ORDER BY id").all();
+      old.close();
+      store = new SqliteStore(file);
+      await store.migrate();
+      const after = schemaOf(store.db);
+      expect(after.filter((o) => !before.some((b) => JSON.stringify(b) === JSON.stringify(o)))).toEqual([
+        { type: "table", name: "schema_migrations", sql: expect.stringContaining("CREATE TABLE schema_migrations") },
+      ]);
+      expect(before.filter((b) => !after.some((o) => JSON.stringify(b) === JSON.stringify(o)))).toEqual([]);
+      expect(userVersion(store.db)).toBe(LATEST);
+      expect(store.db.prepare("SELECT * FROM jobs ORDER BY id").all()).toEqual(rowsBefore);
+    });
+
+    it("refuses a database whose applied migration was edited since, changing nothing", async () => {
+      const file = tmp.file();
+      store = new SqliteStore(file);
+      await store.migrate();
+      store.db.prepare("UPDATE schema_migrations SET checksum = 'edited' WHERE version = 3").run();
+      const before = schemaOf(store.db);
+      const again = new SqliteStore(file);
+      try {
+        await expect(again.migrate()).rejects.toThrow(
+          `migration 3 (unique keys and job history) was changed after it was applied: its checksum is ${checksumOf(MIGRATIONS[2]!)}, the database recorded edited`,
+        );
+        expect(schemaOf(again.db)).toEqual(before);
+      } finally {
+        await again.close();
+      }
+    });
+
+    it("refuses a history that doesn't match the version", async () => {
+      const file = tmp.file();
+      store = new SqliteStore(file);
+      await store.migrate();
+      store.db.exec(`PRAGMA user_version = ${LATEST - 1}`);
+      await expect(store.migrate()).rejects.toThrow(`schema_migrations records migration ${LATEST}, but the database is at version ${LATEST - 1}`);
+    });
   });
 
   // Regression (was KB-15): a database migrated by a newer release was opened without

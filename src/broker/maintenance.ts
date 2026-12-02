@@ -20,6 +20,8 @@ export interface MaintenanceOptions {
 export class Maintenance {
   private timers: NodeJS.Timeout[] = [];
   private running = false;
+  /** Tasks in progress, so that stop() can wait for them. */
+  private inflight = new Set<Promise<unknown>>();
   private logger: Logger;
 
   constructor(
@@ -41,15 +43,22 @@ export class Maintenance {
     }
   }
 
-  stop(): void {
+  /**
+   * Stop the timers, and resolve once the tasks already running have finished, so that the store
+   * can then be closed without a task still using it.
+   */
+  async stop(): Promise<void> {
     this.running = false;
     this.timers.forEach(clearInterval);
     this.timers = [];
+    await Promise.allSettled([...this.inflight]);
   }
 
   private every(ms: number, fn: () => Promise<unknown>): void {
     const t = setInterval(() => {
-      fn().catch((err) => this.logger.error("maintenance task failed", { err }));
+      const p = fn().catch((err) => this.logger.error("maintenance task failed", { err }));
+      this.inflight.add(p);
+      void p.finally(() => this.inflight.delete(p));
     }, ms);
     t.unref();
     this.timers.push(t);

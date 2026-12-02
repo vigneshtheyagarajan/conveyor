@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_CONFIG, loadConfig } from "../../src/core/config.js";
+import { DEFAULT_CONFIG, loadConfig, redactUrl, validateConfig } from "../../src/core/config.js";
+import { Conveyor } from "../../src/core/conveyor.js";
+import { SqliteStore } from "../../src/storage/sqlite-store.js";
 
 describe("loadConfig", () => {
   it("uses the defaults when nothing is set", () => {
@@ -20,6 +22,14 @@ describe("loadConfig", () => {
       webhookMaxAttempts: 5,
       retentionMs: 7 * 24 * 60 * 60 * 1000,
       maxPayloadBytes: 262_144,
+      databaseUrl: null,
+      databaseSchema: "conveyor",
+      databasePoolSize: 10,
+      databaseConnectTimeoutMs: 10_000,
+      databaseStatementTimeoutMs: 30_000,
+      databaseIdleInTransactionTimeoutMs: 60_000,
+      autoMigrate: true,
+      databaseListen: true,
     });
   });
 
@@ -37,6 +47,14 @@ describe("loadConfig", () => {
       CONVEYOR_WEBHOOK_MAX_ATTEMPTS: "3",
       CONVEYOR_RETENTION_MS: "0",
       CONVEYOR_MAX_PAYLOAD_BYTES: "1024",
+      CONVEYOR_DATABASE_SCHEMA: "jobs_q",
+      CONVEYOR_DATABASE_POOL_SIZE: "25",
+      CONVEYOR_DATABASE_URL: "postgres://app:secret@db.internal:5432/jobs",
+      CONVEYOR_DATABASE_CONNECT_TIMEOUT_MS: "2500",
+      CONVEYOR_DATABASE_STATEMENT_TIMEOUT_MS: "0",
+      CONVEYOR_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS: "5000",
+      CONVEYOR_AUTO_MIGRATE: "false",
+      CONVEYOR_DATABASE_LISTEN: "false",
     });
     expect(config).toEqual({
       dbPath: "/data/q.db",
@@ -51,6 +69,14 @@ describe("loadConfig", () => {
       webhookMaxAttempts: 3,
       retentionMs: 0,
       maxPayloadBytes: 1024,
+      databaseSchema: "jobs_q",
+      databasePoolSize: 25,
+      databaseUrl: "postgres://app:secret@db.internal:5432/jobs",
+      databaseConnectTimeoutMs: 2500,
+      databaseStatementTimeoutMs: 0,
+      databaseIdleInTransactionTimeoutMs: 5000,
+      autoMigrate: false,
+      databaseListen: false,
     });
   });
 
@@ -64,8 +90,79 @@ describe("loadConfig", () => {
     expect(loadConfig({ CONVEYOR_PORT: "" }).port).toBe(7420);
   });
 
-  it.each(["abc", "-1", "Infinity", "NaN"])("rejects %j as a number", (raw) => {
-    expect(() => loadConfig({ CONVEYOR_LEASE_MS: raw })).toThrow(`CONVEYOR_LEASE_MS must be a non-negative number, got ${raw}`);
+  it.each(["abc", "-1", "Infinity", "NaN", "1.5", "1e3", "0x10", "0", "2147483648", " "])("rejects %j as a lease time", (raw) => {
+    expect(() => loadConfig({ CONVEYOR_LEASE_MS: raw })).toThrow(`CONVEYOR_LEASE_MS must be an integer from 1 to 2147483647, got ${raw}`);
+  });
+
+  // Whole numbers only, in the range each setting can use: the timer settings are limited to
+  // what a timer can wait, and 0 is only accepted where it means something.
+  it.each<[string, string, string]>([
+    ["CONVEYOR_PORT", "65536", "an integer from 0 to 65535"],
+    ["CONVEYOR_PORT", "80.5", "an integer from 0 to 65535"],
+    ["CONVEYOR_HEARTBEAT_MS", "0", "an integer from 1 to 2147483647"],
+    ["CONVEYOR_REAPER_INTERVAL_MS", "2147483648", "an integer from 1 to 2147483647"],
+    ["CONVEYOR_SCHEDULER_INTERVAL_MS", "0.5", "an integer from 1 to 2147483647"],
+    ["CONVEYOR_WEBHOOK_TIMEOUT_MS", "-5", "an integer from 1 to 2147483647"],
+    ["CONVEYOR_WEBHOOK_MAX_ATTEMPTS", "0", "a positive integer"],
+    ["CONVEYOR_RETENTION_MS", "1.5", "a non-negative integer"],
+    ["CONVEYOR_MAX_PAYLOAD_BYTES", "0", "a positive integer"],
+    ["CONVEYOR_MAX_PAYLOAD_BYTES", "99999999999999999999", "a positive integer"],
+  ])("rejects %s=%j", (key, raw, what) => {
+    expect(() => loadConfig({ [key]: raw })).toThrow(`${key} must be ${what}, got ${raw}`);
+  });
+
+  it("accepts only a PostgreSQL URL in CONVEYOR_DATABASE_URL, and never shows its password", () => {
+    expect(loadConfig({ CONVEYOR_DATABASE_URL: "postgresql://localhost/db" }).databaseUrl).toBe("postgresql://localhost/db");
+    expect(loadConfig({ CONVEYOR_DATABASE_URL: "" }).databaseUrl).toBeNull(); // empty means unset: SQLite
+    for (const bad of ["postgress://u:hunter2@h/db", "mysql://h/db", "./conveyor.db", "sqlite:///tmp/x.db"]) {
+      const err = (() => {
+        try {
+          loadConfig({ CONVEYOR_DATABASE_URL: bad });
+        } catch (e) {
+          return (e as Error).message;
+        }
+      })();
+      expect(err).toMatch(/^CONVEYOR_DATABASE_URL must be a postgres:\/\/ or postgresql:\/\/ URL, got .*; unset it to use SQLite$/);
+      expect(err).not.toContain("hunter2");
+    }
+    expect(redactUrl("postgres://app:s3cret@db:5432/x?sslmode=require")).toBe("postgres://app:***@db:5432/x?sslmode=require");
+    expect(redactUrl("postgres://db/x")).toBe("postgres://db/x");
+  });
+
+  it.each<[string, boolean]>([
+    ["false", false],
+    ["0", false],
+    ["FALSE", false],
+    ["true", true],
+    ["1", true],
+  ])("reads CONVEYOR_AUTO_MIGRATE=%s", (raw, expected) => {
+    expect(loadConfig({ CONVEYOR_AUTO_MIGRATE: raw }).autoMigrate).toBe(expected);
+  });
+
+  it("refuses anything else in CONVEYOR_AUTO_MIGRATE, and checks the timeouts", () => {
+    expect(() => loadConfig({ CONVEYOR_AUTO_MIGRATE: "no" })).toThrow("CONVEYOR_AUTO_MIGRATE must be true or false, got no");
+    expect(() => loadConfig({ CONVEYOR_DATABASE_CONNECT_TIMEOUT_MS: "0" })).toThrow("CONVEYOR_DATABASE_CONNECT_TIMEOUT_MS must be an integer from 1 to 2147483647, got 0");
+    expect(() => loadConfig({ CONVEYOR_DATABASE_STATEMENT_TIMEOUT_MS: "1.5" })).toThrow("CONVEYOR_DATABASE_STATEMENT_TIMEOUT_MS must be an integer from 0 to 2147483647");
+  });
+
+  it("checks the PostgreSQL schema name and pool size", () => {
+    expect(() => loadConfig({ CONVEYOR_DATABASE_SCHEMA: "Jobs-Q" })).toThrow('CONVEYOR_DATABASE_SCHEMA: invalid PostgreSQL schema name "Jobs-Q"');
+    expect(() => loadConfig({ CONVEYOR_DATABASE_POOL_SIZE: "0" })).toThrow("CONVEYOR_DATABASE_POOL_SIZE must be an integer from 1 to 1000, got 0");
+    expect(() => loadConfig({}, { databaseSchema: "pg_catalog" })).toThrow('invalid PostgreSQL schema name "pg_catalog"');
+    expect(loadConfig({ CONVEYOR_DATABASE_SCHEMA: "" }).databaseSchema).toBe("conveyor");
+  });
+
+  it("accepts 0 where it means something: any free port, and no retention", () => {
+    expect(loadConfig({ CONVEYOR_PORT: "0", CONVEYOR_RETENTION_MS: "0" })).toMatchObject({ port: 0, retentionMs: 0 });
+    expect(loadConfig({ CONVEYOR_HEARTBEAT_MS: " 200 " }).heartbeatMs).toBe(200);
+  });
+
+  it("checks settings given in code the same way", () => {
+    expect(() => loadConfig({}, { leaseMs: 1500.5 })).toThrow("leaseMs must be an integer from 1 to 2147483647, got 1500.5");
+    expect(() => validateConfig({ ...DEFAULT_CONFIG, retentionMs: -1 })).toThrow("retentionMs must be a non-negative integer, got -1");
+    expect(() => validateConfig({ ...DEFAULT_CONFIG, maxPayloadBytes: Number.NaN })).toThrow("maxPayloadBytes must be a positive integer, got NaN");
+    expect(() => new Conveyor({ store: new SqliteStore(), config: { heartbeatMs: 2 ** 31 } })).toThrow("heartbeatMs must be an integer from 1 to 2147483647");
+    expect(() => validateConfig(DEFAULT_CONFIG)).not.toThrow();
   });
 
   it.each(["debug", "info", "warn", "error", "silent"])("accepts log level %s", (level) => {

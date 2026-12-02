@@ -5,7 +5,8 @@
 // Real processes and real time are needed here: `serve` and `worker` run until they get a
 // signal, so these tests wait for log lines, poll the database until a job is done, and
 // send SIGTERM. Every wait has a deadline; there are no fixed sleeps.
-import { spawn, execFileSync, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { promisify } from "node:util";
 import { mkdirSync, symlinkSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -23,10 +24,12 @@ let tmp: ReturnType<typeof tempDir>;
 let db: string;
 const children: ChildProcess[] = [];
 
-beforeAll(() => {
+beforeAll(async () => {
   build = tempDir("conveyor-build-");
   const tsc = createRequire(import.meta.url).resolve("typescript/bin/tsc");
-  execFileSync(process.execPath, [tsc, "-p", join(ROOT, "tsconfig.build.json"), "--outDir", join(build.dir, "dist")], { cwd: ROOT });
+  // Asynchronously: a synchronous build blocks this test worker for its whole run (several
+  // seconds, much longer on a busy machine), and vitest gives up on a worker that doesn't answer.
+  await promisify(execFile)(process.execPath, [tsc, "-p", join(ROOT, "tsconfig.build.json"), "--outDir", join(build.dir, "dist")], { cwd: ROOT });
   bin = join(build.dir, "dist", "cli", "index.js");
 }, 120_000);
 

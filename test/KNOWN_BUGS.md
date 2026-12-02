@@ -14,6 +14,7 @@ IDs are never reused. Fixed bugs are removed from this file (their tests stay, m
 | KB-9 | Webhooks | `verify()` compares signatures with `===`, not in constant time | security work | none (see below) |
 | KB-23 | CLI worker | Jobs run by `conveyor worker` never produce webhooks | design change (cross-process events) | `test/integration/cli-e2e.test.ts` |
 | KB-24 | API auth | Right after the first token is created through the API, auth stays off for up to 2s | security work | `test/integration/api-auth.test.ts` |
+| KB-28 | Queues | `updateQueue` reads then writes every setting, so a concurrent change (e.g. a pause) can be lost | unassigned | `test/integration/lifecycle-races.test.ts` |
 
 ## Details
 
@@ -62,3 +63,15 @@ affected by this bug. Metrics have the same limitation: counters only see events
 **KB-24. First token through the API.** `tokensExist()` caches "no tokens" for 2 seconds, and
 `POST /v1/tokens` doesn't clear that cache. So for up to 2 seconds after the first token is
 created, every endpoint, including token creation, still answers without authentication.
+
+**KB-28. Queue settings: read-modify-write.** `Conveyor.updateQueue()` (and so `pause()`,
+`resume()`, `PUT /v1/queues/:name`, `POST /v1/queues/:name/pause` and `/resume`, and
+`conveyor queue-set`, `pause` and `resume`) reads the queue's settings in one
+store call, applies the patch in memory and writes *every* setting back with `upsertQueue` in a
+second call. Anything written in between, by another request or another process, is overwritten
+with what was read: a pause landing while someone changes the concurrency is undone, and the
+queue keeps running. It affects every backend. A fix needs a store call that changes only the
+given columns in one statement (as `updateSchedule` does), with the validation that compares
+against current values (e.g. `rateLimitMax` needs `rateLimitIntervalMs`) done in that statement
+or its transaction. The `queue.paused`/`queue.resumed` events are decided from the same stale
+read and would need the same care.

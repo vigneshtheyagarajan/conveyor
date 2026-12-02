@@ -448,6 +448,49 @@ describe("timeouts", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  /**
+   * Run a job with `timeoutMs` whose handler finishes when `gate` opens (or its signal aborts).
+   * With `stored`, the job is written to the store directly, as a release from before timeouts
+   * were limited could have left it; otherwise it is enqueued.
+   */
+  async function runGated(timeoutMs: number, stored = false) {
+    const gate = deferred<string>();
+    const { conveyor, worker, job } = await start({ x: (ctx) => Promise.race([gate.promise, untilAborted(ctx)]) });
+    const request = { queue: "q", name: "x", backoff: { type: "fixed", delayMs: 60_000 } } as const;
+    let j = await conveyor.enqueue(stored ? request : { ...request, timeoutMs });
+    if (stored) {
+      await conveyor.store.cancelJob(j.id, clock.now());
+      j = { ...j, id: `${j.id}-old`, timeoutMs };
+      await conveyor.store.insertJob(j);
+    }
+    await until(async () => (await job(j.id)).state === "active");
+    await advance(1000, 50);
+    const afterOneSecond = await job(j.id);
+    gate.resolve("done");
+    await until(async () => (await job(j.id)).state !== "active");
+    const final = await job(j.id);
+    await stopWorker(worker);
+    return { afterOneSecond, final };
+  }
+
+  it("keeps running a job whose timeout is the longest a timer can wait (2^31 - 1 ms, 24.8 days)", async () => {
+    const { afterOneSecond, final } = await runGated(2 ** 31 - 1);
+    expect(afterOneSecond).toMatchObject({ state: "active", lastError: null });
+    expect(final).toMatchObject({ state: "completed", result: "done" });
+  });
+
+  // Regression (was KB-29): Node's setTimeout waits at most 2^31 - 1 ms and replaces a longer
+  // delay with 1 ms, so a job with a timeout of 24.9 days or more timed out at once, on every
+  // attempt. Such timeouts are now refused, and a job stored with one before that (by an older
+  // release) waits the longest a timer can instead of timing out at once.
+  it("refuses a timeout longer than a timer can wait, and keeps running a job stored with one [KB-29]", async () => {
+    const { conveyor } = await setup({ clock });
+    await expect(conveyor.enqueue({ queue: "q", name: "x", timeoutMs: 2 ** 31 })).rejects.toThrow("timeoutMs must be at most 2147483647 (about 24.8 days)");
+    const { afterOneSecond, final } = await runGated(2 ** 31, true);
+    expect(afterOneSecond).toMatchObject({ state: "active", lastError: null, timeoutMs: 2 ** 31 });
+    expect(final).toMatchObject({ state: "completed", result: "done" });
+  });
+
   it("has no time limit when timeoutMs is 0", async () => {
     const gate = deferred();
     const { conveyor, worker, job } = await start({ x: () => gate.promise });

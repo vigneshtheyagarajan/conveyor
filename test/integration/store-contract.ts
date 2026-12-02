@@ -1,12 +1,21 @@
-// Behaviour every Store implementation must have. Run it with describeStoreContract() from a
-// *.test.ts file; see sqlite-store.test.ts.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+// Behaviour every Store implementation must have. Run it with describeStoreContract(spec) from a
+// *.test.ts file, with a spec from test/store-specs.ts; see sqlite-store.test.ts.
+//
+// Tests that start operations together (Promise.all) state what must hold whichever of them
+// lands first: a backend may run them in any order, or truly at the same time. Only a
+// backend-specific test may pin one order.
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { Broker } from "../../src/broker/broker.js";
+import { Conveyor, MAX_DELAY_MS, MAX_RUN_AT, MAX_TIMEOUT_MS } from "../../src/core/conveyor.js";
 import { ConflictError, ValidationError } from "../../src/core/errors.js";
-import type { ApiToken, FailurePolicy, Job, JobState, QueueSettings, Schedule, Webhook, WebhookDelivery } from "../../src/core/types.js";
+import type { ApiToken, EnqueueRequest, FailurePolicy, Job, JobState, QueueSettings, Schedule, Webhook, WebhookDelivery } from "../../src/core/types.js";
 import { isVisibleToDependent } from "../../src/core/dependencies.js";
 import { FAILURE_POLICIES, JOB_STATES } from "../../src/core/types.js";
-import { MIGRATIONS } from "../../src/storage/migrations.js";
-import type { ClaimParams, Store } from "../../src/storage/store.js";
+import { SCHEMA_VERSION, type ClaimParams, type Store } from "../../src/storage/store.js";
+import { ManualClock } from "../../src/util/clock.js";
+import type { StoreHarness, StoreSpec } from "../store-specs.js";
+
+export type { StoreHarness, StoreSpec } from "../store-specs.js";
 
 export const T = Date.UTC(2026, 0, 5, 12, 0, 0);
 
@@ -126,19 +135,21 @@ export function makeToken(over: Partial<ApiToken> = {}): ApiToken {
   };
 }
 
-export interface StoreHarness {
-  store: Store;
-  /** Close and remove everything the harness created. */
-  cleanup(): Promise<void>;
-}
-
-export function describeStoreContract(name: string, create: () => Promise<StoreHarness>): void {
-  describe(`Store contract: ${name}`, () => {
+export function describeStoreContract(spec: StoreSpec): void {
+  describe(`Store contract: ${spec.name}`, () => {
     let h: StoreHarness;
     let store: Store;
 
+    beforeAll(async () => {
+      await spec.prepare?.();
+    }, 120_000);
+
+    afterAll(async () => {
+      await spec.teardown?.();
+    });
+
     beforeEach(async () => {
-      h = await create();
+      h = await spec.create();
       store = h.store;
       await store.migrate();
     });
@@ -162,8 +173,8 @@ export function describeStoreContract(name: string, create: () => Promise<StoreH
     describe("migrate", () => {
       it("returns the schema version and is idempotent", async () => {
         const [job] = await insert(makeJob());
-        expect(await store.migrate()).toBe(MIGRATIONS.length);
-        expect(await store.migrate()).toBe(MIGRATIONS.length);
+        expect(await store.migrate()).toBe(SCHEMA_VERSION);
+        expect(await store.migrate()).toBe(SCHEMA_VERSION);
         expect(await store.getJob(job!.id)).toEqual(job);
       });
     });
@@ -764,11 +775,15 @@ export function describeStoreContract(name: string, create: () => Promise<StoreH
           expect(res?.job.state).toBe("delayed");
         });
 
-        it("ends a lease only once", async () => {
+        it("ends a lease only once: of two reapers at the same moment, one ends it", async () => {
           const [j] = await insert(expiredJob());
           const params = { id: j!.id, ...lease, now: T, error: "x", retryAt: T + 1, event: null };
           const results = await Promise.all([store.expireLease(params), store.expireLease(params)]);
-          expect(results.map(Boolean)).toEqual([true, false]);
+          const winners = results.filter((r) => r !== undefined);
+          expect(winners).toHaveLength(1);
+          // The stored row is the one the winner reported.
+          expect(await get(j!.id)).toEqual(winners[0]!.job);
+          expect(winners[0]!.job).toMatchObject({ state: "delayed", runAt: T + 1, leaseToken: null });
           expect(await eventsOf(j!.id)).toHaveLength(1);
         });
       });
@@ -1577,15 +1592,17 @@ export function describeStoreContract(name: string, create: () => Promise<StoreH
           expect(await store.getSchedule(s.id)).toEqual({ ...s, lastRunAt: T, nextRunAt: T + 60_000, lastJobId: job.id, updatedAt: T + 5 });
         });
 
-        it("fires a slot once: firing it again is stale and changes nothing", async () => {
+        it("fires a slot once: of two fires at the same moment, one fires and the other is stale", async () => {
           const s = due();
           await store.insertSchedule(s);
-          const first = makeJob({ scheduleId: s.id });
-          const second = makeJob({ scheduleId: s.id });
-          const results = await Promise.all([fire(s, first), fire(s, second)]);
-          expect(results).toEqual(["fired", "stale"]);
-          expect(await jobsOf(s)).toEqual([first.id]);
-          expect((await store.getSchedule(s.id))?.lastJobId).toBe(first.id);
+          const jobs = [makeJob({ scheduleId: s.id }), makeJob({ scheduleId: s.id })];
+          const results = await Promise.all(jobs.map((job) => fire(s, job)));
+          expect(results.toSorted()).toEqual(["fired", "stale"]);
+          const winner = jobs[results.indexOf("fired")]!;
+          // The stored rows are the winner's: its job, and the schedule moved on by it.
+          expect(await jobsOf(s)).toEqual([winner.id]);
+          expect(await get(winner.id)).toEqual(winner);
+          expect(await store.getSchedule(s.id)).toEqual({ ...s, lastRunAt: T, nextRunAt: T + 60_000, lastJobId: winner.id, updatedAt: T + 5 });
         });
 
         it("is stale, changing nothing, when the schedule was disabled, retimed or deleted since it was read", async () => {
@@ -1764,6 +1781,533 @@ export function describeStoreContract(name: string, create: () => Promise<StoreH
         await store.insertToken(t);
         await store.touchToken(t.id, T + 99);
         expect((await store.findTokenByHash(t.hash))?.lastUsedAt).toBe(T + 99);
+      });
+    });
+
+    // ---------------------------------------------------------------------------------------
+    // The guarantees below are the ones a backend without SQLite's single writer has to
+    // provide some other way (see docs/architecture.md, "Concurrency and delivery
+    // guarantees"). Calls started together may land in any order or at the same time.
+
+    /** A claim by worker `workerId` with a fresh lease token, at T unless `now` is given. */
+    let claims = 0;
+    const claimFrom = (queues: string[], over: Partial<ClaimParams> = {}) =>
+      store.claimNext({ queues, workerId: `w${++claims}`, leaseToken: `lease-${claims}`, leaseExpiresAt: T + 1000, now: T, ...over });
+    const eventTypes = async (id: string) => (await store.listJobEvents(id)).map((e) => e.type);
+
+    describe("claim order", () => {
+      it("takes the highest priority across all the given queues, however they are listed", async () => {
+        const [low, high, mid] = await insert(
+          makeJob({ queue: "a", priority: 1, runAt: T - 50 }),
+          makeJob({ queue: "c", priority: 9 }),
+          makeJob({ queue: "b", priority: 5, runAt: T - 100 }),
+        );
+        const order: string[] = [];
+        for (let c = await claimFrom(["a", "b", "c"]); c; c = await claimFrom(["a", "b", "c"])) order.push(c.id);
+        expect(order).toEqual([high!.id, mid!.id, low!.id]);
+      });
+
+      it("within a priority takes the earliest run_at, then the smallest id (first in, first out)", async () => {
+        const [late, early1, early2] = await insert(
+          makeJob({ queue: "a", runAt: T - 1 }),
+          makeJob({ queue: "b", runAt: T - 5 }),
+          makeJob({ queue: "a", runAt: T - 5 }),
+        );
+        const order: string[] = [];
+        for (let c = await claimFrom(["a", "b"]); c; c = await claimFrom(["a", "b"])) order.push(c.id);
+        expect(order).toEqual([early1!.id, early2!.id, late!.id]);
+      });
+
+      it("claims made at the same moment take the best jobs, each once", async () => {
+        const jobs = await insert(...Array.from({ length: 10 }, (_, i) => makeJob({ priority: i })));
+        const leased = await Promise.all(Array.from({ length: 4 }, () => claimFrom(["q"])));
+        const best = jobs.slice(6).map((j) => j.id);
+        expect(leased.map((j) => j!.id).toSorted()).toEqual(best.toSorted());
+        for (const j of jobs) expect((await get(j.id)).state).toBe(best.includes(j.id) ? "active" : "waiting");
+      });
+    });
+
+    describe("queue concurrency limit", () => {
+      it("is never exceeded by claims made at the same moment", async () => {
+        await store.upsertQueue(makeQueue({ name: "lim", concurrency: 3 }));
+        await insert(...Array.from({ length: 10 }, () => makeJob({ queue: "lim" })));
+        const leased = await Promise.all(Array.from({ length: 8 }, () => claimFrom(["lim"])));
+        expect(leased.filter(Boolean)).toHaveLength(3);
+        expect(await store.countActive("lim")).toBe(3);
+        expect((await store.countJobs("lim")).waiting).toBe(7);
+      });
+
+      it("counts active jobs only: a slot is free again once its job completes, retries, dies or is released or cancelled", async () => {
+        await store.upsertQueue(makeQueue({ name: "lim", concurrency: 1 }));
+        await insert(...Array.from({ length: 6 }, () => makeJob({ queue: "lim", maxAttempts: 1 })));
+        const frees: ((j: Job) => Promise<unknown>)[] = [
+          (j) => store.completeJob(j.id, j.leaseToken!, null, T),
+          (j) => store.scheduleRetry(j.id, j.leaseToken!, "e", T + 60_000, T),
+          (j) => store.markDead(j.id, j.leaseToken!, "e", T),
+          (j) => store.releaseLease(j.id, j.leaseToken!, T),
+          (j) => store.cancelJob(j.id, T),
+        ];
+        for (const free of frees) {
+          const running = (await claimFrom(["lim"]))!;
+          expect(await claimFrom(["lim"])).toBeUndefined();
+          expect(await free(running)).toBeTruthy();
+          expect(await claimFrom(["lim"]).then((j) => j && store.releaseLease(j.id, j.leaseToken!, T))).toBeTruthy();
+        }
+      });
+
+      it("applies a changed limit to the next claim", async () => {
+        await store.upsertQueue(makeQueue({ name: "lim", concurrency: 1 }));
+        await insert(...Array.from({ length: 4 }, () => makeJob({ queue: "lim" })));
+        expect(await claimFrom(["lim"])).toBeDefined();
+        expect(await claimFrom(["lim"])).toBeUndefined();
+        await store.upsertQueue(makeQueue({ name: "lim", concurrency: 2 }));
+        expect(await claimFrom(["lim"])).toBeDefined();
+        expect(await claimFrom(["lim"])).toBeUndefined();
+        await store.upsertQueue(makeQueue({ name: "lim", concurrency: 0 })); // no limit
+        expect(await claimFrom(["lim"])).toBeDefined();
+        expect(await store.countActive("lim")).toBe(3);
+      });
+    });
+
+    describe("pause", () => {
+      it("stops claims from the queue until it is resumed, which restores the order", async () => {
+        const [first, second] = await insert(makeJob({ queue: "p", priority: 2 }), makeJob({ queue: "p", priority: 1 }));
+        await store.upsertQueue(makeQueue({ name: "p", paused: true }));
+        expect(await claimFrom(["p"])).toBeUndefined();
+        await store.upsertQueue(makeQueue({ name: "p", paused: false }));
+        expect((await claimFrom(["p"]))?.id).toBe(first!.id);
+        expect((await claimFrom(["p"]))?.id).toBe(second!.id);
+      });
+
+      it("once a pause has returned, no claim takes a job from the queue, even with claims in flight", async () => {
+        await insert(...Array.from({ length: 20 }, () => makeJob({ queue: "p" })));
+        const inFlight = Array.from({ length: 5 }, () => claimFrom(["p"]));
+        await store.upsertQueue(makeQueue({ name: "p", paused: true }));
+        const activeAtPause = await store.countActive("p");
+        const after = await Promise.all(Array.from({ length: 5 }, () => claimFrom(["p"])));
+        expect(after.filter(Boolean)).toEqual([]);
+        const before = (await Promise.all(inFlight)).filter(Boolean);
+        // Claims that were in flight either landed before the pause or took nothing.
+        expect(before).toHaveLength(activeAtPause);
+        expect(await store.countActive("p")).toBe(activeAtPause);
+      });
+
+      it("leaves running jobs alone: they can still heartbeat and complete", async () => {
+        await insert(makeJob({ queue: "p" }));
+        const running = (await claimFrom(["p"]))!;
+        await store.upsertQueue(makeQueue({ name: "p", paused: true }));
+        expect(await store.extendLease(running.id, running.leaseToken!, T + 5000, T + 1)).toBe(true);
+        expect((await store.completeJob(running.id, running.leaseToken!, null, T + 2))?.job.state).toBe("completed");
+      });
+    });
+
+    // Every call that needs the lease, after the lease was lost in each way it can be lost. The
+    // job must be exactly as the current holder (or whatever took the lease) left it.
+    describe.each<[string, (id: string, token: string) => Promise<unknown>]>([
+      ["extendLease", (id, t) => store.extendLease(id, t, T + 5000, T + 2)],
+      ["updateProgress", (id, t) => store.updateProgress(id, t, 0.5, T + 2)],
+      ["completeJob", (id, t) => store.completeJob(id, t, { stale: true }, T + 2)],
+      ["scheduleRetry", (id, t) => store.scheduleRetry(id, t, "stale", T + 2000, T + 2)],
+      ["markDead", (id, t) => store.markDead(id, t, "stale", T + 2)],
+      ["releaseLease", (id, t) => store.releaseLease(id, t, T + 2)],
+    ])("%s with a lost lease", (_name, call) => {
+      /** Claim the job as w-old, lose the lease with `lose`, and check `call` changes nothing. */
+      async function staleCallChangesNothing(lose: (job: Job) => Promise<unknown>) {
+        await insert(makeJob({ backoff: { type: "fixed", delayMs: 0 } }));
+        const old = (await claimFrom(["q"]))!;
+        await lose(old);
+        const before = await get(old.id);
+        const history = await eventTypes(old.id);
+        expect(Boolean(await call(old.id, old.leaseToken!))).toBe(false);
+        expect(await get(old.id)).toEqual(before);
+        expect(await eventTypes(old.id)).toEqual(history);
+      }
+
+      it("changes nothing after the lease expired, was reaped and another worker claimed the job", async () => {
+        await staleCallChangesNothing(async (old) => {
+          const reaped = await store.expireLease({ id: old.id, leaseToken: old.leaseToken, leaseExpiresAt: old.leaseExpiresAt!, now: T + 1001, error: "lease expired", retryAt: T + 1001, event: null });
+          expect(reaped?.job.state).toBe("delayed");
+          expect(await store.promoteDelayed(T + 1001, 10)).toBe(1);
+          expect((await claimFrom(["q"], { now: T + 1001 }))?.id).toBe(old.id);
+        });
+      });
+
+      it("changes nothing after the job was released and claimed again", async () => {
+        await staleCallChangesNothing(async (old) => {
+          expect(await store.releaseLease(old.id, old.leaseToken!, T + 1)).toBeDefined();
+          expect((await claimFrom(["q"], { now: T + 1 }))?.id).toBe(old.id);
+        });
+      });
+
+      it("changes nothing after the job was cancelled", async () => {
+        await staleCallChangesNothing((old) => store.cancelJob(old.id, T + 1));
+      });
+
+      it("changes nothing after the job was cancelled and retried", async () => {
+        await staleCallChangesNothing(async (old) => {
+          await store.cancelJob(old.id, T + 1);
+          expect((await store.retryJob(old.id, T + 1))?.job.state).toBe("waiting");
+        });
+      });
+    });
+
+    describe("unique keys under concurrency", () => {
+      const enqueued = (job: Job) => ({ jobId: job.id, type: "enqueued", data: null, at: T });
+
+      it("inserts made at the same moment with one key store one job, and every caller gets it back", async () => {
+        const candidates = Array.from({ length: 5 }, () => makeJob({ uniqueKey: "k" }));
+        const results = await Promise.all(candidates.map((job) => store.insertJobs([job], [enqueued(job)])));
+        const holders = results.map((r) => r.jobs[0]!);
+        const winner = candidates.find((c) => c.id === holders[0]!.id)!;
+        expect(holders).toEqual(candidates.map(() => winner));
+        expect((await store.listJobs({})).items).toEqual([winner]);
+        for (const c of candidates) expect(await eventTypes(c.id)).toEqual(c === winner ? ["enqueued"] : []);
+      });
+
+      it("a retry and an insert racing for one key leave exactly one unfinished job with it", async () => {
+        const [old] = await insert(makeJob({ state: "dead", uniqueKey: "k", finishedAt: T }));
+        const fresh = makeJob({ uniqueKey: "k" });
+        const [retried, inserted] = await Promise.allSettled([store.retryJob(old!.id, T + 1), store.insertJobs([fresh], [enqueued(fresh)])]);
+        const unfinished = (await store.listJobs({})).items.filter((j) => j.uniqueKey === "k" && j.state === "waiting");
+        expect(unfinished).toHaveLength(1);
+        expect(inserted.status).toBe("fulfilled");
+        const holder = (inserted as PromiseFulfilledResult<Awaited<ReturnType<Store["insertJobs"]>>>).value.jobs[0]!;
+        expect(holder.id).toBe(unfinished[0]!.id);
+        if (retried.status === "fulfilled") {
+          // The retry landed first: the insert got the revived job back.
+          expect(holder.id).toBe(old!.id);
+          expect(await store.getJob(fresh.id)).toBeUndefined();
+        } else {
+          // The insert landed first: the retry was refused.
+          expect(retried.reason).toBeInstanceOf(ConflictError);
+          expect(holder.id).toBe(fresh.id);
+          expect((await get(old!.id)).state).toBe("dead");
+        }
+      });
+
+      it("frees the key once its holder finishes, however it finishes", async () => {
+        const finishes: ((j: Job) => Promise<unknown>)[] = [
+          (j) => store.completeJob(j.id, j.leaseToken!, null, T),
+          (j) => store.markDead(j.id, j.leaseToken!, "e", T),
+          (j) => store.cancelJob(j.id, T),
+        ];
+        for (const [i, finish] of finishes.entries()) {
+          // A queue per round, so that each claim takes this round's job.
+          const [key, queue] = [`k${i}`, `q${i}`];
+          await insert(makeJob({ queue, uniqueKey: key }));
+          const holder = (await claimFrom([queue]))!;
+          expect((await store.insertJobs([makeJob({ queue, uniqueKey: key })], [])).jobs[0]!.id).toBe(holder.id);
+          await finish(holder);
+          const next = makeJob({ queue, uniqueKey: key });
+          expect((await store.insertJobs([next], [])).jobs[0]!.id).toBe(next.id);
+        }
+      });
+    });
+
+    describe("a dependent is settled exactly once", () => {
+      const edge = (child: Job, parent: Job, onFailure: FailurePolicy = "fail") => ({ childId: child.id, parentId: parent.id, onFailure });
+      /** Every job id a set of results reports as changed. */
+      const changed = (...lists: { job: Job }[][]) => lists.flat().map((t) => t.job.id);
+
+      it("two dependencies completing at the same moment release their dependent once", async () => {
+        const [a, b] = await insert(makeJob({ state: "active", leaseToken: "a" }), makeJob({ state: "active", leaseToken: "b" }));
+        const kid = makeJob({ state: "blocked" });
+        await store.insertJobs([kid], [], [edge(kid, a!), edge(kid, b!)]);
+        const [ra, rb] = await Promise.all([store.completeJob(a!.id, "a", null, T + 1), store.completeJob(b!.id, "b", null, T + 1)]);
+        expect((await get(kid.id)).state).toBe("waiting");
+        expect(await eventTypes(kid.id)).toEqual(["unblocked"]);
+        expect(changed(ra!.dependents, rb!.dependents)).toEqual([kid.id]);
+      });
+
+      // The process that releases a dependent may read its clock a little earlier than the one
+      // that created it did (reading the clock and taking the lock are separate steps; processes
+      // and hosts have their own clocks). A dependent that was due when it was created is still
+      // released as waiting; only one given a later run time is delayed.
+      it("releases a due dependent as waiting even when the releasing clock is behind its creator's", async () => {
+        const [a, b] = await insert(makeJob({ state: "active", leaseToken: "a" }), makeJob({ state: "active", leaseToken: "b" }));
+        const due = makeJob({ state: "blocked", createdAt: T + 5, updatedAt: T + 5, runAt: T + 5 });
+        const later = makeJob({ state: "blocked", createdAt: T + 5, updatedAt: T + 5, runAt: T + 9 });
+        await store.insertJobs([due, later], [], [edge(due, a!), edge(later, b!)]);
+        const res = await store.completeJob(a!.id, "a", null, T + 3);
+        expect(res!.dependents).toEqual([{ job: await get(due.id), from: "blocked", cause: a!.id, blockedMs: 0 }]);
+        expect(await get(due.id)).toMatchObject({ state: "waiting", runAt: T + 5, updatedAt: T + 3 });
+        expect(await store.listJobEvents(due.id).then((e) => e.map((x) => x.data))).toEqual([{ state: "waiting" }]);
+        await store.completeJob(b!.id, "b", null, T + 3);
+        expect(await get(later.id)).toMatchObject({ state: "delayed", runAt: T + 9 });
+      });
+
+      it("two fail dependencies dying at the same moment cancel their dependent once", async () => {
+        const [a, b] = await insert(makeJob({ state: "active", leaseToken: "a" }), makeJob({ state: "active", leaseToken: "b" }));
+        const kid = makeJob({ state: "blocked" });
+        await store.insertJobs([kid], [], [edge(kid, a!), edge(kid, b!)]);
+        const [ra, rb] = await Promise.all([store.markDead(a!.id, "a", "boom", T + 1), store.markDead(b!.id, "b", "boom", T + 1)]);
+        expect((await get(kid.id)).state).toBe("cancelled");
+        expect(await eventTypes(kid.id)).toEqual(["cancelled"]);
+        expect(changed(ra!.dependents, rb!.dependents)).toEqual([kid.id]);
+      });
+
+      it("a dependent inserted while its dependency completes is released once, whichever lands first", async () => {
+        const [a] = await insert(makeJob({ state: "active", leaseToken: "a" }));
+        const kid = makeJob({ state: "blocked" });
+        const [inserted, completed] = await Promise.all([store.insertJobs([kid], [], [edge(kid, a!)]), store.completeJob(a!.id, "a", null, T + 1)]);
+        expect((await get(kid.id)).state).toBe("waiting");
+        expect(await eventTypes(kid.id)).toEqual(["unblocked"]);
+        expect(changed(inserted.settled, completed!.dependents)).toEqual([kid.id]);
+      });
+
+      it("the last two jobs of a flow finishing at the same moment record one verdict", async () => {
+        const jobs = ["k0", "k1"].map((flowKey, i) => makeJob({ flowId: "fc", flowKey, state: "active", leaseToken: `t${i}` }));
+        await store.insertFlow({ id: "fc", jobs, dependencies: [], events: [] });
+        const results = await Promise.all(jobs.map((j, i) => store.completeJob(j.id, `t${i}`, null, T + 1)));
+        const verdicts = results.flatMap((r) => r!.flowOutcomes);
+        expect(verdicts).toEqual([{ flowId: "fc", event: "flow.completed", reason: null, jobId: null, at: T + 1, dispatchedAt: null }]);
+        expect(await store.getFlowOutcome("fc")).toEqual(verdicts[0]);
+      });
+    });
+
+    // Equal sort keys are ordered by id, the same way on every backend (not, say, by insertion,
+    // which only some databases keep). Everything is inserted in reverse id order.
+    describe("ties are ordered by id", () => {
+      const ids = ["b-2", "b-1", "a-2", "a-1"];
+      const sorted = [...ids].sort();
+
+      it("webhooks, API tokens and a webhook's deliveries (newest first, then by id descending)", async () => {
+        for (const id of ids) await store.insertWebhook(makeWebhook({ id, createdAt: T }));
+        expect((await store.listWebhooks()).map((w) => w.id)).toEqual(sorted);
+        for (const id of ids) await store.insertToken(makeToken({ id, hash: `h-${id}`, createdAt: T }));
+        expect((await store.listTokens()).map((t) => t.id)).toEqual(sorted);
+        for (const id of ids) await store.insertDelivery(makeDelivery("a-1", { id: `d-${id}`, createdAt: T, nextAttemptAt: T }));
+        expect((await store.listDeliveries("a-1", 10)).map((d) => d.id)).toEqual(sorted.map((id) => `d-${id}`).reverse());
+        expect((await store.findPendingDeliveries(10)).map((d) => d.id)).toEqual(sorted.map((id) => `d-${id}`));
+        expect((await store.findPendingDeliveries(1)).map((d) => d.id)).toEqual(["d-a-1"]);
+      });
+
+      it("expired leases and due schedules", async () => {
+        for (const id of ids) await store.insertJob(makeJob({ id, state: "active", leaseToken: id, leaseExpiresAt: T - 1 }));
+        expect((await store.findExpiredLeases(T, 10)).map((j) => j.id)).toEqual(sorted);
+        expect((await store.findExpiredLeases(T, 2)).map((j) => j.id)).toEqual(sorted.slice(0, 2));
+        for (const id of ids) await store.insertSchedule(makeSchedule({ id, name: `s-${id}`, nextRunAt: T }));
+        expect((await store.findDueSchedules(T, 10)).map((x) => x.id)).toEqual(sorted);
+        expect((await store.findDueSchedules(T, 1)).map((x) => x.id)).toEqual(["a-1"]);
+      });
+
+      it("the promoter's and retention's batches", async () => {
+        for (const id of ids) await store.insertJob(makeJob({ id: `p-${id}`, state: "delayed", runAt: T - 1 }));
+        expect(await store.promoteDelayed(T, 1)).toBe(1);
+        expect((await get("p-a-1")).state).toBe("waiting");
+        for (const id of ids) await store.insertJob(makeJob({ id: `r-${id}`, state: "completed", finishedAt: T - 1 }));
+        expect(await store.deleteFinishedBefore(T, 1)).toBe(1);
+        expect(await store.getJob("r-a-1")).toBeUndefined();
+        expect(await store.getJob("r-a-2")).toBeDefined();
+      });
+    });
+
+    describe("NUL characters", () => {
+      const NUL_ERROR = "bad\0byte";
+      const STORED = "bad\uFFFDbyte";
+
+      it.each<[string, (j: Job) => Promise<unknown>, Record<string, unknown>]>([
+        ["markDead", (j) => store.markDead(j.id, "tok", NUL_ERROR, T), { state: "dead" }],
+        ["scheduleRetry", (j) => store.scheduleRetry(j.id, "tok", NUL_ERROR, T + 10, T), { state: "delayed" }],
+        [
+          "expireLease",
+          (j) => store.expireLease({ id: j.id, leaseToken: "tok", leaseExpiresAt: T - 1, now: T, error: NUL_ERROR, retryAt: null, event: null }),
+          { state: "dead" },
+        ],
+      ])("%s stores error text with NUL replaced by U+FFFD", async (_name, fail, expected) => {
+        const [j] = await insert(makeJob({ state: "active", leaseToken: "tok", leaseExpiresAt: T - 1, attempts: 1 }));
+        expect(await fail(j!)).toBeDefined();
+        expect(await get(j!.id)).toMatchObject({ ...expected, lastError: STORED });
+        for (const e of await store.listJobEvents(j!.id)) expect(JSON.stringify(e.data)).not.toContain("\\u0000");
+      });
+
+      it("a dependent cancelled by a dead job gets that job's error without NUL", async () => {
+        const [p] = await insert(makeJob({ state: "active", leaseToken: "tok" }));
+        const kid = makeJob({ state: "blocked" });
+        await store.insertJobs([kid], [], [{ childId: kid.id, parentId: p!.id, onFailure: "fail" }]);
+        await store.markDead(p!.id, "tok", NUL_ERROR, T);
+        expect((await get(kid.id)).lastError).toBe(`dependency ${p!.id} is dead: ${STORED}`);
+      });
+
+      it("refuses a claim by a worker id with NUL with a ValidationError, leasing nothing", async () => {
+        const [j] = await insert(makeJob());
+        await expect(claimFrom(["q"], { workerId: "w\0" })).rejects.toThrow(new ValidationError("workerId must not contain NUL characters"));
+        expect(await get(j!.id)).toEqual(j);
+      });
+
+      it("refuses a NUL in a unique key with a ValidationError, storing nothing, on every insert path", async () => {
+        const bad = () => makeJob({ uniqueKey: "a\0b" });
+        const schedule = makeSchedule({ nextRunAt: T });
+        await store.insertSchedule(schedule);
+        const attempts: (() => Promise<unknown>)[] = [
+          () => store.insertJob(bad()),
+          () => store.insertJobs([makeJob(), bad()], []),
+          () => store.insertFlow({ id: "fn", jobs: [{ ...bad(), flowId: "fn", flowKey: "k" }], dependencies: [], events: [] }),
+          () => store.fireSchedule({ scheduleId: schedule.id, slot: T, cron: schedule.cron, timezone: schedule.timezone, nextRunAt: T + 60_000, now: T, job: bad() }),
+        ];
+        for (const attempt of attempts) {
+          const err = await attempt().then(() => undefined, (e: unknown) => e);
+          expect(err).toBeInstanceOf(ValidationError);
+          expect((err as Error).message).toMatch(/uniqueKey must not contain NUL characters$/);
+        }
+        expect((await store.listJobs({})).items).toEqual([]);
+        expect((await store.getSchedule(schedule.id))?.nextRunAt).toBe(T);
+      });
+    });
+
+    describe("numbers", () => {
+      it("stores the extremes Conveyor accepts exactly", async () => {
+        const lowest = makeJob({
+          priority: -1000,
+          runAt: 0,
+          createdAt: 0,
+          updatedAt: 0,
+          timeoutMs: 0,
+          progress: 0.1 + 0.2, // not representable as a float4
+        });
+        const highest = makeJob({
+          state: "active",
+          priority: 1000,
+          attempts: Number.MAX_SAFE_INTEGER - 1,
+          maxAttempts: Number.MAX_SAFE_INTEGER,
+          timeoutMs: MAX_TIMEOUT_MS,
+          runAt: MAX_RUN_AT,
+          createdAt: MAX_RUN_AT,
+          updatedAt: MAX_RUN_AT,
+          startedAt: MAX_RUN_AT,
+          finishedAt: MAX_RUN_AT,
+          leaseToken: "tok",
+          leaseExpiresAt: MAX_RUN_AT,
+          progress: 1 / 3,
+        });
+        await insert(lowest, highest);
+        expect(await get(lowest.id)).toEqual(lowest);
+        expect(await get(highest.id)).toEqual(highest);
+
+        const queue = makeQueue({ name: "big", concurrency: Number.MAX_SAFE_INTEGER, rateLimitMax: Number.MAX_SAFE_INTEGER, rateLimitIntervalMs: MAX_DELAY_MS, defaultMaxAttempts: Number.MAX_SAFE_INTEGER, createdAt: MAX_RUN_AT, updatedAt: MAX_RUN_AT });
+        await store.upsertQueue(queue);
+        expect(await store.getQueue("big")).toEqual(queue);
+        const schedule = makeSchedule({ nextRunAt: MAX_RUN_AT, lastRunAt: MAX_RUN_AT, createdAt: MAX_RUN_AT, updatedAt: MAX_RUN_AT });
+        await store.insertSchedule(schedule);
+        expect(await store.getSchedule(schedule.id)).toEqual(schedule);
+        const hook = makeWebhook({ createdAt: MAX_RUN_AT });
+        await store.insertWebhook(hook);
+        const delivery = makeDelivery(hook.id, { attempts: Number.MAX_SAFE_INTEGER, nextAttemptAt: MAX_RUN_AT, createdAt: MAX_RUN_AT, updatedAt: MAX_RUN_AT });
+        await store.insertDelivery(delivery);
+        expect(await store.listDeliveries(hook.id, 1)).toEqual([delivery]);
+        await store.appendJobEvent(lowest.id, "x", null, MAX_RUN_AT);
+        expect((await store.listJobEvents(lowest.id))[0]!.at).toBe(MAX_RUN_AT);
+      });
+
+      it("compares times exactly at the extremes", async () => {
+        const [latest] = await insert(makeJob({ runAt: MAX_RUN_AT }));
+        expect(await claimFrom(["q"], { now: MAX_RUN_AT - 1 })).toBeUndefined();
+        const leased = (await claimFrom(["q"], { now: MAX_RUN_AT, leaseExpiresAt: MAX_RUN_AT }))!;
+        expect(leased.id).toBe(latest!.id);
+        expect(await store.findExpiredLeases(MAX_RUN_AT, 10)).toEqual([]);
+        const lost = { id: latest!.id, leaseToken: leased.leaseToken, now: MAX_RUN_AT, error: "x", retryAt: MAX_RUN_AT, event: null };
+        expect(await store.expireLease({ ...lost, leaseExpiresAt: MAX_RUN_AT - 1 })).toBeUndefined();
+        expect((await store.expireLease({ ...lost, leaseExpiresAt: MAX_RUN_AT }))?.job.state).toBe("delayed");
+      });
+    });
+
+    // Conveyor normalises what it is given before the store sees it. These run through the
+    // store under test, so that what is stored and read back is checked on every backend.
+    describe("through Conveyor: whole milliseconds, limits and NUL", () => {
+      let conveyor: Conveyor;
+      let broker: Broker;
+      const enqueue = (over: Partial<EnqueueRequest> = {}) => conveyor.enqueue({ queue: "q", name: "x", ...over });
+
+      beforeEach(() => {
+        conveyor = new Conveyor({ store, clock: new ManualClock(T) });
+        broker = new Broker(conveyor, { random: () => 0.5 });
+      });
+
+      it("rounds delayMs, runAt, timeoutMs and backoff values to whole milliseconds, and stores them so", async () => {
+        const cases: [Partial<EnqueueRequest>, Partial<Job>][] = [
+          [{ delayMs: 1.4 }, { runAt: T + 1, state: "delayed" }],
+          [{ delayMs: 1.5 }, { runAt: T + 2 }],
+          [{ delayMs: 0.4 }, { runAt: T, state: "waiting" }],
+          [{ runAt: T + 0.5 }, { runAt: T + 1, state: "delayed" }],
+          [{ runAt: 0.4 }, { runAt: 0, state: "waiting" }],
+          [{ timeoutMs: 2.5 }, { timeoutMs: 3 }],
+          [{ timeoutMs: 0.2 }, { timeoutMs: 0 }],
+          [{ backoff: { type: "fixed", delayMs: 10.4 } }, { backoff: { type: "fixed", delayMs: 10 } }],
+          [{ backoff: { type: "linear", stepMs: 2.5, maxMs: 7.49 } }, { backoff: { type: "linear", stepMs: 3, maxMs: 7 } }],
+          [
+            { backoff: { type: "exponential", baseMs: 0.6, maxMs: 99.5, jitter: false } },
+            { backoff: { type: "exponential", baseMs: 1, maxMs: 100, jitter: false } },
+          ],
+        ];
+        for (const [request, expected] of cases) {
+          const job = await enqueue(request);
+          expect({ request, job }).toMatchObject({ request, job: expected });
+          expect(await get(job.id)).toEqual(job);
+        }
+      });
+
+      it("rounds the times of a flow's jobs too", async () => {
+        const flow = await conveyor.enqueueFlow({ jobs: [{ key: "a", queue: "q", name: "x", delayMs: 2.6, timeoutMs: 0.5 }] });
+        expect(flow.jobs[0]).toMatchObject({ runAt: T + 3, timeoutMs: 1 });
+      });
+
+      it("rounds retryInMs", async () => {
+        const job = await enqueue();
+        const lease = (await broker.claim(["q"], "w"))!;
+        expect((await broker.fail(job.id, lease.token, "e", { retryInMs: 2.5 })).runAt).toBe(T + 3);
+      });
+
+      it("accepts values that round to the limits", async () => {
+        expect((await enqueue({ delayMs: MAX_DELAY_MS + 0.4 })).runAt).toBe(T + MAX_DELAY_MS);
+        expect((await enqueue({ runAt: MAX_RUN_AT + 0.4 })).runAt).toBe(MAX_RUN_AT);
+        expect((await enqueue({ timeoutMs: MAX_TIMEOUT_MS + 0.4 })).timeoutMs).toBe(MAX_TIMEOUT_MS);
+        expect((await enqueue({ maxAttempts: Number.MAX_SAFE_INTEGER })).maxAttempts).toBe(Number.MAX_SAFE_INTEGER);
+      });
+
+      it.each<[string, Partial<EnqueueRequest>, string]>([
+        ["a negative delay that would round to 0", { delayMs: -0.4 }, "delayMs must be a non-negative number"],
+        ["a delay that rounds past 100 years", { delayMs: MAX_DELAY_MS + 0.5 }, `delayMs must be at most ${MAX_DELAY_MS} (100 years)`],
+        ["a runAt before 1970 that would round to 0", { runAt: -0.1 }, "runAt must be between"],
+        ["a runAt that rounds past 9999", { runAt: MAX_RUN_AT + 0.5 }, "runAt must be between"],
+        // A timer can't wait longer (was KB-29: such a timeout fired at once).
+        ["a timeout longer than a timer can wait", { timeoutMs: MAX_TIMEOUT_MS + 1 }, `timeoutMs must be at most ${MAX_TIMEOUT_MS} (about 24.8 days)`],
+        ["a timeout that rounds past that", { timeoutMs: MAX_TIMEOUT_MS + 0.5 }, `timeoutMs must be at most ${MAX_TIMEOUT_MS} (about 24.8 days)`],
+        ["a timeout of 1e300", { timeoutMs: 1e300 }, "timeoutMs must be at most"],
+        ["a negative timeout", { timeoutMs: -0.4 }, "timeoutMs must be a non-negative number"],
+        ["maxAttempts beyond the safe integers", { maxAttempts: 2 ** 53 }, "maxAttempts must be a positive integer"],
+        ["maxAttempts of 1e300", { maxAttempts: 1e300 }, "maxAttempts must be a positive integer"],
+        ["a backoff cap that rounds past 100 years", { backoff: { type: "exponential", baseMs: 1, maxMs: MAX_DELAY_MS + 0.5 } }, "backoff.maxMs must be at most"],
+        ["a NUL in the unique key", { uniqueKey: "user\0:1" }, "uniqueKey must not contain NUL characters"],
+      ])("rejects %s with a ValidationError, storing nothing", async (_label, request, message) => {
+        await expect(enqueue(request)).rejects.toThrow(ValidationError);
+        await expect(enqueue(request)).rejects.toThrow(message);
+        await expect(conveyor.enqueueBulk([{ queue: "q", name: "ok" }, { queue: "q", name: "x", ...request }])).rejects.toThrow(message);
+        expect((await store.listJobs({})).items).toEqual([]);
+      });
+
+      it("refuses a worker id with NUL, claiming nothing", async () => {
+        await enqueue();
+        await expect(broker.claim(["q"], "w\0")).rejects.toThrow(new ValidationError("workerId must not contain NUL characters"));
+        expect((await store.countJobs()).active).toBe(0);
+      });
+
+      it("rejects a retryInMs that rounds past 100 years, changing nothing", async () => {
+        const job = await enqueue();
+        const lease = (await broker.claim(["q"], "w"))!;
+        await expect(broker.fail(job.id, lease.token, "e", { retryInMs: MAX_DELAY_MS + 0.5 })).rejects.toThrow(ValidationError);
+        expect(await get(job.id)).toMatchObject({ state: "active", leaseToken: lease.token, lastError: null });
+      });
+
+      it("records a failure whose message contains NUL with U+FFFD, in the job, its history and the events emitted", async () => {
+        const job = await enqueue({ maxAttempts: 1 });
+        const emitted: string[] = [];
+        conveyor.events.on("job.dead", (_j, message) => emitted.push(message));
+        const lease = (await broker.claim(["q"], "w"))!;
+        const dead = await broker.fail(job.id, lease.token, new Error("disk\0full"));
+        expect(dead).toMatchObject({ state: "dead", lastError: "disk\uFFFDfull" });
+        expect(await get(job.id)).toEqual(dead);
+        expect((await store.listJobEvents(job.id)).at(-1)!.data).toEqual({ error: "disk\uFFFDfull", attempts: 1 });
+        expect(emitted).toEqual(["disk\uFFFDfull"]);
       });
     });
   });

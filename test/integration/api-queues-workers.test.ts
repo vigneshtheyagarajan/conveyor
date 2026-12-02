@@ -122,6 +122,7 @@ describe("worker protocol", () => {
     ["non-string queues", { queues: [1], workerId: "w" }, "queues must be an array of strings"],
     ["no worker id", { queues: ["q"] }, "workerId is required"],
     ["a long worker id", { queues: ["q"], workerId: "w".repeat(201) }, "workerId must be at most 200 characters"],
+    ["a worker id with NUL", { queues: ["q"], workerId: "w\u0000" }, "workerId must not contain NUL characters"],
   ])("POST /v1/leases rejects %s with 400", async (_label, body, message) => {
     const res = await api.req("POST", "/v1/leases", { body });
     expect(res.status).toBe(400);

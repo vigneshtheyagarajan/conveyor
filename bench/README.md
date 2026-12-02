@@ -5,7 +5,7 @@ Opt-in; not part of `npm test`.
 ## Throughput
 
 ```sh
-npm run bench -- [--processes 4] [--jobs 5000] [--concurrency 1] [--runs 3]
+npm run bench -- [--processes 4] [--jobs 5000] [--concurrency 1] [--runs 3] [--backend sqlite|postgres]
 ```
 
 Several worker processes (each a real `Worker` with `--concurrency` loops and a no-op handler,
@@ -85,3 +85,65 @@ The 4 × 1 and 1 × 1 gains are in line with steps 1–5, so step 6 cost nothing
 wake-up change plays no part here: the jobs are enqueued before the workers start, and
 `job.enqueued` is an in-process event. The 4 × 4 gain is the largest because the baseline ran
 nearly half of its 15000 handler runs twice.
+
+## Throughput: SQLite and PostgreSQL
+
+```sh
+npm run bench -- --backend sqlite
+CONVEYOR_DATABASE_URL=postgres://... npm run bench -- --backend postgres
+```
+
+With `--backend postgres` the workers share a schema of their own (`bench_...`, dropped
+afterwards) instead of a SQLite file.
+
+Machine: 4 CPUs, Node v22.21.0; PostgreSQL 16 on the same host, started by `scripts/pg-dev.sh`
+(`fsync=off`, so a durable server would be slower). Both measured in the same session, one after
+the other; 5000 no-op jobs, 3 runs, median (individual runs in brackets):
+
+| | 4 processes × 1 | 4 processes × 4 | duplicates |
+| --- | --- | --- | --- |
+| SQLite | 1248 jobs/s (1285, 1157, 1248) | 1176 jobs/s (1553, 1176, 805) | 0 |
+| PostgreSQL | 301 jobs/s (296, 301, 302) | 272 jobs/s (272, 269, 290) | 0 |
+
+This session's SQLite numbers are lower than the tables above (the machine drifts between
+sessions); compare within a table. One uncontended claim takes 7.5 ms on PostgreSQL against
+0.3 ms on SQLite, and a completion 6 ms against 0.3 ms: a claim is 8 round trips of 0.4-0.5 ms
+here, and the server's own time per claim is under 2 ms. See docs/postgres.md, "Benchmarks".
+
+## Wake-up latency (PostgreSQL)
+
+```sh
+CONVEYOR_DATABASE_URL=postgres://... npx tsx bench/wakeup-latency.ts [--samples 20]
+```
+
+A real `conveyor worker` process (default polling: 250 ms, backing off to 5 s while idle) serves
+one queue; the script, in another process, enqueues one job at a time after a random idle gap of
+0.5-6 s and measures from the enqueue's commit to the handler starting. Once with LISTEN/NOTIFY,
+once with `CONVEYOR_DATABASE_LISTEN=false`.
+
+Machine: 4 CPUs, Node v22.21.0, PostgreSQL 16 on the same host. 20 samples each, ms:
+
+| | p50 | p90 | max | mean |
+| --- | --- | --- | --- | --- |
+| with LISTEN/NOTIFY | 6 | 8 | 11 | 6 |
+| polling only | 1667 | 3905 | 4000 | 1668 |
+
+## Export and import memory
+
+```sh
+CONVEYOR_DATABASE_URL=postgres://... npx tsx bench/transfer-memory.ts [--jobs 10000,100000]
+```
+
+Builds a SQLite database of that many jobs (mixed states, a ~300-byte payload and two history
+events each, every tenth job blocked on the one before), then runs the real `conveyor export` and
+`conveyor import` and reports each process's peak resident memory (`bench/report-maxrss.mjs`).
+A bare `conveyor --help` peaks at 92 MB (Node and the TypeScript loader).
+
+| jobs | rows (jobs, events, dependencies) | export file | export peak | export time | import peak | import time |
+| --- | --- | --- | --- | --- | --- | --- |
+| 10,000 | 31,000 | 6.4 MB | 107 MB | 0.8 s | 155 MB | 2.3 s |
+| 100,000 | 310,000 | 63.8 MB | 131 MB | 4.6 s | 175 MB | 36.8 s |
+
+Ten times the data costs about 20 MB more at peak (V8 lets its heap grow before collecting); the
+rows are never all in memory.
+

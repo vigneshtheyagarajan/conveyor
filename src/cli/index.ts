@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, readFileSync, realpathSync, type WriteStream } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Broker } from "../broker/broker.js";
@@ -10,6 +10,9 @@ import { createLogger } from "../core/logger.js";
 import { JOB_STATES, type FailurePolicy, type Flow, type FlowRequest, type JobState, type Scope } from "../core/types.js";
 import { createRuntime } from "../runtime.js";
 import { Scheduler } from "../scheduler/scheduler.js";
+import { chooseStore, createStore } from "../storage/create-store.js";
+import type { PostgresStore } from "../storage/postgres/postgres-store.js";
+import { exportSqlite, ImportMismatch, importPostgres, type ImportReport } from "../storage/transfer.js";
 import { SqliteStore } from "../storage/sqlite-store.js";
 import { createToken } from "../api/auth.js";
 import { NotFoundError } from "../core/errors.js";
@@ -22,7 +25,8 @@ const HELP = `conveyor - background job queue
 Usage: conveyor <command> [options]
 
 Server
-  migrate                               create or upgrade the database
+  migrate [--status] [--dry-run]        create or upgrade the database; --status shows applied
+                                        and pending migrations, --dry-run what would run
   serve                                 run API, scheduler, reaper and webhooks
   worker --handlers <file> --queues a,b [--concurrency n]
 
@@ -38,6 +42,13 @@ Flows
   flow-submit <file.json>               submit a flow ({"jobs": [...]}); - reads stdin
   flow <id>                             show a flow's status and jobs
   flow-cancel <id>                      cancel a flow's unfinished jobs
+
+Moving to PostgreSQL
+  export [--out file]                   write the SQLite database (--db / CONVEYOR_DB) to a file
+                                        (default: stdout), streamed
+  import <file|->                       load an export into the (empty) PostgreSQL schema of
+                                        CONVEYOR_DATABASE_URL, in one transaction, and verify it
+  import <file|-> --verify-only         compare an import with its export, changing nothing
 
 Queues
   queues                                list queues with counts
@@ -56,7 +67,10 @@ Tokens
   token-revoke <id>
 
 Global options
-  --db <path>     database file (default $CONVEYOR_DB or ./conveyor.db)
+  --db <path>     SQLite database file (default $CONVEYOR_DB or ./conveyor.db)
+
+PostgreSQL: set CONVEYOR_DATABASE_URL=postgres://... (needs the "pg" package; --db is then an
+error). CONVEYOR_DATABASE_SCHEMA picks the schema (default conveyor).
   --json          machine-readable output
 `;
 
@@ -95,6 +109,10 @@ async function run(argv: string[]): Promise<number> {
       "rate-interval": { type: "string" },
       "max-attempts": { type: "string" },
       retry: { type: "boolean", default: false },
+      status: { type: "boolean", default: false },
+      out: { type: "string" },
+      "verify-only": { type: "boolean", default: false },
+      "dry-run": { type: "boolean", default: false },
       job: { type: "string" },
       cron: { type: "string" },
       tz: { type: "string" },
@@ -134,9 +152,20 @@ async function run(argv: string[]): Promise<number> {
 
   const config = loadConfig(process.env, overrides);
   const logger = createLogger(command === "worker" ? config.logLevel : "warn");
-  const store = new SqliteStore(config.dbPath);
+  const dbPathGiven = values.db !== undefined;
+  if (command === "migrate" && (values.status || values["dry-run"])) return migrateReport(config, { dbPathGiven, dryRun: values["dry-run"]!, json, logger });
+  if (command === "export") return exportCommand(config, { dbPathGiven, out: values.out });
+  if (command === "import") return importCommand(config, { file: args[0], verifyOnly: values["verify-only"]!, json, logger });
+  const { store, choice } = await createStore(config, { dbPathGiven, env: process.env, logger });
   const conveyor = new Conveyor({ store, config, logger });
-  await conveyor.init();
+  try {
+    // `conveyor migrate` migrates whatever CONVEYOR_AUTO_MIGRATE says: that is what it is for.
+    if (command === "migrate") await store.migrate();
+    else await conveyor.init();
+  } catch (err) {
+    await store.close();
+    throw err;
+  }
   const num = (flag: keyof typeof values, opts?: { min?: number }) => int(values[flag] as string | undefined, `--${flag}`, opts);
   const need = (v: string | undefined, what: string) => {
     if (!v) throw new UsageError(`${what} is required`);
@@ -146,7 +175,7 @@ async function run(argv: string[]): Promise<number> {
   try {
     switch (command) {
       case "migrate":
-        print(`database ready at ${config.dbPath}`, json);
+        print(json ? { backend: choice.backend, location: choice.location, version: (await store.migrationStatus()).version } : `database ready at ${choice.location}`, json);
         return 0;
 
       case "worker": {
@@ -156,11 +185,12 @@ async function run(argv: string[]): Promise<number> {
         const broker = new Broker(conveyor);
         const maintenance = new Maintenance(conveyor);
         const worker = new Worker(broker, { queues, handlers, concurrency });
+        logger.info("database ready", { backend: choice.backend, location: choice.location });
         maintenance.start();
         worker.start();
         await waitForSignal();
-        maintenance.stop();
         await worker.stop();
+        await maintenance.stop();
         return 0;
       }
 
@@ -345,6 +375,129 @@ async function run(argv: string[]): Promise<number> {
 }
 
 class UsageError extends Error {}
+
+/**
+ * `conveyor migrate --status` and `--dry-run`: where the schema stands, and what `conveyor
+ * migrate` would run, changing nothing. A SQLite file is opened read-only, and one that doesn't
+ * exist yet isn't created. Exits 1 if migrate would refuse the database.
+ */
+async function migrateReport(
+  config: ReturnType<typeof loadConfig>,
+  opts: { dbPathGiven: boolean; dryRun: boolean; json: boolean; logger: ReturnType<typeof createLogger> },
+): Promise<number> {
+  const choice = chooseStore(config, { dbPathGiven: opts.dbPathGiven, env: process.env });
+  for (const w of choice.warnings) opts.logger.warn(w);
+  const missing = choice.backend === "sqlite" && !existsSync(config.dbPath);
+  const { store } = missing
+    ? { store: new SqliteStore(":memory:") }
+    : await createStore(config, { dbPathGiven: opts.dbPathGiven, sqlite: { readOnly: true } });
+  try {
+    const status = await store.migrationStatus();
+    // Whether the database (the SQLite file, the PostgreSQL schema) exists yet.
+    const exists = !missing && (!("schemaExists" in store) || (await (store as { schemaExists(): Promise<boolean> }).schemaExists()));
+    if (opts.json) {
+      print({ backend: choice.backend, location: choice.location, exists, ...status }, true);
+      return status.error ? 1 : 0;
+    }
+    const lines = [`${choice.backend} ${choice.location}${exists ? "" : " (does not exist yet)"}: schema version ${status.version}, this release: ${status.latest}`];
+    if (!opts.dryRun) {
+      lines.push("", "applied:");
+      if (status.applied.length === 0) lines.push("  (none)");
+      for (const m of status.applied) {
+        const when = m.appliedAt === null ? "applied before history was kept" : new Date(m.appliedAt).toISOString();
+        lines.push(`  ${String(m.version).padStart(3)}  ${m.name.padEnd(36)} ${m.checksum ?? m.expected ?? "?"}  ${m.status === "ok" ? when : `${m.status.toUpperCase()}: ${describeStatus(m)}`}`);
+      }
+      lines.push("", "pending:");
+      if (status.pending.length === 0) lines.push("  (none)");
+      for (const m of status.pending) lines.push(`  ${String(m.version).padStart(3)}  ${m.name.padEnd(36)} ${m.checksum}`);
+    } else {
+      if (status.pending.length === 0 && !status.error) lines.push("nothing to run: the schema is up to date");
+      const unrecorded = status.applied.filter((m) => m.status === "unrecorded");
+      if (unrecorded.length > 0) lines.push(`would record ${unrecorded.length} migration(s) applied before history was kept: ${unrecorded.map((m) => m.version).join(", ")}`);
+      for (const m of status.pending) lines.push("", `-- migration ${m.version} (${m.name}), sha256 ${m.checksum}`, m.sql.trim());
+    }
+    if (status.error) lines.push("", `error: migrate would refuse this database: ${status.error}`);
+    print(lines.join("\n"), false);
+    return status.error ? 1 : 0;
+  } finally {
+    await store.close();
+  }
+}
+
+/** What becomes of jobs that were running on the old database. */
+const ACTIVE_JOBS_NOTE = (n: number) =>
+  `${n} job${n === 1 ? " was" : "s were"} active (leased to a worker of the old database) when exported. ` +
+  "They keep their leases; their workers can't reach the new database, so when a lease expires the reaper there ends it like a crashed worker's: " +
+  "the job is retried after its backoff (the attempt counts) or, with no attempts left, dead. Stop every worker on the old database before exporting to avoid this.";
+
+/** `conveyor export`: the SQLite database, streamed as JSON lines (see storage/transfer.ts). */
+async function exportCommand(config: ReturnType<typeof loadConfig>, opts: { dbPathGiven: boolean; out?: string }): Promise<number> {
+  if (chooseStore(config, { dbPathGiven: opts.dbPathGiven }).backend !== "sqlite") {
+    throw new UsageError("export reads a SQLite database: unset CONVEYOR_DATABASE_URL and give the file with --db or CONVEYOR_DB");
+  }
+  if (!existsSync(config.dbPath)) throw new UsageError(`no SQLite database at ${config.dbPath}`);
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(config.dbPath, { readOnly: true });
+  const out = opts.out && opts.out !== "-" ? createWriteStream(opts.out) : process.stdout;
+  try {
+    const footer = await exportSqlite(db, out);
+    if (out !== process.stdout) await new Promise<void>((resolve, reject) => (out as WriteStream).end((err?: Error | null) => (err ? reject(err) : resolve())));
+    const total = Object.values(footer.tables).reduce((n, t) => n + t.rows, 0);
+    process.stderr.write(`exported ${total} rows from ${config.dbPath}: ${Object.entries(footer.tables).map(([t, s]) => `${t} ${s.rows}`).join(", ")}\n`);
+    if (footer.activeJobs > 0) process.stderr.write(`warning: ${ACTIVE_JOBS_NOTE(footer.activeJobs)}\n`);
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
+/** `conveyor import`: an export into the PostgreSQL schema, in one transaction, verified. */
+async function importCommand(
+  config: ReturnType<typeof loadConfig>,
+  opts: { file?: string; verifyOnly: boolean; json: boolean; logger: ReturnType<typeof createLogger> },
+): Promise<number> {
+  if (!opts.file) throw new UsageError("import needs the export file (or - for stdin)");
+  if (chooseStore(config).backend !== "postgres") throw new UsageError("import writes to PostgreSQL: set CONVEYOR_DATABASE_URL");
+  const input = opts.file === "-" ? process.stdin : createReadStream(opts.file);
+  const { store } = await createStore(config, { logger: opts.logger });
+  try {
+    let report: ImportReport;
+    try {
+      report = await importPostgres(store as PostgresStore, input, { verifyOnly: opts.verifyOnly });
+    } catch (err) {
+      if (!(err instanceof ImportMismatch)) throw err;
+      report = err.report;
+    }
+    if (opts.json) print(report, true);
+    else {
+      print(
+        table(
+          report.tables.map((t) => ({
+            table: t.table,
+            source: t.source.rows,
+            target: t.target.rows,
+            checksum: t.source.checksum === t.target.checksum ? `${t.target.checksum.slice(0, 16)}… same` : `DIFFERENT (source ${t.source.checksum.slice(0, 12)}…, target ${t.target.checksum.slice(0, 12)}…)`,
+            ok: t.ok ? "ok" : "MISMATCH",
+          })) as never,
+          ["table", "source", "target", "checksum", "ok"],
+        ),
+        false,
+      );
+      if (!report.ok) process.stderr.write(`error: ${new ImportMismatch(report).message}\n`);
+      else process.stdout.write(opts.verifyOnly ? "the target matches the export\n" : "imported and verified\n");
+      if (report.activeJobs > 0 && !opts.verifyOnly) process.stderr.write(`note: ${ACTIVE_JOBS_NOTE(report.activeJobs)}\n`);
+    }
+    return report.ok ? 0 : 1;
+  } finally {
+    await store.close();
+  }
+}
+
+function describeStatus(m: { status: string; checksum: string | null; expected: string | null }): string {
+  if (m.status === "changed") return `this release's SQL has checksum ${m.expected}`;
+  if (m.status === "unknown") return "this release doesn't have this migration";
+  return "recorded by the next `conveyor migrate`";
+}
 
 /** A flow's jobs, with dependencies shown by key (or id, for jobs outside the flow). */
 function flowTable(flow: Flow): string {

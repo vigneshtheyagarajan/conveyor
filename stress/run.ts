@@ -2,9 +2,11 @@
 //
 //   npm run stress -- [--seed n] [--workers 4] [--concurrency 4] [--jobs 3000] [--enqueue-ms 15000]
 //                     [--kill-every-ms 1000] [--restart-after-ms 500] [--lease-ms 2000]
-//                     [--heartbeat-ms 300] [--deadline-ms 180000] [--keep]
+//                     [--heartbeat-ms 300] [--deadline-ms 180000] [--queue-concurrency 0]
+//                     [--backend sqlite|postgres] [--keep]
 //
-// Several worker processes, a separate reaper process and an enqueuer share one SQLite file.
+// Several worker processes, a separate reaper process and an enqueuer share one SQLite file, or
+// (--backend postgres, with CONVEYOR_DATABASE_URL) one PostgreSQL schema made for the run.
 // The enqueuer adds jobs (normal, with unique keys, failing and retrying, timing out) while the
 // workers run, and worker processes are killed with SIGKILL at random and restarted, so leases
 // really expire and get reaped. Every handler run is logged. At the end it checks:
@@ -15,6 +17,8 @@
 //   - no two runs of the same job overlapped in time
 //   - no two jobs with the same unique key were unfinished at the same time
 //   - each job's outcome matches how it was designed to behave
+//   - with --queue-concurrency n: the queue never had more than n active jobs (sampled from the
+//     database throughout the run) and never more than n handler runs in progress at once
 //
 // The seed decides the job mix and the kill schedule; it is printed so a failing run can be
 // repeated (process scheduling still varies between runs). Exits 1 if any check fails.
@@ -27,7 +31,8 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { SqliteStore } from "../src/storage/sqlite-store.js";
-import { prng, type JobSpec, type StressLog, type StressOptions } from "./shared.js";
+import type { Store } from "../src/storage/store.js";
+import { prng, QUEUE, type JobSpec, type StressLog, type StressOptions } from "./shared.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const ROLES = fileURLToPath(new URL("./roles.ts", import.meta.url));
@@ -44,6 +49,8 @@ const { values } = parseArgs({
     "lease-ms": { type: "string", default: "2000" },
     "heartbeat-ms": { type: "string", default: "300" },
     "deadline-ms": { type: "string", default: "180000" },
+    "queue-concurrency": { type: "string", default: "0" },
+    backend: { type: "string", default: "sqlite" },
     keep: { type: "boolean", default: false },
   },
 });
@@ -57,6 +64,10 @@ const workers = int("workers", 1);
 const killEveryMs = int("kill-every-ms");
 const restartAfterMs = int("restart-after-ms");
 const deadlineMs = int("deadline-ms", 1);
+const queueConcurrency = int("queue-concurrency");
+const backend = values.backend;
+if (backend !== "sqlite" && backend !== "postgres") throw new Error("--backend must be sqlite or postgres");
+if (backend === "postgres" && !process.env.CONVEYOR_DATABASE_URL) throw new Error("--backend postgres needs CONVEYOR_DATABASE_URL");
 const options: StressOptions = {
   concurrency: int("concurrency", 1),
   leaseMs: int("lease-ms", 1),
@@ -75,14 +86,26 @@ const repeat = Object.entries(values)
   .filter(([name, value]) => name !== "seed" && name !== "keep" && value !== undefined)
   .map(([name, value]) => ` --${name} ${value}`)
   .join("");
+console.log(`  backend ${backend}${queueConcurrency > 0 ? `, queue concurrency limit ${queueConcurrency}` : ""}`);
 console.log(`  node ${process.version}, ${cpus().length} CPUs`);
 console.log(`  repeat with: npm run stress -- --seed ${seed}${repeat}`);
 
 const dir = mkdtempSync(join(tmpdir(), "conveyor-stress-"));
 const db = join(dir, "stress.db");
-const setup = new SqliteStore(db);
+// PostgreSQL: a schema of its own for this run, which every process is pointed at.
+const schema = `stress_${seed}_${Date.now().toString(36)}`;
+if (backend === "postgres") process.env.CONVEYOR_DATABASE_SCHEMA = schema;
+else delete process.env.CONVEYOR_DATABASE_URL;
+const openStore = async (): Promise<Store> =>
+  backend === "postgres"
+    ? (await import("../src/storage/postgres/postgres-store.js")).connectPostgresStore(process.env.CONVEYOR_DATABASE_URL!, { schema, poolSize: 2 })
+    : new SqliteStore(db);
+const setup = await openStore();
 await setup.migrate();
-await setup.close();
+if (queueConcurrency > 0) {
+  const now = Date.now();
+  await setup.upsertQueue({ name: QUEUE, paused: false, concurrency: queueConcurrency, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 4, createdAt: now, updatedAt: now });
+}
 
 // --- processes ---------------------------------------------------------------------------
 
@@ -140,10 +163,20 @@ const watch = (p: Proc) =>
 
 // --- run: kill and restart workers until every job has finished -----------------------------
 
-const reader = new DatabaseSync(db);
-reader.exec("PRAGMA busy_timeout = 5000");
-const unfinished = () =>
-  Number((reader.prepare("SELECT COUNT(*) AS n FROM jobs WHERE state IN ('delayed', 'waiting', 'active')").get() as { n: number }).n);
+// Reading the database from here: the file directly, or PostgreSQL through the setup store.
+const table = (name: string) => (backend === "postgres" ? `"${schema}".${name}` : name);
+const reader = backend === "sqlite" ? new DatabaseSync(db) : undefined;
+reader?.exec("PRAGMA busy_timeout = 5000");
+const query = async <T>(sql: string): Promise<T[]> =>
+  reader ? (reader.prepare(sql).all() as T[]) : ((await (setup as unknown as { db: { query(s: string): Promise<{ rows: T[] }> } }).db.query(sql)).rows as T[]);
+const unfinished = async () =>
+  Number((await query<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table("jobs")} WHERE state IN ('delayed', 'waiting', 'active')`))[0]!.n);
+// The queue's active jobs, sampled throughout the run: never more than its concurrency limit.
+let maxActive = 0;
+const sampleActive = async () => {
+  const n = Number((await query<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table("jobs")} WHERE queue = '${QUEUE}' AND state = 'active'`))[0]!.n);
+  maxActive = Math.max(maxActive, n);
+};
 
 let kills = 0;
 let restarts = 0;
@@ -152,7 +185,8 @@ const pendingRestarts: Promise<void>[] = [];
 let finishedAt: number | null = null;
 
 while (Date.now() - started < deadlineMs && crashes.length === 0) {
-  if (enqueuerDone && unfinished() === 0) {
+  await sampleActive();
+  if (enqueuerDone && (await unfinished()) === 0) {
     finishedAt = Date.now();
     break;
   }
@@ -247,18 +281,21 @@ interface JobRow {
   created_at: number;
   finished_at: number | null;
 }
-const jobs = reader.prepare("SELECT id, queue, state, attempts, max_attempts, unique_key, payload, last_error, created_at, finished_at FROM jobs").all() as unknown as JobRow[];
+const jobs = await query<JobRow>(`SELECT id, queue, state, attempts, max_attempts, unique_key, payload, last_error, created_at, finished_at FROM ${table("jobs")}`);
 const byId = new Map(jobs.map((j) => [j.id, j]));
 const eventCounts = new Map<string, number>();
-for (const e of reader.prepare("SELECT job_id, type FROM job_events").all() as { job_id: string; type: string }[]) {
+for (const e of await query<{ job_id: string; type: string }>(`SELECT job_id, type FROM ${table("job_events")}`)) {
   const k = `${e.job_id} ${e.type}`;
   eventCounts.set(k, (eventCounts.get(k) ?? 0) + 1);
 }
 const events = (jobId: string, type: string) => eventCounts.get(`${jobId} ${type}`) ?? 0;
-const errorEvents = reader.prepare("SELECT data FROM job_events WHERE type IN ('retry_scheduled', 'dead')").all() as { data: string }[];
+const lifecycleEvents = await query<{ id: number; job_id: string; type: string; data: string | null }>(
+  `SELECT id, job_id, type, data FROM ${table("job_events")} WHERE type IN ('enqueued', 'completed', 'dead', 'cancelled', 'lease_expired') ORDER BY id`,
+);
+const errorEvents = await query<{ data: string }>(`SELECT data FROM ${table("job_events")} WHERE type IN ('retry_scheduled', 'dead')`);
 const errorsMatching = (re: RegExp) => errorEvents.filter((e) => re.test(e.data)).length;
-const leaseExpiries = (reader.prepare("SELECT COUNT(*) AS n FROM job_events WHERE type = 'lease_expired'").get() as { n: number }).n;
-reader.close();
+const leaseExpiries = Number((await query<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table("job_events")} WHERE type = 'lease_expired'`))[0]!.n);
+reader?.close();
 
 const created = new Set(enqueued.filter((e) => e.created).map((e) => e.jobId));
 const problems: Record<string, string[]> = {};
@@ -300,15 +337,30 @@ for (const [jobId, rs] of runsByJob) {
 }
 report("overlapping runs of the same job", overlaps);
 
-// Unique keys: no two jobs with the same queue and key were unfinished at the same time.
+// Unique keys: no two jobs with the same queue and key were unfinished at the same time. Judged by
+// the order things were written, not by timestamps: created_at and finished_at are taken by each
+// process before its transaction runs (an enqueue that started before the holder finished can
+// wait for the holder's completion to commit, and then insert, correctly). History ids come from
+// one sequence, in the order rows are written: a job's terminal event is written in the
+// transaction that finishes it, and a new job's "enqueued" event after its insert, which only
+// succeeds once the holder's finish has committed. So two jobs overlapped exactly when the newer
+// one's "enqueued" event was written before the older one's terminal event.
+const enqueuedAt = new Map<string, number>();
+const finishedAtEvent = new Map<string, number>();
+for (const e of lifecycleEvents) {
+  if (e.type === "enqueued" && !enqueuedAt.has(e.job_id)) enqueuedAt.set(e.job_id, Number(e.id));
+  const terminal = e.type === "completed" || e.type === "dead" || e.type === "cancelled" || (e.type === "lease_expired" && /"outcome":"dead"/.test(e.data ?? ""));
+  if (terminal) finishedAtEvent.set(e.job_id, Number(e.id));
+}
 const byKey = new Map<string, JobRow[]>();
 for (const j of jobs) if (j.unique_key) byKey.set(`${j.queue} ${j.unique_key}`, [...(byKey.get(`${j.queue} ${j.unique_key}`) ?? []), j]);
 const keyViolations: string[] = [];
 for (const [key, js] of byKey) {
-  js.sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id));
+  js.sort((a, b) => (enqueuedAt.get(a.id) ?? 0) - (enqueuedAt.get(b.id) ?? 0));
   for (let i = 1; i < js.length; i++) {
     const prev = js[i - 1]!;
-    if (prev.finished_at === null || js[i]!.created_at < prev.finished_at) keyViolations.push(`${key}: ${js[i]!.id} created while ${prev.id} was unfinished`);
+    const prevEnd = finishedAtEvent.get(prev.id) ?? Infinity;
+    if (enqueuedAt.get(js[i]!.id)! < prevEnd) keyViolations.push(`${key}: ${js[i]!.id} enqueued (event ${enqueuedAt.get(js[i]!.id)}) before ${prev.id} finished (event ${prevEnd})`);
   }
 }
 report("unique key held by two unfinished jobs", keyViolations);
@@ -323,6 +375,24 @@ for (const j of jobs) {
   if (!designedToDie && j.state === "dead" && !/lease expired/.test(j.last_error ?? "")) outcomes.push(`${j.id} (${spec.kind}) dead: ${j.last_error}`);
 }
 report("outcomes that don't match the job's design", outcomes);
+
+// The queue's concurrency limit: from the database (sampled), and from the handler runs (a run
+// in a killed process ends at the kill; its lease was then held until reaped, which the database
+// sample counts).
+let peakRuns = 0;
+{
+  const edges = runs.flatMap((r) => [
+    { t: r.start, d: 1 },
+    { t: r.end, d: -1 },
+  ]);
+  edges.sort((a, b) => a.t - b.t || a.d - b.d);
+  let now = 0;
+  for (const e of edges) peakRuns = Math.max(peakRuns, (now += e.d));
+}
+if (queueConcurrency > 0) {
+  report(`more than ${queueConcurrency} active jobs in the queue at a sample (max seen ${maxActive})`, maxActive > queueConcurrency ? [`${maxActive} active`] : []);
+  report(`more than ${queueConcurrency} handler runs at once (max seen ${peakRuns})`, peakRuns > queueConcurrency ? [`${peakRuns} runs at once`] : []);
+}
 if (crashes.length > 0) report("processes that crashed (not killed by the test)", crashes);
 
 // --- report ------------------------------------------------------------------------------
@@ -341,6 +411,7 @@ console.log(`  planned failures     ${errorsMatching(/planned failure/)}`);
 console.log(`  log lines cut short  ${malformed}`);
 console.log(`  elapsed              ${(elapsedMs / 1000).toFixed(1)}s${finishedAt === null ? " (deadline reached or a process crashed)" : ""}`);
 console.log(`  throughput           ${Math.round(finished / (elapsedMs / 1000))} jobs/s (finished jobs / elapsed, while enqueueing and killing)`);
+console.log(`  concurrency          at most ${maxActive} active jobs (database samples), ${peakRuns} handler runs at once${queueConcurrency > 0 ? ` (limit ${queueConcurrency})` : " (no limit)"}`);
 console.log("");
 let failed = false;
 for (const [check, items] of Object.entries(problems)) {
@@ -351,6 +422,10 @@ for (const [check, items] of Object.entries(problems)) {
 }
 console.log("");
 console.log(failed ? `FAILED (seed ${seed})` : `passed (seed ${seed})`);
-if (values.keep || failed) console.log(`  database and logs kept in ${dir}`);
-else rmSync(dir, { recursive: true, force: true });
+if (values.keep || failed) console.log(`  database and logs kept in ${dir}${backend === "postgres" ? ` (PostgreSQL schema ${schema})` : ""}`);
+else {
+  rmSync(dir, { recursive: true, force: true });
+  if (backend === "postgres") await (setup as unknown as { db: { exec(s: string): Promise<void> } }).db.exec(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+}
+await setup.close();
 process.exit(failed ? 1 : 0);

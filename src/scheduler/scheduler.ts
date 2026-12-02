@@ -23,6 +23,8 @@ export interface ScheduleInput {
 export class Scheduler {
   private timer?: NodeJS.Timeout;
   private ticking = false;
+  /** The tick in progress, so that stop() can wait for it. */
+  private current?: Promise<unknown>;
   private logger: Logger;
 
   constructor(private conveyor: Conveyor) {
@@ -38,16 +40,18 @@ export class Scheduler {
     this.timer = setInterval(() => {
       if (this.ticking) return;
       this.ticking = true;
-      this.tick()
+      this.current = this.tick()
         .catch((err) => this.logger.error("scheduler tick failed", { err }))
         .finally(() => (this.ticking = false));
     }, intervalMs);
     this.timer.unref();
   }
 
-  stop(): void {
+  /** Stop ticking, and resolve once a tick in progress has finished. */
+  async stop(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
+    await this.current;
   }
 
   /** Fire all due schedules once. Returns the ids of jobs enqueued. */

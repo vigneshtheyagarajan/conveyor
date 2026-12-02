@@ -119,3 +119,11 @@ export function historyState(events: Pick<JobEvent, "type" | "data">[]): string 
 export function rowState(job: Pick<Job, "state">): string {
   return job.state === "waiting" || job.state === "delayed" ? "queued" : job.state;
 }
+
+/** Node's own warnings on stderr (node:sqlite is "experimental"): not Conveyor's output. */
+export const withoutNodeWarnings = (stderr: string) =>
+  stderr
+    .split("\n")
+    .filter((l) => !/ExperimentalWarning|--trace-warnings/.test(l))
+    .join("\n")
+    .trim();

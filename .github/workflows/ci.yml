@@ -21,3 +21,36 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+
+  # The whole suite with a real PostgreSQL server, on the oldest supported major, the one
+  # developed against, and the newest. `npm test` always runs the PostgreSQL store on PGlite;
+  # CONVEYOR_TEST_DATABASE_URL adds the contract on the server, the races between connections,
+  # LISTEN/NOTIFY, migrations in separate processes, export/import and the end-to-end runs.
+  # The same commands as locally: scripts/pg-dev.sh, then CONVEYOR_TEST_DATABASE_URL=... npm test.
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [14, 16, 17]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: conveyor_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      CONVEYOR_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/conveyor_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test

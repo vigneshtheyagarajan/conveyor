@@ -6,6 +6,9 @@ import { main } from "../../src/cli/index.js";
 import { MIGRATIONS } from "../../src/storage/migrations.js";
 import type { Job } from "../../src/core/types.js";
 import { SqliteStore } from "../../src/storage/sqlite-store.js";
+import { checksumOf } from "../../src/storage/migrate.js";
+import { existsSync, readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tempDir } from "../helpers.js";
 
 let tmp: ReturnType<typeof tempDir>;
@@ -16,6 +19,9 @@ beforeEach(() => {
   db = tmp.file();
   vi.stubEnv("CONVEYOR_DB", "");
   vi.stubEnv("CONVEYOR_LOG_LEVEL", "");
+  // These tests are about SQLite: a PostgreSQL URL in the developer's environment must not apply.
+  vi.stubEnv("CONVEYOR_DATABASE_URL", "");
+  vi.stubEnv("CONVEYOR_AUTO_MIGRATE", "");
 });
 
 afterEach(() => {
@@ -35,6 +41,16 @@ async function cli(...args: string[]) {
   } finally {
     o.mockRestore();
     e.mockRestore();
+  }
+}
+
+/** Look at the database the CLI wrote, without migrating it. */
+async function withStoreUnmigrated<T>(fn: (store: SqliteStore) => T): Promise<T> {
+  const store = new SqliteStore(db);
+  try {
+    return fn(store);
+  } finally {
+    await store.close();
   }
 }
 
@@ -179,6 +195,95 @@ describe("migrate", () => {
     const res = await cli("migrate");
     expect(res.code).toBe(1);
     expect(res.stderr).toMatch(new RegExp(`^error: database schema version 99 is newer than this version of Conveyor supports \\(${MIGRATIONS.length}\\)`));
+  });
+
+  const checksum = (i: number) => checksumOf(MIGRATIONS[i]!);
+
+  it("--status on a file that doesn't exist shows everything pending, without creating it", async () => {
+    const res = await cli("migrate", "--status");
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain(`sqlite ${db} (does not exist yet): schema version 0, this release: ${MIGRATIONS.length}`);
+    expect(res.stdout).toContain(`    1  jobs                                 ${checksum(0)}`);
+    expect(res.stdout).toContain(`    9  job dependencies and flows           ${checksum(8)}`);
+    expect(existsSync(db)).toBe(false);
+  });
+
+  it("--status shows what a database has, including migrations applied before history was kept", async () => {
+    const legacy = new DatabaseSync(db);
+    for (const sql of MIGRATIONS.slice(0, 7)) legacy.exec(sql);
+    legacy.exec("PRAGMA user_version = 7");
+    legacy.close();
+    const before = readFileSync(db);
+    const res = await cli("migrate", "--status");
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain(`    7  pending webhook deliveries index     ${checksum(6)}  UNRECORDED: recorded by the next \`conveyor migrate\``);
+    expect(res.stdout).toMatch(/pending:\n {4}8 {2}one unfinished job per unique key/);
+    expect(readFileSync(db)).toEqual(before); // read-only: not even switched to WAL
+    const dry = await cli("migrate", "--dry-run");
+    expect(dry.stdout).toContain("would record 7 migration(s) applied before history was kept: 1, 2, 3, 4, 5, 6, 7");
+    expect(dry.stdout).toContain(`-- migration 8 (one unfinished job per unique key), sha256 ${checksum(7)}`);
+    expect(dry.stdout).toContain("CREATE UNIQUE INDEX idx_jobs_unique_unfinished");
+    expect(readFileSync(db)).toEqual(before);
+
+    expect((await cli("migrate")).code).toBe(0);
+    const after = JSON.parse((await cli("migrate", "--status", "--json")).stdout);
+    expect(after).toMatchObject({ backend: "sqlite", exists: true, version: MIGRATIONS.length, pending: [], error: null });
+    expect(after.applied.map((m: { status: string; appliedAt: number | null }) => [m.status, m.appliedAt === null])).toEqual(
+      MIGRATIONS.map((_, i) => ["ok", i < 7]),
+    );
+    expect((await cli("migrate", "--dry-run")).stdout).toContain("nothing to run: the schema is up to date");
+  });
+
+  it("--status reports an edited migration and exits 1; migrate refuses it instead of running it again", async () => {
+    expect((await cli("migrate")).code).toBe(0);
+    await withStoreUnmigrated((s) => s.db.prepare("UPDATE schema_migrations SET checksum = 'edited' WHERE version = 2").run());
+    const status = await cli("migrate", "--status");
+    expect(status.code).toBe(1);
+    expect(status.stdout).toContain(`    2  queues                               edited  CHANGED: this release's SQL has checksum ${checksum(1)}`);
+    expect(status.stdout).toContain("error: migrate would refuse this database: migration 2 (queues) was changed after it was applied");
+    const run = await cli("migrate");
+    expect(run.code).toBe(1);
+    expect(run.stderr).toContain("migration 2 (queues) was changed after it was applied");
+  });
+
+  it("with CONVEYOR_AUTO_MIGRATE=false, other commands refuse a database that is behind; migrate still migrates", async () => {
+    vi.stubEnv("CONVEYOR_AUTO_MIGRATE", "false");
+    const refused = await cli("jobs");
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("database schema version 0 is behind this version of Conveyor (9), and automatic migration is off");
+    expect((await cli("migrate")).code).toBe(0);
+    expect((await cli("jobs")).code).toBe(0);
+  });
+});
+
+describe("export", () => {
+  it("writes the SQLite database to a file, one JSON line per row between a header and a footer", async () => {
+    await cli("enqueue", "q", "x");
+    await cli("enqueue", "q", "y");
+    const claimed = await withStore(async (s) => s.claimNext({ queues: ["q"], workerId: "w", leaseToken: "t", leaseExpiresAt: Date.now() + 1000, now: Date.now() }));
+    expect(claimed).toBeDefined();
+    const out = tmp.file("dump.jsonl");
+    const res = await cli("export", "--out", out);
+    expect(res.code).toBe(0);
+    expect(res.stderr).toMatch(/^exported \d+ rows from .*: queues 0, webhooks 0, api_tokens 0, schedules 0, jobs 2, job_dependencies 0, job_events 3,/);
+    expect(res.stderr).toContain("warning: 1 job was active (leased to a worker of the old database) when exported");
+    const lines = readFileSync(out, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(lines[0]).toMatchObject({ format: "conveyor-export", formatVersion: 1, schemaVersion: MIGRATIONS.length, source: "sqlite" });
+    expect(lines.filter((l) => l.t === "jobs")).toHaveLength(2);
+    expect(lines.at(-1)).toMatchObject({ end: true, activeJobs: 1, tables: { jobs: { rows: 2, checksum: expect.stringMatching(/^[0-9a-f]{64}$/) } } });
+  });
+
+  it("refuses a missing file, and a PostgreSQL URL (export reads SQLite)", async () => {
+    expect((await cli("export", "--out", tmp.file("x.jsonl"))).stderr).toContain(`no SQLite database at ${db}`);
+    vi.stubEnv("CONVEYOR_DATABASE_URL", "postgres://localhost/x");
+    const res = await main(["export"]).catch((e) => e);
+    expect(res).toBe(1);
+  });
+
+  it("import refuses to run without a PostgreSQL URL", async () => {
+    const res = await cli("import", tmp.file("x.jsonl"));
+    expect(res).toMatchObject({ code: 1, stderr: expect.stringContaining("import writes to PostgreSQL: set CONVEYOR_DATABASE_URL") });
+    expect((await cli("import")).stderr).toContain("import needs the export file (or - for stdin)");
   });
 });
 

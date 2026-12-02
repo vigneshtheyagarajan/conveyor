@@ -214,10 +214,17 @@ describe("queue settings and stats", () => {
   });
 
   it.each<[string, Record<string, number>, RegExp]>([
-    ["negative concurrency", { concurrency: -1 }, /queue limits must be non-negative/],
-    ["a negative rate limit", { rateLimitMax: -1 }, /non-negative/],
+    ["negative concurrency", { concurrency: -1 }, /^concurrency must be a non-negative integer$/],
+    ["a negative rate limit", { rateLimitMax: -1 }, /^rateLimitMax must be a non-negative integer$/],
     ["a rate limit without an interval", { rateLimitMax: 5 }, /rateLimitIntervalMs is required when rateLimitMax is set/],
-    ["zero default attempts", { defaultMaxAttempts: 0 }, /defaultMaxAttempts must be >= 1/],
+    ["zero default attempts", { defaultMaxAttempts: 0 }, /^defaultMaxAttempts must be a positive integer$/],
+    // Whole numbers only: backends store these in integer columns.
+    ["a fractional concurrency", { concurrency: 1.5 }, /^concurrency must be a non-negative integer$/],
+    ["a fractional rate limit", { rateLimitMax: 2.5, rateLimitIntervalMs: 1000 }, /^rateLimitMax must be a non-negative integer$/],
+    ["a fractional rate interval", { rateLimitMax: 2, rateLimitIntervalMs: 0.5 }, /^rateLimitIntervalMs must be a non-negative integer$/],
+    ["fractional default attempts", { defaultMaxAttempts: 2.5 }, /^defaultMaxAttempts must be a positive integer$/],
+    ["a concurrency of 1e300", { concurrency: 1e300 }, /^concurrency must be a non-negative integer$/],
+    ["a NaN concurrency", { concurrency: Number.NaN }, /^concurrency must be a non-negative integer$/],
   ])("rejects %s", async (_label, patch, message) => {
     const { conveyor } = await setup({ clock: manualClock() });
     await expect(conveyor.updateQueue("q", patch)).rejects.toThrow(message);

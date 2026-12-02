@@ -16,6 +16,7 @@ import type {
   WebhookDelivery,
 } from "../core/types.js";
 import { JOB_STATES } from "../core/types.js";
+import type { MigrationStatus } from "./migrate.js";
 import type { Json } from "../util/json.js";
 
 export interface ClaimParams {
@@ -134,9 +135,37 @@ export interface InsertResult {
   settled: JobTransition[];
 }
 
+/**
+ * The schema version every backend's migrations end at. A version means the same logical schema
+ * (tables, columns, constraints) in every backend, so a migration that changes it is added to each
+ * backend's list in the same change, and this number goes up by one. `migrate()` returns it.
+ */
+export const SCHEMA_VERSION = 9;
+
+/** Called when another process may have made work available. */
+export interface QueueWatchHandlers {
+  /** Jobs may have become claimable in `queue` (a hint to look, never data). */
+  onWake(queue: string): void;
+  /** Hints may have been missed (the connection was lost and is back): look once, everywhere. */
+  onReconnect?(): void;
+}
+
+export interface QueueWatch {
+  close(): Promise<void>;
+}
+
 // Persistence contract
 export interface Store {
+  /**
+   * Optional: be told as soon as another process (or connection) makes jobs claimable, so idle
+   * workers needn't wait for their next poll. Undefined (or resolving to undefined) where the
+   * backend can't: workers then find work by polling, as with SQLite.
+   */
+  watchQueues?(handlers: QueueWatchHandlers): Promise<QueueWatch | undefined>;
+  /** Bring the schema up to date (see storage/migrate.ts) and return its version. */
   migrate(): Promise<number>;
+  /** Where the schema stands (applied, pending, refused), changing nothing. */
+  migrationStatus(): Promise<MigrationStatus>;
   close(): Promise<void>;
 
   // jobs

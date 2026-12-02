@@ -77,7 +77,7 @@ Jobs can depend on other jobs; see [Dependencies and flows](#dependencies-and-fl
 
 | Term | Meaning |
 | --- | --- |
-| Queue | A named stream of jobs. Created on first use; settings via `PUT /v1/queues/:name`. A queue's `concurrency` limit holds across all processes sharing the database. Its rate limit (`rateLimitMax` per `rateLimitIntervalMs`) is enforced **per process**: each `serve` and `worker` process has its own token bucket, so N processes can together claim up to N times the configured rate. |
+| Queue | A named stream of jobs. Created on first use; settings via `PUT /v1/queues/:name` (whole numbers: `concurrency`, `rateLimitMax` and `rateLimitIntervalMs` are 0 or more, `defaultMaxAttempts` 1 or more). A queue's `concurrency` limit holds across all processes sharing the database. Its rate limit (`rateLimitMax` per `rateLimitIntervalMs`) is enforced **per process**: each `serve` and `worker` process has its own token bucket, so N processes can together claim up to N times the configured rate. |
 | Job | `{queue, name, payload}` plus options. `name` selects the handler. |
 | Lease | Time-limited claim on a job by one worker, extended by heartbeats. |
 | Dependency | A job that must finish before another can run. The waiting job is `blocked`. |
@@ -92,11 +92,17 @@ Delivery is **at-least-once**. Write idempotent handlers. See [docs/architecture
 | --- | --- | --- |
 | `priority` | `0` | -1000..1000, higher first |
 | `delayMs` / `runAt` | now | Earliest run time. `delayMs` is at most 100 years; `runAt` must be between 1970-01-01 and 9999-12-31T23:59:59.999Z |
-| `maxAttempts` | queue default (3) | Including the first attempt |
+| `maxAttempts` | queue default (3) | Including the first attempt; a positive integer up to 2^53 - 1 |
 | `backoff` | exponential 1s → 10m, jitter | `{type: "fixed"|"linear"|"exponential", ...}`; each delay setting is at most 100 years |
-| `timeoutMs` | `0` (none) | Per-attempt limit. The handler's signal aborts; the failure is recorded, and the retry can start, only once the handler has stopped |
-| `uniqueKey` | – | Return the existing job while one with this key is unfinished (in the same queue; enforced by the database, across processes). A dead or cancelled job can't be retried while a newer job holds its key. A `blocked` job holds its key too |
+| `timeoutMs` | `0` (none) | Per-attempt limit, at most 2147483647 ms (about 24.8 days, the longest a timer can wait). The handler's signal aborts; the failure is recorded, and the retry can start, only once the handler has stopped |
+| `uniqueKey` | – | 1-256 characters, no NUL. Return the existing job while one with this key is unfinished (in the same queue; enforced by the database, across processes). A dead or cancelled job can't be retried while a newer job holds its key. A `blocked` job holds its key too |
 | `dependsOn` | – | Job ids (or `{jobId, onFailure}`) that must finish first; at most 1000. The job is `blocked` until they have |
+
+Times are whole milliseconds. `delayMs`, `runAt`, `timeoutMs`, the `backoff` settings and
+`retryInMs` (in `fail()`) are rounded to the nearest millisecond (`Math.round`, so .5 rounds up)
+before they are checked against their limits and stored; a negative value is refused even if it
+would round to 0. The HTTP API only accepts integers for these. An error message recorded for a
+failed job has every NUL character replaced with U+FFFD.
 
 ## Dependencies and flows
 
@@ -315,6 +321,60 @@ Environment variables (see `.env.example`):
 | `CONVEYOR_WEBHOOK_MAX_ATTEMPTS` | `5` |
 | `CONVEYOR_RETENTION_MS` | 7 days. Completed and cancelled jobs older than this are deleted, unless a job that depends on them is unfinished; dead jobs are kept. `0` keeps everything |
 | `CONVEYOR_MAX_PAYLOAD_BYTES` | `262144` |
+| `CONVEYOR_DATABASE_URL` | unset: SQLite. A `postgres://` or `postgresql://` URL uses PostgreSQL instead (see [PostgreSQL](#postgresql)); anything else is refused |
+| `CONVEYOR_AUTO_MIGRATE` | `true`: every process brings the schema up to date on start. `false`: a process whose database is behind refuses to start; run `conveyor migrate` |
+| `CONVEYOR_DATABASE_SCHEMA` | `conveyor`. PostgreSQL only: the schema that holds Conveyor's tables, created on first start. A lowercase identifier (`a-z`, `0-9`, `_`; not starting with a digit or `pg_`). Every table name is qualified with it, so an application's own tables (say, its own `jobs`) never clash, whatever `search_path` is |
+| `CONVEYOR_DATABASE_POOL_SIZE` | `10`. PostgreSQL only: the most connections each process opens (1-1000) |
+| `CONVEYOR_DATABASE_CONNECT_TIMEOUT_MS` | `10000`. PostgreSQL only: how long to wait for a connection (to open one, or for one to be free in the pool) |
+| `CONVEYOR_DATABASE_LISTEN` | `true`. PostgreSQL only: idle workers in other processes are woken at once by LISTEN/NOTIFY when work arrives. `false`: they find it by polling (needed behind a pooler in transaction mode) |
+| `CONVEYOR_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS` | `60000`. PostgreSQL only: the server ends a session left idle inside a transaction this long (a backstop for a stalled process); `0` for no limit |
+| `CONVEYOR_DATABASE_STATEMENT_TIMEOUT_MS` | `30000`. PostgreSQL only: the longest a statement may run (`statement_timeout`); `0` for no limit. Migrations are not limited |
+
+Every numeric setting is a whole number: `1.5`, `1e3` and `-1` are refused at startup, with an
+error naming the variable. `CONVEYOR_PORT` is 0-65535 (0 picks a free port) and
+`CONVEYOR_RETENTION_MS` may be 0; the others must be at least 1. The settings that drive timers
+(`CONVEYOR_LEASE_MS`, `CONVEYOR_HEARTBEAT_MS`, the two intervals and `CONVEYOR_WEBHOOK_TIMEOUT_MS`)
+are at most 2147483647 (about 24.8 days), the longest a timer can wait. The same rules apply to
+settings passed in code (`new Conveyor({ config })`, `createRuntime(overrides)`).
+
+## PostgreSQL
+
+SQLite is the default and needs nothing installed. For workers on several hosts, or workers in
+other processes woken the moment work arrives, use PostgreSQL 14 or newer:
+
+```bash
+npm install pg           # an optional peer dependency
+export CONVEYOR_DATABASE_URL="postgres://user:password@db.internal:5432/app"
+conveyor serve           # and `conveyor worker ...` anywhere; every process migrates on start
+```
+
+Both backends pass the same store contract and keep the same guarantees (docs/architecture.md,
+"PostgreSQL"). **[docs/postgres.md](docs/postgres.md)** covers setup and every setting,
+migrations (`conveyor migrate --status`, `--dry-run`, `CONVEYOR_AUTO_MIGRATE`), moving a SQLite
+database over (`conveyor export` / `conveyor import`, and what happens to running jobs),
+LISTEN/NOTIFY wake-ups and PgBouncer, the trade-offs (lower throughput per worker; per-process webhooks, metrics and rate
+limits; clock sync) and benchmark numbers.
+
+### Migrations (both backends)
+
+```bash
+conveyor migrate             # apply what is pending (processes starting together take turns)
+conveyor migrate --status    # what is applied (with checksums and when) and what is pending
+conveyor migrate --dry-run   # the SQL migrate would run; changes nothing
+```
+
+Applied migrations are recorded with a checksum in `schema_migrations`. A database whose applied
+migration was edited since, or that a newer release wrote, is refused at startup with an error
+naming it, and nothing is run again. For SQLite users, the new `schema_migrations` table is the
+only change to an existing database.
+
+### Stopping
+
+`serve` and `worker` stop on SIGINT or SIGTERM: they stop taking new work, let the work in progress
+finish (requests being handled, running jobs up to `shutdownTimeoutMs`, a scheduler tick,
+maintenance tasks, webhook deliveries), then close the database (for PostgreSQL, its pool and its
+LISTEN connection), so the process exits with nothing left open. `runtime.stop()` does the same
+when Conveyor is embedded.
 
 ## Development
 

@@ -1,4 +1,4 @@
-export { Conveyor, MAX_DELAY_MS, MAX_DEPENDENCIES, MAX_FLOW_JOBS, MAX_RUN_AT, type ConveyorOptions } from "./core/conveyor.js";
+export { Conveyor, MAX_DELAY_MS, MAX_DEPENDENCIES, MAX_FLOW_JOBS, MAX_RUN_AT, MAX_TIMEOUT_MS, type ConveyorOptions } from "./core/conveyor.js";
 export { flowStatus, planFlow, type FlowPlan, type PlannedEdge } from "./core/flow.js";
 export { loadConfig, DEFAULT_CONFIG, type ConveyorConfig } from "./core/config.js";
 export * from "./core/errors.js";
@@ -8,7 +8,13 @@ export * from "./core/types.js";
 export { Broker, type Lease, type FailOptions } from "./broker/broker.js";
 export { Maintenance } from "./broker/maintenance.js";
 export type { FlowCancellation, JobTransition, NewFlow, Store, TransitionResult } from "./storage/store.js";
-export { SqliteStore } from "./storage/sqlite-store.js";
+export { SCHEMA_VERSION } from "./storage/store.js";
+export { SqliteStore, type SqliteStoreOptions } from "./storage/sqlite-store.js";
+// PostgreSQL. Importing these doesn't load "pg" (an optional peer dependency): only connecting does.
+export { PostgresStore, connectPostgresStore, DEFAULT_SCHEMA, type ConnectOptions, type PostgresStoreOptions } from "./storage/postgres/postgres-store.js";
+export type { Db, Queryable } from "./storage/postgres/db.js";
+export { createStore, chooseStore, type CreateStoreOptions, type StoreChoice } from "./storage/create-store.js";
+export type { MigrationStatus, AppliedMigration, Migration } from "./storage/migrate.js";
 export { Worker, JobTimeoutError, WorkerShutdownError, type WorkerOptions } from "./worker/worker.js";
 export { HandlerRegistry, type JobHandler, type JobContext } from "./worker/handlers.js";
 export { threaded, type ThreadedOptions } from "./worker/thread-runner.js";
