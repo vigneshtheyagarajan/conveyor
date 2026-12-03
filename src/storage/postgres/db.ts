@@ -72,6 +72,24 @@ export function retryDelayMs(attempt: number, random = Math.random): number {
 export const sqlState = (err: unknown): string | undefined => (err as { code?: unknown })?.code as string | undefined;
 
 /**
+ * Set, in the async context of a Db.transaction's `fn`, while that `fn` runs; cleared when it
+ * returns (the transaction commits then), so code that outlives it sees it closed.
+ */
+const openTransaction = new AsyncLocalStorage<{ open: boolean }>();
+/** Every Db made by wrapDb: its query runs on the pool, outside any transaction. */
+const pools = new WeakSet<object>();
+
+/**
+ * Whether a query through `q` belongs to a transaction that is still open: the call runs inside a
+ * Db.transaction's `fn`, before it returned, and `q` is not the pool. (A transaction's client,
+ * or a wrapper of it, is the only other thing there; after the `fn` has returned, nothing is.)
+ * What must be written in the same transaction as a change (its events) checks this first.
+ */
+export function isOpenTransaction(q: Queryable): boolean {
+  return openTransaction.getStore()?.open === true && !pools.has(q);
+}
+
+/**
  * A Db over a driver, with two safeguards:
  * - Retries of transactions PostgreSQL rolled back because of a deadlock or serialization failure.
  * - A query on the pool (or a nested transaction) while a transaction is open in the same async
@@ -101,7 +119,7 @@ export function wrapDb(driver: Driver, options: { onRetry?: (err: unknown, attem
       throw new Error(`${what} while a transaction is open in the same call: use the transaction's client (a bug in the store)`);
     }
   };
-  return {
+  const db: Db = {
     query: async (sql, params) => {
       outside("a query on the pool");
       open();
@@ -119,7 +137,18 @@ export function wrapDb(driver: Driver, options: { onRetry?: (err: unknown, attem
         (async () => {
           for (let attempt = 1; ; attempt++) {
             try {
-              return await driver.transaction((tx) => inTransaction.run(true, () => fn(tx)));
+              return await driver.transaction((tx) =>
+                inTransaction.run(true, () => {
+                  const state = { open: true };
+                  return openTransaction.run(state, async () => {
+                    try {
+                      return await fn(tx);
+                    } finally {
+                      state.open = false;
+                    }
+                  });
+                }),
+              );
             } catch (err) {
               if (!RETRYABLE.has(sqlState(err) ?? "") || attempt >= MAX_ATTEMPTS) throw err;
               options.onRetry?.(err, attempt);
@@ -139,6 +168,8 @@ export function wrapDb(driver: Driver, options: { onRetry?: (err: unknown, attem
         await driver.close();
       })()),
   };
+  pools.add(db);
+  return db;
 }
 
 /**

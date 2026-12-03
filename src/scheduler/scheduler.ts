@@ -85,7 +85,7 @@ export class Scheduler {
       payload: schedule.payload,
       scheduleId: schedule.id,
     });
-    const outcome = await this.store.fireSchedule({
+    const { outcome, events } = await this.store.fireSchedule({
       scheduleId: schedule.id,
       slot: schedule.nextRunAt,
       cron: schedule.cron,
@@ -105,8 +105,8 @@ export class Scheduler {
       this.logger.info("skipping run; previous run still in progress", { schedule: schedule.name });
       return null;
     }
-    this.conveyor.announceEnqueued(job);
-    this.conveyor.events.emit("schedule.fired", schedule.id, job.id);
+    // job.enqueued, then schedule.fired.
+    this.conveyor.publish(events);
     return job.id;
   }
 
@@ -192,13 +192,13 @@ export class Scheduler {
   /** Enqueue a run now without changing the schedule's timing. */
   async trigger(id: string): Promise<string> {
     const s = await this.get(id);
-    const job = await this.conveyor.enqueue({
+    // The job and schedule.fired are recorded (and published) together.
+    const job = await this.conveyor.enqueueScheduleRun({
       queue: s.queue,
       name: s.jobName,
       payload: s.payload,
       scheduleId: s.id,
     });
-    this.conveyor.events.emit("schedule.fired", s.id, job.id);
     return job.id;
   }
 

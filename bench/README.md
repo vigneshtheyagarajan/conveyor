@@ -110,6 +110,121 @@ sessions); compare within a table. One uncontended claim takes 7.5 ms on Postgre
 0.3 ms on SQLite, and a completion 6 ms against 0.3 ms: a claim is 8 round trips of 0.4-0.5 ms
 here, and the server's own time per claim is under 2 ms. See docs/postgres.md, "Benchmarks".
 
+## The event log's cost (schema version 10)
+
+Every change now writes its events to the event log in its own transaction, and on PostgreSQL the
+workers also run the event sequencer (`bench/worker.ts` starts one, as `conveyor worker` does).
+Measured against the commit before the event log (295aa3a, in a separate worktree with its own
+bench scripts), alternated in one session, before then after in each round; 4 processes × 1,
+5000 no-op jobs, `--runs 3`, median of each invocation (its three runs in brackets). PostgreSQL is
+the development server (`scripts/pg-dev.sh`, same host). The machine sped up during the session,
+so compare within a round:
+
+| Round | SQLite before | SQLite after | Change | PostgreSQL before | PostgreSQL after | Change |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 1632 (1293, 1632, 1839) | 1132 (1132, 1183, 1099) | -31% | 323 (346, 323, 313) | 245 (234, 245, 265) | -24% |
+| 2 | 2407 (2407, 2287, 2449) | 1479 (1479, 1639, 1194) | -39% | 393 (358, 393, 414) | 293 (279, 293, 342) | -25% |
+| 3 | 2268 (2268, 2279, 2211) | 1706 (1706, 1757, 1610) | -25% | 398 (351, 398, 404) | 309 (309, 330, 266) | -22% |
+
+No duplicate handler runs in any run. On PostgreSQL the cost is mostly round trips: a claim and a
+completion went from 16 statements per job to 18 (each writes its events in one more statement;
+counted by wrapping the driver in one process). On SQLite it is the rows themselves: each event is
+a row of about 700 bytes of JSON, and each commit writes more pages to the WAL, which matters most
+with several processes taking turns on the write lock.
+
+Two changes made during this measurement, each a large part of the cost before it:
+
+- Processes that run a sequencer no longer send a NOTIFY with every transaction that writes
+  events: PostgreSQL wakes every listening connection for each notifying commit, and with every
+  claim and completion doing it, throughput on this 4-CPU machine fell to a quarter. Their own
+  sequencer is nudged in-process instead; only processes without one (the CLI) notify.
+- The event table has no index on `uid` or `job_id` and no AUTOINCREMENT: nothing queried them,
+  and each was one more page written by every commit.
+
+### Bringing the cost down
+
+What changed (docs/architecture.md, "Cost on the write path"):
+
+- PostgreSQL: a transaction's events go in its last statement, with the job's history row and the
+  NOTIFY wake-ups (one statement of data-modifying CTEs); enqueueing inserts the job and its history
+  in one statement; a completion reads its queue's concurrency in the UPDATE's `RETURNING` and no
+  longer re-reads the flows of the jobs it has in hand; `Broker.complete` no longer reads the job
+  before its conditional update. Statements per job (enqueue + claim + complete, counted by wrapping
+  the driver): 22 before the event log, 25 with it, **19** now.
+- SQLite: an event's position is its row id, so the log has no secondary index and the counter row
+  isn't written on each commit (a trigger keeps a high-water mark when the newest events are
+  deleted). WAL written per job (claim + complete, one process): 81.8 KiB before the event log,
+  109.0 KiB with it, **92.3 KiB** now.
+
+Measured in one session, in the same way as above (4 processes × 1, 5000 no-op jobs, `--runs 3`,
+median of each invocation with its runs in brackets), alternating three trees: the commit before
+the event log ("baseline", 295aa3a), the event log as it was at the start of this change
+("before"), and this change ("after"), in the order baseline, before, after, after, before,
+baseline for each backend:
+
+| | Baseline | Before | After | After vs baseline | After vs before |
+| --- | --- | --- | --- | --- | --- |
+| SQLite, round 1 | 1783 (1633, 1783, 1927) | 1528 (1316, 1703, 1528) | 1587 (1587, 1475, 1633) | -11% | +4% |
+| SQLite, round 2 | 2078 (1999, 2078, 2332) | 1577 (1577, 1632, 1270) | 1767 (1800, 1767, 1688) | -15% | +12% |
+| PostgreSQL, round 1 | 433 (450, 415, 433) | 336 (336, 330, 359) | 423 (402, 423, 432) | -2% | +26% |
+| PostgreSQL, round 2 | 492 (442, 492, 539) | 345 (335, 345, 346) | 402 (428, 402, 374) | -18% | +17% |
+
+No duplicate handler runs in any run. Averaging the two rounds: on PostgreSQL the event log's cost
+went from 26% to 11% of baseline throughput, on SQLite from 20% to 13%. **The 10% goal is not met
+on either backend** by these averages (PostgreSQL's round 1 is within it; its round 2 baseline sped
+up from run to run, to 539 jobs/s in its last run, as this machine does within a session). What
+is left, by our reading (not measured separately): on PostgreSQL, the sequencer (each event row is written again when it gets its position,
+and each worker runs a sequencer) and the larger rows; on SQLite, the event row itself, about 1.3
+pages more per commit.
+
+### One more attempt, and a larger measurement
+
+What the rest of the PostgreSQL cost was, measured in one process (1000 jobs claimed and
+completed, WAL from `pg_current_wal_insert_lsn()`): 2.45 KiB of WAL per job before the event log;
+with it, 4.29 KiB for the jobs' own transactions plus 1.93 KiB when the sequencer gives their
+events positions (each event row is written again by that UPDATE). And the event statement itself
+was expensive to plan: with unnest() and ORDINALITY, `EXPLAIN ANALYZE` showed about 0.27 ms planning
+and 0.46 ms running it, against about 0.1 ms each for the same insert as a `VALUES` list. It runs in
+nearly every transaction, three times per job, and PostgreSQL plans every statement (no named
+prepared statements, for PgBouncer). So: the event and history inserts are now `VALUES` lists for up
+to 50 rows (arrays beyond), and the NOTIFYs are a `VALUES` list too. Statements per job: 18. The
+second write by the sequencer stays (see docs/architecture.md, "Cost on the write path"). Nothing
+changed on SQLite in this attempt. (Tried and dropped: moving the event JSON out of line with
+`toast_tuple_target`, so the sequencer's UPDATE would copy a pointer; PostgreSQL only toasts rows
+over about 2 KB whatever that setting says, and these are about 700 bytes.)
+
+Then measured: the commit before the event log ("baseline"), this attempt's starting point
+("start") and its result ("end"), alternated in one session (baseline, start, end / end, start,
+baseline / baseline, start, end), 3 invocations each of `--runs 3`, 4 processes × 1, 5000 no-op
+jobs; PostgreSQL first, then SQLite. Per invocation: median (its three runs).
+
+| | Baseline | Start | End |
+| --- | --- | --- | --- |
+| PostgreSQL, round 1 | 300 (294, 300, 358) | 283 (283, 222, 320) | 334 (361, 330, 334) |
+| PostgreSQL, round 2 | 316 (316, 310, 366) | 254 (245, 254, 265) | 283 (271, 283, 288) |
+| PostgreSQL, round 3 | 385 (385, 390, 355) | 352 (360, 352, 290) | 310 (310, 312, 293) |
+| SQLite, round 1 | 1727 (1727, 1348, 1886) | 891 (1139, 879, 891) | 1467 (836, 1467, 1501) |
+| SQLite, round 2 | 1692 (1492, 1692, 1744) | 1279 (1251, 1537, 1279) | 1511 (1511, 1556, 1066) |
+| SQLite, round 3 | 1459 (1498, 1406, 1459) | 1219 (1126, 1390, 1219) | 1110 (1286, 1110, 649) |
+
+Median of all nine runs of each, and the spread (lowest to highest run):
+
+| | Baseline | Start | End | End vs baseline |
+| --- | --- | --- | --- | --- |
+| PostgreSQL | 355 (294-390) | 283 (222-360) | 310 (271-361) | **-12.7%** (start: -20.3%) |
+| SQLite | 1498 (1348-1886) | 1219 (879-1537) | 1286 (649-1556) | **-14.2%** (start: -18.6%) |
+
+No duplicate handler runs in any of the 54 runs. **The 10% goal is still not met**: by about 3 points
+on PostgreSQL and 4 on SQLite, by the pooled medians. How much to trust them: "start" and "end"
+are the same code on SQLite, and came out 5% apart pooled and up to 65% apart in one round (891 vs
+1467 in round 1): this session the machine's noise is larger than the effect being measured. Runs
+that look machine-dominated: the whole first SQLite "start" invocation (right after the PostgreSQL
+runs, load average 6.8), SQLite "end" run 1 of round 1 (836) and run 3 of round 3 (649), and
+PostgreSQL "start" run 2 of round 1 (222). The load average stayed between 3 and 7 throughout (four
+worker processes on four CPUs, plus PostgreSQL). Per-round comparisons swing from +11% (PostgreSQL
+round 1) to -24% (SQLite round 3); start-to-end on PostgreSQL is up in two rounds of three and +9.5%
+pooled, in line with the planning time saved, but within this session's noise.
+
 ## Wake-up latency (PostgreSQL)
 
 ```sh

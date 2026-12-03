@@ -54,7 +54,7 @@ describe.each(backends)("stopping the runtime on $name", ({ env }) => {
 });
 
 describe.runIf(TEST_DATABASE_URL)("stopping a worker that listens for wake-ups (PostgreSQL)", () => {
-  it("runs the jobs it was woken for, then closes the listener and the pool: the process exits by itself", async () => {
+  it("runs the jobs it was woken for, sequences their events, then closes the listener, the sequencer and the pool: the process exits by itself", async () => {
     const schema = testSchema("wstop");
     const WORKER = fileURLToPath(new URL("../fixtures/worker-stop.ts", import.meta.url));
     try {
@@ -62,8 +62,9 @@ describe.runIf(TEST_DATABASE_URL)("stopping a worker that listens for wake-ups (
         env: { ...process.env, CONVEYOR_DATABASE_URL: TEST_DATABASE_URL, CONVEYOR_DATABASE_SCHEMA: schema },
         timeout: 60_000,
       });
-      // Its poll interval is 60 s: the five jobs ran because it was woken.
-      expect(JSON.parse(stdout)).toEqual({ done: 5, left: [] });
+      // Its poll intervals are 60 s: the five jobs ran because it was woken, and their 15 events
+      // got their positions because the sequencer was nudged.
+      expect(JSON.parse(stdout)).toEqual({ done: 5, positions: Array.from({ length: 15 }, (_, i) => i + 1), left: [] });
     } finally {
       const admin = await connectPg(TEST_DATABASE_URL!, { poolSize: 1 });
       await admin.exec(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);

@@ -1,0 +1,194 @@
+// The metrics folded from the event log: what they are, how an event changes them, and how they
+// are rendered. One place, so every process computes them the same way from the same events.
+//
+// The "metrics" consumer of the event log (MetricsFolder) turns each event into increments
+// (foldEvents) and adds them to metric_samples in the transaction that moves its cursor: each
+// event is counted once, whichever process folds it, and every process renders the same values
+// from the table (renderSamples). Webhook delivery latency isn't an event: the dispatcher records
+// it the same way (observe) when it records a delivery's success.
+//
+// Label cardinality is bounded: at most metricsMaxQueues distinct queue labels; a queue seen after
+// that is counted under queue="other" (capQueues).
+import type { StoredEvent } from "../storage/store.js";
+
+export interface FoldedMetric {
+  name: string;
+  help: string;
+  type: "counter" | "histogram";
+  /** Upper bounds of a histogram's buckets, in seconds (+Inf is implied). */
+  buckets?: readonly number[];
+}
+
+/** Seconds: from milliseconds to an hour (queue wait, run time). */
+const JOB_SECONDS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 900, 3600] as const;
+
+export const METRICS = {
+  enqueued: { name: "conveyor_jobs_enqueued_total", help: "Jobs enqueued (and brought back by a retry), by queue", type: "counter" },
+  completed: { name: "conveyor_jobs_completed_total", help: "Jobs completed successfully, by queue", type: "counter" },
+  failed: { name: "conveyor_jobs_failed_total", help: "Job attempts that failed (reaped ones included), by queue", type: "counter" },
+  dead: { name: "conveyor_jobs_dead_total", help: "Jobs moved to the dead state, by queue", type: "counter" },
+  reaped: { name: "conveyor_jobs_reaped_total", help: "Jobs whose lease expired, by queue", type: "counter" },
+  cancelledByDependency: {
+    name: "conveyor_jobs_cancelled_by_dependency_total",
+    help: "Jobs cancelled without running because a dependency failed or was cancelled, by queue",
+    type: "counter",
+  },
+  flows: { name: "conveyor_flows_finished_total", help: "Flow verdicts recorded, by event", type: "counter" },
+  wait: {
+    name: "conveyor_job_wait_seconds",
+    help: "Queue wait: from when a job was due (its enqueue, or the run time it was given) to when a worker started it, by queue",
+    type: "histogram",
+    buckets: JOB_SECONDS,
+  },
+  duration: { name: "conveyor_job_duration_seconds", help: "Run duration: from a job's start to its completion, by queue", type: "histogram", buckets: JOB_SECONDS },
+  blocked: {
+    name: "conveyor_job_blocked_seconds",
+    help: "Time a job spent blocked on its dependencies before it was released, by queue",
+    type: "histogram",
+    buckets: [0.1, 1, 10, 60, 300, 900, 3600, 14400, 86400],
+  },
+  webhookLatency: {
+    name: "conveyor_webhook_delivery_seconds",
+    help: "Webhook delivery latency: from an event to its successful delivery, by the event's queue (none for flow verdicts)",
+    type: "histogram",
+    buckets: [0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 1800],
+  },
+} as const satisfies Record<string, FoldedMetric>;
+
+/** An increment of one stored sample (metric_samples row). */
+export interface MetricSample {
+  name: string;
+  /** The queue label; "" for a metric without one. */
+  queue: string;
+  /** Other labels, rendered: e.g. `event="flow.completed"`; "" for none. */
+  labels: string;
+  /** "" for a counter; a bucket's bound, "+Inf", "sum" or "count" for a histogram. */
+  le: string;
+  value: number;
+}
+
+/** The queue label past the cap. */
+export const OTHER_QUEUE = "other";
+
+const counter = (m: FoldedMetric, queue: string, labels = ""): MetricSample => ({ name: m.name, queue, labels, le: "", value: 1 });
+
+/** One observation of a histogram: its bucket (the smallest bound it fits under, or +Inf), sum and count. */
+export function observe(m: FoldedMetric, queue: string, seconds: number): MetricSample[] {
+  const value = Math.max(0, seconds);
+  const bound = m.buckets!.find((b) => value <= b);
+  return [
+    { name: m.name, queue, labels: "", le: bound === undefined ? "+Inf" : String(bound), value: 1 },
+    { name: m.name, queue, labels: "", le: "sum", value },
+    { name: m.name, queue, labels: "", le: "count", value: 1 },
+  ];
+}
+
+interface JobData {
+  job: { queue: string; runAt: number; startedAt: number | null; finishedAt: number | null; terminatedBy: string | null };
+  blockedMs?: number;
+}
+
+/** What one event changes. */
+export function foldEvent(e: StoredEvent): MetricSample[] {
+  if (e.type === "flow.completed" || e.type === "flow.failed") return [counter(METRICS.flows, "", `event="${e.type}"`)];
+  if (!e.type.startsWith("job.")) return [];
+  const { job, blockedMs } = e.data as unknown as JobData;
+  const q = job.queue;
+  switch (e.type) {
+    case "job.enqueued":
+      return [counter(METRICS.enqueued, q)];
+    case "job.claimed":
+      return job.startedAt === null ? [] : observe(METRICS.wait, q, (job.startedAt - job.runAt) / 1000);
+    case "job.completed":
+      return [counter(METRICS.completed, q), ...(job.startedAt !== null && job.finishedAt !== null ? observe(METRICS.duration, q, (job.finishedAt - job.startedAt) / 1000) : [])];
+    case "job.failed":
+      return [counter(METRICS.failed, q)];
+    case "job.dead":
+      return [counter(METRICS.dead, q)];
+    case "job.reaped":
+      return [counter(METRICS.reaped, q)];
+    case "job.unblocked":
+      return observe(METRICS.blocked, q, (blockedMs ?? 0) / 1000);
+    case "job.cancelled":
+      return job.terminatedBy !== null ? [counter(METRICS.cancelledByDependency, q)] : [];
+    default:
+      return [];
+  }
+}
+
+/** The increments of a batch of events, added up. */
+export function foldEvents(events: StoredEvent[]): MetricSample[] {
+  return mergeSamples(events.flatMap(foldEvent));
+}
+
+const sampleKey = (s: MetricSample) => `${s.name}\u0000${s.queue}\u0000${s.labels}\u0000${s.le}`;
+
+/** Samples with the same key added up. */
+export function mergeSamples(samples: MetricSample[]): MetricSample[] {
+  const out = new Map<string, MetricSample>();
+  for (const s of samples) {
+    const k = sampleKey(s);
+    const prev = out.get(k);
+    out.set(k, prev ? { ...prev, value: prev.value + s.value } : { ...s });
+  }
+  return [...out.values()];
+}
+
+/**
+ * Bound the queue labels: `known` are the queues already in the table. A new queue gets its own
+ * label while fewer than `cap` queues have one; after that it is counted as "other". Used by the
+ * stores with the queues they read in the same transaction.
+ */
+export function capQueues(samples: MetricSample[], known: Iterable<string>, cap: number): MetricSample[] {
+  const queues = new Set([...known].filter((q) => q !== "" && q !== OTHER_QUEUE));
+  return mergeSamples(
+    samples.map((s) => {
+      if (s.queue === "" || s.queue === OTHER_QUEUE || queues.has(s.queue)) return s;
+      if (queues.size < cap) {
+        queues.add(s.queue);
+        return s;
+      }
+      return { ...s, queue: OTHER_QUEUE };
+    }),
+  );
+}
+
+const esc = (v: string) => v.replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/"/g, '\\"');
+
+/** The label set of a sample, rendered (sorted by name, like the registry's), then `extra` (le). */
+function labelText(s: Pick<MetricSample, "queue" | "labels">, extra?: string): string {
+  const parts = [...(s.labels ? s.labels.split(",") : []), ...(s.queue !== "" ? [`queue="${esc(s.queue)}"`] : [])].sort();
+  if (extra) parts.push(extra);
+  return parts.length > 0 ? `{${parts.join(",")}}` : "";
+}
+
+/**
+ * The folded metrics in Prometheus text format, from the stored samples: counters as they are;
+ * histograms with cumulative buckets (_bucket{le=...}, then +Inf), _sum and _count.
+ */
+export function renderSamples(rows: MetricSample[]): string[] {
+  const lines: string[] = [];
+  for (const m of Object.values(METRICS) as FoldedMetric[]) {
+    lines.push(`# HELP ${m.name} ${m.help}`, `# TYPE ${m.name} ${m.type}`);
+    const mine = rows.filter((r) => r.name === m.name);
+    const series = new Map<string, MetricSample[]>();
+    for (const r of mine) series.set(`${r.queue}\u0000${r.labels}`, [...(series.get(`${r.queue}\u0000${r.labels}`) ?? []), r]);
+    for (const rs of [...series.values()].sort((a, b) => labelText(a[0]!).localeCompare(labelText(b[0]!)))) {
+      const s = rs[0]!;
+      if (m.type === "counter") {
+        lines.push(`${m.name}${labelText(s)} ${rs.reduce((n, r) => n + r.value, 0)}`);
+        continue;
+      }
+      const count = (le: string) => rs.filter((r) => r.le === le).reduce((n, r) => n + r.value, 0);
+      let cumulative = 0;
+      for (const b of m.buckets!) {
+        cumulative += count(String(b));
+        lines.push(`${m.name}_bucket${labelText(s, `le="${b}"`)} ${cumulative}`);
+      }
+      lines.push(`${m.name}_bucket${labelText(s, 'le="+Inf"')} ${count("count")}`);
+      lines.push(`${m.name}_sum${labelText(s)} ${count("sum")}`);
+      lines.push(`${m.name}_count${labelText(s)} ${count("count")}`);
+    }
+  }
+  return lines;
+}

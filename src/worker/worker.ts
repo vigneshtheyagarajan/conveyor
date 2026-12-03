@@ -237,7 +237,8 @@ export class Worker {
 
   private async execute(lease: Lease): Promise<void> {
     const { job, token } = lease;
-    const log = this.logger.child({ jobId: job.id, queue: job.queue, name: job.name, attempt: job.attempts });
+    // The job's trace context (given when it was enqueued) on every log line of its run.
+    const log = this.logger.child({ jobId: job.id, queue: job.queue, name: job.name, attempt: job.attempts, ...(job.traceparent ? { traceparent: job.traceparent } : {}) });
     const controller = new AbortController();
     let finish!: () => void;
     const done = new Promise<void>((r) => (finish = r));

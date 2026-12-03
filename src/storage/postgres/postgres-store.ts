@@ -28,6 +28,11 @@
 //   reason. The primary key on flow_events stays as the last line of defence.
 // - Schedules: the schedule row is locked FOR UPDATE with the slot in the WHERE clause: a second
 //   scheduler waits, then finds the slot moved on.
+// - Queue settings (updateQueue): the queue's advisory lock exclusively, then its row FOR UPDATE;
+//   only the patched columns are written.
+// - Events: every change writes its events through its own transaction's client (recordEvents
+//   refuses anything else), after the rows it changed. Positions are given after commit, by
+//   sequenceEvents, one round at a time under an advisory lock (see its comment).
 //
 // Lock order, so that concurrent transitions can't deadlock: a transaction locks parents before
 // children, and several rows of one kind in id order. Jobs get ids that increase with creation
@@ -36,8 +41,10 @@
 // retry and an insert of a job with the same key that depends on the retried job can deadlock.
 // A deadlock PostgreSQL detects (that one, or a cascade through rows created out of order)
 // rolls the transaction back and Db.transaction runs it again.
-import { createHash } from "node:crypto";
-import { ConflictError, ValidationError } from "../../core/errors.js";
+import { createHash, randomUUID } from "node:crypto";
+import { ConflictError, NotFoundError, ValidationError } from "../../core/errors.js";
+import type { RecordedEvent } from "../../core/events.js";
+import { capQueues, type MetricSample } from "../../metrics/fold.js";
 import type {
   ApiToken,
   Dependency,
@@ -66,7 +73,18 @@ import {
   decideChild,
   decideFlowVerdict,
   decideRelease,
+  defaultQueue,
   dependencyAlreadyFailed,
+  EventOutsideTransactionError,
+  eventRow,
+  eventsFor,
+  mergeQueueSettings,
+  patchedKeys,
+  QUEUE_COLUMNS,
+  toConsumer,
+  toStoredEvent,
+  checkSynchronous,
+  type Transition,
   dependencyNotFound,
   errorText,
   FAILED_STATES,
@@ -88,12 +106,27 @@ import {
 } from "../shared.js";
 import {
   emptyCounts,
+  type ClaimDeliveriesParams,
   type ClaimParams,
+  type ClaimResult,
+  type ConsumeResult,
+  type ConsumerWrites,
+  type EventConsumer,
+  type EventLogStats,
+  type EventWatchHandlers,
+  type MetricIncrements,
+  type PruneResult,
   type ExpireLeaseParams,
-  type FireOutcome,
+  type FireResult,
   type FireScheduleParams,
   type FlowCancellation,
+  type InsertFlowResult,
+  type InsertOptions,
   type InsertResult,
+  type PromoteResult,
+  type QueuePatch,
+  type QueueUpdate,
+  type StoredEvent,
   type JobTransition,
   type NewFlow,
   type NewJobEvent,
@@ -103,8 +136,9 @@ import {
   type SchedulePatch,
   type Store,
   type TransitionResult,
+  webhookConsumer,
 } from "../store.js";
-import { checkSchemaName, quoteIdent, sqlState, type Db, type Listener, type Queryable, type Row } from "./db.js";
+import { checkSchemaName, isOpenTransaction, quoteIdent, sqlState, type Db, type Listener, type Queryable, type Row } from "./db.js";
 import { PG_MIGRATIONS, PG_SCHEMA_MIGRATIONS, withSchema } from "./migrations.js";
 
 export interface PostgresStoreOptions {
@@ -129,16 +163,28 @@ export function channelOf(schema: string): string {
 
 export const DEFAULT_SCHEMA = "conveyor";
 
+/**
+ * The payload of the notification a transaction that wrote events sends (on the schema's channel,
+ * with the queues' wake-ups): it can't be a queue name, which starts with a letter or digit.
+ */
+export const EVENTS_NUDGE = "*events";
+
 const UNFINISHED_SQL = UNFINISHED_STATES.map((s) => `'${s}'`).join(", ");
 const UNIQUE_INDEX = "idx_jobs_unique_unfinished";
 /** Conflict target of the partial unique index on unfinished jobs' keys. */
+/** Rows an INSERT writes as a VALUES list (a parameter per value) before it uses arrays instead. */
+const MAX_VALUES_ROWS = 50;
+
+/** Jobs inserted by one multi-row statement at most (each takes a parameter per column). */
+const MAX_ROWS_PER_INSERT = 100;
+
 const ON_KEY_CONFLICT = `ON CONFLICT (queue, unique_key) WHERE unique_key IS NOT NULL AND state IN (${UNFINISHED_SQL}) DO NOTHING`;
 
 const JOB_COLUMNS = [
   "id", "queue", "name", "payload", "state", "priority", "attempts", "max_attempts", "backoff", "timeout_ms",
   "run_at", "created_at", "updated_at", "started_at", "finished_at", "worker_id", "lease_token",
   "lease_expires_at", "progress", "result", "last_error", "unique_key", "schedule_id", "flow_id", "flow_key",
-  "terminated_by",
+  "terminated_by", "traceparent",
 ] as const; // prettier-ignore
 
 function jobValues(job: Job): unknown[] {
@@ -169,17 +215,46 @@ function jobValues(job: Job): unknown[] {
     job.flowId ?? null,
     job.flowKey ?? null,
     job.terminatedBy ?? null,
+    job.traceparent ?? null,
   ];
+}
+
+/** A transition's result before its events are recorded. */
+type Changed = Omit<TransitionResult, "events">;
+
+/** A row of a job's history (job_events). */
+type HistoryRow = NewJobEvent;
+
+/** What a transaction writes with its events, in the same statement (recordEvents). */
+interface Tail {
+  history?: HistoryRow[];
+  /** Queues to NOTIFY: work became claimable in them. */
+  wake?: Iterable<string>;
 }
 
 const placeholders = (n: number, from = 1) => Array.from({ length: n }, (_, i) => `$${i + from}`).join(", ");
 
 export class PostgresStore implements Store {
+  /** Transactions commit in any order: positions are given after commit (sequenceEvents). */
+  readonly positionsOnInsert = false;
   readonly db: Db;
   readonly schema: string;
   /** Qualified table names. */
   private readonly t: Record<
-    "jobs" | "queues" | "events" | "schedules" | "webhooks" | "deliveries" | "tokens" | "deps" | "flowEvents" | "migrations",
+    | "jobs"
+    | "queues"
+    | "events"
+    | "schedules"
+    | "webhooks"
+    | "deliveries"
+    | "tokens"
+    | "deps"
+    | "flowEvents"
+    | "migrations"
+    | "log"
+    | "sequence"
+    | "consumers"
+    | "metrics",
     string
   >;
   private readonly q: string;
@@ -189,6 +264,9 @@ export class PostgresStore implements Store {
   /** One listener connection for every watcher in this process, while there are any. */
   private listener?: Promise<Listener | undefined>;
   private watchers = new Set<QueueWatchHandlers>();
+  private eventWatchers = new Set<EventWatchHandlers>();
+  /** Sequencers running in this process (see sequencerRunning). */
+  private localSequencers = 0;
 
   constructor(options: PostgresStoreOptions) {
     this.db = options.db;
@@ -207,6 +285,10 @@ export class PostgresStore implements Store {
       deps: `${q}.job_dependencies`,
       flowEvents: `${q}.flow_events`,
       migrations: `${q}.schema_migrations`,
+      log: `${q}.events`,
+      sequence: `${q}.event_sequence`,
+      consumers: `${q}.event_consumers`,
+      metrics: `${q}.metric_samples`,
     };
   }
 
@@ -283,6 +365,7 @@ export class PostgresStore implements Store {
 
   async close(): Promise<void> {
     this.watchers.clear();
+    this.eventWatchers.clear();
     await this.stopListening();
     await this.db.close();
   }
@@ -299,23 +382,54 @@ export class PostgresStore implements Store {
   async watchQueues(handlers: QueueWatchHandlers): Promise<QueueWatch | undefined> {
     if (!this.listenEnabled || !this.db.listen) return undefined;
     this.watchers.add(handlers);
+    await this.listen();
+    return {
+      close: async () => {
+        this.watchers.delete(handlers);
+        await this.stopListeningIfUnused();
+      },
+    };
+  }
+
+  /**
+   * Be told when another connection has committed events (EVENTS_NUDGE), for the sequencer. On
+   * the same listener connection as queue wake-ups.
+   */
+  async watchEvents(handlers: EventWatchHandlers): Promise<QueueWatch | undefined> {
+    if (!this.listenEnabled || !this.db.listen) return undefined;
+    this.eventWatchers.add(handlers);
+    await this.listen();
+    return {
+      close: async () => {
+        this.eventWatchers.delete(handlers);
+        await this.stopListeningIfUnused();
+      },
+    };
+  }
+
+  sequencerRunning(running: boolean): void {
+    this.localSequencers = Math.max(0, this.localSequencers + (running ? 1 : -1));
+  }
+
+  /** The one listener connection of this store, started by the first watcher. */
+  private async listen(): Promise<void> {
     this.listener ??= this.db
-      .listen(this.channel, {
-        onNotify: (queue) => {
-          for (const w of this.watchers) w.onWake(queue);
+      .listen!(this.channel, {
+        onNotify: (payload) => {
+          if (payload === EVENTS_NUDGE) for (const w of this.eventWatchers) w.onEvents();
+          else for (const w of this.watchers) w.onWake(payload);
         },
         onReconnect: () => {
           for (const w of this.watchers) w.onReconnect?.();
+          for (const w of this.eventWatchers) w.onReconnect?.();
         },
       })
       .catch(() => undefined);
     await this.listener;
-    return {
-      close: async () => {
-        this.watchers.delete(handlers);
-        if (this.watchers.size === 0) await this.stopListening();
-      },
-    };
+  }
+
+  private async stopListeningIfUnused(): Promise<void> {
+    if (this.watchers.size === 0 && this.eventWatchers.size === 0) await this.stopListening();
   }
 
   private async stopListening(): Promise<void> {
@@ -334,24 +448,267 @@ export class PostgresStore implements Store {
   }
 
   /** Queues to wake for these jobs: those now waiting, and (for a job that left active) a queue with a limit, which has a free slot now. */
-  private async queuesToWake(tx: Queryable, jobs: Job[], leftActive?: Job): Promise<string[]> {
+  private async queuesToWake(tx: Queryable, jobs: Job[], leftActive?: Job, concurrency?: number): Promise<string[]> {
     const queues = jobs.filter((j) => j.state === "waiting").map((j) => j.queue);
     if (leftActive) {
-      const limited = (await tx.query<{ n: number }>(`SELECT concurrency AS n FROM ${this.t.queues} WHERE name = $1`, [leftActive.queue])).rows[0];
-      if (limited && limited.n > 0) queues.push(leftActive.queue);
+      const limit = concurrency ?? (await tx.query<{ n: number }>(`SELECT concurrency AS n FROM ${this.t.queues} WHERE name = $1`, [leftActive.queue])).rows[0]?.n ?? 0;
+      if (limit > 0) queues.push(leftActive.queue);
     }
     return queues;
+  }
+
+  /** In a RETURNING clause on jobs: the job's queue's concurrency limit (0 if none), for queuesToWake. */
+  private get queueConcurrencySql(): string {
+    return `COALESCE((SELECT q.concurrency FROM ${this.t.queues} q WHERE q.name = ${this.t.jobs}.queue), 0) AS queue_concurrency`;
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // The event log
+
+  /**
+   * Write a transition's events (eventsFor) to the log through `tx`, which must be the client of
+   * the transaction that made the change, still open: anything else is refused. They get ids in
+   * their order, and no position: sequenceEvents gives positions once they have committed.
+   *
+   * One statement, the transaction's last, also carries what the transaction still had to write
+   * (`tail`): the changed job's history rows and the wake-ups (NOTIFY) for queues with new work, so
+   * that recording the events costs no round trip of its own. A transition with nothing to
+   * record, write or notify sends nothing.
+   */
+  private async recordEvents(tx: Queryable, t: Transition, tail: Tail = {}): Promise<RecordedEvent[]> {
+    if (!isOpenTransaction(tx)) throw new EventOutsideTransactionError();
+    const events = eventsFor(t);
+    const history = tail.history ?? [];
+    // Unless this process runs a sequencer of its own (which its own commits nudge in-process),
+    // a nudge to sequencers elsewhere: NOTIFY, delivered when this transaction commits.
+    // PostgreSQL wakes every listening connection for each notifying commit, so processes that
+    // sequence their own events don't send it. The queues' wake-ups are sent either way.
+    const notify = [...new Set(tail.wake ?? [])];
+    if (events.length > 0 && this.localSequencers === 0) notify.push(EVENTS_NUDGE);
+    if (events.length === 0 && history.length === 0 && notify.length === 0) return [];
+
+    const rows = events.map(eventRow);
+    const uids = events.map(() => randomUUID());
+    const params: unknown[] = [];
+    const param = (v: unknown) => `$${params.push(v)}`;
+    // Plain VALUES lists for the usual few rows: this statement runs in nearly every transaction,
+    // and a VALUES insert plans in a fraction of the time unnest() with ORDINALITY took (measured:
+    // ~0.2 ms against ~0.7 ms planning and running). Large batches use the arrays (one parameter
+    // per column, however many rows).
+    const ctes: string[] = [];
+    if (history.length > 0) ctes.push(`history AS (${this.historySql(history, params)})`);
+    if (events.length > 0) {
+      const values =
+        events.length <= MAX_VALUES_ROWS
+          ? `VALUES ${rows
+              .map((r, i) => `(${[uids[i], r.type, r.jobId, r.queue, r.flowId, r.orderKey, r.data, r.at, r.traceparent].map(param).join(", ")})`)
+              .join(", ")}`
+          : `SELECT uid, type, job_id, queue, flow_id, order_key, data, at, traceparent
+               FROM unnest(${param(uids)}::text[], ${param(rows.map((r) => r.type))}::text[], ${param(rows.map((r) => r.jobId))}::text[],
+                           ${param(rows.map((r) => r.queue))}::text[], ${param(rows.map((r) => r.flowId))}::text[], ${param(rows.map((r) => r.orderKey))}::text[],
+                           ${param(rows.map((r) => r.data))}::text[], ${param(rows.map((r) => r.at))}::bigint[], ${param(rows.map((r) => r.traceparent))}::text[])
+                    WITH ORDINALITY AS e(uid, type, job_id, queue, flow_id, order_key, data, at, traceparent, n)
+              ORDER BY n`;
+      ctes.push(`inserted AS (INSERT INTO ${this.t.log} (uid, type, job_id, queue, flow_id, order_key, data, at, traceparent) ${values} RETURNING id, uid)`);
+    }
+    // What the statement returns: the events' ids, then (a row of nulls) the NOTIFYs, which run
+    // only if the query reads them. Data-modifying CTEs always run.
+    const selects: string[] = [];
+    if (events.length > 0) selects.push("SELECT id, uid FROM inserted");
+    if (notify.length > 0) {
+      const channel = param(this.channel);
+      selects.push(`SELECT NULL, NULL FROM (VALUES ${notify.map((n) => `(pg_notify(${channel}, ${param(n)}))`).join(", ")}) AS nudge(done)`);
+    }
+    let sql: string;
+    if (selects.length > 0) sql = `${ctes.length > 0 ? `WITH ${ctes.join(",\n")}\n` : ""}${selects.join("\nUNION ALL\n")}`;
+    else sql = this.historySql(history, params); // history alone
+    const res = await tx.query<{ id: number | null; uid: string | null }>(sql, params);
+    const ids = new Map(res.rows.filter((r) => r.uid !== null).map((r) => [r.uid!, Number(r.id)]));
+    return events.map((e, i) => ({ ...e, id: ids.get(uids[i]!)!, uid: uids[i]!, position: null, traceparent: rows[i]!.traceparent }));
+  }
+
+  /**
+   * A transition's result with its events recorded, in one statement with the job's history row
+   * (`history`) and the wake-ups for the queues it gave work to (queuesToWake; `concurrency`: the
+   * job's queue's limit if the caller already read it, for a job that left active).
+   */
+  private async withEvents(tx: Queryable, changed: Changed, t: Transition, history: HistoryRow[] = [], concurrency?: number): Promise<TransitionResult> {
+    const wake = await this.queuesToWake(tx, [changed.job, ...changed.dependents.map((d) => d.job)], changed.from === "active" ? changed.job : undefined, concurrency);
+    return { ...changed, events: await this.recordEvents(tx, t, { history, wake }) };
+  }
+
+  /**
+   * Give committed events their positions, in id order, up to `limit`. Identity values are drawn
+   * when a row is inserted, but transactions commit in any order, so a reader going by id could
+   * pass an id whose transaction commits later, and never see it. Positions are given here
+   * instead, after commit, one round at a time (an advisory lock; a round that finds it held does
+   * nothing), and each round commits before the next can start: positions become visible in
+   * order, so a reader that has seen position p has seen every position before it.
+   *
+   * A job's events stay in order: each is written while its transaction holds the job's row, so
+   * the earlier one had committed (and was visible) before the later one was written; they are
+   * given positions in the same round, in id order, or the earlier one in an earlier round.
+   */
+  async sequenceEvents(limit: number): Promise<number> {
+    return this.db.transaction(async (tx) => {
+      const lock = await tx.query<{ ok: boolean }>("SELECT pg_try_advisory_xact_lock(hashtext('conveyor:sequence'), hashtext($1)) AS ok", [this.schema]);
+      if (!lock.rows[0]!.ok) return 0;
+      // One statement, after the lock (so its snapshot sees every round that committed before):
+      // pick the committed rows without a position, in id order; move the counter by their number
+      // (not at all for none); number them from where it was.
+      const res = await tx.query<{ n: number }>(
+        `WITH picked AS (
+           SELECT id, row_number() OVER (ORDER BY id) AS n FROM (
+             SELECT id FROM ${this.t.log} WHERE position IS NULL ORDER BY id LIMIT $1) p),
+         total AS (SELECT count(*) AS c FROM picked),
+         bumped AS (
+           INSERT INTO ${this.t.sequence} (id, last_position) SELECT 1, c FROM total WHERE c > 0
+             ON CONFLICT (id) DO UPDATE SET last_position = ${this.t.sequence}.last_position + excluded.last_position
+           RETURNING last_position),
+         numbered AS (
+           UPDATE ${this.t.log} e SET position = b.last_position - t.c + p.n
+             FROM picked p, bumped b, total t
+            WHERE e.id = p.id AND e.position IS NULL
+           RETURNING 1)
+         SELECT count(*) AS n FROM numbered`,
+        [limit],
+      );
+      return Number(res.rows[0]!.n);
+    });
+  }
+
+  async listEvents(opts: { after?: number; limit?: number } = {}): Promise<StoredEvent[]> {
+    return (await this.db.query(`SELECT * FROM ${this.t.log} WHERE position > $1 ORDER BY position LIMIT $2`, [opts.after ?? 0, opts.limit ?? null])).rows.map(
+      toStoredEvent,
+    );
+  }
+
+  /** The last position given, as a SQL expression: 0 before any event. */
+  private get lastPositionSql(): string {
+    return `COALESCE((SELECT last_position FROM ${this.t.sequence} WHERE id = 1), 0)`;
+  }
+
+  async registerConsumer(name: string, from: "start" | "end", now: number): Promise<EventConsumer> {
+    // "end": after the last position given. Events committed but not yet sequenced get later
+    // positions, so the consumer still sees them.
+    const position = from === "end" ? this.lastPositionSql : `COALESCE((SELECT min(position) - 1 FROM ${this.t.log}), ${this.lastPositionSql})`;
+    const row = (
+      await this.db.query(
+        `WITH created AS (
+           INSERT INTO ${this.t.consumers} (name, position, updated_at) VALUES ($1, ${position}, $2)
+           ON CONFLICT (name) DO NOTHING RETURNING *)
+         SELECT * FROM created UNION ALL SELECT * FROM ${this.t.consumers} WHERE name = $1 AND NOT EXISTS (SELECT 1 FROM created)`,
+        [name, now],
+      )
+    ).rows[0];
+    // Registered at the same moment by another connection: the insert waited for it and did
+    // nothing, and this statement's snapshot predates its row. Read it now.
+    return toConsumer(row ?? (await this.db.query(`SELECT * FROM ${this.t.consumers} WHERE name = $1`, [name])).rows[0]!);
+  }
+
+  async listConsumers(): Promise<EventConsumer[]> {
+    return (await this.db.query(`SELECT * FROM ${this.t.consumers} ORDER BY name`)).rows.map(toConsumer);
+  }
+
+  async deleteConsumer(name: string): Promise<boolean> {
+    return (await this.db.query(`DELETE FROM ${this.t.consumers} WHERE name = $1`, [name])).rowCount > 0;
+  }
+
+  /**
+   * The cursor row is locked FOR UPDATE SKIP LOCKED: a second process consuming under the same
+   * name at the same moment doesn't wait, it finds the consumer busy. The events are read after
+   * the lock, in a new statement, so they start after the cursor the previous batch committed;
+   * positions become visible in order (sequenceEvents), so no event can appear behind the cursor.
+   */
+  async consumeEvents(name: string, limit: number, handle: (events: StoredEvent[]) => ConsumerWrites | void, now: number): Promise<ConsumeResult> {
+    return this.db.transaction(async (tx): Promise<ConsumeResult> => {
+      const row = (await tx.query<{ position: number }>(`SELECT position FROM ${this.t.consumers} WHERE name = $1 FOR UPDATE SKIP LOCKED`, [name])).rows[0];
+      if (!row) {
+        const exists = (await tx.query(`SELECT 1 FROM ${this.t.consumers} WHERE name = $1`, [name])).rows.length > 0;
+        if (exists) return { status: "busy" };
+        throw new NotFoundError(`event consumer ${name} is not registered`);
+      }
+      const events = (await tx.query(`SELECT * FROM ${this.t.log} WHERE position > $1 ORDER BY position LIMIT $2`, [row.position, limit])).rows.map(toStoredEvent);
+      if (events.length === 0) return { status: "consumed", events, position: row.position };
+      const writes = checkSynchronous(handle(events)) ?? {};
+      for (const d of writes.deliveries ?? []) await this.insertDeliveryRow(tx, d);
+      if (writes.metrics) await this.addMetricSamples(tx, writes.metrics);
+      const position = events.at(-1)!.position!;
+      await tx.query(`UPDATE ${this.t.consumers} SET position = $1, updated_at = $2 WHERE name = $3`, [position, now, name]);
+      return { status: "consumed", events, position };
+    });
+  }
+
+  async eventLogStats(): Promise<EventLogStats> {
+    // One statement for the totals, one for the consumers: each a consistent snapshot.
+    const totals = (
+      await this.db.query<{ n: number; unsequenced: number; oldest: number | null; last: number; oldest_unsequenced_at: number | null }>(
+        `SELECT (SELECT count(*) FROM ${this.t.log}) AS n,
+                (SELECT count(*) FROM ${this.t.log} WHERE position IS NULL) AS unsequenced,
+                (SELECT min(position) FROM ${this.t.log}) AS oldest,
+                ${this.lastPositionSql} AS last,
+                (SELECT at FROM ${this.t.log} WHERE position IS NULL ORDER BY id LIMIT 1) AS oldest_unsequenced_at`,
+      )
+    ).rows[0]!;
+    const consumers = (
+      await this.db.query<Row & { first_at: number | null }>(
+        `SELECT c.*, (SELECT at FROM ${this.t.log} e WHERE e.position > c.position ORDER BY e.position LIMIT 1) AS first_at
+           FROM ${this.t.consumers} c ORDER BY c.name`,
+      )
+    ).rows.map((r) => {
+      const c = toConsumer(r);
+      const times = [r.first_at, totals.oldest_unsequenced_at].filter((t): t is number => t !== null && t !== undefined).map(Number);
+      return { ...c, backlog: Math.max(0, Number(totals.last) - c.position) + Number(totals.unsequenced), oldestUnprocessedAt: times.length ? Math.min(...times) : null };
+    });
+    return {
+      rows: Number(totals.n),
+      unsequenced: Number(totals.unsequenced),
+      oldestUnsequencedAt: totals.oldest_unsequenced_at === null ? null : Number(totals.oldest_unsequenced_at),
+      lastPosition: Number(totals.last),
+      oldestPosition: totals.oldest === null ? null : Number(totals.oldest),
+      consumers,
+    };
+  }
+
+  /**
+   * Each DELETE reads the lowest cursor in its own statement: a cursor moving meanwhile only moves
+   * up, so what it read is never too high, and an unprocessed event is never deleted. Unsequenced
+   * rows (position NULL) are never candidates. Rows are picked in a CTE (once) and locked SKIP
+   * LOCKED, so two pruners don't wait on each other.
+   */
+  async pruneEvents(before: number, limit: number, maxRows: number): Promise<PruneResult> {
+    const processed = `position IS NOT NULL AND position <= COALESCE((SELECT min(position) FROM ${this.t.consumers}), 9223372036854775807)`;
+    const expired = (
+      await this.db.query(
+        `WITH picked AS (SELECT id FROM ${this.t.log} WHERE ${processed} AND at < $1 ORDER BY position LIMIT $2 FOR UPDATE SKIP LOCKED)
+         DELETE FROM ${this.t.log} e USING picked WHERE e.id = picked.id`,
+        [before, limit],
+      )
+    ).rowCount;
+    let rows = Number((await this.db.query<{ n: number }>(`SELECT count(*) AS n FROM ${this.t.log}`)).rows[0]!.n);
+    let trimmed = 0;
+    if (maxRows > 0 && rows > maxRows) {
+      trimmed = (
+        await this.db.query(
+          `WITH picked AS (SELECT id FROM ${this.t.log} WHERE ${processed} ORDER BY position LIMIT $1 FOR UPDATE SKIP LOCKED)
+           DELETE FROM ${this.t.log} e USING picked WHERE e.id = picked.id`,
+          [Math.min(rows - maxRows, limit)],
+        )
+      ).rowCount;
+      rows -= trimmed;
+    }
+    return { expired, trimmed, rows, overCap: maxRows > 0 ? Math.max(0, rows - maxRows) : 0 };
   }
 
   // ---------------------------------------------------------------------------------------------
   // Jobs
 
-  async insertJob(job: Job): Promise<void> {
+  async insertJob(job: Job): Promise<RecordedEvent[]> {
     checkStorable(job);
-    await this.db.transaction(async (tx) => {
+    return this.db.transaction(async (tx) => {
       if (job.uniqueKey !== null && UNFINISHED_STATES.includes(job.state)) await this.lockKey(tx, job.queue, job.uniqueKey);
       await this.insertJobRow(tx, job);
-      await this.wake(tx, job.state === "waiting" ? [job.queue] : []);
+      return this.recordEvents(tx, { kind: "insert", inserted: [job], settled: [] }, { wake: job.state === "waiting" ? [job.queue] : [] });
     });
   }
 
@@ -363,22 +720,34 @@ export class PostgresStore implements Store {
     return res.rowCount;
   }
 
-  async insertJobs(jobs: Job[], events: NewJobEvent[], dependencies: DependencyEdge[] = []): Promise<InsertResult> {
+  async insertJobs(jobs: Job[], events: NewJobEvent[], dependencies: DependencyEdge[] = [], options: InsertOptions = {}): Promise<InsertResult> {
     jobs.forEach(checkStorable);
-    return this.db.transaction((tx) => this.insertBatch(tx, jobs, events, dependencies, true));
+    return this.db.transaction(async (tx) => {
+      const { stored, inserted, settled, wake } = await this.insertBatch(tx, jobs, events, dependencies, true);
+      return { jobs: stored, settled, events: await this.recordEvents(tx, { kind: "insert", inserted, settled, firedSchedule: options.firedSchedule }, { wake }) };
+    });
   }
 
-  async insertFlow(flow: NewFlow): Promise<JobTransition[]> {
+  async insertFlow(flow: NewFlow): Promise<InsertFlowResult> {
     checkFlow(flow);
     flow.jobs.forEach(checkStorable);
-    return this.db.transaction(async (tx) => (await this.insertBatch(tx, flow.jobs, flow.events, flow.dependencies, false)).settled);
+    return this.db.transaction(async (tx) => {
+      const { inserted, settled, wake } = await this.insertBatch(tx, flow.jobs, flow.events, flow.dependencies, false);
+      return { settled, events: await this.recordEvents(tx, { kind: "insert", inserted, settled }, { wake }) };
+    });
   }
 
   /**
    * insertJobs' and insertFlow's work, in their transaction. With `checkKeys`, a job whose
    * unique key an unfinished job holds isn't inserted, and neither are its events and edges.
    */
-  private async insertBatch(tx: Queryable, jobs: Job[], events: NewJobEvent[], dependencies: DependencyEdge[], checkKeys: boolean): Promise<InsertResult> {
+  private async insertBatch(
+    tx: Queryable,
+    jobs: Job[],
+    events: NewJobEvent[],
+    dependencies: DependencyEdge[],
+    checkKeys: boolean,
+  ): Promise<{ stored: Job[]; inserted: Job[]; settled: JobTransition[]; wake: string[] }> {
     // Every unique key this batch may take, locked up front in one order (see lockKey).
     const keys = jobs.filter((j) => j.uniqueKey !== null && UNFINISHED_STATES.includes(j.state)).map((j) => [j.queue, j.uniqueKey!] as const);
     for (const [queue, key] of [...new Map(keys.map((k) => [JSON.stringify(k), k])).values()].sort((x, y) => (JSON.stringify(x) < JSON.stringify(y) ? -1 : 1))) {
@@ -386,12 +755,24 @@ export class PostgresStore implements Store {
     }
     const notInserted = new Set<string>();
     const stored: Job[] = [];
-    for (const job of jobs) {
-      const holder = checkKeys ? await this.insertUnlessKeyHeld(tx, job) : await this.insertJobRow(tx, job).then(() => undefined);
-      if (holder) notInserted.add(job.id);
-      stored.push(holder ?? job);
+    if (keys.length === 0 || !checkKeys) {
+      // Nothing to check first: the jobs and their history, a statement per MAX_ROWS_PER_INSERT jobs.
+      for (let i = 0; i < jobs.length; i += MAX_ROWS_PER_INSERT) {
+        const chunk = jobs.slice(i, i + MAX_ROWS_PER_INSERT);
+        const ids = new Set(chunk.map((j) => j.id));
+        await this.insertRowsWithHistory(tx, chunk, events.filter((e) => ids.has(e.jobId)));
+      }
+      const batchIds = new Set(jobs.map((j) => j.id));
+      await this.insertHistory(tx, events.filter((e) => !batchIds.has(e.jobId))); // history of other jobs, if any
+      stored.push(...jobs);
+    } else {
+      for (const job of jobs) {
+        const holder = checkKeys ? await this.insertUnlessKeyHeld(tx, job) : await this.insertJobRow(tx, job).then(() => undefined);
+        if (holder) notInserted.add(job.id);
+        stored.push(holder ?? job);
+      }
+      await this.insertHistory(tx, events.filter((e) => !notInserted.has(e.jobId)));
     }
-    for (const e of events) if (!notInserted.has(e.jobId)) await this.insertEvent(tx, e.jobId, e.type, e.data, e.at);
     const edges = dependencies.filter((d) => !notInserted.has(d.childId));
     // The parents' states, locked FOR SHARE (in id order) before they are read: a parent that
     // finishes at the same time either committed first (its new state is what the lock returns)
@@ -417,8 +798,44 @@ export class PostgresStore implements Store {
       if (t) settled.push(t);
     }
     const inserted = jobs.filter((j) => !notInserted.has(j.id) && !children.has(j.id));
-    await this.wake(tx, await this.queuesToWake(tx, [...inserted, ...settled.map((t) => t.job)]));
-    return { jobs: stored, settled };
+    const wake = await this.queuesToWake(tx, [...inserted, ...settled.map((t) => t.job)]);
+    return { stored, inserted: jobs.filter((j) => !notInserted.has(j.id)), settled, wake };
+  }
+
+  /** Job rows and history rows, in one statement (at most MAX_ROWS_PER_INSERT jobs). */
+  private async insertRowsWithHistory(tx: Queryable, jobs: Job[], history: HistoryRow[]): Promise<void> {
+    if (jobs.length === 0) return this.insertHistory(tx, history);
+    const params: unknown[] = [];
+    const values = jobs.map((j) => `(${jobValues(j).map((v) => `$${params.push(v)}`).join(", ")})`);
+    const insertJobs = `INSERT INTO ${this.t.jobs} (${JOB_COLUMNS.join(", ")}) VALUES ${values.join(", ")}`;
+    if (history.length === 0) {
+      await tx.query(insertJobs, params);
+      return;
+    }
+    // The history's foreign key is checked at the end of the statement, when the jobs are in.
+    await tx.query(`WITH jobs_in AS (${insertJobs}) ${this.historySql(history, params)}`, params);
+  }
+
+  /** History rows (job_events), in one statement. */
+  private async insertHistory(tx: Queryable, history: HistoryRow[]): Promise<void> {
+    if (history.length === 0) return;
+    const params: unknown[] = [];
+    await tx.query(this.historySql(history, params), params);
+  }
+
+  /** An INSERT of history rows, in order, its parameters appended to `params`. */
+  private historySql(history: HistoryRow[], params: unknown[]): string {
+    const param = (v: unknown) => `$${params.push(v)}`;
+    const data = (h: HistoryRow) => (h.data === null ? null : JSON.stringify(h.data));
+    if (history.length <= MAX_VALUES_ROWS) {
+      return `INSERT INTO ${this.t.events} (job_id, type, data, at) VALUES ${history.map((h) => `(${[h.jobId, h.type, data(h), h.at].map(param).join(", ")})`).join(", ")}`;
+    }
+    return `INSERT INTO ${this.t.events} (job_id, type, data, at)
+      SELECT job_id, type, data, at
+        FROM unnest(${param(history.map((h) => h.jobId))}::text[], ${param(history.map((h) => h.type))}::text[],
+                    ${param(history.map(data))}::text[], ${param(history.map((h) => h.at))}::bigint[])
+             WITH ORDINALITY AS h(job_id, type, data, at, n)
+       ORDER BY n`;
   }
 
   /**
@@ -517,7 +934,7 @@ export class PostgresStore implements Store {
   // ---------------------------------------------------------------------------------------------
   // Claims
 
-  async claimNext(p: ClaimParams): Promise<Job | undefined> {
+  async claimNext(p: ClaimParams): Promise<ClaimResult | undefined> {
     checkClaim(p);
     // Sorted: every claim takes the queue locks in the same order, so claims can't deadlock.
     const queues = [...new Set(p.queues)].filter((q) => !p.exclude?.includes(q)).sort();
@@ -534,7 +951,7 @@ export class PostgresStore implements Store {
     if (!hint.due) return undefined;
     const exclusive = new Set(hint.limited);
     for (;;) {
-      const outcome = await this.db.transaction(async (tx): Promise<{ again: string[] } | { job: Job | undefined }> => {
+      const outcome = await this.db.transaction(async (tx): Promise<{ again: string[] } | { claimed: ClaimResult | undefined }> => {
         for (const queue of queues) await this.lockQueue(tx, queue, exclusive.has(queue));
         // Read under the locks (a new statement, so it sees every claim that committed before).
         const settings = (
@@ -550,7 +967,7 @@ export class PostgresStore implements Store {
         if (unprotected.length > 0) return { again: unprotected };
         const closed = new Set(settings.filter((s) => s.paused || (s.concurrency > 0 && s.active >= s.concurrency)).map((s) => s.name));
         const open = queues.filter((q) => !closed.has(q));
-        if (open.length === 0) return { job: undefined };
+        if (open.length === 0) return { claimed: undefined };
         const row = (
           await tx.query(
             `WITH next AS (
@@ -566,16 +983,16 @@ export class PostgresStore implements Store {
             [open, p.now, p.workerId, p.leaseToken, p.leaseExpiresAt],
           )
         ).rows[0];
-        if (!row) return { job: undefined };
+        if (!row) return { claimed: undefined };
         const job = toJob(row);
-        await this.insertEvent(tx, job.id, "claimed", { workerId: p.workerId, attempt: job.attempts }, p.now);
-        return { job };
+        const history = [{ jobId: job.id, type: "claimed", data: { workerId: p.workerId, attempt: job.attempts }, at: p.now }];
+        return { claimed: { job, events: await this.recordEvents(tx, { kind: "claim", job, workerId: p.workerId, at: p.now }, { history }) } };
       });
       if ("again" in outcome) {
         for (const q of outcome.again) exclusive.add(q);
         continue;
       }
-      return outcome.job;
+      return outcome.claimed;
     }
   }
 
@@ -618,13 +1035,13 @@ export class PostgresStore implements Store {
         await tx.query(
           `UPDATE ${this.t.jobs} SET state = 'completed', result = $1, finished_at = $2, updated_at = $2, progress = 1,
                   lease_token = NULL, lease_expires_at = NULL, last_error = NULL
-            WHERE id = $3 AND state = 'active' AND lease_token = $4 RETURNING *`,
+            WHERE id = $3 AND state = 'active' AND lease_token = $4 RETURNING *, ${this.queueConcurrencySql}`,
           [result === null || result === undefined ? null : JSON.stringify(result), now, id, leaseToken],
         )
       ).rows[0];
       if (!row) return undefined;
-      await this.insertEvent(tx, id, "completed", null, now);
-      return this.transitioned(tx, toJob(row), "active", await this.settleDependents(tx, id, now), now);
+      const changed = await this.transitioned(tx, toJob(row), "active", await this.settleDependents(tx, id, now), now);
+      return this.withEvents(tx, changed, { kind: "complete", ...changed, at: now }, [{ jobId: id, type: "completed", data: null, at: now }], Number(row.queue_concurrency));
     });
   }
 
@@ -635,13 +1052,19 @@ export class PostgresStore implements Store {
         await tx.query(
           `UPDATE ${this.t.jobs} SET state = 'delayed', run_at = $1, last_error = $2, updated_at = $3,
                   worker_id = NULL, lease_token = NULL, lease_expires_at = NULL
-            WHERE id = $4 AND state = 'active' AND lease_token = $5 RETURNING *`,
+            WHERE id = $4 AND state = 'active' AND lease_token = $5 RETURNING *, ${this.queueConcurrencySql}`,
           [runAt, error, now, id, leaseToken],
         )
       ).rows[0];
       if (!row) return undefined;
-      await this.insertEvent(tx, id, "retry_scheduled", { error, delayMs: runAt - now }, now);
-      return this.transitioned(tx, toJob(row), "active", []);
+      const changed = await this.transitioned(tx, toJob(row), "active", []);
+      return this.withEvents(
+        tx,
+        changed,
+        { kind: "retry-scheduled", job: changed.job, error, delayMs: runAt - now, at: now },
+        [{ jobId: id, type: "retry_scheduled", data: { error, delayMs: runAt - now }, at: now }],
+        Number(row.queue_concurrency),
+      );
     });
   }
 
@@ -652,14 +1075,20 @@ export class PostgresStore implements Store {
         await tx.query(
           `UPDATE ${this.t.jobs} SET state = 'dead', last_error = $1, finished_at = $2, updated_at = $2,
                   lease_token = NULL, lease_expires_at = NULL
-            WHERE id = $3 AND state = 'active' AND lease_token = $4 RETURNING *`,
+            WHERE id = $3 AND state = 'active' AND lease_token = $4 RETURNING *, ${this.queueConcurrencySql}`,
           [error, now, id, leaseToken],
         )
       ).rows[0];
       if (!row) return undefined;
       const job = toJob(row);
-      await this.insertEvent(tx, id, "dead", { error, attempts: job.attempts }, now);
-      return this.transitioned(tx, job, "active", await this.settleDependents(tx, id, now), now);
+      const changed = await this.transitioned(tx, job, "active", await this.settleDependents(tx, id, now), now);
+      return this.withEvents(
+        tx,
+        changed,
+        { kind: "dead", ...changed, error, at: now },
+        [{ jobId: id, type: "dead", data: { error, attempts: job.attempts }, at: now }],
+        Number(row.queue_concurrency),
+      );
     });
   }
 
@@ -686,9 +1115,11 @@ export class PostgresStore implements Store {
             )
       ).rows[0];
       if (!row) return undefined;
-      await this.insertEvent(tx, p.id, "lease_expired", p.event, p.now);
       // A dead job settles its dependents, like any other way of dying (markDead).
-      return this.transitioned(tx, toJob(row), "active", dead ? await this.settleDependents(tx, p.id, p.now) : [], dead ? p.now : undefined);
+      const changed = await this.transitioned(tx, toJob(row), "active", dead ? await this.settleDependents(tx, p.id, p.now) : [], dead ? p.now : undefined);
+      return this.withEvents(tx, changed, { kind: "reaped", ...changed, error: p.error, delayMs: dead ? null : p.retryAt! - p.now, at: p.now }, [
+        { jobId: p.id, type: "lease_expired", data: p.event, at: p.now },
+      ]);
     });
   }
 
@@ -705,7 +1136,8 @@ export class PostgresStore implements Store {
         )
       ).rows[0]!;
       await this.insertEvent(tx, id, "cancelled", { previousState: before.state }, now);
-      return this.transitioned(tx, toJob(row), before.state, await this.settleDependents(tx, id, now), now);
+      const changed = await this.transitioned(tx, toJob(row), before.state, await this.settleDependents(tx, id, now), now);
+      return this.withEvents(tx, changed, { kind: "cancel", ...changed, at: now });
     });
   }
 
@@ -744,7 +1176,8 @@ export class PostgresStore implements Store {
             )
           ).rows[0]!;
           await this.insertEvent(tx, id, "retried", { previousState: before.state, state }, now);
-          return this.transitioned(tx, toJob(row), before.state, await this.reviveDependents(tx, id, now));
+          const changed = await this.transitioned(tx, toJob(row), before.state, await this.reviveDependents(tx, id, now));
+          return this.withEvents(tx, changed, { kind: "retry", ...changed, at: now });
         });
       } catch (err) {
         const keyTaken = sqlState(err) === "23505" && (err as { constraint?: string }).constraint === UNIQUE_INDEX;
@@ -756,17 +1189,20 @@ export class PostgresStore implements Store {
   /** Hand the job back untouched: it keeps its place, and the claim's attempt is returned. */
   async releaseLease(id: string, leaseToken: string, now: number): Promise<TransitionResult | undefined> {
     return this.db.transaction(async (tx) => {
+      // The worker it is taken from, read in the same statement (the update clears it).
       const row = (
-        await tx.query(
-          `UPDATE ${this.t.jobs} SET state = 'waiting', updated_at = $1, worker_id = NULL, lease_token = NULL,
-                  lease_expires_at = NULL, attempts = GREATEST(attempts - 1, 0)
-            WHERE id = $2 AND state = 'active' AND lease_token = $3 RETURNING *`,
+        await tx.query<Row & { released_by: string | null }>(
+          `WITH old AS (SELECT id, worker_id FROM ${this.t.jobs} WHERE id = $2 AND state = 'active' AND lease_token = $3 FOR UPDATE)
+           UPDATE ${this.t.jobs} j SET state = 'waiting', updated_at = $1, worker_id = NULL, lease_token = NULL,
+                  lease_expires_at = NULL, attempts = GREATEST(j.attempts - 1, 0)
+             FROM old WHERE j.id = old.id AND j.state = 'active' AND j.lease_token = $3
+           RETURNING j.*, old.worker_id AS released_by`,
           [now, id, leaseToken],
         )
       ).rows[0];
       if (!row) return undefined;
-      await this.insertEvent(tx, id, "released", null, now);
-      return this.transitioned(tx, toJob(row), "active", []);
+      const changed = await this.transitioned(tx, toJob(row), "active", []);
+      return this.withEvents(tx, changed, { kind: "release", job: changed.job, workerId: row.released_by, at: now }, [{ jobId: id, type: "released", data: null, at: now }]);
     });
   }
 
@@ -896,9 +1332,8 @@ export class PostgresStore implements Store {
    * The result of a transition. With `now`, the transition finished jobs (this one or
    * dependents): record the verdicts of the flows they belong to, if that decides any.
    */
-  private async transitioned(tx: Queryable, job: Job, from: JobState, dependents: JobTransition[], now?: number): Promise<TransitionResult> {
-    const flowOutcomes = now === undefined ? [] : await this.recordFlowOutcomes(tx, [job.id, ...dependents.map((t) => t.job.id)], now);
-    await this.wake(tx, await this.queuesToWake(tx, [job, ...dependents.map((t) => t.job)], from === "active" ? job : undefined));
+  private async transitioned(tx: Queryable, job: Job, from: JobState, dependents: JobTransition[], now?: number): Promise<Changed> {
+    const flowOutcomes = now === undefined ? [] : await this.recordFlowOutcomes(tx, [job, ...dependents.map((t) => t.job)], now);
     return { job, from, dependents, flowOutcomes };
   }
 
@@ -907,10 +1342,9 @@ export class PostgresStore implements Store {
    * record. The flows are locked first, in flow id order; they are then decided in the order the
    * jobs name them.
    */
-  private async recordFlowOutcomes(tx: Queryable, jobIds: string[], now: number): Promise<FlowOutcome[]> {
-    const rows = (await tx.query<{ id: string; flow_id: string }>(`SELECT id, flow_id FROM ${this.t.jobs} WHERE id = ANY($1::text[]) AND flow_id IS NOT NULL`, [jobIds])).rows;
-    const flowOf = new Map(rows.map((r) => [r.id, r.flow_id]));
-    const flows = [...new Set(jobIds.map((id) => flowOf.get(id)).filter((f): f is string => f !== undefined))];
+  private async recordFlowOutcomes(tx: Queryable, jobs: Job[], now: number): Promise<FlowOutcome[]> {
+    // A job's flow is set when it is inserted and never changes: the rows in hand have it.
+    const flows = [...new Set(jobs.map((j) => j.flowId).filter((f): f is string => f !== null))];
     for (const flowId of [...flows].sort()) await this.lockFlow(tx, flowId);
     const out: FlowOutcome[] = [];
     for (const flowId of flows) {
@@ -985,7 +1419,8 @@ export class PostgresStore implements Store {
         if (t.job.state === "cancelled") out.push(...(await this.settleDependents(tx, t.job.id, now)));
       }
       await this.wake(tx, await this.queuesToWake(tx, out.map((t) => t.job)));
-      return { jobs: out, flowOutcomes: await this.recordFlowOutcomes(tx, out.map((t) => t.job.id), now) };
+      const flowOutcomes = await this.recordFlowOutcomes(tx, out.map((t) => t.job), now);
+      return { jobs: out, flowOutcomes, events: await this.recordEvents(tx, { kind: "reconcile", jobs: out, flowOutcomes, at: now }) };
     });
   }
 
@@ -1007,21 +1442,24 @@ export class PostgresStore implements Store {
    * picked (promoted and claimed, say) is re-checked against its latest version, and left alone.
    * Rows another promoter holds are skipped, not waited for.
    */
-  async promoteDelayed(now: number, limit: number): Promise<number> {
-    // One statement: the promotion, and a notification per queue that got jobs, delivered when
-    // the statement commits.
-    const res = await this.db.query<{ promoted: number }>(
-      `WITH picked AS (
-         SELECT id FROM ${this.t.jobs} WHERE state = 'delayed' AND run_at <= $1 ORDER BY run_at, id LIMIT $2 FOR UPDATE SKIP LOCKED),
-       promoted AS (
-         UPDATE ${this.t.jobs} j SET state = 'waiting', updated_at = $1
-           FROM picked WHERE j.id = picked.id AND j.state = 'delayed' AND j.run_at <= $1
-         RETURNING j.queue),
-       notified AS (SELECT pg_notify($3, queue) FROM (SELECT DISTINCT queue FROM promoted) q)
-       SELECT (SELECT count(*) FROM promoted) AS promoted, (SELECT count(*) FROM notified) AS notified`,
-      [now, limit, this.channel],
-    );
-    return res.rows[0]!.promoted;
+  async promoteDelayed(now: number, limit: number): Promise<PromoteResult> {
+    return this.db.transaction(async (tx) => {
+      const jobs = (
+        await tx.query(
+          `WITH picked AS (
+             SELECT id FROM ${this.t.jobs} WHERE state = 'delayed' AND run_at <= $1 ORDER BY run_at, id LIMIT $2 FOR UPDATE SKIP LOCKED)
+           UPDATE ${this.t.jobs} j SET state = 'waiting', updated_at = $1
+             FROM picked WHERE j.id = picked.id AND j.state = 'delayed' AND j.run_at <= $1
+           RETURNING j.*`,
+          [now, limit],
+        )
+      ).rows
+        .map(toJob)
+        .sort((a, b) => a.runAt - b.runAt || (a.id < b.id ? -1 : 1));
+      // A notification per queue that got jobs, delivered when this commits.
+      await this.wake(tx, jobs.map((j) => j.queue));
+      return { jobs, events: await this.recordEvents(tx, { kind: "promote", jobs, at: now }) };
+    });
   }
 
   /**
@@ -1081,22 +1519,34 @@ export class PostgresStore implements Store {
   }
 
   /**
-   * Takes the queue's advisory lock exclusively, so it waits for claims in flight on the queue:
-   * once this returns, no claim that saw the old settings (say, not paused) can still commit.
+   * One transaction. The queue's advisory lock is taken exclusively first: updates of the queue
+   * take turns, and the update waits for claims in flight on it, so once a pause has returned no
+   * claim that saw the queue running can still commit. Then the row is read FOR UPDATE (in a new
+   * statement, so it sees the update before), merged and checked, and only the patched columns
+   * are written. queue.paused / queue.resumed are decided from that locked row (KB-28).
    */
-  async upsertQueue(q: QueueSettings): Promise<void> {
-    await this.db.transaction(async (tx) => {
-      await this.lockQueue(tx, q.name, true);
-      await tx.query(
-        `INSERT INTO ${this.t.queues} (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-         ON CONFLICT (name) DO UPDATE SET paused = excluded.paused, concurrency = excluded.concurrency,
-           rate_limit_max = excluded.rate_limit_max, rate_limit_interval_ms = excluded.rate_limit_interval_ms,
-           default_max_attempts = excluded.default_max_attempts, updated_at = excluded.updated_at`,
-        [q.name, q.paused, q.concurrency, q.rateLimitMax, q.rateLimitIntervalMs, q.defaultMaxAttempts, q.createdAt, q.updatedAt],
-      );
+  async updateQueue(name: string, patch: QueuePatch, now: number): Promise<QueueUpdate> {
+    return this.db.transaction(async (tx) => {
+      await this.lockQueue(tx, name, true);
+      const row = (await tx.query(`SELECT * FROM ${this.t.queues} WHERE name = $1 FOR UPDATE`, [name])).rows[0];
+      const before = row ? toQueue(row) : undefined;
+      const after = mergeQueueSettings(before ?? defaultQueue(name, now), patch, now);
+      if (!before) {
+        // No row yet: nothing else inserts one while this holds the queue's lock.
+        await tx.query(
+          `INSERT INTO ${this.t.queues} (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [name, after.paused, after.concurrency, after.rateLimitMax, after.rateLimitIntervalMs, after.defaultMaxAttempts, after.createdAt, after.updatedAt],
+        );
+      } else {
+        const keys = patchedKeys(patch);
+        const values: unknown[] = keys.map((k) => after[k]);
+        const sets = [...keys.map((k, i) => `${QUEUE_COLUMNS[k]} = $${i + 1}`), `updated_at = $${keys.length + 1}`];
+        await tx.query(`UPDATE ${this.t.queues} SET ${sets.join(", ")} WHERE name = $${keys.length + 2}`, [...values, now, name]);
+      }
       // Resumed, or given a higher limit: its waiting jobs may be claimable now.
-      if (!q.paused) await this.wake(tx, [q.name]);
+      if (!after.paused) await this.wake(tx, [name]);
+      return { before, after, events: await this.recordEvents(tx, { kind: "queue-update", before, after, patch, at: now }) };
     });
   }
 
@@ -1119,16 +1569,15 @@ export class PostgresStore implements Store {
   // ---------------------------------------------------------------------------------------------
   // Webhooks
 
+  /** One statement: the webhook and its event consumer, after the last position given. */
   async insertWebhook(w: Webhook): Promise<void> {
-    await this.db.query(`INSERT INTO ${this.t.webhooks} (id, url, secret, events, queues, enabled, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)`, [
-      w.id,
-      w.url,
-      w.secret,
-      JSON.stringify(w.events),
-      JSON.stringify(w.queues),
-      w.enabled,
-      w.createdAt,
-    ]);
+    await this.db.query(
+      `WITH hook AS (
+         INSERT INTO ${this.t.webhooks} (id, url, secret, events, queues, enabled, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id)
+       INSERT INTO ${this.t.consumers} (name, position, updated_at) SELECT $8, ${this.lastPositionSql}, $7 FROM hook
+       ON CONFLICT (name) DO NOTHING`,
+      [w.id, w.url, w.secret, JSON.stringify(w.events), JSON.stringify(w.queues), w.enabled, w.createdAt, webhookConsumer(w.id)],
+    );
   }
 
   async listWebhooks(): Promise<Webhook[]> {
@@ -1141,7 +1590,97 @@ export class PostgresStore implements Store {
   }
 
   async deleteWebhook(id: string): Promise<boolean> {
-    return (await this.db.query(`DELETE FROM ${this.t.webhooks} WHERE id = $1`, [id])).rowCount > 0;
+    return (
+      await this.db.query(`WITH consumer AS (DELETE FROM ${this.t.consumers} WHERE name = $2) DELETE FROM ${this.t.webhooks} WHERE id = $1`, [id, webhookConsumer(id)])
+    ).rowCount > 0;
+  }
+
+  async getDelivery(webhookId: string, deliveryId: string): Promise<WebhookDelivery | undefined> {
+    const row = (await this.db.query(`SELECT * FROM ${this.t.deliveries} WHERE webhook_id = $1 AND id = $2`, [webhookId, deliveryId])).rows[0];
+    return row ? toDelivery(row) : undefined;
+  }
+
+  /**
+   * The due deliveries are picked FOR UPDATE SKIP LOCKED in a CTE (once), and the UPDATE repeats
+   * the lease condition: a delivery another claim is taking is skipped, not waited for, and one
+   * that another claim leased meanwhile is left alone. The ordering check reads pending rows in the
+   * statement's snapshot: an earlier delivery being sent is still pending, so the later one waits.
+   */
+  async claimDeliveries(p: ClaimDeliveriesParams): Promise<WebhookDelivery[]> {
+    await this.db.query(
+      `UPDATE ${this.t.deliveries} SET status = 'dead', next_attempt_at = NULL, lease_token = NULL, lease_expires_at = NULL, updated_at = $1,
+              last_error = COALESCE(last_error, 'the sender of the last attempt lost its lease')
+        WHERE status = 'pending' AND attempts >= $2 AND lease_expires_at IS NOT NULL AND lease_expires_at < $1`,
+      [p.now, p.maxAttempts],
+    );
+    const free = "(d.lease_expires_at IS NULL OR d.lease_expires_at < $1)";
+    const rows = (
+      await this.db.query(
+        `WITH picked AS (
+           SELECT d.id FROM ${this.t.deliveries} d JOIN ${this.t.webhooks} w ON w.id = d.webhook_id AND w.enabled
+            WHERE d.status = 'pending' AND COALESCE(d.next_attempt_at, 0) <= $1 AND ${free} AND d.attempts < $2
+              AND (d.order_key IS NULL OR NOT EXISTS (
+                SELECT 1 FROM ${this.t.deliveries} e
+                 WHERE e.webhook_id = d.webhook_id AND e.order_key = d.order_key AND e.seq < d.seq AND e.status = 'pending'))
+            ORDER BY COALESCE(d.next_attempt_at, 0), d.seq NULLS FIRST, d.id
+            LIMIT $3
+            FOR UPDATE OF d SKIP LOCKED)
+         UPDATE ${this.t.deliveries} d SET lease_token = $4, lease_expires_at = $5, attempts = d.attempts + 1, updated_at = $1
+           FROM picked WHERE d.id = picked.id AND d.status = 'pending' AND ${free}
+         RETURNING d.*`,
+        [p.now, p.maxAttempts, p.limit, p.leaseToken, p.now + p.leaseMs],
+      )
+    ).rows.map(toDelivery);
+    return rows.sort((a, b) => (a.nextAttemptAt ?? 0) - (b.nextAttemptAt ?? 0) || (a.seq ?? 0) - (b.seq ?? 0) || (a.id < b.id ? -1 : 1));
+  }
+
+  async finishDelivery(d: WebhookDelivery, leaseToken: string, metrics?: MetricIncrements): Promise<boolean> {
+    const update = `UPDATE ${this.t.deliveries} SET status = $1, last_status_code = $2, last_error = $3, next_attempt_at = $4, updated_at = $5,
+              lease_token = NULL, lease_expires_at = NULL
+        WHERE id = $6 AND lease_token = $7 AND status = 'pending'`;
+    const params = [d.status, d.lastStatusCode, d.lastError, d.nextAttemptAt, d.updatedAt, d.id, leaseToken];
+    if (!metrics || metrics.samples.length === 0) return (await this.db.query(update, params)).rowCount > 0;
+    return this.db.transaction(async (tx) => {
+      const done = (await tx.query(update, params)).rowCount > 0;
+      if (done) await this.addMetricSamples(tx, metrics);
+      return done;
+    });
+  }
+
+  /**
+   * Add increments to metric_samples, capping the queue labels against those stored (capQueues).
+   * The queues are read in the transaction; two transactions adding new queues at once may take
+   * the count a little past the cap.
+   */
+  private async addMetricSamples(tx: Queryable, m: MetricIncrements): Promise<void> {
+    if (m.samples.length === 0) return;
+    const known = (await tx.query<{ queue: string }>(`SELECT DISTINCT queue FROM ${this.t.metrics}`)).rows.map((r) => r.queue);
+    // In key order, so two transactions adding to the same rows lock them in the same order.
+    const key = (x: MetricSample) => [x.name, x.queue, x.labels, x.le].join("\u0000");
+    const xs = capQueues(m.samples, known, m.maxQueues).sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
+    await tx.query(
+      `INSERT INTO ${this.t.metrics} (name, queue, labels, le, value)
+       SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::float8[])
+       ON CONFLICT (name, queue, labels, le) DO UPDATE SET value = ${this.t.metrics}.value + excluded.value`,
+      [xs.map((x) => x.name), xs.map((x) => x.queue), xs.map((x) => x.labels), xs.map((x) => x.le), xs.map((x) => x.value)],
+    );
+  }
+
+  async listMetricSamples(): Promise<MetricSample[]> {
+    return (
+      await this.db.query<{ name: string; queue: string; labels: string; le: string; value: number }>(
+        `SELECT name, queue, labels, le, value FROM ${this.t.metrics} ORDER BY name, queue, labels, le`,
+      )
+    ).rows.map((r) => ({ ...r, value: Number(r.value) }));
+  }
+
+  async countDeliveries(): Promise<Record<string, number>> {
+    const rows = (await this.db.query<{ status: string; n: number }>(`SELECT status, count(*) AS n FROM ${this.t.deliveries} GROUP BY status`)).rows;
+    return Object.fromEntries(rows.map((r) => [r.status, Number(r.n)]));
+  }
+
+  async lastEventPosition(): Promise<number> {
+    return Number((await this.db.query<{ p: number }>(`SELECT ${this.lastPositionSql} AS p`)).rows[0]!.p);
   }
 
   async insertDelivery(d: WebhookDelivery): Promise<void> {
@@ -1150,9 +1689,10 @@ export class PostgresStore implements Store {
 
   private async insertDeliveryRow(q: Queryable, d: WebhookDelivery): Promise<void> {
     await q.query(
-      `INSERT INTO ${this.t.deliveries} (id, webhook_id, event, body, status, attempts, last_status_code, last_error, next_attempt_at, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-      [d.id, d.webhookId, d.event, d.body, d.status, d.attempts, d.lastStatusCode, d.lastError, d.nextAttemptAt, d.createdAt, d.updatedAt],
+      `INSERT INTO ${this.t.deliveries} (id, webhook_id, event, body, status, attempts, last_status_code, last_error, next_attempt_at, created_at, updated_at,
+         event_uid, order_key, seq, traceparent)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+      [d.id, d.webhookId, d.event, d.body, d.status, d.attempts, d.lastStatusCode, d.lastError, d.nextAttemptAt, d.createdAt, d.updatedAt, d.eventUid ?? null, d.orderKey ?? null, d.seq ?? null, d.traceparent ?? null],
     );
   }
 
@@ -1241,10 +1781,11 @@ export class PostgresStore implements Store {
         if (own) flowOutcomes.push(own);
       }
       // Dependents outside the flow may have finished their own flows.
-      flowOutcomes.push(...(await this.recordFlowOutcomes(tx, dependents.map((t) => t.job.id), now)));
+      flowOutcomes.push(...(await this.recordFlowOutcomes(tx, dependents.map((t) => t.job), now)));
       const freed = await Promise.all(cancelled.filter((t) => t.from === "active").map((t) => this.queuesToWake(tx, [], t.job)));
       await this.wake(tx, [...(await this.queuesToWake(tx, dependents.map((t) => t.job))), ...freed.flat()]);
-      return { jobs: cancelled, dependents, flowOutcomes };
+      const events = await this.recordEvents(tx, { kind: "cancel-flow", jobs: cancelled, dependents, flowOutcomes, at: now });
+      return { jobs: cancelled, dependents, flowOutcomes, events };
     });
   }
 
@@ -1266,20 +1807,6 @@ export class PostgresStore implements Store {
   async getFlowOutcome(flowId: string): Promise<FlowOutcome | undefined> {
     const row = (await this.db.query(`SELECT * FROM ${this.t.flowEvents} WHERE flow_id = $1`, [flowId])).rows[0];
     return row ? toFlowOutcome(row) : undefined;
-  }
-
-  async listPendingFlowOutcomes(limit: number): Promise<FlowOutcome[]> {
-    return (await this.db.query(`SELECT * FROM ${this.t.flowEvents} WHERE dispatched_at IS NULL ORDER BY at, flow_id LIMIT $1`, [limit])).rows.map(toFlowOutcome);
-  }
-
-  /** The UPDATE's condition (not yet claimed) is re-checked if another dispatcher got there first. */
-  async claimFlowOutcome(flowId: string, now: number, deliveries: WebhookDelivery[]): Promise<boolean> {
-    return this.db.transaction(async (tx) => {
-      const res = await tx.query(`UPDATE ${this.t.flowEvents} SET dispatched_at = $1 WHERE flow_id = $2 AND dispatched_at IS NULL`, [now, flowId]);
-      if (res.rowCount === 0) return false;
-      for (const d of deliveries) await this.insertDeliveryRow(tx, d);
-      return true;
-    });
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -1353,7 +1880,7 @@ export class PostgresStore implements Store {
    * re-checks the condition on the latest version): stale. The overlap check, the insert and the
    * move to the next slot happen under the same lock, so no other fire can land in between.
    */
-  async fireSchedule(p: FireScheduleParams): Promise<FireOutcome> {
+  async fireSchedule(p: FireScheduleParams): Promise<FireResult> {
     checkStorable(p.job);
     return this.db.transaction(async (tx) => {
       const row = (
@@ -1362,7 +1889,7 @@ export class PostgresStore implements Store {
           [p.scheduleId, p.slot, p.cron, p.timezone],
         )
       ).rows[0];
-      if (!row) return "stale";
+      if (!row) return { outcome: "stale", events: [] };
       const skip =
         row.overlap === "skip" &&
         (await tx.query(`SELECT 1 FROM ${this.t.jobs} WHERE schedule_id = $1 AND state IN (${UNFINISHED_SQL}) LIMIT 1`, [p.scheduleId])).rows.length > 0;
@@ -1378,7 +1905,8 @@ export class PostgresStore implements Store {
           WHERE id = $6`,
         [p.slot, p.nextRunAt, p.now, skip, p.job.id, p.scheduleId],
       );
-      return skip ? "skipped" : "fired";
+      if (skip) return { outcome: "skipped", events: [] };
+      return { outcome: "fired", events: await this.recordEvents(tx, { kind: "schedule-fire", scheduleId: p.scheduleId, job: p.job, at: p.now }) };
     });
   }
 

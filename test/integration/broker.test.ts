@@ -154,11 +154,11 @@ describe("delayed jobs", () => {
     expect(job).toMatchObject({ state: "delayed", runAt: clock.now() + 5000 });
 
     clock.advance(4999);
-    expect(await conveyor.store.promoteDelayed(clock.now(), 10)).toBe(0);
+    expect((await conveyor.store.promoteDelayed(clock.now(), 10)).jobs).toEqual([]);
     expect(await broker.claim(["q"], "w")).toBeUndefined();
 
     clock.advance(1);
-    expect(await conveyor.store.promoteDelayed(clock.now(), 10)).toBe(1);
+    expect((await conveyor.store.promoteDelayed(clock.now(), 10)).jobs).toHaveLength(1);
     expect((await broker.claim(["q"], "w"))?.job.id).toBe(job.id);
   });
 

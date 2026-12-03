@@ -107,13 +107,14 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
       const before = Date.now();
       expect(await store.migrate()).toBe(SCHEMA_VERSION);
       const history = await rows(`SELECT version, name, checksum, applied_at FROM "${store.schema}".schema_migrations`);
-      expect(history).toEqual([{ version: SCHEMA_VERSION, name: "baseline", checksum: checksumOf(PG_MIGRATIONS[0]!.sql), applied_at: expect.any(Number) }]);
-      expect(history[0]!.applied_at as number).toBeGreaterThanOrEqual(before);
+      expect(history).toEqual(PG_MIGRATIONS.map((m) => ({ version: m.version, name: m.name, checksum: checksumOf(m.sql), applied_at: expect.any(Number) })));
+      expect(history.map((h) => h.version)).toEqual([9, 10]);
+      for (const h of history) expect(h.applied_at as number).toBeGreaterThanOrEqual(before);
       // Up to date: nothing more is written.
       expect(await store.migrate()).toBe(SCHEMA_VERSION);
-      expect(await rows(`SELECT version, applied_at FROM "${store.schema}".schema_migrations`)).toEqual([
-        { version: SCHEMA_VERSION, applied_at: history[0]!.applied_at },
-      ]);
+      expect(await rows(`SELECT version, applied_at FROM "${store.schema}".schema_migrations ORDER BY version`)).toEqual(
+        history.map((h) => ({ version: h.version, applied_at: h.applied_at })),
+      );
     });
 
     it("works in a schema an administrator created beforehand", async () => {
@@ -128,7 +129,7 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
       await store.migrate();
       await b.admin().query(`UPDATE "${store.schema}".schema_migrations SET checksum = 'edited'`);
       const again = await open(store.schema);
-      await expect(again.migrate()).rejects.toThrow(`migration ${SCHEMA_VERSION} (baseline) was changed after it was applied`);
+      await expect(again.migrate()).rejects.toThrow("migration 9 (baseline) was changed after it was applied");
     });
 
     it("refuses a schema migrated by a newer release, changing nothing", async () => {
@@ -163,10 +164,14 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
       const mine = await rows(`SELECT table_name FROM information_schema.tables WHERE table_schema = $1 ORDER BY table_name`, [store.schema]);
       expect(mine.map((r) => r.table_name)).toEqual([
         "api_tokens",
+        "event_consumers",
+        "event_sequence",
+        "events",
         "flow_events",
         "job_dependencies",
         "job_events",
         "jobs",
+        "metric_samples",
         "queues",
         "schedules",
         "schema_migrations",
@@ -194,8 +199,8 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
         const job = makeJob();
         await store.insertJob(job);
         expect(await store.getJob(job.id)).toEqual(job);
-        expect((await store.claimNext({ queues: ["q"], workerId: "w", leaseToken: "t", leaseExpiresAt: T + 1, now: T }))?.id).toBe(job.id);
-        expect(await store.promoteDelayed(T, 10)).toBe(0);
+        expect((await store.claimNext({ queues: ["q"], workerId: "w", leaseToken: "t", leaseExpiresAt: T + 1, now: T }))?.job.id).toBe(job.id);
+        expect((await store.promoteDelayed(T, 10)).jobs).toEqual([]);
         expect(await store.deleteFinishedBefore(T, 10)).toBe(0);
         expect((await setup.query(`SELECT id, note FROM "${decoy}".jobs`)).rows).toEqual([{ id: 1, note: "app data" }]);
         // Nobody else's connections were affected.
@@ -251,7 +256,7 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
         [orphan.id, "cancelled", gone.id],
       ]);
       expect((await store.getJob(orphan.id))!.lastError).toBe(`dependency ${gone.id} no longer exists`);
-      expect(await store.reconcileBlocked(T, 100)).toEqual({ jobs: [], flowOutcomes: [] });
+      expect(await store.reconcileBlocked(T, 100)).toEqual({ jobs: [], flowOutcomes: [], events: [] });
     });
 
     it("handles at most `limit` jobs per call, and records the verdict of a flow it finishes", async () => {
@@ -276,7 +281,7 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
   it("a claim that finds a concurrency limit set since its first look starts again and respects it", async () => {
     const store = await open();
     await store.migrate();
-    await store.upsertQueue(makeQueue({ name: "q", concurrency: 0 }));
+    await store.updateQueue("q", { concurrency: 0 }, T);
     for (let i = 0; i < 3; i++) await store.insertJob(makeJob());
     await store.claimNext({ queues: ["q"], workerId: "w", leaseToken: "t0", leaseExpiresAt: T + 1, now: T });
     // Right after the claim's first look, someone sets a limit of 1, already reached.
@@ -454,7 +459,10 @@ describe.runIf(TEST_DATABASE_URL)("PostgreSQL server only: connections", () => {
     const schema = fresh();
     const racers = await Promise.all(Array.from({ length: 6 }, () => open(schema, 1)));
     expect(await Promise.all(racers.map((s) => s.migrate()))).toEqual(racers.map(() => SCHEMA_VERSION));
-    expect((await admin.query(`SELECT count(*) AS n FROM "${schema}".schema_migrations`)).rows).toEqual([{ n: 1 }]);
+    // Each migration was applied once (one row each), by whichever process got there first.
+    expect((await admin.query(`SELECT version, count(*) AS n FROM "${schema}".schema_migrations GROUP BY version ORDER BY version`)).rows).toEqual(
+      PG_MIGRATIONS.map((m) => ({ version: m.version, n: 1 })),
+    );
   });
 
   // With a pool of one connection, a connection that wasn't given back would make the next call

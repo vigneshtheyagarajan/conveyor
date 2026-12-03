@@ -143,7 +143,7 @@ describe("claimNext against a claim committed by another process while it waited
     return { exited };
   }
 
-  const claim = () => store.claimNext({ queues: ["q"], workerId: "me", leaseToken: "mine", leaseExpiresAt: T + 1000, now: T });
+  const claim = async () => (await store.claimNext({ queues: ["q"], workerId: "me", leaseToken: "mine", leaseExpiresAt: T + 1000, now: T }))?.job;
 
   it("takes the next job when its first choice was claimed", async () => {
     const first = makeJob({ priority: 10 });
@@ -158,7 +158,7 @@ describe("claimNext against a claim committed by another process while it waited
   });
 
   it("respects a concurrency limit that the other claim used up", async () => {
-    await store.upsertQueue({ name: "q", paused: false, concurrency: 1, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, createdAt: T, updatedAt: T });
+    await store.updateQueue("q", { concurrency: 1 }, T);
     // The other process takes a job claimNext would not pick, so claimNext's first choice is
     // still waiting: only the limit, checked inside the transaction, can stop it.
     const first = makeJob({ priority: 10 });
@@ -214,7 +214,7 @@ describe("SqliteStore.reconcileBlocked", () => {
     ]);
     expect((await s.getJob(keep))!.state).toBe("blocked");
     expect((await s.getJob(release))!.runAt).toBe(T + 5);
-    expect(await s.reconcileBlocked(T + 6, 100)).toEqual({ jobs: [], flowOutcomes: [] });
+    expect(await s.reconcileBlocked(T + 6, 100)).toEqual({ jobs: [], flowOutcomes: [], events: [] });
   });
 
   // A job must never run without a dependency it was created with, whatever the policy.
@@ -284,7 +284,7 @@ describe("SqliteStore runs calls started together in call order", () => {
     await s.insertSchedule(schedule);
     const [first, second] = [makeJob({ scheduleId: schedule.id }), makeJob({ scheduleId: schedule.id })];
     const fire = (job: Job) =>
-      s.fireSchedule({ scheduleId: schedule.id, slot: T, cron: schedule.cron, timezone: schedule.timezone, nextRunAt: T + 60_000, now: T + 5, job });
+      s.fireSchedule({ scheduleId: schedule.id, slot: T, cron: schedule.cron, timezone: schedule.timezone, nextRunAt: T + 60_000, now: T + 5, job }).then((r) => r.outcome);
     expect(await Promise.all([fire(first!), fire(second!)])).toEqual(["fired", "stale"]);
     expect((await s.listJobs({ scheduleId: schedule.id })).items.map((j) => j.id)).toEqual([first!.id]);
     expect((await s.getSchedule(schedule.id))?.lastJobId).toBe(first!.id);

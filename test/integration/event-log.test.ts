@@ -1,0 +1,139 @@
+// The EventBus and the event log can't disagree: Conveyor, Broker, Maintenance and Scheduler
+// publish exactly the events each store call recorded (and returned), after it returned. One
+// scenario goes through every path that changes jobs or queues, on each backend, and the bus
+// must have carried exactly what the log holds, in the same order.
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { Broker } from "../../src/broker/broker.js";
+import { Maintenance } from "../../src/broker/maintenance.js";
+import { Conveyor } from "../../src/core/conveyor.js";
+import { ALL_EVENTS, type EventName } from "../../src/core/events.js";
+import type { FlowOutcome, Job } from "../../src/core/types.js";
+import { Scheduler } from "../../src/scheduler/scheduler.js";
+import type { Store, StoredEvent } from "../../src/storage/store.js";
+import { ManualClock } from "../../src/util/clock.js";
+import { pgliteSpec, sqliteFileSpec, type StoreSpec } from "../store-specs.js";
+
+const T = Date.UTC(2026, 0, 5, 12, 0, 0);
+
+/** [event, the job / queue / flow it is about (schedule.fired: schedule and job)] */
+type Entry = [string, ...string[]];
+
+function fromBus(event: EventName, args: unknown[]): Entry {
+  if (event === "queue.paused" || event === "queue.resumed") return [event, args[0] as string];
+  if (event === "schedule.fired") return [event, args[0] as string, args[1] as string];
+  if (event === "flow.completed" || event === "flow.failed") return [event, (args[0] as FlowOutcome).flowId];
+  return [event, (args[0] as Job).id];
+}
+
+function fromLog(e: StoredEvent): Entry {
+  if (e.type.startsWith("queue.")) return [e.type, e.queue!];
+  if (e.type === "schedule.fired") return [e.type, (e.data as { scheduleId: string }).scheduleId, e.jobId!];
+  if (e.type.startsWith("flow.")) return [e.type, e.flowId!];
+  return [e.type, e.jobId!];
+}
+
+for (const spec of [sqliteFileSpec, pgliteSpec()] as StoreSpec[]) {
+  describe(`the EventBus carries exactly what the event log holds: ${spec.name}`, () => {
+    let store: Store;
+    let cleanup: () => Promise<void>;
+
+    beforeAll(async () => {
+      await spec.prepare?.();
+      ({ store, cleanup } = await spec.create());
+    }, 120_000);
+    afterAll(async () => {
+      await cleanup();
+      await spec.teardown?.();
+    });
+
+    it("through every path: enqueue, flows, claims, completion, failure, retry, dead, cancel, the reaper, release, promotion, schedules, queues, verdicts, the sweep", async () => {
+      const clock = new ManualClock(T);
+      const conveyor = new Conveyor({ store, clock, config: { leaseMs: 1000, heartbeatMs: 100 } });
+      await conveyor.init();
+      const broker = new Broker(conveyor, { random: () => 0.5 });
+      const maintenance = new Maintenance(conveyor, { random: () => 0.5 });
+      const scheduler = new Scheduler(conveyor);
+      const bus: Entry[] = [];
+      let progress = 0;
+      conveyor.events.onAny((event, ...args) => {
+        if (event === "job.progress") progress++;
+        else bus.push(fromBus(event, args));
+      });
+      const claim = async (queue: string) => (await broker.claim([queue], "w"))!;
+
+      // Queues.
+      await conveyor.pause("paused");
+      await conveyor.updateQueue("paused", { concurrency: 2 });
+      await conveyor.resume("paused");
+
+      // Enqueue, a dependent, completion releasing it; progress stays off the log.
+      const a = await conveyor.enqueue({ queue: "q", name: "a" });
+      const b = await conveyor.enqueue({ queue: "q", name: "b", dependsOn: [a.id] });
+      let lease = await claim("q");
+      await broker.progress(a.id, lease.token, 0.5);
+      await broker.complete(a.id, lease.token, { ok: 1 });
+
+      // A failed attempt, promotion, a release, completion.
+      lease = await claim("q");
+      await broker.fail(b.id, lease.token, "once", { retryInMs: 10 });
+      clock.advance(10);
+      await maintenance.promote();
+      lease = await claim("q");
+      await broker.release(b.id, lease.token);
+      lease = await claim("q");
+      await broker.complete(b.id, lease.token);
+
+      // Dead with a cascade, retried (bringing the dependent back), then cancelled with it.
+      const c = await conveyor.enqueue({ queue: "c", name: "c", maxAttempts: 1 });
+      const c2 = await conveyor.enqueue({ queue: "c", name: "c2", dependsOn: [c.id] });
+      lease = await claim("c");
+      await broker.fail(c.id, lease.token, "boom");
+      await conveyor.retry(c.id);
+      await conveyor.cancel(c.id);
+      expect((await conveyor.getJob(c2.id)).state).toBe("cancelled");
+
+      // The reaper: once retried, then dead.
+      const r = await conveyor.enqueue({ queue: "r", name: "r", maxAttempts: 2, backoff: { type: "fixed", delayMs: 0 } });
+      await claim("r");
+      clock.advance(1001);
+      expect(await maintenance.reap()).toBe(1);
+      await maintenance.promote();
+      await claim("r");
+      clock.advance(1001);
+      expect(await maintenance.reap()).toBe(1);
+      expect((await conveyor.getJob(r.id)).state).toBe("dead");
+
+      // Schedules: a tick and a manual trigger.
+      const s = await scheduler.create({ name: "every-minute", queue: "s", jobName: "tick", cron: "* * * * *" });
+      clock.advance(s.nextRunAt - clock.now());
+      expect(await scheduler.tick()).toHaveLength(1);
+      await scheduler.trigger(s.id);
+
+      // Flows: one completed, one cancelled (with its verdict).
+      const done = await conveyor.enqueueFlow({ jobs: [{ key: "only", queue: "f", name: "x" }] });
+      lease = await claim("f");
+      await broker.complete(lease.job.id, lease.token);
+      expect((await conveyor.getFlow(done.id)).outcome?.event).toBe("flow.completed");
+      const cancelled = await conveyor.enqueueFlow({
+        jobs: [
+          { key: "first", queue: "g", name: "x" },
+          { key: "second", queue: "g", name: "y", dependsOn: ["first"] },
+        ],
+      });
+      await conveyor.cancelFlow(cancelled.id);
+
+      // The sweep: a blocked job with nothing to wait for, stored behind Conveyor's back (its
+      // caller publishes what the store recorded, as Conveyor does).
+      const stuck: Job = { ...(await conveyor.getJob(a.id)), id: "stuck-job", state: "blocked", queue: "sweep", finishedAt: null, result: null };
+      conveyor.publish(await store.insertJob(stuck));
+      expect(await maintenance.reconcile()).toBe(1);
+
+      await store.sequenceEvents(100_000);
+      const log = (await store.listEvents()).map(fromLog);
+      expect(bus).toEqual(log);
+      expect(progress).toBe(1);
+      // The scenario went through every recorded event type.
+      expect(new Set(log.map(([type]) => type))).toEqual(new Set(ALL_EVENTS.filter((e) => e !== "job.progress")));
+    });
+  });
+}

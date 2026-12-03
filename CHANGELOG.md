@@ -2,6 +2,84 @@
 
 ## Unreleased
 
+Verification tools and tests: `stress/kill-serves.ts` (three `serve` processes on PostgreSQL killed with SIGKILL in a loop, with a deduping webhook receiver and an event-stream client: delivery at least once and never twice after dedupe, gap-free positions and stream, metrics equal to the log) and `stress/soak-retention.ts` (the event log stays bounded by retention under load); new regression tests for the delivery fencing token while the new holder is still sending, metrics added only with the folder's cursor move, the event-stream hand-over skip, the fan-out's second look at flow events, and the metrics folder's background loop. PostgreSQL inserts more than 100 jobs at once (`enqueueBulk`, flows) 100 to a statement instead of one statement each. Known bugs KB-30 (a new webhook can get events from just before its creation, PostgreSQL) and KB-31 (an abandoned event consumer holds the log) are listed.
+
+Faster event log: PostgreSQL writes a transaction's events in the statement that also writes the job's history and its NOTIFY wake-ups (as `VALUES` lists, which plan in a fraction of the time unnest() took), enqueue writes job and history in one statement, and completion skips two reads (18 statements per job, from 25; 22 before the event log); SQLite makes an event's position its row id (no position index, no counter write per commit; a trigger keeps the high-water mark when the newest events are deleted, and export writes it for PostgreSQL). Throughput cost against the commit before the event log (bench/README.md, nine runs each in one session, pooled medians): PostgreSQL 12.7%, SQLite 14.2%; the 10% goal is not met, and the machine's noise that session was larger than the difference. `Broker.complete` no longer reads the job before completing it. Migration 10 changed again (SQLite `events`: `position` is `CHECK (position = id)` instead of `UNIQUE`, new trigger `events_high_water`).
+
+New: [docs/operations.md](docs/operations.md), the operations guide (processes and what each runs, event log retention and backlog warnings, webhook delivery states and redelivery, the event stream, metrics as global totals, trace context, settings).
+
+New: metrics and trace context across processes. Job counters and histograms are folded from the event log into the database (`metric_samples`, migration 10) by a `metrics` event consumer, each event once, so every `serve` shows the same values whichever process made the change (was: each process counted its own events). New histograms `conveyor_job_wait_seconds` (due to start), `conveyor_job_duration_seconds` (start to completion) and `conveyor_webhook_delivery_seconds` (event to successful delivery) have fixed buckets; `conveyor_job_blocked_seconds` is folded too. At most `CONVEYOR_METRICS_MAX_QUEUES` (100) queue labels, then `queue="other"`. Jobs keep a W3C `traceparent` (the `traceparent` header of `POST /v1/jobs`, `/bulk`, `/v1/flows`; `conveyor enqueue --traceparent`; `enqueue()`; an invalid one is ignored): on the job, its events, its worker's log lines, and each webhook attempt (same trace, new span). Exported: `MetricsFolder`, `METRICS`, `foldEvents`, `renderSamples`, the traceparent helpers. `Store` gains `listMetricSamples`, a `metrics` write in `consumeEvents` and an argument of `finishDelivery`. The flows API's `outcome.dispatchedAt` is deprecated (always null for new verdicts).
+
+New: `GET /v1/events`, the event log as Server-Sent Events (resume with `Last-Event-Id` or `?after`, a `reset` event past retention, `types`/`queue` filters, heartbeats, per-process caps); metrics `conveyor_event_streams` and `conveyor_event_stream_bytes_total`; `Store.listPendingFlowOutcomes` and `claimFlowOutcome` are gone.
+
+New: the event log (schema version 10). Every change to a job or a queue records its events in
+the `events` table in the same transaction as the change, in whichever process makes it (`serve`,
+`conveyor worker`, the CLI), on SQLite and PostgreSQL: a change and its events commit together or
+not at all. What a change records is decided by one function (`eventsFor`), and the events
+published on the in-process `EventBus` are exactly those the store recorded, after commit. Events
+are read in `position` order, which is the order they committed and is never reused; PostgreSQL
+gives positions after commit (`Store.sequenceEvents`). `job.progress` stays in-process only. This
+is the base for cross-process webhook delivery, the live event stream and the folded metrics
+(entries above and below), which read from the log. Migration 10 also adds `jobs.traceparent`, the
+webhook deliveries' ordering, lease and trace columns, and `metric_samples`. (Unreleased: migration
+10 may still change before release; a development database at version 10 may have to be
+recreated.)
+
+New: the event log can be consumed. On PostgreSQL, `serve` and every `conveyor worker` run an event
+sequencer that gives committed events their positions (nudged by NOTIFY and by the process's own
+commits, polling every `CONVEYOR_EVENT_POLL_MS`; one round at a time across processes); SQLite still
+gives them on insert. Consumers keep cursors in the database (`registerConsumer`,
+`consumeEvents`: the next events after the cursor, the consumer's writes and the cursor's move in
+one transaction, so a range is processed once across processes); `listEvents` reads from an
+explicit position. Retention deletes processed events older than `CONVEYOR_EVENT_RETENTION_MS`
+(7 days), never unprocessed ones; a row cap (`CONVEYOR_EVENT_MAX_ROWS`, a million) trims processed
+events and only warns about unprocessed ones. Warnings (`CONVEYOR_EVENT_BACKLOG_WARN_MS`) and
+gauges (`conveyor_event_log_*`, `conveyor_event_consumer_backlog*`) show a backlog, which builds up
+when only workers run. Export and import carry the log, its counter and the cursors. `Store` gains
+`positionsOnInsert`, `watchEvents` (optional), `registerConsumer`, `listConsumers`,
+`deleteConsumer`, `consumeEvents`, `eventLogStats` and `pruneEvents`. Exported: `EventSequencer`.
+Processes that run a sequencer don't NOTIFY for their own events (it is nudged in-process); the CLI
+and embedding applications without one do. Cost of this first version, measured against the
+commit before the event log: 22-25% of `npm run bench` throughput on PostgreSQL (two more
+statements per job) and 25-39% on SQLite (see `bench/README.md`; brought down since, see "Faster
+event log" above); the stress test passes every check, with a new one for the log.
+
+Fixed (was KB-23): webhooks are delivered from the event log, so jobs run by `conveyor worker`
+(and changes made by the CLI) produce webhooks. Delivery runs in `serve` only. Each webhook is an
+event consumer with its own cursor (created with it: it receives events after its creation);
+fan-out writes its deliveries in the transaction that moves the cursor. Deliveries are leased
+(`FOR UPDATE SKIP LOCKED` on PostgreSQL) with a fencing token, so several `serve` processes never
+send one twice, and a dispatcher whose lease expired can't record a result. Retries back off
+exponentially with jitter (`CONVEYOR_WEBHOOK_RETRY_BASE_MS`, `CONVEYOR_WEBHOOK_RETRY_MAX_MS`); after
+`CONVEYOR_WEBHOOK_MAX_ATTEMPTS` a delivery is dead (`failed` in the API). One job's events reach a
+webhook in order. The body has a stable `id` (the event's id, also in a `conveyor-event-id` header)
+and the event's `position`; `createdAt` is when the event happened. New:
+`POST /v1/webhooks/:id/deliveries/:deliveryId/redeliver`; deliveries in the API gain `eventId` and
+`position`. Metrics: `conveyor_webhook_deliveries{status}` and
+`conveyor_webhook_attempts_total{outcome}`. Flow verdicts that were not delivered yet are moved
+into the event log by migration 10. `WebhookDispatcher.dispatch()`, `deliverFlowOutcomes()` and
+`invalidate()` are gone (`fanOut()` and `deliverDue()` run one pass each); `Store` gains
+`claimDeliveries`, `finishDelivery`, `getDelivery`, `countDeliveries` and `lastEventPosition`, and
+`insertWebhook`/`deleteWebhook` manage the webhook's event consumer. `Store.findPendingDeliveries`
+and `updateDelivery` are deprecated (no longer used: they ignore leases and the per-job order).
+
+New events: `job.released` (a running job handed back, e.g. on shutdown) and `job.promoted` (a
+delayed job whose time came). Neither is delivered to webhooks.
+
+Fixed (was KB-28): changing a queue's settings (`updateQueue`, `pause`, `resume`,
+`PUT /v1/queues/:name`, `/pause`, `/resume`, `conveyor queue-set`, `pause`, `resume`) no longer
+reads every setting in one call and writes them all back in another, which let a concurrent change
+(a pause, say) be undone. `Store.updateQueue(name, patch, now)` reads, merges, checks and writes
+only the given settings in one transaction, and `queue.paused` / `queue.resumed` are decided from
+the row it read under its lock: recorded once per change, never for a no-op.
+
+`Store` (breaking for implementations and direct callers): `upsertQueue` is replaced by
+`updateQueue`; `claimNext` returns `{ job, events }`, `promoteDelayed` `{ jobs, events }`,
+`fireSchedule` `{ outcome, events }`, `insertFlow` `{ settled, events }`, `insertJob` the events it
+recorded; transition, insert, cancellation and reconcile results gain `events`. New:
+`sequenceEvents`, `listEvents`, and an optional `options` argument of `insertJobs`.
+`Conveyor.announce`, `announceFlows` and `announceEnqueued` are replaced by `Conveyor.publish`.
+
 New: PostgreSQL. `CONVEYOR_DATABASE_URL=postgres://...` makes every process (`serve`, `worker`,
 the CLI) use `PostgresStore`, a PostgreSQL backend behind the same `Store` interface that passes
 the same store contract as `SqliteStore`; without it, SQLite works exactly as before. Tables live

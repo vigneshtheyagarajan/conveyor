@@ -169,6 +169,8 @@ describe("jobs without dependsOn", () => {
       ["job.claimed", job.id],
       ["job.failed", job.id],
       ["job.retrying", job.id],
+      // New with the event log: the promoter's delayed -> waiting is an event too.
+      ["job.promoted", job.id],
       ["job.claimed", job.id],
       ["job.completed", job.id],
     ]);

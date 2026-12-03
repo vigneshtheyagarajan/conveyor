@@ -108,11 +108,13 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
   let pg: PGlite;
   let sqlite: Schema;
   let postgres: Schema;
+  let sqliteEventsSql: string;
 
   beforeAll(async () => {
     const s = new SqliteStore();
     expect(await s.migrate()).toBe(SCHEMA_VERSION);
     sqlite = sqliteSchema(s);
+    sqliteEventsSql = String((s.db.prepare("SELECT sql FROM sqlite_master WHERE name = 'events'").get() as { sql: string }).sql);
     await s.close();
     pg = await createPGlite();
     const p = new PostgresStore({ db: pgliteDb(pg, { shared: true }), schema: "parity" });
@@ -124,9 +126,9 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
     await pg?.close();
   });
 
-  it("both migration lists end at SCHEMA_VERSION; PostgreSQL starts at a baseline of it", () => {
+  it("both migration lists end at SCHEMA_VERSION; PostgreSQL starts at a baseline of version 9, then follows SQLite", () => {
     expect(MIGRATIONS.length).toBe(SCHEMA_VERSION);
-    expect(PG_MIGRATIONS.map((m) => [m.version, m.baseline])).toEqual([[SCHEMA_VERSION, true]]);
+    expect(PG_MIGRATIONS.map((m) => [m.version, m.baseline ?? false])).toEqual([[9, true], ...Array.from({ length: SCHEMA_VERSION - 9 }, (_, i) => [10 + i, false])]);
   });
 
   it("has the same tables and columns, with the same nullability", () => {
@@ -146,7 +148,13 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
 
   it("has the same primary keys, unique constraints (partial where SQLite's are) and foreign keys", () => {
     expect(postgres.primaryKeys).toEqual(sqlite.primaryKeys);
-    expect(postgres.unique).toEqual(sqlite.unique);
+    // The one difference: SQLite gives an event's position on insert and makes it the row id
+    // (CHECK (position = id)), so it is unique through the primary key, without an index of its
+    // own (one page less written per commit). PostgreSQL gives positions after commit, in a
+    // column with a unique index.
+    expect(postgres.unique).toContain("events(position)");
+    expect(postgres.unique.filter((u) => u !== "events(position)")).toEqual(sqlite.unique);
+    expect(sqliteEventsSql).toContain("CHECK (position = id)");
     expect(postgres.foreignKeys).toEqual(sqlite.foreignKeys);
   });
 });

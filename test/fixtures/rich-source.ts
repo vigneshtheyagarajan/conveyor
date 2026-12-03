@@ -46,11 +46,18 @@ export async function richSource(file: string) {
   const schedule = await new Scheduler(conveyor).create({ name: "nightly", queue: "sched", jobName: "report", cron: "* * * * *", payload: { p: 1 } });
   await store.insertWebhook({ id: "hook-1", url: "https://example.test/h", secret: "s3cret", events: ["*"], queues: [], enabled: true, createdAt: T });
   await store.insertWebhook({ id: "hook-2", url: "https://example.test/off", secret: "x", events: ["job.dead"], queues: ["q"], enabled: false, createdAt: T });
-  await store.insertDelivery({ id: "del-1", webhookId: "hook-1", event: "job.completed", body: "{}", status: "pending", attempts: 1, lastStatusCode: 503, lastError: "HTTP 503", nextAttemptAt: T + 5, createdAt: T, updatedAt: T });
-  await store.insertDelivery({ id: "del-2", webhookId: "hook-1", event: "job.dead", body: "{}", status: "failed", attempts: 5, lastStatusCode: null, lastError: "timeout", nextAttemptAt: null, createdAt: T, updatedAt: T });
+  await store.insertDelivery({ id: "del-1", webhookId: "hook-1", event: "job.completed", body: "{}", status: "pending", attempts: 1, lastStatusCode: 503, lastError: "HTTP 503", nextAttemptAt: T + 5, createdAt: T, updatedAt: T, eventUid: null, orderKey: null, seq: null, traceparent: null });
+  await store.insertDelivery({ id: "del-2", webhookId: "hook-1", event: "job.dead", body: "{}", status: "failed", attempts: 5, lastStatusCode: null, lastError: "timeout", nextAttemptAt: null, createdAt: T, updatedAt: T, eventUid: null, orderKey: null, seq: null, traceparent: null });
   await store.insertToken({ id: "tok-1", name: "ci", hash: "h1", scopes: ["jobs:read", "admin"], createdAt: T, lastUsedAt: T + 1, revokedAt: null });
   await store.insertToken({ id: "tok-2", name: "old", hash: "h2", scopes: ["workers"], createdAt: T, lastUsedAt: null, revokedAt: T + 2 });
+  // The event log, part processed and pruned: one consumer partway through, one at the end, and
+  // the first events (processed by both) deleted, so positions start above 1.
+  await store.registerConsumer("webhooks", "start", T);
+  await store.consumeEvents("webhooks", 6, () => {}, T);
+  await store.registerConsumer("metrics", "end", T);
+  await store.pruneEvents(T + 10 ** 9, 4, 0);
+  const eventLog = await store.eventLogStats();
   await store.close();
-  return { waiting, delayed, flow, done, doomed, dependent, running, lease, schedule };
+  return { waiting, delayed, flow, done, doomed, dependent, running, lease, schedule, eventLog };
 }
 

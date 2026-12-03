@@ -9,6 +9,7 @@ import type { MetricsRegistry } from "../metrics/registry.js";
 import type { Scheduler } from "../scheduler/scheduler.js";
 import type { WebhookDispatcher } from "../webhooks/dispatcher.js";
 import { Authenticator, tokensExist } from "./auth.js";
+import { EventStreams } from "./event-stream.js";
 import { registerScheduleRoutes, registerTokenRoutes, registerWebhookRoutes } from "./handlers/admin.js";
 import { registerFlowRoutes } from "./handlers/flows.js";
 import { registerJobRoutes } from "./handlers/jobs.js";
@@ -24,6 +25,7 @@ const STATUS_BY_CODE: Record<string, number> = {
   conflict: 409,
   lease_lost: 409,
   queue_paused: 423,
+  unavailable: 503,
 };
 
 export interface ApiServerOptions {
@@ -33,10 +35,13 @@ export interface ApiServerOptions {
   webhooks: WebhookDispatcher;
   metrics?: MetricsRegistry;
   maxBodyBytes?: number;
+  /** The event streams of GET /v1/events (made here if not given). */
+  streams?: EventStreams;
 }
 
 export class ApiServer {
   readonly router = new Router();
+  readonly streams: EventStreams;
   private server?: Server;
   /** Requests being handled, so that close() can let them finish. */
   private inflight = new Set<Promise<void>>();
@@ -58,6 +63,9 @@ export class ApiServer {
         headers: { "content-type": "text/plain; version=0.0.4" },
       }));
     }
+    this.streams = opts.streams ?? new EventStreams(conveyor);
+    // The event log as Server-Sent Events (src/api/event-stream.ts).
+    this.router.get("/v1/events", (ctx) => this.streams.handle(ctx), "jobs:read");
     registerJobRoutes(this.router, conveyor);
     registerFlowRoutes(this.router, conveyor);
     registerQueueRoutes(this.router, conveyor);
@@ -189,8 +197,11 @@ export class ApiServer {
   async close(): Promise<void> {
     const server = this.server;
     if (!server) return;
+    this.server = undefined; // a second close() does nothing
     const closed = new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
     server.closeIdleConnections();
+    // Event streams would never finish by themselves: end them (their clients reconnect).
+    await this.streams.close();
     await Promise.allSettled([...this.inflight]);
     server.closeAllConnections();
     await closed;

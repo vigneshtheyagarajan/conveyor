@@ -5,7 +5,7 @@ import { JOB_STATES } from "../../core/types.js";
 import { parseBackoff } from "../../util/backoff.js";
 import type { Json } from "../../util/json.js";
 import { asObject, int, str } from "../../util/validate.js";
-import type { Router } from "../router.js";
+import type { RequestContext, Router } from "../router.js";
 import { jobView, linkedJobView } from "../serialize.js";
 
 export function parseEnqueue(raw: unknown): EnqueueRequest {
@@ -46,11 +46,21 @@ export function limitParam(query: URLSearchParams): number | undefined {
   return limit;
 }
 
+/**
+ * The request's W3C `traceparent` header, for the jobs it enqueues (Conveyor keeps it only if it
+ * is valid: an invalid one is ignored, not an error).
+ */
+export function traceparentOf(ctx: RequestContext): { traceparent?: string } {
+  const h = ctx.req.headers.traceparent;
+  const value = Array.isArray(h) ? h[0] : h;
+  return value === undefined ? {} : { traceparent: value };
+}
+
 export function registerJobRoutes(router: Router, conveyor: Conveyor): void {
   router.post(
     "/v1/jobs",
-    async ({ body }) => {
-      const req = parseEnqueue(body);
+    async (ctx) => {
+      const req = { ...parseEnqueue(ctx.body), ...traceparentOf(ctx) };
       const job = await conveyor.enqueue(req);
       return { status: 201, body: jobView(job) };
     },
@@ -59,10 +69,11 @@ export function registerJobRoutes(router: Router, conveyor: Conveyor): void {
 
   router.post(
     "/v1/jobs/bulk",
-    async ({ body }) => {
-      const o = asObject(body);
+    async (ctx) => {
+      const o = asObject(ctx.body);
       if (!Array.isArray(o.jobs)) throw new ValidationError("jobs must be an array");
-      const jobs = await conveyor.enqueueBulk(o.jobs.map(parseEnqueue));
+      const trace = traceparentOf(ctx);
+      const jobs = await conveyor.enqueueBulk(o.jobs.map((j) => ({ ...parseEnqueue(j), ...trace })));
       return { status: 201, body: { jobs: jobs.map(jobView) } };
     },
     "jobs:write",

@@ -204,6 +204,80 @@ export const MIGRATIONS: string[] = [
   );
   CREATE INDEX idx_flow_events_pending ON flow_events (at) WHERE dispatched_at IS NULL;
   `,
+  // 10 - the event log (outbox): every change records its events in its own transaction
+  //
+  // position is the order events are read in: the order they committed, never reused. SQLite's
+  // single writer assigns it on insert, and it is the row id (id = position, checked): the rowid
+  // is the table's only index, since every index is one more page written by every commit.
+  // (PostgreSQL assigns positions after commit, so there they are a column of their own with a
+  // unique index; the schema is otherwise the same.) uid is the public id (random; nothing looks
+  // events up by it, so it has no index). job_id has no foreign key: an event outlives its job
+  // (retention) until it has been handled.
+  // event_sequence: PostgreSQL's counter of positions given; here only a high-water mark, saved by
+  // a trigger when the newest event is deleted (however it is deleted), so that its position is
+  // never given again (one row, created when needed, so that an empty database stays empty for
+  // import). Nothing on the write path touches it. event_consumers
+  // remembers how far each reader of the log has got.
+  `
+  CREATE TABLE events (
+    id INTEGER PRIMARY KEY,
+    position INTEGER CHECK (position = id),
+    uid TEXT NOT NULL,
+    type TEXT NOT NULL,
+    job_id TEXT,
+    queue TEXT,
+    flow_id TEXT,
+    order_key TEXT NOT NULL,
+    data TEXT NOT NULL,
+    traceparent TEXT,
+    at INTEGER NOT NULL
+  );
+  CREATE TABLE event_sequence (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    last_position INTEGER NOT NULL
+  );
+  CREATE TRIGGER events_high_water BEFORE DELETE ON events
+    WHEN old.id = (SELECT max(id) FROM events)
+  BEGIN
+    INSERT INTO event_sequence (id, last_position) VALUES (1, old.id)
+      ON CONFLICT (id) DO UPDATE SET last_position = max(last_position, excluded.last_position);
+  END;
+  CREATE TABLE event_consumers (
+    name TEXT PRIMARY KEY,
+    position INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+  );
+  ALTER TABLE jobs ADD COLUMN traceparent TEXT;
+  ALTER TABLE webhook_deliveries ADD COLUMN event_uid TEXT;
+  ALTER TABLE webhook_deliveries ADD COLUMN order_key TEXT;
+  ALTER TABLE webhook_deliveries ADD COLUMN seq INTEGER;
+  ALTER TABLE webhook_deliveries ADD COLUMN lease_token TEXT;
+  ALTER TABLE webhook_deliveries ADD COLUMN lease_expires_at INTEGER;
+  ALTER TABLE webhook_deliveries ADD COLUMN traceparent TEXT;
+  -- Metrics folded from the event log (src/metrics/fold.ts), the same for every process: a
+  -- counter's value (le ''), or a histogram's bucket count (le: the bucket's bound, or '+Inf'), sum
+  -- ('sum') or count ('count'). queue is the queue label ('' for none); labels the others.
+  CREATE TABLE metric_samples (
+    name TEXT NOT NULL,
+    queue TEXT NOT NULL,
+    labels TEXT NOT NULL,
+    le TEXT NOT NULL,
+    value REAL NOT NULL,
+    PRIMARY KEY (name, queue, labels, le)
+  );
+  CREATE INDEX idx_deliveries_order ON webhook_deliveries (webhook_id, order_key, seq) WHERE status = 'pending';
+  -- Flow verdicts no webhook dispatcher had delivered yet: into the log, from which they are now
+  -- delivered like every event (and marked dispatched, so nothing delivers them the old way). The
+  -- counter row only if there is one, so that an empty database stays empty (for import).
+  INSERT INTO events (id, position, uid, type, job_id, queue, flow_id, order_key, data, traceparent, at)
+    SELECT row_number() OVER (ORDER BY at, flow_id), row_number() OVER (ORDER BY at, flow_id), lower(hex(randomblob(16))), event, job_id, NULL, flow_id, 'flow:' || flow_id,
+           json_object('flowId', flow_id, 'event', event, 'reason', reason, 'jobId', job_id, 'at', at), NULL, at
+      FROM flow_events WHERE dispatched_at IS NULL;
+  INSERT INTO event_sequence (id, last_position) SELECT 1, n FROM (SELECT count(*) AS n FROM events) WHERE n > 0;
+  UPDATE flow_events SET dispatched_at = at WHERE dispatched_at IS NULL;
+  -- Only the old way of delivering verdicts looked for undelivered ones.
+  DROP INDEX idx_flow_events_pending;
+  `,
 ];
 
 const NAMES = [
@@ -216,6 +290,7 @@ const NAMES = [
   "pending webhook deliveries index",
   "one unfinished job per unique key",
   "job dependencies and flows",
+  "event log",
 ];
 
 /** MIGRATIONS as the runner takes them, read at call time (tests append to MIGRATIONS). */

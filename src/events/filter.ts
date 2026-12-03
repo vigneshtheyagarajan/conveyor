@@ -1,0 +1,49 @@
+// Which events a reader of the event log wants: webhooks (their event types and queues) and the
+// event stream (GET /v1/events: its `types` and `queue` parameters) both go through eventMatches,
+// so a filter means the same thing in both places.
+import type { Job } from "../core/types.js";
+import type { Store, StoredEvent } from "../storage/store.js";
+
+export interface EventFilter {
+  /** Event types: "*" for all, an exact type ("job.completed"), or a prefix ending in "*" ("job.*"). */
+  events: string[];
+  /** Queues; empty: every queue. A flow verdict matches if any of the flow's jobs is in one. */
+  queues: string[];
+}
+
+/** Thrown by eventMatches for a flow event whose jobs weren't loaded (see loadFlows). */
+export class MissingFlow extends Error {
+  constructor(flowId: string) {
+    super(`the jobs of flow ${flowId} weren't loaded`);
+    this.name = "MissingFlow";
+  }
+}
+
+export const isFlowEvent = (type: string) => type === "flow.completed" || type === "flow.failed";
+
+/** Whether `type` is one of `patterns` ("*", exact, or a prefix ending in "*"). */
+export function typeMatches(patterns: string[], type: string): boolean {
+  return patterns.some((p) => p === "*" || p === type || (p.endsWith("*") && type.startsWith(p.slice(0, -1))));
+}
+
+/**
+ * Whether `filter` wants `e`: its type, then its queue. A flow verdict has no queue of its own: it
+ * matches a queue filter if any of the flow's jobs is in one of the queues, so `flows` must hold
+ * its jobs (loadFlows); otherwise MissingFlow is thrown.
+ */
+export function eventMatches(filter: EventFilter, e: StoredEvent, flows: Map<string, Job[]>): boolean {
+  if (!typeMatches(filter.events, e.type)) return false;
+  if (filter.queues.length === 0) return true;
+  if (isFlowEvent(e.type)) {
+    const jobs = flows.get(e.flowId!);
+    if (!jobs) throw new MissingFlow(e.flowId!);
+    return jobs.some((j) => filter.queues.includes(j.queue));
+  }
+  return e.queue !== null && filter.queues.includes(e.queue);
+}
+
+/** The jobs of the flows of the flow events among `events` (read outside any transaction). */
+export async function loadFlows(store: Store, events: StoredEvent[], into = new Map<string, Job[]>()): Promise<Map<string, Job[]>> {
+  for (const e of events) if (e.flowId && isFlowEvent(e.type) && !into.has(e.flowId)) into.set(e.flowId, await store.listFlowJobs(e.flowId));
+  return into;
+}

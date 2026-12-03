@@ -38,6 +38,10 @@ curl -s localhost:7420/v1/jobs -H 'content-type: application/json' \
   -d '{"queue":"email","name":"send-email","payload":{"to":"a@example.com","subject":"hi"}}'
 ```
 
+Running it in production (what `serve` and workers each do, the event log's retention and backlog
+warnings, webhook delivery states, metrics across processes, every setting):
+**[docs/operations.md](docs/operations.md)**.
+
 ## Embedding
 
 ```ts
@@ -207,8 +211,8 @@ Webhooks can subscribe to a flow's verdict:
 
 A flow gets one verdict, whichever comes first, and it is delivered once, even when its last
 jobs finish at the same moment in different processes: the verdict is recorded in the database
-by the transition that decides it, and `serve` delivers it from there. So flow webhooks are
-sent whichever process ran the jobs, unlike job webhooks (KB-23). Retrying jobs after
+by the transition that decides it, and `serve` delivers it from there, like every webhook event
+(see "Webhook delivery"). Retrying jobs after
 `flow.failed` doesn't send a later `flow.completed`. A webhook limited to some queues gets a
 flow's events if any of the flow's jobs is in one of them. The body's `data` has the flow's
 `id`, `reason`, `jobId`, `at`, `status`, `counts` and `jobs` (`id`, `key`, `queue`, `name`,
@@ -228,8 +232,12 @@ is unfinished; once all its dependents have finished, normal retention applies.
 `conveyor_queue_jobs{state="blocked"}` counts blocked jobs per queue,
 `conveyor_job_blocked_seconds` is how long jobs were blocked before being released,
 `conveyor_jobs_cancelled_by_dependency_total` counts jobs cancelled because a dependency failed,
-and `conveyor_flows_finished_total{event}` counts flow verdicts. (Like the other event metrics,
-the last three count what happens in the process serving `/metrics`.)
+and `conveyor_flows_finished_total{event}` counts flow verdicts (see [Metrics and
+tracing](#metrics-and-tracing)).
+
+In the API, a flow's `outcome.dispatchedAt` is deprecated: webhooks deliver verdicts from the
+event log now, so it is always `null` for new verdicts (it keeps its value for verdicts delivered
+before the upgrade).
 
 Known limitations are listed in [docs/architecture.md](docs/architecture.md#known-limitations).
 
@@ -272,6 +280,8 @@ Scopes: `jobs:read`, `jobs:write`, `workers`, `admin` (admin covers all scopes).
 | GET/POST | `/v1/webhooks` | admin |
 | DELETE | `/v1/webhooks/:id` | admin |
 | GET | `/v1/webhooks/:id/deliveries` | admin |
+| POST | `/v1/webhooks/:id/deliveries/:deliveryId/redeliver` | admin |
+| GET | `/v1/events` (Server-Sent Events, see [Event stream](#event-stream)) | jobs:read |
 | GET/POST | `/v1/tokens` | admin |
 | DELETE | `/v1/tokens/:id` | admin |
 
@@ -289,12 +299,107 @@ Each delivery carries `conveyor-signature: t=<unix>,v1=<hex>`, where `v1` is
 HMAC-SHA256 of `"<t>.<raw body>"` using the webhook secret. Verify it with
 `verifyWebhook(secret, rawBody, header)` from this package.
 
+### Event stream
+
+`GET /v1/events` streams the event log as Server-Sent Events: each message's `id` is the event's
+position in the log, `event` its type (every recorded event: `job.*`, `queue.*`,
+`schedule.fired`, `flow.*`; not `job.progress`), and `data` the event as stored (JSON: `id`,
+`position`, `type`, `at`, `jobId`, `queue`, `flowId`, `traceparent`, `data`). Authenticate with the
+`Authorization` header (tokens in URLs aren't accepted), so use a fetch-based SSE client rather
+than the browser's `EventSource`:
+
+```js
+const res = await fetch("http://127.0.0.1:7420/v1/events?types=job.*&queue=emails", {
+  headers: { authorization: `Bearer ${token}`, "last-event-id": lastSeen ?? "" },
+});
+// read res.body as text/event-stream: blocks separated by a blank line, "id:", "event:", "data:" lines
+```
+
+- **Resuming.** Send `Last-Event-Id` (or `?after=<position>`): you get every event still in the log
+  after that position, then new ones as they happen, with no gap and no duplicate. Without it, the
+  stream starts with what happens from now on. If events after that position were deleted by
+  retention (`CONVEYOR_EVENT_RETENTION_MS`), the stream first sends one `reset` event whose data is
+  `{"after": <yours>, "oldestPosition": <first one left>}`, then carries on from there. Any `serve`
+  can serve the stream: positions are the same everywhere.
+- **Filters.** `types`: a comma list of event types, prefixes ending in `*` (`job.*`) or `*`;
+  `queue`: a comma list of queues (a flow verdict matches if one of the flow's jobs is in one). They
+  mean what a webhook's event types and queues mean.
+- **Heartbeats.** A comment line every `CONVEYOR_STREAM_HEARTBEAT_MS` (15 s). It also carries the
+  position the stream has looked at as its `id`, so a client whose filters matched nothing for a
+  while doesn't rescan those events when it reconnects.
+- **Limits.** At most `CONVEYOR_STREAM_MAX_CONNECTIONS` (100) streams per `serve` process; more get
+  503. A stream whose client doesn't read (more than `CONVEYOR_STREAM_MAX_BUFFER_BYTES`, 1 MiB,
+  waiting to be sent) is closed; the client reconnects with its `Last-Event-Id`.
+
+### Webhook delivery
+
+Every change records its events in the database, whichever process makes it (`serve`,
+`conveyor worker`, the CLI), and `serve` delivers them: run at least one `serve` for webhooks to
+be sent. A webhook receives the events that happen after it was created. Delivery is at least
+once: a `serve` that dies after sending but before recording the answer is followed by a second
+send of the same delivery. Every delivery of an event (retries, a takeover, a redelivery) has the
+same event id, in the `conveyor-event-id` header and as `id` in the body, so a receiver can drop
+repeats. The body also has the event's `position` in the event log (it increases with every
+event), its `event` type and `createdAt`.
+
+A failed attempt (not 2xx, a network error, or no answer within `CONVEYOR_WEBHOOK_TIMEOUT_MS`) is
+retried after `CONVEYOR_WEBHOOK_RETRY_BASE_MS` (2 s), then twice as long each time, with jitter,
+up to `CONVEYOR_WEBHOOK_RETRY_MAX_MS` (5 min), for up to `CONVEYOR_WEBHOOK_MAX_ATTEMPTS` (5)
+attempts; then the delivery is `failed` (dead). `POST /v1/webhooks/:id/deliveries/:deliveryId/redeliver`
+sends one again as a fresh delivery (a new delivery id and its own attempts, the same event id and
+body). A webhook receives one job's events in order: a job's later event waits until the earlier
+one was delivered or failed. Several `serve` processes can run: each event is delivered by one.
+Conveyor doesn't check webhook URLs against private or internal addresses (SSRF); only admins can
+create webhooks.
+
+## Metrics and tracing
+
+(Operating them: [docs/operations.md](docs/operations.md#metrics).)
+
+`GET /metrics` (Prometheus text format) shows the same job metrics in every `serve`, whichever
+process made the change (`serve`, `conveyor worker`, the CLI): they are folded from the event log
+into the database, each event counted once, and every serve renders them from there. Don't `sum()`
+them across serve instances (that counts everything once per serve); pick one, or use `max()`.
+Each scrape first folds what is new, so they are up to date when scraped.
+
+| Metric | Type | What |
+| --- | --- | --- |
+| `conveyor_jobs_enqueued_total`, `_completed_total`, `_failed_total`, `_dead_total`, `_reaped_total`, `_cancelled_by_dependency_total` | counter | by `queue` (failed counts attempts; a retry counts as enqueued again) |
+| `conveyor_flows_finished_total` | counter | by `event` (`flow.completed`, `flow.failed`) |
+| `conveyor_job_wait_seconds` | histogram | from when a job was due (its enqueue, or the run time it was given) to its start, by `queue` |
+| `conveyor_job_duration_seconds` | histogram | from a job's start to its completion, by `queue` |
+| `conveyor_job_blocked_seconds` | histogram | time blocked on dependencies before release, by `queue` |
+| `conveyor_webhook_delivery_seconds` | histogram | from an event to its successful webhook delivery, by the event's `queue` (none for flow verdicts) |
+
+The histograms have fixed buckets (`_bucket{le=...}`, `_sum`, `_count`), so they aggregate and
+`histogram_quantile()` works on them: 5 ms to an hour for wait and duration, 0.1 s to a day for
+blocked time, 50 ms to 30 minutes for webhook latency. They live in the database (table
+`metric_samples`), so they survive restarts; a new installation starts them from the first event
+kept in the event log.
+At most `CONVEYOR_METRICS_MAX_QUEUES` (100) queues get their own `queue` label; the metrics of
+queues seen after that are counted under `queue="other"`.
+
+Gauges are read from the database at scrape time: `conveyor_queue_jobs{queue,state}`,
+`conveyor_webhook_deliveries{status}`, `conveyor_event_log_*` and
+`conveyor_event_consumer_backlog*`. A few describe the serve process itself:
+`conveyor_webhook_attempts_total{outcome}` (attempts it made), `conveyor_event_streams`,
+`conveyor_event_stream_bytes_total` and `conveyor_event_streams_closed_slow_total`.
+
+**Trace context.** Give a job a W3C `traceparent` when enqueueing it: the `traceparent` header of
+`POST /v1/jobs`, `/v1/jobs/bulk` and `/v1/flows` (every job of the flow), `--traceparent` of
+`conveyor enqueue`, or `traceparent` in `enqueue()` / `enqueueFlow()`. An invalid value is ignored
+(the job has none), not refused. The job keeps it across retries (`traceparent` in the job's JSON),
+its worker's log lines carry it, every event of the job has it (`traceparent` in the event stream),
+and each webhook attempt for those events sends a `traceparent` header with the same trace id and a
+span id of its own. Conveyor doesn't record spans itself. Queue and flow-verdict events carry no
+trace.
+
 ## CLI
 
 ```
 conveyor migrate | serve | worker
 conveyor enqueue <queue> <name> [--payload json] [--delay ms] [--priority n] [--unique key]
-                 [--depends-on id,id] [--on-failure fail|ignore|continue]
+                 [--depends-on id,id] [--on-failure fail|ignore|continue] [--traceparent value]
 conveyor flow-submit <file.json | -> | flow <id> | flow-cancel <id>
 conveyor jobs [--queue q] [--state s] | job <id> | cancel <id> | retry <id>
 conveyor queues | pause <q> | resume <q> | queue-set <q> [...] | dlq <q> [--retry]
@@ -318,8 +423,15 @@ Environment variables (see `.env.example`):
 | `CONVEYOR_REAPER_INTERVAL_MS` | `5000` |
 | `CONVEYOR_SCHEDULER_INTERVAL_MS` | `1000` |
 | `CONVEYOR_WEBHOOK_TIMEOUT_MS` | `5000` |
-| `CONVEYOR_WEBHOOK_MAX_ATTEMPTS` | `5` |
+| `CONVEYOR_WEBHOOK_MAX_ATTEMPTS` | `5`. Attempts per webhook delivery; then it is `failed` (see [Webhook delivery](#webhook-delivery)) |
+| `CONVEYOR_WEBHOOK_RETRY_BASE_MS` / `CONVEYOR_WEBHOOK_RETRY_MAX_MS` | `2000` / `300000`. A failed webhook attempt is retried after the base delay, doubling each time (with jitter), up to the maximum |
 | `CONVEYOR_RETENTION_MS` | 7 days. Completed and cancelled jobs older than this are deleted, unless a job that depends on them is unfinished; dead jobs are kept. `0` keeps everything |
+| `CONVEYOR_EVENT_RETENTION_MS` | 7 days. Events in the event log older than this are deleted once every event consumer has processed them (never before). `0` keeps processed events (the row cap still applies) |
+| `CONVEYOR_EVENT_MAX_ROWS` | `1000000`. Above this many events, processed ones are deleted oldest first even within the retention window; unprocessed events are never deleted (a warning and the `conveyor_event_log_over_cap` gauge report them). `0`: no cap |
+| `CONVEYOR_EVENT_POLL_MS` | `250`. PostgreSQL only: how often the event sequencer looks for new events when nothing nudged it |
+| `CONVEYOR_EVENT_BACKLOG_WARN_MS` | 10 minutes. Warn when an event consumer's oldest unprocessed event is older than this (with only workers running, nothing consumes), or when events wait this long for their position. `0`: never |
+| `CONVEYOR_STREAM_MAX_CONNECTIONS` / `CONVEYOR_STREAM_MAX_BUFFER_BYTES` / `CONVEYOR_STREAM_HEARTBEAT_MS` | `100` / `1048576` / `15000`. Event streams (`GET /v1/events`) per serve process, the unsent bytes after which a stream's client counts as too slow and is disconnected, and the heartbeat interval |
+| `CONVEYOR_METRICS_MAX_QUEUES` | `100`. Queues that get their own `queue` label in the folded metrics; later ones are counted as `queue="other"` (see [Metrics and tracing](#metrics-and-tracing)) |
 | `CONVEYOR_MAX_PAYLOAD_BYTES` | `262144` |
 | `CONVEYOR_DATABASE_URL` | unset: SQLite. A `postgres://` or `postgresql://` URL uses PostgreSQL instead (see [PostgreSQL](#postgresql)); anything else is refused |
 | `CONVEYOR_AUTO_MIGRATE` | `true`: every process brings the schema up to date on start. `false`: a process whose database is behind refuses to start; run `conveyor migrate` |
@@ -332,7 +444,8 @@ Environment variables (see `.env.example`):
 
 Every numeric setting is a whole number: `1.5`, `1e3` and `-1` are refused at startup, with an
 error naming the variable. `CONVEYOR_PORT` is 0-65535 (0 picks a free port) and
-`CONVEYOR_RETENTION_MS` may be 0; the others must be at least 1. The settings that drive timers
+`CONVEYOR_RETENTION_MS`, `CONVEYOR_EVENT_RETENTION_MS`, `CONVEYOR_EVENT_MAX_ROWS` and
+`CONVEYOR_EVENT_BACKLOG_WARN_MS` may be 0; the others must be at least 1. The settings that drive timers
 (`CONVEYOR_LEASE_MS`, `CONVEYOR_HEARTBEAT_MS`, the two intervals and `CONVEYOR_WEBHOOK_TIMEOUT_MS`)
 are at most 2147483647 (about 24.8 days), the longest a timer can wait. The same rules apply to
 settings passed in code (`new Conveyor({ config })`, `createRuntime(overrides)`).
@@ -352,7 +465,7 @@ Both backends pass the same store contract and keep the same guarantees (docs/ar
 "PostgreSQL"). **[docs/postgres.md](docs/postgres.md)** covers setup and every setting,
 migrations (`conveyor migrate --status`, `--dry-run`, `CONVEYOR_AUTO_MIGRATE`), moving a SQLite
 database over (`conveyor export` / `conveyor import`, and what happens to running jobs),
-LISTEN/NOTIFY wake-ups and PgBouncer, the trade-offs (lower throughput per worker; per-process webhooks, metrics and rate
+LISTEN/NOTIFY wake-ups and PgBouncer, the trade-offs (lower throughput per worker; per-process rate
 limits; clock sync) and benchmark numbers.
 
 ### Migrations (both backends)

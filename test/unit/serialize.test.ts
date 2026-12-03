@@ -32,6 +32,7 @@ const job: Job = {
   flowKey: null,
   terminatedBy: null,
   scheduleId: null,
+  traceparent: null,
 };
 
 describe("jobView", () => {
@@ -55,7 +56,7 @@ describe("jobView", () => {
       [
         "id", "queue", "name", "state", "payload", "priority", "attempts", "maxAttempts", "progress",
         "result", "lastError", "uniqueKey", "scheduleId", "timeoutMs", "runAt", "createdAt",
-        "startedAt", "finishedAt", "workerId", "leaseExpiresAt", "flowId", "flowKey", "terminatedBy",
+        "startedAt", "finishedAt", "workerId", "leaseExpiresAt", "flowId", "flowKey", "terminatedBy", "traceparent",
       ].sort(),
     );
   });

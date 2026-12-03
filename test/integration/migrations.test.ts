@@ -81,6 +81,7 @@ const EXPECTED_OLD_JOB: Job = {
   flowId: null,
   flowKey: null,
   terminatedBy: null,
+  traceparent: null,
 };
 
 function insertRow(db: DatabaseSync, table: string, row: Record<string, string | number | null>) {
@@ -238,6 +239,11 @@ async function expectSeededData(store: SqliteStore, version: number) {
         lastStatusCode: 503,
         lastError: "HTTP 503",
         nextAttemptAt: null,
+        // Columns of the event log (migration 10): empty for deliveries made before it.
+        eventUid: null,
+        orderKey: null,
+        seq: null,
+        traceparent: null,
         createdAt: T - 5000,
         updatedAt: T - 4000,
       },
@@ -275,7 +281,7 @@ describe("migrations", () => {
   });
 
   it("has one entry per schema version, ending at the version every backend shares", () => {
-    expect(LATEST).toBe(9);
+    expect(LATEST).toBe(10);
     expect(LATEST).toBe(SCHEMA_VERSION);
     for (const m of MIGRATIONS) expect(m.trim().length).toBeGreaterThan(0);
   });
@@ -349,7 +355,7 @@ describe("migrations", () => {
       insertRow(old, "jobs", { ...OLD_JOB, id: "job-dead", state: "dead", finished_at: T - 1, last_error: "gave up" });
       old.close();
       store = new SqliteStore(file);
-      expect(await store.migrate()).toBe(9);
+      expect(await store.migrate()).toBe(SCHEMA_VERSION);
       return store;
     }
 
@@ -365,7 +371,7 @@ describe("migrations", () => {
         { id: "job-unique", state: "waiting", flow_id: null, flow_key: null, terminated_by: null },
       ]);
       expect(s.db.prepare("SELECT COUNT(*) AS n FROM job_dependencies").get()).toEqual({ n: 0 });
-      expect(await s.reconcileBlocked(T, 100)).toEqual({ jobs: [], flowOutcomes: [] });
+      expect(await s.reconcileBlocked(T, 100)).toEqual({ jobs: [], flowOutcomes: [], events: [] });
       await expectSeededData(s, 8);
     });
 
@@ -526,25 +532,40 @@ describe("migrations", () => {
       expect(historyOf(store.db)).toEqual(rows);
     });
 
-    // SQLite users see nothing change but the new table: a database an older release left at
-    // version 9 (MIGRATIONS are byte-identical to that release's) has exactly the same schema
-    // objects afterwards, plus schema_migrations, and the same user_version and data.
-    it("changes nothing in a version-9 database but adding schema_migrations", async () => {
+    // A database an older release left at version 9 (the last release without schema_migrations;
+    // MIGRATIONS 1-9 are byte-identical to that release's) gets schema_migrations and the event
+    // log (migration 10), and nothing else changes: its other objects are the same, and its jobs
+    // only gain an empty traceparent.
+    it("upgrades a version-9 database by adding schema_migrations, the event log and metric samples, and dropping the pending-verdicts index", async () => {
       const file = tmp.file();
-      const old = createAtVersion(file, LATEST);
-      seed(old, LATEST);
+      const old = createAtVersion(file, 9);
+      seed(old, 9);
       const before = schemaOf(old);
       const rowsBefore = old.prepare("SELECT * FROM jobs ORDER BY id").all();
       old.close();
       store = new SqliteStore(file);
       await store.migrate();
       const after = schemaOf(store.db);
-      expect(after.filter((o) => !before.some((b) => JSON.stringify(b) === JSON.stringify(o)))).toEqual([
-        { type: "table", name: "schema_migrations", sql: expect.stringContaining("CREATE TABLE schema_migrations") },
+      const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+      expect(after.filter((o) => !before.some((b) => same(b, o))).map((o) => `${String(o.type)} ${String(o.name)}`)).toEqual([
+        "index idx_deliveries_order",
+        "table event_consumers",
+        "table event_sequence",
+        "table events",
+        // ALTER TABLE ... ADD COLUMN: jobs.traceparent, the deliveries' ordering, lease and
+        // traceparent columns.
+        "table jobs",
+        "table metric_samples",
+        "table schema_migrations",
+        "table webhook_deliveries",
+        "trigger events_high_water",
       ]);
-      expect(before.filter((b) => !after.some((o) => JSON.stringify(b) === JSON.stringify(o)))).toEqual([]);
+      // Changed: jobs and webhook_deliveries (new columns). Gone: the index only the old way of
+      // delivering flow verdicts used.
+      expect(before.filter((b) => !after.some((o) => same(b, o))).map((b) => String(b.name))).toEqual(["idx_flow_events_pending", "jobs", "webhook_deliveries"]);
       expect(userVersion(store.db)).toBe(LATEST);
-      expect(store.db.prepare("SELECT * FROM jobs ORDER BY id").all()).toEqual(rowsBefore);
+      expect(store.db.prepare("SELECT * FROM jobs ORDER BY id").all()).toEqual(rowsBefore.map((r) => ({ ...r, traceparent: null })));
+      expect(store.db.prepare("SELECT COUNT(*) AS n FROM events").get()).toEqual({ n: 0 });
     });
 
     it("refuses a database whose applied migration was edited since, changing nothing", async () => {

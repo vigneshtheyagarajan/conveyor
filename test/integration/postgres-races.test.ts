@@ -11,6 +11,7 @@
 // None of this can show a race on PGlite: it has a single connection, and its transaction()
 // holds it until the transaction ends, so transactions run one after another there.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { Conveyor } from "../../src/core/conveyor.js";
 import type { Job } from "../../src/core/types.js";
 import type { Db, Queryable } from "../../src/storage/postgres/db.js";
 import { connectPg } from "../../src/storage/postgres/pg-db.js";
@@ -158,7 +159,7 @@ describe.runIf(TEST_DATABASE_URL)(`races between connections on a PostgreSQL ser
       await setup!.insertSchedule(schedule);
       const fire = (store: PostgresStore) => {
         const job = makeJob({ scheduleId: schedule.id });
-        return timed(async () => ({ job, outcome: await store.fireSchedule({ scheduleId: schedule.id, slot: T, cron: schedule.cron, timezone: schedule.timezone, nextRunAt: T + 60_000, now: T + 1, job }) }));
+        return timed(async () => ({ job, outcome: (await store.fireSchedule({ scheduleId: schedule.id, slot: T, cron: schedule.cron, timezone: schedule.timezone, nextRunAt: T + 60_000, now: T + 1, job })).outcome }));
       };
       const calls = await Promise.all([fire(a!), fire(b!)]);
       if (overlapping(calls)) overlapped++;
@@ -210,7 +211,7 @@ describe.runIf(TEST_DATABASE_URL)(`races between connections on a PostgreSQL ser
     for (let round = 0; round < ROUNDS; round++) {
       const queue = `lim-${round}`;
       const limit = 1 + (round % 3);
-      await stores[0]!.upsertQueue(makeQueue({ name: queue, concurrency: limit }));
+      await stores[0]!.updateQueue(queue, { concurrency: limit }, T);
       for (let i = 0; i < 10; i++) await stores[0]!.insertJob(makeJob({ queue }));
       // Two claims per connection, twelve in all, for ten jobs and a limit of 1-3.
       const calls = await Promise.all(
@@ -219,7 +220,7 @@ describe.runIf(TEST_DATABASE_URL)(`races between connections on a PostgreSQL ser
         ),
       );
       if (overlapping(calls)) overlapped++;
-      const leased = calls.map((c) => c.value).filter((j): j is Job => j !== undefined);
+      const leased = calls.map((c) => c.value?.job).filter((j): j is Job => j !== undefined);
       expect({ round, leased: leased.length, distinct: new Set(leased.map((j) => j.id)).size, active: await stores[0]!.countActive(queue) }).toEqual({
         round,
         leased: limit,
@@ -262,13 +263,13 @@ describe.runIf(TEST_DATABASE_URL)(`races between connections on a PostgreSQL ser
     let raced = 0;
     for (let round = 0; round < ROUNDS; round++) {
       const queue = `pause-${round}`;
-      await pauser!.upsertQueue(makeQueue({ name: queue }));
+      await pauser!.updateQueue(queue, {}, T);
       for (let i = 0; i < 30; i++) await pauser!.insertJob(makeJob({ queue }));
       const claim = (store: PostgresStore, tag: string) => timed(() => store.claimNext({ queues: [queue], workerId: tag, leaseToken: `${round}-${tag}`, leaseExpiresAt: T + 1000, now: T }));
       // Claims in flight on six connections; the pause lands somewhere among them.
       const inFlight = claimers.flatMap((store, i) => [claim(store, `a${i}`), claim(store, `b${i}`)]);
       await new Promise((r) => setTimeout(r, Math.random() * 4));
-      const paused = await timed(() => pauser!.upsertQueue(makeQueue({ name: queue, paused: true })));
+      const paused = await timed(() => pauser!.updateQueue(queue, { paused: true }, T));
       const activeAtPause = await pauser!.countActive(queue);
       const after = await Promise.all(claimers.map((store, i) => claim(store, `c${i}`)));
       const calls = await Promise.all(inFlight);
@@ -356,10 +357,119 @@ describe.runIf(TEST_DATABASE_URL)(`races between connections on a PostgreSQL ser
         ),
       );
       if (overlapping(calls)) overlapped++;
-      const leased = calls.map((c) => c.value?.id).filter((id): id is string => id !== undefined);
+      const leased = calls.map((c) => c.value?.job.id).filter((id): id is string => id !== undefined);
       expect({ round, leased: leased.toSorted() }).toEqual({ round, leased: jobs.map((j) => j.id).toSorted() });
     }
     report.push(`no double claim overlapped ${overlapped}/${ROUNDS}`);
     expect(overlapped).toBeGreaterThanOrEqual(MIN_OVERLAPPING);
+  }, 120_000);
+
+  // Regression (was KB-28). Through Conveyor, as `serve` and the CLI change settings: two pauses
+  // and a concurrency change on three connections at once. Before, each read every setting in
+  // one call and wrote them all back in another, so the last writer undid the others (a pause
+  // could be lost). Every round must keep the pause and the change, and record queue.paused
+  // exactly once. Even rounds start with no settings row, odd rounds with one.
+  it("a pause racing a concurrency change on another connection is never lost, and is recorded once", async () => {
+    const [setup, a, b, c] = await processes(4);
+    const [pauserA, pauserB, changer] = [a!, b!, c!].map((store) => new Conveyor({ store }));
+    let overlapped = 0;
+    for (let round = 0; round < ROUNDS; round++) {
+      const queue = `settings-${round}`;
+      if (round % 2 === 1) await setup!.updateQueue(queue, { concurrency: 1 }, T);
+      const calls = await Promise.all([
+        timed(() => pauserA!.pause(queue)),
+        timed(() => changer!.updateQueue(queue, { concurrency: 5 + round })),
+        timed(() => pauserB!.pause(queue)),
+      ]);
+      if (overlapping(calls)) overlapped++;
+      await setup!.sequenceEvents(1000);
+      const stored = await setup!.getQueue(queue);
+      const recorded = (await setup!.listEvents()).filter((e) => e.queue === queue).map((e) => e.type);
+      expect({ round, paused: stored?.paused, concurrency: stored?.concurrency, recorded }).toEqual({
+        round,
+        paused: true,
+        concurrency: 5 + round,
+        recorded: ["queue.paused"],
+      });
+    }
+    report.push(`queue settings overlapped ${overlapped}/${ROUNDS}`);
+    expect(overlapped).toBeGreaterThanOrEqual(MIN_OVERLAPPING);
+  }, 120_000);
+
+  // Identity values are drawn at insert and transactions commit in any order: an event with a
+  // lower id can become visible after one with a higher id was read. Positions are given after
+  // commit, so a reader going by position never passes it.
+  it("an event whose transaction commits after a later one's is read after it, never skipped", async () => {
+    const [fast, reader] = await processes(2);
+    const slowDb = await connectPg(TEST_DATABASE_URL!, { poolSize: 2 });
+    let written!: () => void;
+    const inserted = new Promise<void>((r) => (written = r));
+    let commit!: () => void;
+    const gate = new Promise<void>((r) => (commit = r));
+    // Holds its transaction open after the store's work (events included) until `gate`.
+    const held: Db = { ...slowDb, transaction: (fn) => slowDb.transaction(async (tx) => {
+      const result = await fn(tx);
+      written();
+      await gate;
+      return result;
+    }) };
+    const slow = new PostgresStore({ db: held, schema: fast!.schema });
+    open.push(slow);
+    const first = makeJob();
+    const second = makeJob();
+    const slowInsert = slow.insertJob(first);
+    await inserted; // first's event has its id, uncommitted
+    await fast!.insertJob(second);
+    expect(await reader!.sequenceEvents(100)).toBe(1);
+    const seen = await reader!.listEvents();
+    expect(seen.map((e) => [e.position, e.jobId])).toEqual([[1, second.id]]);
+    commit();
+    await slowInsert;
+    expect(await reader!.sequenceEvents(100)).toBe(1);
+    const next = await reader!.listEvents({ after: seen.at(-1)!.position! });
+    expect(next.map((e) => [e.position, e.jobId])).toEqual([[2, first.id]]);
+    expect(next[0]!.id).toBeLessThan(seen[0]!.id); // drawn first, committed (and read) second
+  }, 60_000);
+
+  it("producers, two sequencers and a reader on separate connections: every event read once, in order, each job's in its own order", async () => {
+    const [reader, sequencerA, sequencerB, ...producers] = await processes(7);
+    const JOBS = Math.max(10, ROUNDS);
+    let producing = true;
+    const produce = async (store: PostgresStore, i: number) => {
+      for (let k = 0; k < JOBS; k++) {
+        const job = makeJob({ queue: `p${i}` });
+        await store.insertJob(job);
+        const claimed = await store.claimNext({ queues: [`p${i}`], workerId: `w${i}`, leaseToken: `t${i}-${k}`, leaseExpiresAt: T + 1000, now: T });
+        await store.completeJob(claimed!.job.id, `t${i}-${k}`, null, T);
+      }
+    };
+    const sequence = async (store: PostgresStore) => {
+      while (producing) if ((await store.sequenceEvents(7)) === 0) await new Promise((r) => setTimeout(r, 1));
+    };
+    const read: { position: number; uid: string; jobId: string; type: string }[] = [];
+    const expected = producers.length * JOBS * 3;
+    const tail = async () => {
+      while (read.length < expected) {
+        const page = await reader!.listEvents({ after: read.at(-1)?.position ?? 0, limit: 50 });
+        for (const e of page) read.push({ position: e.position!, uid: e.uid, jobId: e.jobId!, type: e.type });
+        if (page.length === 0) await new Promise((r) => setTimeout(r, 2));
+      }
+    };
+    const sequencers = [sequence(sequencerA!), sequence(sequencerB!)];
+    const reading = tail();
+    await Promise.all(producers.map((p, i) => produce(p, i)));
+    // The sequencers finish what is left, then stop.
+    while ((await reader!.sequenceEvents(1000)) > 0);
+    await reading;
+    producing = false;
+    await Promise.all(sequencers);
+    expect(read.map((e) => e.position)).toEqual(Array.from({ length: expected }, (_, i) => i + 1));
+    expect(new Set(read.map((e) => e.uid)).size).toBe(expected);
+    const byJob = new Map<string, string[]>();
+    for (const e of read) byJob.set(e.jobId, [...(byJob.get(e.jobId) ?? []), e.type]);
+    expect(byJob.size).toBe(producers.length * JOBS);
+    for (const [jobId, types] of byJob) expect({ jobId, types }).toEqual({ jobId, types: ["job.enqueued", "job.claimed", "job.completed"] });
+    expect(await reader!.listEvents({ after: expected })).toEqual([]);
+    report.push(`sequenced ${expected} events from ${producers.length} producers`);
   }, 120_000);
 });

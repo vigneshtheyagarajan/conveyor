@@ -71,7 +71,6 @@ async function staleLeaseScenario(): Promise<{ job: Job; w1: Lease; w2: () => Le
 type Op = (b: Broker, jobId: string, token: string) => Promise<unknown>;
 
 const ops: [string, Op][] = [
-  ["complete", (b, id, t) => b.complete(id, t, { from: "w1" })],
   ["fail (retry)", (b, id, t) => b.fail(id, t, "w1 failed")],
   ["fail (unrecoverable)", (b, id, t) => b.fail(id, t, "w1 gave up", { unrecoverable: true })],
   ["release", (b, id, t) => b.release(id, t)],
@@ -97,6 +96,24 @@ describe("a worker whose lease was reaped and re-claimed mid-call", () => {
     });
     // w2 still owns the job and can finish it.
     expect((await broker.complete(job.id, lease.token, { from: "w2" })).result).toEqual({ from: "w2" });
+  });
+});
+
+// complete() writes with one conditional statement and reads nothing before it (the job is read
+// only when the write changed nothing, to tell a lost lease from an unknown job), so there is no
+// gap between a check and the write to interrupt: w1 stalls before its call instead.
+describe("a completion by a worker whose lease was reaped and re-claimed before the call", () => {
+  it("fails with LeaseLostError and leaves the new lease alone", async () => {
+    const job = await conveyor.enqueue({ queue: "q", name: "x", maxAttempts: 3, backoff: { type: "fixed", delayMs: 0 } });
+    const w1 = (await broker.claim(["q"], "w1"))!;
+    clock.advance(LEASE_MS + 1);
+    const reaper = new Maintenance(conveyor);
+    await reaper.reap();
+    await reaper.promote();
+    const w2 = (await broker.claim(["q"], "w2"))!;
+    await expect(stale.complete(job.id, w1.token, { from: "w1" })).rejects.toThrow(LeaseLostError);
+    expect(await conveyor.getJob(job.id)).toMatchObject({ state: "active", workerId: "w2", leaseToken: w2.token, attempts: 2, result: null });
+    expect((await broker.complete(job.id, w2.token, { from: "w2" })).result).toEqual({ from: "w2" });
   });
 });
 

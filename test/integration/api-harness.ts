@@ -63,7 +63,13 @@ export async function startApi(opts: HarnessOptions = {}) {
       body = typeof init.body === "string" ? init.body : JSON.stringify(init.body);
       headers["content-type"] ??= "application/json";
     }
-    const res = await fetch(base + path, { method, headers, body });
+    const controller = new AbortController();
+    const res = await fetch(base + path, { method, headers, body, signal: controller.signal });
+    // An event stream never ends: take its status and headers, then hang up.
+    if (res.headers.get("content-type")?.startsWith("text/event-stream")) {
+      controller.abort();
+      return { status: res.status, headers: res.headers, body: undefined as T, text: "" };
+    }
     const text = await res.text();
     let parsed: unknown = text;
     try {

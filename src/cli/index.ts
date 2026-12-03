@@ -18,6 +18,7 @@ import { createToken } from "../api/auth.js";
 import { NotFoundError } from "../core/errors.js";
 import { HandlerRegistry } from "../worker/handlers.js";
 import { Worker } from "../worker/worker.js";
+import { EventSequencer } from "../events/sequencer.js";
 import { print, table } from "./output.js";
 
 const HELP = `conveyor - background job queue
@@ -32,7 +33,7 @@ Server
 
 Jobs
   enqueue <queue> <name> [--payload json] [--delay ms] [--priority n] [--unique key]
-          [--depends-on id,id] [--on-failure fail|ignore|continue]
+          [--depends-on id,id] [--on-failure fail|ignore|continue] [--traceparent value]
   jobs [--queue q] [--state s] [--limit n]
   job <id>                              show a job and its history
   cancel <id>
@@ -99,6 +100,7 @@ async function run(argv: string[]): Promise<number> {
       unique: { type: "string" },
       "depends-on": { type: "string" },
       "on-failure": { type: "string" },
+      traceparent: { type: "string" },
       queue: { type: "string" },
       queues: { type: "string" },
       state: { type: "string" },
@@ -184,13 +186,16 @@ async function run(argv: string[]): Promise<number> {
         const queues = need(values.queues, "--queues").split(",").map((q) => q.trim());
         const broker = new Broker(conveyor);
         const maintenance = new Maintenance(conveyor);
+        const sequencer = new EventSequencer(conveyor);
         const worker = new Worker(broker, { queues, handlers, concurrency });
         logger.info("database ready", { backend: choice.backend, location: choice.location });
         maintenance.start();
+        sequencer.start();
         worker.start();
         await waitForSignal();
         await worker.stop();
         await maintenance.stop();
+        await sequencer.stop();
         return 0;
       }
 
@@ -208,6 +213,8 @@ async function run(argv: string[]): Promise<number> {
             .map((id) => id.trim())
             .filter(Boolean)
             .map((jobId) => ({ jobId, onFailure: (values["on-failure"] ?? "fail") as FailurePolicy })),
+          // W3C trace context for the job; an invalid value is ignored (the job has none).
+          ...(values.traceparent !== undefined ? { traceparent: values.traceparent } : {}),
         });
         print(json ? job : `enqueued ${job.id} (${job.state})`, json);
         return 0;

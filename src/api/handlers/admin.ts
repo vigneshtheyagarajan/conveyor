@@ -7,7 +7,7 @@ import type { Json } from "../../util/json.js";
 import { asObject, bool, str, strArray } from "../../util/validate.js";
 import { createToken } from "../auth.js";
 import type { Router } from "../router.js";
-import { scheduleView, tokenView, webhookView } from "../serialize.js";
+import { deliveryView, scheduleView, tokenView, webhookView } from "../serialize.js";
 
 export function registerScheduleRoutes(router: Router, scheduler: Scheduler): void {
   const parse = (body: unknown, partial: boolean) => {
@@ -100,7 +100,14 @@ export function registerWebhookRoutes(router: Router, webhooks: WebhookDispatche
 
   router.get(
     "/v1/webhooks/:id/deliveries",
-    async ({ params }) => ({ body: { items: await webhooks.deliveries(params.id!) } }),
+    async ({ params }) => ({ body: { items: (await webhooks.deliveries(params.id!)).map(deliveryView) } }),
+    "admin",
+  );
+
+  // Send a delivery again (typically a failed one), as a fresh delivery with its own attempts.
+  router.post(
+    "/v1/webhooks/:id/deliveries/:deliveryId/redeliver",
+    async ({ params }) => ({ status: 201, body: deliveryView(await webhooks.redeliver(params.id!, params.deliveryId!)) }),
     "admin",
   );
 }

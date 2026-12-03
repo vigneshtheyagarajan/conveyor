@@ -60,6 +60,8 @@ export interface FlowJobInput extends Omit<EnqueueRequest, "dependsOn" | "unique
 
 export interface FlowRequest {
   jobs: FlowJobInput[];
+  /** W3C trace context for every job of the flow (a job's own traceparent wins). Invalid: ignored. */
+  traceparent?: string;
   /** Policy for every dependency that doesn't name one. Default "fail". */
   onFailure?: FailurePolicy;
 }
@@ -134,6 +136,11 @@ export interface Job {
   flowKey: string | null;
   /** The dependency whose failure or cancellation cancelled this job without running it. */
   terminatedBy: string | null;
+  /**
+   * W3C trace context (`traceparent`) given when the job was enqueued; null if none (or an
+   * invalid one) was. Its events, its worker's log lines and its webhook deliveries carry the trace.
+   */
+  traceparent: string | null;
 }
 
 export interface EnqueueOptions {
@@ -151,6 +158,8 @@ export interface EnqueueOptions {
    * what happens when one doesn't complete. Every job must already exist.
    */
   dependsOn?: DependencyInput[];
+  /** W3C trace context to keep on the job. An invalid value is ignored (the job has none). */
+  traceparent?: string;
 }
 
 export interface EnqueueRequest extends EnqueueOptions {
@@ -226,7 +235,12 @@ export interface Webhook {
   createdAt: number;
 }
 
-export type DeliveryStatus = "pending" | "succeeded" | "failed";
+/**
+ * `pending`: to be sent (again). `succeeded`: the receiver answered 2xx. `dead`: given up after
+ * webhookMaxAttempts (shown as "failed" by the API). `failed`: the same, as versions before the
+ * event log recorded it.
+ */
+export type DeliveryStatus = "pending" | "succeeded" | "dead" | "failed";
 
 export interface WebhookDelivery {
   id: string;
@@ -234,6 +248,14 @@ export interface WebhookDelivery {
   event: string;
   body: string;
   status: DeliveryStatus;
+  /** The event's public id (its uid in the event log); the same for every delivery of the event. Null for deliveries made before the event log. */
+  eventUid: string | null;
+  /** Deliveries of one webhook with the same key are sent in `seq` order (see claimDeliveries). Null: unordered. */
+  orderKey: string | null;
+  /** The event's position in the log. */
+  seq: number | null;
+  /** The event's trace context (its job's): each attempt sends the trace with a new span id. */
+  traceparent: string | null;
   attempts: number;
   lastStatusCode: number | null;
   lastError: string | null;

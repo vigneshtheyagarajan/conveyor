@@ -50,8 +50,22 @@ describe("POST /v1/jobs", () => {
       finishedAt: null,
       workerId: null,
       leaseExpiresAt: null,
+      traceparent: null,
     });
     expect((await api.conveyor.getJob(res.body.id)).backoff).toEqual({ type: "fixed", delayMs: 100 });
+  });
+
+  it("keeps the request's W3C traceparent header on the job (single and bulk); an invalid one is ignored", async () => {
+    const tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const one = await api.req("POST", "/v1/jobs", { body: { queue: "q", name: "x" }, headers: { traceparent: tp } });
+    expect(one.status).toBe(201);
+    expect(one.body.traceparent).toBe(tp);
+    expect((await api.req("GET", `/v1/jobs/${one.body.id}`)).body.traceparent).toBe(tp);
+    const bulk = await api.req("POST", "/v1/jobs/bulk", { body: { jobs: [{ queue: "q", name: "a" }, { queue: "q", name: "b" }] }, headers: { traceparent: tp } });
+    expect(bulk.body.jobs.map((j: { traceparent: string }) => j.traceparent)).toEqual([tp, tp]);
+    const invalid = await api.req("POST", "/v1/jobs", { body: { queue: "q", name: "x" }, headers: { traceparent: "00-zz-zz-01" } });
+    expect(invalid.status).toBe(201);
+    expect(invalid.body.traceparent).toBeNull();
   });
 
   it("delays with delayMs or runAt", async () => {

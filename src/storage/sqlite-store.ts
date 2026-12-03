@@ -1,5 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
-import { ConflictError, ValidationError } from "../core/errors.js";
+import { ConflictError, NotFoundError, ValidationError } from "../core/errors.js";
+import type { DomainEvent, RecordedEvent } from "../core/events.js";
+import { capQueues, type MetricSample } from "../metrics/fold.js";
 import type {
   ApiToken,
   Dependency,
@@ -30,7 +33,18 @@ import {
   decideChild,
   decideRelease,
   decideFlowVerdict,
+  defaultQueue,
   dependencyAlreadyFailed,
+  EventOutsideTransactionError,
+  eventRow,
+  eventsFor,
+  mergeQueueSettings,
+  patchedKeys,
+  QUEUE_COLUMNS,
+  toConsumer,
+  toStoredEvent,
+  checkSynchronous,
+  type Transition,
   dependencyNotFound,
   FAILED_STATES,
   MAX_PAGE,
@@ -52,12 +66,26 @@ import {
 } from "./shared.js";
 import {
   emptyCounts,
+  type ClaimDeliveriesParams,
   type ClaimParams,
+  type ClaimResult,
+  type ConsumeResult,
+  type ConsumerWrites,
+  type EventConsumer,
+  type EventLogStats,
+  type MetricIncrements,
+  type PruneResult,
   type ExpireLeaseParams,
-  type FireOutcome,
+  type FireResult,
   type FireScheduleParams,
   type FlowCancellation,
+  type InsertFlowResult,
+  type InsertOptions,
   type InsertResult,
+  type PromoteResult,
+  type QueuePatch,
+  type QueueUpdate,
+  type StoredEvent,
   type ReconcileResult,
   type JobTransition,
   type NewFlow,
@@ -65,11 +93,23 @@ import {
   type SchedulePatch,
   type Store,
   type TransitionResult,
+  webhookConsumer,
 } from "./store.js";
 
 type Row = Record<string, SQLInputValue>;
 
 const SQLITE_BUSY = 5;
+
+/**
+ * A delivery (d) that claimDeliveries may lease; parameters: now, now, maxAttempts. Not behind an
+ * earlier pending delivery of the same webhook and order key (the earlier one is being sent or
+ * waiting for its retry: later events of the same job wait for it; a dead one doesn't hold them).
+ */
+const DUE_DELIVERY = `d.status = 'pending' AND COALESCE(d.next_attempt_at, 0) <= ?
+  AND (d.lease_expires_at IS NULL OR d.lease_expires_at < ?) AND d.attempts < ?
+  AND (d.order_key IS NULL OR NOT EXISTS (
+    SELECT 1 FROM webhook_deliveries e
+     WHERE e.webhook_id = d.webhook_id AND e.order_key = d.order_key AND e.seq < d.seq AND e.status = 'pending'))`;
 
 const sqlList = (states: JobState[]) => states.map((st) => `'${st}'`).join(", ");
 const UNFINISHED_SQL = sqlList(UNFINISHED_STATES);
@@ -85,9 +125,16 @@ export interface SqliteStoreOptions {
   readOnly?: boolean;
 }
 
+/** A transition's result before its events are recorded. */
+type Changed = Omit<TransitionResult, "events">;
+
 export class SqliteStore implements Store {
+  /** One writer at a time: positions are given on insert, in commit order. */
+  readonly positionsOnInsert = true;
   readonly db: DatabaseSync;
   private statements = new Map<string, StatementSync>();
+  /** True while tx() runs its function: the only time events may be written (recordEvents). */
+  private writing = false;
 
   constructor(path = ":memory:", options: SqliteStoreOptions = {}) {
     const busyTimeoutMs = options.busyTimeoutMs ?? 5000;
@@ -228,7 +275,13 @@ export class SqliteStore implements Store {
   private tx<T>(fn: () => T): T {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const result = fn();
+      this.writing = true;
+      let result: T;
+      try {
+        result = fn();
+      } finally {
+        this.writing = false;
+      }
       this.db.exec("COMMIT");
       return result;
     } catch (err) {
@@ -241,19 +294,192 @@ export class SqliteStore implements Store {
     }
   }
 
-  async insertJob(job: Job): Promise<void> {
+  // ---------------------------------------------------------------------------------------------
+  // The event log
+
+  /**
+   * Write a transition's events (eventsFor) to the log, in the transaction that made the change:
+   * refuses to run anywhere else. Under the write lock that BEGIN IMMEDIATE holds, so positions
+   * are given in commit order and never twice.
+   *
+   * An event's position is its row id (id = position: the rowid is the table's only index, so an
+   * event costs one page written per commit, not three): the next one is one past the highest
+   * given, which is the highest row left or, if the newest rows were deleted, the high-water mark
+   * a trigger saved in event_sequence as they went. Both reads are of pages already in cache.
+   */
+  private recordEvents(t: Transition): RecordedEvent[] {
+    if (!this.writing) throw new EventOutsideTransactionError();
+    return this.writeEvents(eventsFor(t));
+  }
+
+  private writeEvents(events: DomainEvent[]): RecordedEvent[] {
+    if (events.length === 0) return [];
+    let position = this.lastPosition();
+    return events.map((e) => {
+      const row = eventRow(e);
+      const uid = randomUUID();
+      position++;
+      this.run(
+        `INSERT INTO events (id, position, uid, type, job_id, queue, flow_id, order_key, data, traceparent, at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        position,
+        position,
+        uid,
+        row.type,
+        row.jobId,
+        row.queue,
+        row.flowId,
+        row.orderKey,
+        row.data,
+        row.traceparent,
+        row.at,
+      );
+      return { ...e, id: position, uid, position, traceparent: row.traceparent };
+    });
+  }
+
+  /** A transition's result with its events recorded. */
+  private withEvents(changed: Changed, t: Transition): TransitionResult {
+    return { ...changed, events: this.recordEvents(t) };
+  }
+
+  /** Positions are assigned on insert here (one writer at a time): nothing to do. */
+  async sequenceEvents(_limit: number): Promise<number> {
+    return 0;
+  }
+
+  async listEvents(opts: { after?: number; limit?: number } = {}): Promise<StoredEvent[]> {
+    // By id: it is the position here, and the table's key.
+    return this.all("SELECT * FROM events WHERE id > ? ORDER BY id LIMIT ?", opts.after ?? 0, opts.limit ?? -1).map(toStoredEvent);
+  }
+
+  /**
+   * The last position given: 0 before any event. The highest event left, or the high-water mark
+   * saved when the newest events were deleted (event_sequence is written only then).
+   */
+  private lastPosition(): number {
+    return Number(
+      this.get(
+        `SELECT max(COALESCE((SELECT max(id) FROM events), 0), COALESCE((SELECT last_position FROM event_sequence WHERE id = 1), 0)) AS p`,
+      )!.p,
+    );
+  }
+
+  async registerConsumer(name: string, from: "start" | "end", now: number): Promise<EventConsumer> {
+    return this.tx(() => {
+      const existing = this.get("SELECT * FROM event_consumers WHERE name = ?", name);
+      if (existing) return toConsumer(existing);
+      const oldest = this.get("SELECT min(id) AS p FROM events")?.p;
+      const position = from === "start" && oldest !== null && oldest !== undefined ? Number(oldest) - 1 : this.lastPosition();
+      this.run("INSERT INTO event_consumers (name, position, updated_at) VALUES (?, ?, ?)", name, position, now);
+      return { name, position, updatedAt: now };
+    });
+  }
+
+  async listConsumers(): Promise<EventConsumer[]> {
+    return this.all("SELECT * FROM event_consumers ORDER BY name").map(toConsumer);
+  }
+
+  async deleteConsumer(name: string): Promise<boolean> {
+    return this.changed("DELETE FROM event_consumers WHERE name = ?", name);
+  }
+
+  /**
+   * BEGIN IMMEDIATE: a second process consuming under the same name waits for the write lock,
+   * then reads the cursor this one left, and gets the next range.
+   */
+  async consumeEvents(name: string, limit: number, handle: (events: StoredEvent[]) => ConsumerWrites | void, now: number): Promise<ConsumeResult> {
+    return this.tx(() => {
+      const row = this.get("SELECT position FROM event_consumers WHERE name = ?", name);
+      if (!row) throw new NotFoundError(`event consumer ${name} is not registered`);
+      const from = Number(row.position);
+      const events = this.all("SELECT * FROM events WHERE id > ? ORDER BY id LIMIT ?", from, limit).map(toStoredEvent);
+      if (events.length === 0) return { status: "consumed", events, position: from };
+      const writes = checkSynchronous(handle(events)) ?? {};
+      for (const d of writes.deliveries ?? []) this.insertDeliveryRow(d);
+      if (writes.metrics) this.addMetricSamples(writes.metrics);
+      const position = events.at(-1)!.position!;
+      this.run("UPDATE event_consumers SET position = ?, updated_at = ? WHERE name = ?", position, now, name);
+      return { status: "consumed", events, position };
+    });
+  }
+
+  async eventLogStats(): Promise<EventLogStats> {
+    return this.readTx(() => {
+      const totals = this.get("SELECT count(*) AS n, 0 AS unsequenced, min(id) AS oldest FROM events")!;
+      const lastPosition = this.lastPosition();
+      const unsequenced = Number(totals.unsequenced);
+      // Positions are given on insert here: nothing is ever waiting for one.
+      const oldestUnsequencedAt: number | null = null;
+      const consumers = this.all("SELECT * FROM event_consumers ORDER BY name").map(toConsumer).map((c) => {
+        const first = this.get("SELECT at FROM events WHERE id > ? ORDER BY id LIMIT 1", c.position)?.at;
+        const times = [first, oldestUnsequencedAt].filter((t) => t !== undefined && t !== null).map(Number);
+        return { ...c, backlog: Math.max(0, lastPosition - c.position) + unsequenced, oldestUnprocessedAt: times.length ? Math.min(...times) : null };
+      });
+      return {
+        rows: Number(totals.n),
+        unsequenced,
+        oldestUnsequencedAt: oldestUnsequencedAt === undefined || oldestUnsequencedAt === null ? null : Number(oldestUnsequencedAt),
+        lastPosition,
+        oldestPosition: totals.oldest === null ? null : Number(totals.oldest),
+        consumers,
+      };
+    });
+  }
+
+  async pruneEvents(before: number, limit: number, maxRows: number): Promise<PruneResult> {
+    return this.tx(() => {
+      // Processed: at or below every consumer's cursor. Without consumers, nothing waits for
+      // an event, and any sequenced one is processed. (SQLite sequences on insert.)
+      const min = this.get("SELECT min(position) AS p FROM event_consumers")!.p;
+      const ceiling = min === null ? Number.MAX_SAFE_INTEGER : Number(min);
+      // (Deleting the newest event saves its position first: the events_high_water trigger.)
+      const expired = Number(
+        this.run(
+          `DELETE FROM events WHERE id IN (
+             SELECT id FROM events WHERE id <= ? AND at < ? ORDER BY id LIMIT ?)`,
+          ceiling,
+          before,
+          limit,
+        ).changes,
+      );
+      let rows = Number(this.get("SELECT count(*) AS n FROM events")!.n);
+      let trimmed = 0;
+      if (maxRows > 0 && rows > maxRows) {
+        trimmed = Number(
+          this.run(
+            `DELETE FROM events WHERE id IN (
+               SELECT id FROM events WHERE id <= ? ORDER BY id LIMIT ?)`,
+            ceiling,
+            Math.min(rows - maxRows, limit),
+          ).changes,
+        );
+        rows -= trimmed;
+      }
+      return { expired, trimmed, rows, overCap: maxRows > 0 ? Math.max(0, rows - maxRows) : 0 };
+    });
+  }
+
+  async insertJob(job: Job): Promise<RecordedEvent[]> {
     checkStorable(job);
-    this.insertJobRow(job);
+    return this.tx(() => {
+      this.insertJobRow(job);
+      return this.recordEvents({ kind: "insert", inserted: [job], settled: [] });
+    });
   }
 
-  async insertJobs(jobs: Job[], events: NewJobEvent[], dependencies: DependencyEdge[] = []): Promise<InsertResult> {
-    return this.tx(() => this.insertBatch(jobs, events, dependencies, true));
+  async insertJobs(jobs: Job[], events: NewJobEvent[], dependencies: DependencyEdge[] = [], options: InsertOptions = {}): Promise<InsertResult> {
+    return this.tx(() => {
+      const { stored, inserted, settled } = this.insertBatch(jobs, events, dependencies, true);
+      return { jobs: stored, settled, events: this.recordEvents({ kind: "insert", inserted, settled, firedSchedule: options.firedSchedule }) };
+    });
   }
 
-  async insertFlow(flow: NewFlow): Promise<JobTransition[]> {
+  async insertFlow(flow: NewFlow): Promise<InsertFlowResult> {
     return this.tx(() => {
       checkFlow(flow);
-      return this.insertBatch(flow.jobs, flow.events, flow.dependencies, false).settled;
+      const { inserted, settled } = this.insertBatch(flow.jobs, flow.events, flow.dependencies, false);
+      return { settled, events: this.recordEvents({ kind: "insert", inserted, settled }) };
     });
   }
 
@@ -264,7 +490,12 @@ export class SqliteStore implements Store {
    * key in between; the unique index would refuse it anyway, this turns that into "here is the
    * existing job" instead of an error), and neither are its events and edges.
    */
-  private insertBatch(jobs: Job[], events: NewJobEvent[], dependencies: DependencyEdge[], checkKeys: boolean): InsertResult {
+  private insertBatch(
+    jobs: Job[],
+    events: NewJobEvent[],
+    dependencies: DependencyEdge[],
+    checkKeys: boolean,
+  ): { stored: Job[]; inserted: Job[]; settled: JobTransition[] } {
     jobs.forEach(checkStorable);
     const notInserted = new Set<string>();
     const stored = jobs.map((job) => {
@@ -302,7 +533,7 @@ export class SqliteStore implements Store {
       const t = job && this.settleChild(id, job.updatedAt, null);
       if (t) settled.push(t);
     }
-    return { jobs: stored, settled };
+    return { stored, inserted: jobs.filter((j) => !notInserted.has(j.id)), settled };
   }
 
   /** The unfinished job holding a queue's unique key, if any. */
@@ -343,7 +574,8 @@ export class SqliteStore implements Store {
       }
       // Dependents outside the flow may have finished their own flows.
       flowOutcomes.push(...this.recordFlowOutcomes(dependents.map((t) => t.job.id), now));
-      return { jobs: cancelled, dependents, flowOutcomes };
+      const events = this.recordEvents({ kind: "cancel-flow", jobs: cancelled, dependents, flowOutcomes, at: now });
+      return { jobs: cancelled, dependents, flowOutcomes, events };
     });
   }
 
@@ -364,8 +596,8 @@ export class SqliteStore implements Store {
       `INSERT INTO jobs (id, queue, name, payload, state, priority, attempts, max_attempts, backoff,
         timeout_ms, run_at, created_at, updated_at, started_at, finished_at, worker_id, lease_token,
         lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key,
-        terminated_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        terminated_by, traceparent)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       job.id,
       job.queue,
       job.name,
@@ -392,6 +624,7 @@ export class SqliteStore implements Store {
       job.flowId ?? null,
       job.flowKey ?? null,
       job.terminatedBy ?? null,
+      job.traceparent ?? null,
     );
   }
 
@@ -501,7 +734,7 @@ export class SqliteStore implements Store {
     return row?.t == null ? null : Number(row.t);
   }
 
-  async claimNext(p: ClaimParams): Promise<Job | undefined> {
+  async claimNext(p: ClaimParams): Promise<ClaimResult | undefined> {
     checkClaim(p);
     // A cheap look without the write lock first, so that idle workers polling empty (or full,
     // or paused) queues don't queue up for it. Only a hint: the decision is made again below,
@@ -527,7 +760,7 @@ export class SqliteStore implements Store {
       if (!row) return undefined;
       const job = toJob(row);
       this.insertEventRow(job.id, "claimed", { workerId: p.workerId, attempt: job.attempts }, p.now);
-      return job;
+      return { job, events: this.recordEvents({ kind: "claim", job, workerId: p.workerId, at: p.now }) };
     });
   }
 
@@ -598,7 +831,8 @@ export class SqliteStore implements Store {
       );
       if (Number(res.changes) === 0) return undefined;
       this.insertEventRow(id, "completed", null, now);
-      return this.transitioned(id, "active", this.settleDependents(id, now), now);
+      const changed = this.transitioned(id, "active", this.settleDependents(id, now), now);
+      return this.withEvents(changed, { kind: "complete", ...changed, at: now });
     });
   }
 
@@ -617,7 +851,8 @@ export class SqliteStore implements Store {
       );
       if (Number(res.changes) === 0) return undefined;
       this.insertEventRow(id, "retry_scheduled", { error, delayMs: runAt - now }, now);
-      return this.transitioned(id, "active", []);
+      const changed = this.transitioned(id, "active", []);
+      return this.withEvents(changed, { kind: "retry-scheduled", job: changed.job, error, delayMs: runAt - now, at: now });
     });
   }
 
@@ -637,7 +872,8 @@ export class SqliteStore implements Store {
       if (Number(res.changes) === 0) return undefined;
       const attempts = Number(this.get("SELECT attempts FROM jobs WHERE id = ?", id)!.attempts);
       this.insertEventRow(id, "dead", { error, attempts }, now);
-      return this.transitioned(id, "active", this.settleDependents(id, now), now);
+      const changed = this.transitioned(id, "active", this.settleDependents(id, now), now);
+      return this.withEvents(changed, { kind: "dead", ...changed, error, at: now });
     });
   }
 
@@ -655,7 +891,8 @@ export class SqliteStore implements Store {
         before.state,
       );
       this.insertEventRow(id, "cancelled", { previousState: before.state }, now);
-      return this.transitioned(id, before.state, this.settleDependents(id, now), now);
+      const changed = this.transitioned(id, before.state, this.settleDependents(id, now), now);
+      return this.withEvents(changed, { kind: "cancel", ...changed, at: now });
     });
   }
 
@@ -684,7 +921,8 @@ export class SqliteStore implements Store {
         before.state,
       );
       this.insertEventRow(id, "retried", { previousState: before.state, state }, now);
-      return this.transitioned(id, before.state, this.reviveDependents(id, now));
+      const changed = this.transitioned(id, before.state, this.reviveDependents(id, now));
+      return this.withEvents(changed, { kind: "retry", ...changed, at: now });
     });
   }
 
@@ -728,7 +966,7 @@ export class SqliteStore implements Store {
       // claim changed lease_token, and finishing, failing or cancelling changed the state.
       const sameLease = "WHERE id = ? AND state = 'active' AND lease_token IS ? AND lease_expires_at = ?";
       const dead = p.retryAt === null;
-      const changed = dead
+      const updated = dead
         ? this.changed(
             `UPDATE jobs SET state = 'dead', last_error = ?, finished_at = ?, updated_at = ?,
                lease_token = NULL, lease_expires_at = NULL
@@ -751,16 +989,18 @@ export class SqliteStore implements Store {
             p.leaseToken,
             p.leaseExpiresAt,
           );
-      if (!changed) return undefined;
+      if (!updated) return undefined;
       this.insertEventRow(p.id, "lease_expired", p.event, p.now);
       // A dead job settles its dependents, like any other way of dying (markDead).
-      return this.transitioned(p.id, "active", dead ? this.settleDependents(p.id, p.now) : [], dead ? p.now : undefined);
+      const result = this.transitioned(p.id, "active", dead ? this.settleDependents(p.id, p.now) : [], dead ? p.now : undefined);
+      return this.withEvents(result, { kind: "reaped", ...result, error: p.error, delayMs: dead ? null : p.retryAt! - p.now, at: p.now });
     });
   }
 
   /** Hand the job back untouched: it keeps its place, and the claim's attempt is returned. */
   async releaseLease(id: string, leaseToken: string, now: number): Promise<TransitionResult | undefined> {
     return this.tx(() => {
+      const workerId = this.get("SELECT worker_id FROM jobs WHERE id = ? AND state = 'active' AND lease_token = ?", id, leaseToken)?.worker_id;
       const res = this.run(
         `UPDATE jobs SET state = 'waiting', updated_at = ?, worker_id = NULL, lease_token = NULL,
            lease_expires_at = NULL, attempts = MAX(attempts - 1, 0)
@@ -771,7 +1011,8 @@ export class SqliteStore implements Store {
       );
       if (Number(res.changes) === 0) return undefined;
       this.insertEventRow(id, "released", null, now);
-      return this.transitioned(id, "active", []);
+      const changed = this.transitioned(id, "active", []);
+      return this.withEvents(changed, { kind: "release", job: changed.job, workerId: workerId == null ? null : s(workerId), at: now });
     });
   }
 
@@ -795,7 +1036,8 @@ export class SqliteStore implements Store {
         out.push(t);
         if (t.job.state === "cancelled") out.push(...this.settleDependents(t.job.id, now));
       }
-      return { jobs: out, flowOutcomes: this.recordFlowOutcomes(out.map((t) => t.job.id), now) };
+      const flowOutcomes = this.recordFlowOutcomes(out.map((t) => t.job.id), now);
+      return { jobs: out, flowOutcomes, events: this.recordEvents({ kind: "reconcile", jobs: out, flowOutcomes, at: now }) };
     });
   }
 
@@ -803,7 +1045,7 @@ export class SqliteStore implements Store {
    * The result of a transition of `id`. With `now`, the transition finished jobs (this one or
    * dependents): record the verdicts of the flows they belong to, if that decides any.
    */
-  private transitioned(id: string, from: JobState, dependents: JobTransition[], now?: number): TransitionResult {
+  private transitioned(id: string, from: JobState, dependents: JobTransition[], now?: number): Changed {
     const flowOutcomes = now === undefined ? [] : this.recordFlowOutcomes([id, ...dependents.map((t) => t.job.id)], now);
     return { job: this.jobRow(id)!, from, dependents, flowOutcomes };
   }
@@ -858,19 +1100,6 @@ export class SqliteStore implements Store {
   async getFlowOutcome(flowId: string): Promise<FlowOutcome | undefined> {
     const row = this.get("SELECT * FROM flow_events WHERE flow_id = ?", flowId);
     return row ? toFlowOutcome(row) : undefined;
-  }
-
-  async listPendingFlowOutcomes(limit: number): Promise<FlowOutcome[]> {
-    return this.all("SELECT * FROM flow_events WHERE dispatched_at IS NULL ORDER BY at, flow_id LIMIT ?", limit).map(toFlowOutcome);
-  }
-
-  async claimFlowOutcome(flowId: string, now: number, deliveries: WebhookDelivery[]): Promise<boolean> {
-    return this.tx(() => {
-      const res = this.run("UPDATE flow_events SET dispatched_at = ? WHERE flow_id = ? AND dispatched_at IS NULL", now, flowId);
-      if (Number(res.changes) === 0) return false;
-      for (const d of deliveries) this.insertDeliveryRow(d);
-      return true;
-    });
   }
 
   /** A job's dependencies with their current states; `state` is null for one that was deleted. */
@@ -952,15 +1181,20 @@ export class SqliteStore implements Store {
     ).map(toJob);
   }
 
-  async promoteDelayed(now: number, limit: number): Promise<number> {
-    const res = this.run(
-      `UPDATE jobs SET state = 'waiting', updated_at = ?
-        WHERE id IN (SELECT id FROM jobs WHERE state = 'delayed' AND run_at <= ? ORDER BY run_at, id LIMIT ?)`,
-      now,
-      now,
-      limit,
-    );
-    return Number(res.changes);
+  async promoteDelayed(now: number, limit: number): Promise<PromoteResult> {
+    return this.tx(() => {
+      const jobs = this.all(
+        `UPDATE jobs SET state = 'waiting', updated_at = ?
+          WHERE id IN (SELECT id FROM jobs WHERE state = 'delayed' AND run_at <= ? ORDER BY run_at, id LIMIT ?)
+        RETURNING *`,
+        now,
+        now,
+        limit,
+      )
+        .map(toJob)
+        .sort((a, b) => a.runAt - b.runAt || (a.id < b.id ? -1 : 1));
+      return { jobs, events: this.recordEvents({ kind: "promote", jobs, at: now }) };
+    });
   }
 
   /**
@@ -1010,24 +1244,37 @@ export class SqliteStore implements Store {
     return row ? toQueue(row) : undefined;
   }
 
-  async upsertQueue(q: QueueSettings): Promise<void> {
-    this.run(
-      `INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms,
-         default_max_attempts, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(name) DO UPDATE SET paused = excluded.paused, concurrency = excluded.concurrency,
-         rate_limit_max = excluded.rate_limit_max,
-         rate_limit_interval_ms = excluded.rate_limit_interval_ms,
-         default_max_attempts = excluded.default_max_attempts, updated_at = excluded.updated_at`,
-      q.name,
-      q.paused ? 1 : 0,
-      q.concurrency,
-      q.rateLimitMax,
-      q.rateLimitIntervalMs,
-      q.defaultMaxAttempts,
-      q.createdAt,
-      q.updatedAt,
-    );
+  /**
+   * Read, merge, check and write in one BEGIN IMMEDIATE transaction: nothing can commit between
+   * the read and the write (KB-28 was a read in one call and a write of every setting in another).
+   * Only the patched columns are written.
+   */
+  async updateQueue(name: string, patch: QueuePatch, now: number): Promise<QueueUpdate> {
+    return this.tx(() => {
+      const row = this.get("SELECT * FROM queues WHERE name = ?", name);
+      const before = row ? toQueue(row) : undefined;
+      const after = mergeQueueSettings(before ?? defaultQueue(name, now), patch, now);
+      const keys = patchedKeys(patch);
+      if (!before) {
+        this.run(
+          `INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          name,
+          after.paused ? 1 : 0,
+          after.concurrency,
+          after.rateLimitMax,
+          after.rateLimitIntervalMs,
+          after.defaultMaxAttempts,
+          after.createdAt,
+          after.updatedAt,
+        );
+      } else {
+        const sets = [...keys.map((k) => `${QUEUE_COLUMNS[k]} = ?`), "updated_at = ?"];
+        const values = keys.map((k) => (k === "paused" ? (after.paused ? 1 : 0) : after[k]));
+        this.run(`UPDATE queues SET ${sets.join(", ")} WHERE name = ?`, ...values, now, name);
+      }
+      return { before, after, events: this.recordEvents({ kind: "queue-update", before, after, patch, at: now }) };
+    });
   }
 
   async listQueues(): Promise<QueueSettings[]> {
@@ -1078,14 +1325,14 @@ export class SqliteStore implements Store {
     return this.changed(`UPDATE schedules SET ${sets.join(", ")} WHERE id = ?`, ...params, id);
   }
 
-  async fireSchedule(p: FireScheduleParams): Promise<FireOutcome> {
+  async fireSchedule(p: FireScheduleParams): Promise<FireResult> {
     checkStorable(p.job);
     return this.tx(() => {
       // Still this slot? Another scheduler may have fired it, or the schedule was disabled,
       // retimed or deleted since it was read. Either way, not ours to fire.
       const slot = "WHERE id = ? AND enabled = 1 AND next_run_at = ? AND cron = ? AND timezone = ?";
       const row = this.get(`SELECT overlap FROM schedules ${slot}`, p.scheduleId, p.slot, p.cron, p.timezone);
-      if (!row) return "stale";
+      if (!row) return { outcome: "stale", events: [] };
       const skip =
         String(row.overlap) === "skip" &&
         this.get(`SELECT 1 AS x FROM jobs WHERE schedule_id = ? AND state IN (${UNFINISHED_SQL}) LIMIT 1`, p.scheduleId) !== undefined;
@@ -1108,7 +1355,8 @@ export class SqliteStore implements Store {
         p.cron,
         p.timezone,
       );
-      return skip ? "skipped" : "fired";
+      if (skip) return { outcome: "skipped", events: [] };
+      return { outcome: "fired", events: this.recordEvents({ kind: "schedule-fire", scheduleId: p.scheduleId, job: p.job, at: p.now }) };
     });
   }
 
@@ -1139,16 +1387,20 @@ export class SqliteStore implements Store {
   }
 
   async insertWebhook(w: Webhook): Promise<void> {
-    this.run(
-      "INSERT INTO webhooks (id, url, secret, events, queues, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      w.id,
-      w.url,
-      w.secret,
-      JSON.stringify(w.events),
-      JSON.stringify(w.queues),
-      w.enabled ? 1 : 0,
-      w.createdAt,
-    );
+    this.tx(() => {
+      this.run(
+        "INSERT INTO webhooks (id, url, secret, events, queues, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        w.id,
+        w.url,
+        w.secret,
+        JSON.stringify(w.events),
+        JSON.stringify(w.queues),
+        w.enabled ? 1 : 0,
+        w.createdAt,
+      );
+      // Its cursor, after the last position given: it is sent only what happens from now on.
+      this.run("INSERT INTO event_consumers (name, position, updated_at) VALUES (?, ?, ?) ON CONFLICT (name) DO NOTHING", webhookConsumer(w.id), this.lastPosition(), w.createdAt);
+    });
   }
 
   async listWebhooks(): Promise<Webhook[]> {
@@ -1161,7 +1413,104 @@ export class SqliteStore implements Store {
   }
 
   async deleteWebhook(id: string): Promise<boolean> {
-    return Number(this.run("DELETE FROM webhooks WHERE id = ?", id).changes) > 0;
+    return this.tx(() => {
+      this.run("DELETE FROM event_consumers WHERE name = ?", webhookConsumer(id));
+      return Number(this.run("DELETE FROM webhooks WHERE id = ?", id).changes) > 0;
+    });
+  }
+
+  async getDelivery(webhookId: string, deliveryId: string): Promise<WebhookDelivery | undefined> {
+    const row = this.get("SELECT * FROM webhook_deliveries WHERE webhook_id = ? AND id = ?", webhookId, deliveryId);
+    return row ? toDelivery(row) : undefined;
+  }
+
+  /** One write transaction: the picks can't be taken by another claim in between. */
+  async claimDeliveries(p: ClaimDeliveriesParams): Promise<WebhookDelivery[]> {
+    return this.tx(() => {
+      this.run(
+        `UPDATE webhook_deliveries SET status = 'dead', next_attempt_at = NULL, lease_token = NULL, lease_expires_at = NULL, updated_at = ?,
+           last_error = COALESCE(last_error, 'the sender of the last attempt lost its lease')
+         WHERE status = 'pending' AND attempts >= ? AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`,
+        p.now,
+        p.maxAttempts,
+        p.now,
+      );
+      const ids = this.all(
+        `SELECT d.id FROM webhook_deliveries d JOIN webhooks w ON w.id = d.webhook_id AND w.enabled = 1
+          WHERE ${DUE_DELIVERY}
+          ORDER BY COALESCE(d.next_attempt_at, 0), d.seq, d.id LIMIT ?`,
+        p.now,
+        p.now,
+        p.maxAttempts,
+        p.limit,
+      ).map((r) => s(r.id));
+      return ids.map((id) =>
+        toDelivery(
+          this.get(
+            `UPDATE webhook_deliveries SET lease_token = ?, lease_expires_at = ?, attempts = attempts + 1, updated_at = ?
+              WHERE id = ? RETURNING *`,
+            p.leaseToken,
+            p.now + p.leaseMs,
+            p.now,
+            id,
+          )!,
+        ),
+      );
+    });
+  }
+
+  async finishDelivery(d: WebhookDelivery, leaseToken: string, metrics?: MetricIncrements): Promise<boolean> {
+    return this.tx(() => {
+      const done = this.changed(
+      `UPDATE webhook_deliveries SET status = ?, last_status_code = ?, last_error = ?, next_attempt_at = ?, updated_at = ?,
+         lease_token = NULL, lease_expires_at = NULL
+       WHERE id = ? AND lease_token = ? AND status = 'pending'`,
+      d.status,
+      d.lastStatusCode,
+      d.lastError,
+      d.nextAttemptAt,
+      d.updatedAt,
+      d.id,
+      leaseToken,
+      );
+      if (done && metrics) this.addMetricSamples(metrics);
+      return done;
+    });
+  }
+
+  /** Add increments to metric_samples, capping the queue labels against those stored (capQueues). */
+  private addMetricSamples(m: MetricIncrements): void {
+    if (m.samples.length === 0) return;
+    const known = this.all("SELECT DISTINCT queue FROM metric_samples").map((r) => s(r.queue));
+    for (const x of capQueues(m.samples, known, m.maxQueues)) {
+      this.run(
+        `INSERT INTO metric_samples (name, queue, labels, le, value) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT (name, queue, labels, le) DO UPDATE SET value = value + excluded.value`,
+        x.name,
+        x.queue,
+        x.labels,
+        x.le,
+        x.value,
+      );
+    }
+  }
+
+  async listMetricSamples(): Promise<MetricSample[]> {
+    return this.all("SELECT * FROM metric_samples ORDER BY name, queue, labels, le").map((r) => ({
+      name: s(r.name),
+      queue: s(r.queue),
+      labels: s(r.labels),
+      le: s(r.le),
+      value: Number(r.value),
+    }));
+  }
+
+  async countDeliveries(): Promise<Record<string, number>> {
+    return Object.fromEntries(this.all("SELECT status, count(*) AS n FROM webhook_deliveries GROUP BY status").map((r) => [s(r.status), Number(r.n)]));
+  }
+
+  async lastEventPosition(): Promise<number> {
+    return this.lastPosition();
   }
 
   async insertDelivery(d: WebhookDelivery): Promise<void> {
@@ -1171,8 +1520,8 @@ export class SqliteStore implements Store {
   private insertDeliveryRow(d: WebhookDelivery): void {
     this.run(
       `INSERT INTO webhook_deliveries (id, webhook_id, event, body, status, attempts, last_status_code,
-         last_error, next_attempt_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         last_error, next_attempt_at, created_at, updated_at, event_uid, order_key, seq, traceparent)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       d.id,
       d.webhookId,
       d.event,
@@ -1184,6 +1533,10 @@ export class SqliteStore implements Store {
       d.nextAttemptAt,
       d.createdAt,
       d.updatedAt,
+      d.eventUid ?? null,
+      d.orderKey ?? null,
+      d.seq ?? null,
+      d.traceparent ?? null,
     );
   }
 
