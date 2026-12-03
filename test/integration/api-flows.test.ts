@@ -16,7 +16,7 @@ const T = "2026-01-05T12:00:00.000Z";
 const JOB_FIELDS = [
   "id", "queue", "name", "state", "payload", "priority", "attempts", "maxAttempts", "progress", "result", "lastError",
   "uniqueKey", "scheduleId", "flowId", "flowKey", "terminatedBy", "timeoutMs", "runAt", "createdAt", "startedAt",
-  "finishedAt", "workerId", "leaseExpiresAt",
+  "finishedAt", "workerId", "leaseExpiresAt", "traceparent",
 ].sort();
 
 /** Everything stored: to check a rejected request stored nothing. */
@@ -36,6 +36,13 @@ async function deadJob() {
 const node = (key: string, dependsOn?: unknown[], extra: Record<string, unknown> = {}) => ({ key, queue: "q", name: "x", ...(dependsOn ? { dependsOn } : {}), ...extra });
 
 describe("POST /v1/flows", () => {
+  it("gives the request's W3C traceparent header to every job of the flow", async () => {
+    const tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const res = await api.req("POST", "/v1/flows", { body: { jobs: [node("a"), node("b", ["a"])] }, headers: { traceparent: tp } });
+    expect(res.status).toBe(201);
+    expect(res.body.jobs.map((j: { traceparent: string }) => j.traceparent)).toEqual([tp, tp]);
+  });
+
   it("creates the flow and returns it with 201", async () => {
     const existing = await api.conveyor.enqueue({ queue: "other", name: "x" });
     const res = await api.req("POST", "/v1/flows", {

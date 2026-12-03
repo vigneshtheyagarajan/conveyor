@@ -1,4 +1,4 @@
-import type { ApiToken, AuditEntry, Flow, Job, LinkedJob, Schedule, Webhook } from "../core/types.js";
+import type { ApiToken, AuditEntry, Flow, Job, LinkedJob, Schedule, Webhook, WebhookDelivery } from "../core/types.js";
 import type { Tenant } from "../core/tenant.js";
 
 const iso = (ms: number | null) => (ms == null ? null : new Date(ms).toISOString());
@@ -28,6 +28,7 @@ export function jobView(j: Job) {
     finishedAt: iso(j.finishedAt),
     workerId: j.workerId,
     leaseExpiresAt: iso(j.leaseExpiresAt),
+    traceparent: j.traceparent,
   };
 }
 
@@ -58,6 +59,28 @@ export function scheduleView(schedule: Schedule) {
     lastRunAt: iso(s.lastRunAt),
     createdAt: iso(s.createdAt),
     updatedAt: iso(s.updatedAt),
+  };
+}
+
+/**
+ * A delivery as the API shows it: a dead delivery (out of attempts) as "failed", as before the
+ * event log; with the event's stable id and its position in the log.
+ */
+export function deliveryView(d: WebhookDelivery) {
+  return {
+    id: d.id,
+    webhookId: d.webhookId,
+    event: d.event,
+    eventId: d.eventUid,
+    position: d.seq,
+    body: d.body,
+    status: d.status === "dead" ? "failed" : d.status,
+    attempts: d.attempts,
+    lastStatusCode: d.lastStatusCode,
+    lastError: d.lastError,
+    nextAttemptAt: d.nextAttemptAt,
+    createdAt: d.createdAt,
+    updatedAt: d.updatedAt,
   };
 }
 

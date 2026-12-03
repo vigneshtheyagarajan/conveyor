@@ -12,7 +12,9 @@ import type { Db } from "../../src/storage/postgres/db.js";
 import { connectPg } from "../../src/storage/postgres/pg-db.js";
 import { connectPostgresStore, PostgresStore } from "../../src/storage/postgres/postgres-store.js";
 import { SqliteStore } from "../../src/storage/sqlite-store.js";
-import type { Store } from "../../src/storage/store.js";
+import { webhookConsumer, type Store } from "../../src/storage/store.js";
+import { MetricsFolder } from "../../src/metrics/folder.js";
+import { WebhookDispatcher } from "../../src/webhooks/dispatcher.js";
 import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 import { exportSqlite, ImportMismatch, importPostgres, TABLES } from "../../src/storage/transfer.js";
 import { Scheduler } from "../../src/scheduler/scheduler.js";
@@ -142,6 +144,43 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
     expect(events.at(-1)!.id).toBe(maxId + 1);
   });
 
+  it("carries the event log: every event with its position and id, the consumers' cursors and the counter; then goes on from them", async () => {
+    const target = await open();
+    const report = await importPostgres(target, fromString(exported));
+    for (const name of ["events", "event_sequence", "event_consumers"]) {
+      const table = report.tables.find((tb) => tb.table === name)!;
+      expect({ name, ok: table.ok, rows: table.target.rows }).toEqual({ name, ok: true, rows: table.source.rows });
+    }
+    const src = new SqliteStore(source, { readOnly: true });
+    try {
+      expect(await target.listEvents()).toEqual(await src.listEvents());
+      expect(await target.listConsumers()).toEqual(await src.listConsumers());
+      expect(await target.eventLogStats()).toEqual(await src.eventLogStats());
+    } finally {
+      await src.close();
+    }
+    // The source's log was pruned: it starts above 1, with the counter at its last position.
+    const { eventLog } = made;
+    expect(eventLog.oldestPosition).toBe(5);
+    // (The source's webhooks are consumers too: webhook:hook-1 and webhook:hook-2.)
+    expect(eventLog.consumers.filter((c) => !c.name.startsWith("webhook:")).map((c) => [c.name, c.position])).toEqual([
+      ["metrics", eventLog.lastPosition],
+      ["webhooks", 6],
+    ]);
+    expect(eventLog.consumers.filter((c) => c.name.startsWith("webhook:")).map((c) => c.name)).toEqual(["webhook:hook-1", "webhook:hook-2"]);
+    const maxId = Math.max(...(await target.listEvents()).map((e) => e.id));
+    // New events go on: ids after the highest imported (the identity was moved on), positions
+    // after the counter, and the consumers read on from their cursors.
+    await target.forTenant(DEFAULT_TENANT).insertJob({ ...(await target.forTenant(DEFAULT_TENANT).getJob(made.waiting.id))!, id: "after-import", uniqueKey: null });
+    expect(await target.sequenceEvents(10)).toBe(1);
+    const [next] = await target.listEvents({ after: eventLog.lastPosition });
+    expect(next).toMatchObject({ id: maxId + 1, position: eventLog.lastPosition + 1, jobId: "after-import" });
+    const metrics = await target.consumeEvents("metrics", 10, () => {}, T);
+    expect(metrics).toMatchObject({ status: "consumed", position: eventLog.lastPosition + 1 });
+    const webhooks = await target.consumeEvents("webhooks", 1000, () => {}, T);
+    expect(webhooks.status === "consumed" && webhooks.events.map((e) => e.position)).toEqual(Array.from({ length: eventLog.lastPosition + 1 - 6 }, (_, i) => 7 + i));
+  });
+
   it("carries on after the import: the blocked flow runs to the end, the unique key holds, the schedule fires its slot once", async () => {
     const target = await open();
     await importPostgres(target, fromString(exported));
@@ -205,7 +244,7 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
     const jobs = header.tables.find((tb: { name: string }) => tb.name === "jobs");
     jobs.columns = [...jobs.columns].reverse();
     const reordered = [JSON.stringify(header), ...lines.slice(1)].join("\n");
-    await expect(importPostgres(target, fromString(reordered))).rejects.toThrow(/^table jobs has columns id, queue, .* in the target but tenant_id, terminated_by, .* in the export$/);
+    await expect(importPostgres(target, fromString(reordered))).rejects.toThrow(/^table jobs has columns id, queue, .* in the target but traceparent, tenant_id, terminated_by, .* in the export$/);
     expect(onlySeeded(await tableCounts(target))).toBe(true);
     // --verify-only doesn't migrate: against a schema that doesn't exist, the versions differ.
     const empty = await open();
@@ -237,3 +276,153 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
 
 // Keep the import's types in use for the type checker.
 export type { Job };
+
+/**
+ * A SQLite database mid-way through the cross-process pipeline: a webhook's deliveries (one
+ * succeeded, one pending a retry, both with the job's trace), the folded metrics, and events
+ * neither the webhook's fan-out nor the metrics folder has processed yet.
+ */
+async function pipelineSource(file: string) {
+  const TP = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+  const store = new SqliteStore(file);
+  const clock = new ManualClock(T);
+  const conveyor = new Conveyor({ store, clock, config: { webhookMaxAttempts: 5, webhookAllowPrivate: true } });
+  await conveyor.init();
+  const broker = new Broker(conveyor, { random: () => 0.5 });
+  let answer = 200;
+  const dispatcher = new WebhookDispatcher(conveyor, async () => new Response("", { status: answer }), { random: () => 0.5 });
+  const hook = await dispatcher.create({ url: "https://example.test/hook", events: ["job.enqueued", "job.completed"] });
+  const job = await conveyor.enqueue({ queue: "q", name: "x", traceparent: TP });
+  const lease = (await broker.claim(["q"], "w"))!;
+  await broker.complete(job.id, lease.token, null);
+  await dispatcher.fanOut();
+  // job.enqueued is delivered; job.completed is answered 503 and waits for its retry.
+  await dispatcher.deliverDue();
+  answer = 503;
+  await dispatcher.deliverDue();
+  await new MetricsFolder(conveyor).fold();
+  // Not yet fanned out or folded: one more job.
+  await conveyor.enqueue({ queue: "q", name: "later" });
+  await store.close();
+  return { hook, job, TP };
+}
+
+describe.each(targets)("export and import mid-pipeline ($name)", ({ setup }) => {
+  let t: Awaited<ReturnType<(typeof targets)[number]["setup"]>>;
+  let tmp: ReturnType<typeof tempDir>;
+  const opened: PostgresStore[] = [];
+
+  beforeAll(async () => {
+    t = await setup();
+    tmp = tempDir();
+  }, 120_000);
+  afterEach(async () => {
+    for (const s of opened.splice(0)) {
+      await t.admin.exec(`DROP SCHEMA IF EXISTS "${s.schema}" CASCADE`);
+      await s.close();
+    }
+  });
+  afterAll(async () => {
+    await t.close();
+    tmp.cleanup();
+  });
+
+  it("carries deliveries with their trace, the webhook's and the metrics' cursors and the folded metrics; the target goes on without repeating anything", async () => {
+    const source = tmp.file(`pipeline-${opened.length}-${Date.now()}.db`);
+    const { hook, job, TP } = await pipelineSource(source);
+    const target = await t.open();
+    opened.push(target);
+    const report = await importPostgres(target, fromString(await exportToString(source)));
+    expect(report.ok).toBe(true);
+    for (const name of ["events", "event_sequence", "event_consumers", "webhook_deliveries", "metric_samples"]) {
+      expect(report.tables.find((tb) => tb.table === name)!.target.rows).toBeGreaterThan(0);
+    }
+
+    // Everything as it was.
+    const src = new SqliteStore(source, { readOnly: true });
+    let before: { events: Awaited<ReturnType<Store["listEvents"]>>; lastPosition: number };
+    try {
+      expect(await target.listEvents()).toEqual(await src.listEvents());
+      expect(await target.listConsumers()).toEqual(await src.listConsumers());
+      expect(await target.listMetricSamples()).toEqual(await src.listMetricSamples());
+      expect(await target.forTenant(DEFAULT_TENANT).listDeliveries(hook.id, 100)).toEqual(await src.forTenant(DEFAULT_TENANT).listDeliveries(hook.id, 100));
+      before = { events: await src.listEvents(), lastPosition: await src.lastEventPosition() };
+    } finally {
+      await src.close();
+    }
+    const deliveries = await target.forTenant(DEFAULT_TENANT).listDeliveries(hook.id, 100);
+    expect(deliveries.map((d) => [d.event, d.status, d.traceparent])).toEqual(
+      expect.arrayContaining([
+        ["job.enqueued", "succeeded", TP],
+        ["job.completed", "pending", TP],
+      ]),
+    );
+    expect(deliveries).toHaveLength(2);
+    const consumers = Object.fromEntries((await target.listConsumers()).map((c) => [c.name, c.position]));
+    // Both stopped before the last event (the second job's job.enqueued).
+    expect(consumers).toEqual({ metrics: before.lastPosition - 1, [webhookConsumer(hook.id)]: before.lastPosition - 1 });
+
+    // The target goes on: a serve's dispatcher and metrics folder, and a new job.
+    const clock = new ManualClock(T + 3_600_000);
+    const conveyor = new Conveyor({ store: target, clock, config: { webhookMaxAttempts: 5, webhookAllowPrivate: true } });
+    const calls: { headers: Record<string, string>; body: string }[] = [];
+    const dispatcher = new WebhookDispatcher(conveyor, async (_url, init) => (calls.push({ headers: init.headers as Record<string, string>, body: String(init.body) }), new Response("ok")), {
+      random: () => 0.5,
+    });
+    await conveyor.enqueue({ queue: "q", name: "after" });
+    await target.sequenceEvents(100);
+    await dispatcher.fanOut();
+    while ((await dispatcher.deliverDue()) > 0);
+    await new MetricsFolder(conveyor).fold();
+
+    // Positions: the imported ones kept, the new one after them, none twice.
+    const events = await target.listEvents();
+    expect(events.slice(0, before.events.length)).toEqual(before.events);
+    expect(events.map((e) => e.position)).toEqual(Array.from({ length: before.events.length + 1 }, (_, i) => before.events[0]!.position! + i));
+    expect(new Set(events.map((e) => e.uid)).size).toBe(events.length);
+    // Deliveries: the pending one sent (with its trace), the two events fanned out once each;
+    // nothing that was delivered before is sent again.
+    const bodies = calls.map((c) => JSON.parse(c.body) as { id: string; event: string; data: { name: string } });
+    expect(bodies.map((b) => [b.event, b.data.name]).sort()).toEqual([
+      ["job.completed", "x"],
+      ["job.enqueued", "after"],
+      ["job.enqueued", "later"],
+    ]);
+    expect(calls.find((c) => JSON.parse(c.body).event === "job.completed")!.headers.traceparent).toMatch(/^00-4bf92f3577b34da6a3ce929d0e0e4736-/);
+    const all = await target.forTenant(DEFAULT_TENANT).listDeliveries(hook.id, 100);
+    expect(all).toHaveLength(4);
+    expect(new Set(all.map((d) => d.eventUid)).size).toBe(4);
+    expect(all.every((d) => d.status === "succeeded")).toBe(true);
+    // Metrics: every job counted once, whichever database folded its events.
+    const enqueued = (await target.listMetricSamples()).filter((s) => s.name === "conveyor_jobs_enqueued_total");
+    expect(enqueued).toEqual([{ tenantId: "default", name: "conveyor_jobs_enqueued_total", queue: "q", labels: "", le: "", value: 3 }]);
+    const completed = (await target.listMetricSamples()).filter((s) => s.name === "conveyor_jobs_completed_total");
+    expect(completed.map((s) => s.value)).toEqual([1]);
+    expect(job.traceparent).toBe(TP);
+  });
+
+  it("a source whose newest events were all deleted: positions go on after the last one given, not after the rows left", async () => {
+    const source = tmp.file(`pruned-${Date.now()}.db`);
+    const store = new SqliteStore(source);
+    const conveyor = new Conveyor({ store, clock: new ManualClock(T) });
+    await conveyor.init();
+    for (let i = 0; i < 3; i++) await conveyor.enqueue({ queue: "q", name: "x" });
+    // No consumers: retention may delete every event.
+    expect((await store.pruneEvents(T + 1, 100, 0)).expired).toBe(3);
+    expect(await store.listEvents()).toEqual([]);
+    expect(await store.lastEventPosition()).toBe(3);
+    // SQLite itself goes on from there too.
+    await conveyor.enqueue({ queue: "q", name: "y" });
+    expect((await store.listEvents()).map((e) => e.position)).toEqual([4]);
+    await store.pruneEvents(T + 1, 100, 0);
+    await store.close();
+
+    const target = await t.open();
+    opened.push(target);
+    expect((await importPostgres(target, fromString(await exportToString(source)))).ok).toBe(true);
+    expect(await target.lastEventPosition()).toBe(4);
+    await new Conveyor({ store: target, clock: new ManualClock(T) }).enqueue({ queue: "q", name: "z" });
+    await target.sequenceEvents(10);
+    expect((await target.listEvents()).map((e) => e.position)).toEqual([5]);
+  });
+});

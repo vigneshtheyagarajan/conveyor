@@ -20,6 +20,8 @@ import type {
   AuditInput,
 } from "../core/types.js";
 import { JOB_STATES, type Unscoped } from "../core/types.js";
+import type { RecordedEvent } from "../core/events.js";
+import type { MetricSample } from "../metrics/fold.js";
 import type { NewTenant, Tenant, TenantId, TenantQuotas, TenantStatus, TenantUsage } from "../core/tenant.js";
 import type { MigrationStatus } from "./migrate.js";
 import type { Json } from "../util/json.js";
@@ -90,8 +92,19 @@ export interface NewFlow {
   events: NewJobEvent[];
 }
 
+/**
+ * Every method that changes jobs or queues records its events (RecordedEvent) in the same
+ * transaction as the change, and returns them in `events`, in the order they were recorded.
+ * Callers publish exactly these on the EventBus once the call returned. A call that changed
+ * nothing (refused, lost lease, rolled back) records none. Each event carries the tenant it is
+ * about (the log's tenant_id).
+ */
+export interface Recorded {
+  events: RecordedEvent[];
+}
+
 /** What cancelling a flow changed. */
-export interface FlowCancellation {
+export interface FlowCancellation extends Recorded {
   /** The flow's jobs that were unfinished, now cancelled. */
   jobs: JobTransition[];
   /** Jobs outside the flow that depend on them, settled by their policies. */
@@ -115,7 +128,7 @@ export interface JobTransition {
 }
 
 /** The result of a transition: the job it was asked for, and what happened to its dependents. */
-export interface TransitionResult {
+export interface TransitionResult extends Recorded {
   job: Job;
   from: JobState;
   /** Dependents changed as a consequence, in the order they changed. */
@@ -125,13 +138,13 @@ export interface TransitionResult {
 }
 
 /** What the reconcile sweep changed. */
-export interface ReconcileResult {
+export interface ReconcileResult extends Recorded {
   jobs: JobTransition[];
   flowOutcomes: FlowOutcome[];
 }
 
 /** What insertJobs stored. */
-export interface InsertResult {
+export interface InsertResult extends Recorded {
   /**
    * For each job passed in, the job now holding its place: the job itself if it was inserted,
    * otherwise the unfinished job that holds its queue and unique key.
@@ -141,12 +154,151 @@ export interface InsertResult {
   settled: JobTransition[];
 }
 
+/** What insertFlow stored: the jobs released at once (their dependencies had all completed). */
+export interface InsertFlowResult extends Recorded {
+  settled: JobTransition[];
+}
+
+/** Options of insertJobs. */
+export interface InsertOptions {
+  /**
+   * The jobs are a manual run of this schedule (Scheduler.trigger): record schedule.fired for
+   * each inserted job of it, in the same transaction.
+   */
+  firedSchedule?: string;
+}
+
+/** The job a claim leased. */
+export interface ClaimResult extends Recorded {
+  job: Job;
+}
+
+/** The delayed jobs promoteDelayed made waiting. */
+export interface PromoteResult extends Recorded {
+  jobs: Job[];
+}
+
+export interface FireResult extends Recorded {
+  outcome: FireOutcome;
+}
+
+/** The queue settings updateQueue can change. Only the given ones are written. */
+export type QueuePatch = Partial<Pick<QueueSettings, "concurrency" | "rateLimitMax" | "rateLimitIntervalMs" | "defaultMaxAttempts" | "paused">>;
+
+/** A queue's settings before and after updateQueue (before: undefined if it had none stored). */
+export interface QueueUpdate extends Recorded {
+  before: QueueSettings | undefined;
+  after: QueueSettings;
+}
+
+/** An event as read back from the log. `data` is its JSON (eventRow in shared.ts). */
+export interface StoredEvent {
+  tenantId: TenantId;
+  id: number;
+  position: number | null;
+  uid: string;
+  type: string;
+  jobId: string | null;
+  queue: string | null;
+  flowId: string | null;
+  orderKey: string;
+  data: Json;
+  traceparent: string | null;
+  at: number;
+}
+
 /**
  * The schema version every backend's migrations end at. A version means the same logical schema
  * (tables, columns, constraints) in every backend, so a migration that changes it is added to each
  * backend's list in the same change, and this number goes up by one. `migrate()` returns it.
  */
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 12;
+
+/** A reader of the event log that keeps its place in the log (its cursor) in the database. */
+export interface EventConsumer {
+  /**
+   * The tenant the consumer reads: it is handed only that tenant's events. "" for a consumer of
+   * every tenant's (the metrics folder), which only the root store can register.
+   */
+  tenantId: TenantId | "";
+  name: string;
+  /** The position of the last event it has processed. */
+  position: number;
+  updatedAt: number;
+}
+
+/**
+ * What a consumer writes along with moving its cursor: applied in the same transaction, so either
+ * both happen or neither does (the webhook fan-out's deliveries, the metrics folder's increments).
+ */
+export interface ConsumerWrites {
+  deliveries?: WebhookDelivery[];
+  /** Increments of the folded metrics (src/metrics/fold.ts), each for the tenant of its event. */
+  metrics?: MetricIncrements;
+}
+
+/** Increments to add to metric_samples, with the cap on distinct queue labels (capQueues). */
+export interface MetricIncrements {
+  samples: MetricSample[];
+  maxQueues: number;
+}
+
+/**
+ * What consumeEvents did. `consumed`: these events (possibly none: caught up) were handed to the
+ * consumer, its writes stored and its cursor moved to `position`, in one transaction. `busy`:
+ * another process holds the consumer's cursor right now (PostgreSQL; SQLite waits instead).
+ */
+export type ConsumeResult = { status: "consumed"; events: StoredEvent[]; position: number } | { status: "busy" };
+
+/** The state of the event log, for gauges and warnings. */
+export interface EventLogStats {
+  /** Rows in the log. */
+  rows: number;
+  /** Rows still without a position (PostgreSQL, until sequenced). */
+  unsequenced: number;
+  /** When the oldest of those was written; null if none. */
+  oldestUnsequencedAt: number | null;
+  /** The last position given (0 if none ever was). */
+  lastPosition: number;
+  /** The lowest position still in the log; null if no sequenced row is left. */
+  oldestPosition: number | null;
+  /**
+   * Each consumer with its backlog: the events it has not processed yet (sequenced after its
+   * cursor, plus every unsequenced one), and when the oldest of them was written.
+   */
+  consumers: (EventConsumer & { backlog: number; oldestUnprocessedAt: number | null })[];
+}
+
+/** What pruneEvents deleted, and what is left. */
+export interface PruneResult {
+  /** Processed events older than the retention window that were deleted. */
+  expired: number;
+  /** Processed events deleted, although younger than the window, because the log was over its row cap. */
+  trimmed: number;
+  /** Rows left. */
+  rows: number;
+  /** Rows left above the cap: unprocessed events, which are never deleted. 0 if within it (or no cap). */
+  overCap: number;
+}
+
+/** Called when another process may have written events (PostgreSQL NOTIFY; a hint only). */
+export interface EventWatchHandlers {
+  onEvents(): void;
+  /** Hints may have been missed (the connection was lost and is back). */
+  onReconnect?(): void;
+}
+
+export interface ClaimDeliveriesParams {
+  now: number;
+  limit: number;
+  leaseMs: number;
+  leaseToken: string;
+  /** webhookMaxAttempts: a delivery with this many attempts is not claimed again. */
+  maxAttempts: number;
+}
+
+/** The event consumer of a webhook: its cursor in the event log. */
+export const webhookConsumer = (webhookId: string) => `webhook:${webhookId}`;
 
 /** Called when another process may have made work available. */
 export interface QueueWatchHandlers {
@@ -174,8 +326,11 @@ export interface TenantStore {
   readonly tenantId: TenantId;
 
   // jobs
-  /** Insert one job as it is. The database refuses a second unfinished job with the same queue and unique key. */
-  insertJob(job: Unscoped<Job>): Promise<void>;
+  /**
+   * Insert one job as it is, recording job.enqueued. The database refuses a second unfinished job
+   * with the same queue and unique key.
+   */
+  insertJob(job: Unscoped<Job>): Promise<RecordedEvent[]>;
   /**
    * Insert jobs, their history entries and their dependency edges in one transaction: either
    * everything is stored or nothing is.
@@ -190,14 +345,14 @@ export interface TenantStore {
    * its `updatedAt`) and those changes are returned as `settled`. Throws a ValidationError if a
    * parent doesn't exist and a ConflictError if a `fail` parent is already dead or cancelled.
    */
-  insertJobs(jobs: Unscoped<Job>[], events: NewJobEvent[], dependencies?: DependencyEdge[]): Promise<InsertResult>;
+  insertJobs(jobs: Unscoped<Job>[], events: NewJobEvent[], dependencies?: DependencyEdge[], options?: InsertOptions): Promise<InsertResult>;
   /**
    * Insert a flow in one transaction, like insertJobs, after checking that it is one: every
    * job belongs to it, keys are unique, and `jobs` is in dependency order (each edge between
    * flow jobs points to an earlier job), which also rules out cycles. Nothing is stored if any
    * check fails. Returns the jobs released at once (their dependencies had all completed).
    */
-  insertFlow(flow: NewFlow): Promise<JobTransition[]>;
+  insertFlow(flow: NewFlow): Promise<InsertFlowResult>;
   /**
    * Cancel every unfinished job of a flow, and settle their dependents outside the flow, in
    * one transaction. Undefined if the flow has no jobs.
@@ -230,7 +385,7 @@ export interface TenantStore {
    * Safe against concurrent claims from any number of connections and processes: a job is
    * leased to one worker at a time and a queue never exceeds its concurrency limit.
    */
-  claimNext(params: ClaimParams): Promise<Job | undefined>;
+  claimNext(params: ClaimParams): Promise<ClaimResult | undefined>;
 
   // The lease calls below only change a job that is active *and* holds `leaseToken`. They return
   // false, changing nothing, when the lease is no longer held (expired and requeued, cancelled,
@@ -281,14 +436,10 @@ export interface TenantStore {
 
   // Flow verdicts. Every transition that finishes a flow job (or cancels a flow) records the
   // flow's verdict, if it decides one, in its own transaction. The primary key on the flow id
-  // makes a second verdict impossible, however many processes race.
+  // makes a second verdict impossible, however many processes race. The verdict is also an event
+  // in the event log, and delivered to webhooks from there.
 
   getFlowOutcome(flowId: string): Promise<FlowOutcome | undefined>;
-  /**
-   * Claim a verdict for delivery and store its webhook deliveries, in one transaction. False,
-   * storing nothing, if another dispatcher claimed it first.
-   */
-  claimFlowOutcome(flowId: string, now: number, deliveries: WebhookDelivery[]): Promise<boolean>;
 
   // job events
   appendJobEvent(jobId: string, type: string, data: Json | null, at: number): Promise<void>;
@@ -296,7 +447,14 @@ export interface TenantStore {
 
   // queues
   getQueue(name: string): Promise<QueueSettings | undefined>;
-  upsertQueue(settings: QueueSettings, audit?: AuditInput): Promise<void>;
+  /**
+   * Change a queue's settings in one transaction: read the current ones (the defaults if none are
+   * stored) under a lock, apply `patch`, check the result (mergeQueueSettings in shared.ts, so
+   * checks that compare settings see the current values), write only the patched columns, and the
+   * audit entry. queue.paused or queue.resumed is recorded when `paused` is patched and changes.
+   * Throws a ValidationError, changing nothing, for settings that don't make sense.
+   */
+  updateQueue(name: string, patch: QueuePatch, now: number, audit?: AuditInput): Promise<QueueUpdate>;
   listQueues(): Promise<QueueSettings[]>;
 
   // schedules
@@ -311,17 +469,22 @@ export interface TenantStore {
    * then, unless overlap is "skip" and a run from the schedule is unfinished, insert the job
    * with its "enqueued" event; and move the schedule to `nextRunAt`.
    */
-  fireSchedule(params: FireScheduleParams): Promise<FireOutcome>;
+  fireSchedule(params: FireScheduleParams): Promise<FireResult>;
   getSchedule(id: string): Promise<Schedule | undefined>;
   getScheduleByName(name: string): Promise<Schedule | undefined>;
   listSchedules(): Promise<Schedule[]>;
   deleteSchedule(id: string, audit?: AuditInput): Promise<boolean>;
 
   // webhooks
-  /** QuotaExceededError at the tenant's maxWebhooks. */
+  /**
+   * QuotaExceededError at the tenant's maxWebhooks. Also inserts, in the same transaction, the
+   * webhook's event consumer (webhookConsumer(id)) after the last position given: it is sent only
+   * events after its creation.
+   */
   insertWebhook(webhook: Unscoped<Webhook>, audit?: AuditInput): Promise<void>;
   listWebhooks(): Promise<Webhook[]>;
   getWebhook(id: string): Promise<Webhook | undefined>;
+  /** Delete a webhook, its deliveries and its event consumer (its events are no longer kept for it). */
   deleteWebhook(id: string, audit?: AuditInput): Promise<boolean>;
   /**
    * Replace a webhook's secret in one statement: the current secret becomes the previous one,
@@ -330,8 +493,49 @@ export interface TenantStore {
    */
   rotateWebhookSecret(id: string, secret: string, previousExpiresAt: number | null, audit?: AuditInput): Promise<Webhook | undefined>;
   insertDelivery(delivery: WebhookDelivery): Promise<void>;
+  /**
+   * @deprecated Writes a delivery without checking its lease. Conveyor no longer uses it: a
+   * delivery's outcome is recorded with finishDelivery (fenced by its lease token).
+   */
   updateDelivery(delivery: WebhookDelivery): Promise<void>;
   listDeliveries(webhookId: string, limit: number): Promise<WebhookDelivery[]>;
+  /** One delivery of one of this tenant's webhooks. */
+  getDelivery(webhookId: string, deliveryId: string): Promise<WebhookDelivery | undefined>;
+  /**
+   * Record an attempt's outcome (status, code, error, next attempt) and end the lease, only if
+   * the delivery still holds `leaseToken` (and its webhook is this tenant's): false, changing
+   * nothing, for a sender whose lease expired and was taken over (fencing). `metrics` (the
+   * delivery's latency) are added in the same transaction, only if the outcome was recorded.
+   */
+  finishDelivery(delivery: WebhookDelivery, leaseToken: string, metrics?: MetricIncrements): Promise<boolean>;
+
+  // event log, this tenant's events only
+  /**
+   * This tenant's sequenced events with a position after `after` (default 0), by position, at most
+   * `limit`: a plain read from an explicit position (for a stream), which moves no cursor.
+   */
+  listEvents(opts?: { after?: number; limit?: number }): Promise<StoredEvent[]>;
+  /** The last position given in the event log, whatever tenant's event it was (0 if none). */
+  lastEventPosition(): Promise<number>;
+  /**
+   * Create this tenant's consumer cursor unless it exists (an existing one is returned as it is).
+   * A new one starts before the oldest event still in the log (`start`) or after the last one
+   * given (`end`). From then on, events it has not processed are never deleted by pruneEvents.
+   */
+  registerConsumer(name: string, from: "start" | "end", now: number): Promise<EventConsumer>;
+  /** This tenant's consumers. */
+  listConsumers(): Promise<EventConsumer[]>;
+  /** Remove one of this tenant's consumers: its events are no longer kept for it. False if there was none. */
+  deleteConsumer(name: string): Promise<boolean>;
+  /**
+   * consumeEvents (see SystemStore) for one of this tenant's consumers: handed this tenant's events
+   * only. Throws a NotFoundError for a consumer that was never registered (or is another tenant's).
+   */
+  consumeEvents(name: string, limit: number, handle: (events: StoredEvent[]) => ConsumerWrites | void, now: number): Promise<ConsumeResult>;
+  /** The folded metrics' stored samples (metric_samples) of this tenant. */
+  listMetricSamples(): Promise<MetricSample[]>;
+  /** This tenant's deliveries by status, for metrics. */
+  countDeliveries(): Promise<Record<string, number>>;
 
   // tokens
   /** QuotaExceededError at the tenant's maxTokens (usable tokens). */
@@ -365,6 +569,23 @@ export interface TenantStore {
  */
 export interface SystemStore {
   /**
+   * True where positions are given when events are inserted (SQLite's single writer); false
+   * where sequenceEvents must give them after commit (PostgreSQL), so a sequencer has to run.
+   */
+  readonly positionsOnInsert: boolean;
+  /**
+   * Optional: be told as soon as another process (or connection) has written events, so a
+   * sequencer needn't wait for its next poll. Undefined where the backend can't (or LISTEN is off).
+   */
+  watchEvents?(handlers: EventWatchHandlers): Promise<QueueWatch | undefined>;
+  /**
+   * Optional: a sequencer in this process started (true) or stopped (false). While one runs, the
+   * process's own commits nudge it in-process, so a store that nudges sequencers elsewhere after
+   * writing events (PostgreSQL's NOTIFY) can leave that out: only processes without a sequencer
+   * need to tell the others.
+   */
+  sequencerRunning?(running: boolean): void;
+  /**
    * The view of one tenant. No query is made here (this is synchronous); every call of the view
    * first checks that the tenant exists and is active, and throws TenantUnavailableError if not,
    * before any of its SQL runs. The check is cached per process for a short time (see
@@ -396,6 +617,73 @@ export interface SystemStore {
   deleteAuditBefore(ts: number, limit: number): Promise<number>;
   /** Throws TenantUnavailableError unless the tenant exists and is active (the views' check, cached). */
   assertTenant(id: TenantId): Promise<void>;
+
+  // The event log, across tenants. Positions are global: one order for every tenant's events, and
+  // a reader that has seen position p has seen every event before it. Tenant views read the same
+  // log filtered to their tenant.
+  /**
+   * Give unsequenced events their positions, up to `limit`, in the order they committed; returns
+   * how many. PostgreSQL only: SQLite's single writer assigns positions on insert (returns 0).
+   * Positions never go back and are never reused.
+   */
+  sequenceEvents(limit: number): Promise<number>;
+  /** Sequenced events of every tenant with a position after `after` (default 0), by position, at most `limit`. */
+  listEvents(opts?: { after?: number; limit?: number }): Promise<StoredEvent[]>;
+  /** The last position given in the event log (0 if none). */
+  lastEventPosition(): Promise<number>;
+  /**
+   * Create a system consumer's cursor (tenant ""; it reads every tenant's events) unless it
+   * exists. A new one starts before the oldest event still in the log (`start`) or after the last
+   * one given (`end`).
+   */
+  registerConsumer(name: string, from: "start" | "end", now: number): Promise<EventConsumer>;
+  /** Every consumer, tenants' and system ones (see EventConsumer.tenantId). */
+  listConsumers(): Promise<EventConsumer[]>;
+  /** Remove a system consumer's cursor. False if there was none. */
+  deleteConsumer(name: string): Promise<boolean>;
+  /**
+   * Hand the next events after the consumer's cursor (up to `limit`, by position) to `handle`,
+   * store what it returns and move the cursor past them, in one transaction: a range of the log is
+   * processed once, however many processes consume under the same name. The cursor row is locked
+   * (PostgreSQL: FOR UPDATE SKIP LOCKED, so another process finds it `busy`; SQLite: BEGIN
+   * IMMEDIATE, so it waits its turn and then gets the next range). `handle` must be synchronous
+   * and have no effects outside what it returns: if it throws, nothing is stored and the cursor
+   * stays. Throws a NotFoundError for a consumer that was never registered. A tenant's consumer
+   * (TenantStore.consumeEvents) is handed only its tenant's events, and its cursor moves past the
+   * other tenants' events too when it has caught up, so it never rescans them.
+   */
+  consumeEvents(name: string, limit: number, handle: (events: StoredEvent[]) => ConsumerWrites | void, now: number): Promise<ConsumeResult>;
+  /** Counts for gauges and warnings (see EventLogStats). */
+  eventLogStats(): Promise<EventLogStats>;
+  /**
+   * Retention for the event log. Deletes, oldest first and up to `limit` rows, events that are
+   * both processed (at or below every consumer's cursor, of any tenant; with no consumer
+   * registered, any sequenced event) and written before `before`. Then, if more than `maxRows`
+   * rows are left (0: no cap), deletes processed events oldest first regardless of age until the
+   * cap is met. Never deletes an unprocessed or unsequenced event. Positions are never reused:
+   * PostgreSQL's counter (event_sequence) isn't touched; SQLite's trigger saves the newest
+   * position in it before that row goes.
+   */
+  pruneEvents(before: number, limit: number, maxRows: number): Promise<PruneResult>;
+
+  // Webhook delivery, across tenants (the sweeps of the dispatcher).
+  /** Every webhook of every active tenant (a suspended tenant's are left alone), oldest first. */
+  listAllWebhooks(): Promise<Webhook[]>;
+  /**
+   * Lease up to `limit` deliveries that are due: pending, `nextAttemptAt` reached, not leased (or
+   * their lease expired), of an enabled webhook of an active tenant, and not behind an earlier
+   * pending delivery of the same webhook with the same orderKey (lower seq). Each gets
+   * `leaseToken`, a lease until now + leaseMs, and one more attempt (counted now, so an attempt
+   * cut short by a crash counts). Deliveries with no attempts left whose lease expired (their
+   * sender died on the last attempt) go to dead. PostgreSQL: FOR UPDATE SKIP LOCKED; SQLite: one
+   * write transaction. Each comes with its webhook's tenant; record its outcome through that
+   * tenant's view (finishDelivery).
+   */
+  claimDeliveries(params: ClaimDeliveriesParams): Promise<TenantDelivery[]>;
+  /** The folded metrics' stored samples of every tenant (each with its tenantId). */
+  listMetricSamples(): Promise<MetricSample[]>;
+  /** Deliveries by status, across tenants, for metrics. */
+  countDeliveries(): Promise<Record<string, number>>;
   /**
    * Optional: be told as soon as another process (or connection) makes jobs claimable, so idle
    * workers needn't wait for their next poll. Undefined (or resolving to undefined) where the
@@ -418,7 +706,7 @@ export interface SystemStore {
    * jobs gets an equal share of `limit` (tenantShare), oldest first within it, so
    * one tenant's backlog can't keep another's due jobs waiting for later passes.
    */
-  promoteDelayed(now: number, limit: number): Promise<number>;
+  promoteDelayed(now: number, limit: number): Promise<PromoteResult>;
   /**
    * Deletes completed and cancelled jobs finished before `ts`, except those with a dependent that
    * is unfinished. Dead jobs are kept. Fair between tenants, like promoteDelayed.
@@ -430,9 +718,11 @@ export interface SystemStore {
    */
   reconcileBlocked(now: number, limit: number): Promise<ReconcileResult>;
   findDueSchedules(now: number, limit: number): Promise<Schedule[]>;
-  /** Verdicts no dispatcher has claimed yet, oldest first. */
-  listPendingFlowOutcomes(limit: number): Promise<FlowOutcome[]>;
-  /** Deliveries still to be (re)tried, across all webhooks, soonest `nextAttemptAt` first. */
+  /**
+   * @deprecated Deliveries still to be (re)tried, soonest `nextAttemptAt` first, ignoring leases
+   * and the per-job order. Conveyor no longer uses it: senders take deliveries with
+   * claimDeliveries.
+   */
   findPendingDeliveries(limit: number): Promise<TenantDelivery[]>;
   /** The token with this hash, in whichever tenant it is (the caller checks it may use it). */
   findTokenByHash(hash: string): Promise<ApiToken | undefined>;

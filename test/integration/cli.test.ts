@@ -330,6 +330,15 @@ describe("enqueue", () => {
     expect(await jobs()).toHaveLength(1);
   });
 
+  it("--traceparent keeps the caller's trace on the job; an invalid one is ignored", async () => {
+    const tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const traced = JSON.parse((await cli("enqueue", "q", "x", "--traceparent", tp, "--json")).stdout);
+    expect(traced.traceparent).toBe(tp);
+    const invalid = await cli("enqueue", "q", "x", "--traceparent", "nope", "--json");
+    expect(invalid.code).toBe(0);
+    expect(JSON.parse(invalid.stdout).traceparent).toBeNull();
+  });
+
   it("reports invalid input", async () => {
     const badJson = await cli("enqueue", "q", "x", "--payload", "{oops");
     expect(badJson.code).toBe(1);
@@ -469,7 +478,7 @@ describe("queues", () => {
         id: "dead-1", queue: "q", name: "x", payload: null, state: "dead", priority: 0, attempts: 3, maxAttempts: 3, backoff: null,
         timeoutMs: 0, runAt: 0, createdAt: 0, updatedAt: 0, startedAt: 0, finishedAt: 1, workerId: null, leaseToken: null,
         leaseExpiresAt: null, progress: 0, result: null, lastError: "boom", uniqueKey: null, scheduleId: null,
-        flowId: null, flowKey: null, terminatedBy: null,
+        flowId: null, flowKey: null, terminatedBy: null, traceparent: null,
       });
     });
     const list = await cli("dlq", "q");
@@ -713,7 +722,7 @@ function makeCliJob(id: string, state: "completed" | "dead"): Job {
     tenantId: DEFAULT_TENANT, id, queue: "q", name: "x", payload: null, state, priority: 0, attempts: 1, maxAttempts: 1, backoff: null,
     timeoutMs: 0, runAt: 0, createdAt: 0, updatedAt: 0, startedAt: 0, finishedAt: 1, workerId: null, leaseToken: null,
     leaseExpiresAt: null, progress: 0, result: null, lastError: null, uniqueKey: null, scheduleId: null,
-    flowId: null, flowKey: null, terminatedBy: null,
+    flowId: null, flowKey: null, terminatedBy: null, traceparent: null,
   };
 }
 

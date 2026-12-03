@@ -47,7 +47,7 @@ The other settings (`CONVEYOR_LEASE_MS` and so on, in the README) mean the same 
 ## Migrations
 
 Both backends record every applied migration, with the SHA-256 of its SQL, in the schema's
-`schema_migrations` table, and share one schema version (9 today).
+`schema_migrations` table, and share one schema version (12 today).
 
 ```bash
 conveyor migrate              # apply what is pending
@@ -137,17 +137,23 @@ uses transaction-scoped advisory locks and `SET LOCAL`, and no named prepared st
 
 ## Trade-offs
 
-- **Webhooks, metrics and rate limits are per process**, as on SQLite. Job webhooks are only
-  delivered by the process that made the change, and `conveyor worker` processes don't deliver
-  them (KB-23); flow webhooks are delivered from the database by any `serve`. Metrics count what
-  their own process saw. A rate limit of N per interval is N per process.
+- **Rate limits are per process**, as on SQLite: a rate limit of N per interval is N per process.
+  Metrics and webhooks come from the event log, so they see every process's changes; every `serve`
+  shows the same job metrics (don't `sum()` them across serves).
 - **Clocks must be in sync.** Lease expiry, run times and schedule slots compare times taken by
   different processes. With SQLite they are on one machine; with PostgreSQL they can be on several
   hosts, so keep their clocks synchronized (NTP). A host whose clock runs ahead by more than the
   time a lease has left can have its reaper end a live lease, and the job then runs twice.
 - **Connections.** Each process holds up to `CONVEYOR_DATABASE_POOL_SIZE` connections plus one
   for LISTEN.
-- **Queue settings** are read and written back in two steps (KB-28), on both backends.
+- **Event positions are given after commit.** Events are written with their change, and the
+  sequencer that `serve` and every worker run numbers them once committed (see
+  docs/architecture.md, "Events and the event log"): one more `UPDATE` per event, done in batches,
+  one round at a time (its select, counter and numbering in one statement). A process without
+  a sequencer of its own (the CLI, an embedding application) sends a `NOTIFY` with the
+  transaction that writes events, to nudge the others; `serve` and workers don't, since their own
+  sequencer is nudged in-process and every notifying commit wakes every listening connection. See
+  Benchmarks for the measured cost.
 - **Throughput per worker is lower.** Every claim and completion is several round trips to the
   server, where SQLite does a local write. On one host, 4 worker processes moved about 300 no-op
   jobs/s on PostgreSQL against about 1200 on SQLite (see Benchmarks). What PostgreSQL buys is
@@ -177,6 +183,11 @@ a transaction, `BEGIN`, the queue lock, the settings under the lock, the claim, 
 round trips (the event written by the claim's statement, the look folded into the transaction)
 are the obvious next step; named prepared statements would also help, but not through PgBouncer
 in transaction mode (see above). None of this has been done.
+
+The event log (schema version 12; it was measured as version 10, before tenants) costs about a quarter of this throughput: 22-25% on PostgreSQL
+and 25-39% on SQLite, measured against the commit before it, alternated in one session (see
+`bench/README.md`, "The event log's cost"). On PostgreSQL that is two more statements per job
+(16 to 18) and the sequencer's rounds.
 
 Wake-up latency, enqueue to handler start, with the worker in another process and idle gaps of
 0.5-6 s (`bench/wakeup-latency.ts`, 20 samples each):

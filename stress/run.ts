@@ -19,6 +19,9 @@
 //   - each job's outcome matches how it was designed to behave
 //   - with --queue-concurrency n: the queue never had more than n active jobs (sampled from the
 //     database throughout the run) and never more than n handler runs in progress at once
+//   - where the database has an event log (schema version 10 on): every event has its position,
+//     positions run 1..n with no gap or duplicate, and each job's events tell the same story as
+//     its job_events history, in the same order (every change recorded once, with its change)
 //
 // The seed decides the job mix and the kill schedule; it is printed so a failing run can be
 // repeated (process scheduling still varies between runs). Exits 1 if any check fails.
@@ -104,8 +107,7 @@ const openStore = async (): Promise<Store> =>
 const setup = await openStore();
 await setup.migrate();
 if (queueConcurrency > 0) {
-  const now = Date.now();
-  await setup.forTenant(DEFAULT_TENANT).upsertQueue({ name: QUEUE, paused: false, concurrency: queueConcurrency, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 4, createdAt: now, updatedAt: now });
+  await setup.forTenant(DEFAULT_TENANT).updateQueue(QUEUE, { concurrency: queueConcurrency, defaultMaxAttempts: 4 }, Date.now());
 }
 
 // --- processes ---------------------------------------------------------------------------
@@ -296,6 +298,64 @@ const lifecycleEvents = await query<{ id: number; job_id: string; type: string; 
 const errorEvents = await query<{ data: string }>(`SELECT data FROM ${table("job_events")} WHERE type IN ('retry_scheduled', 'dead')`);
 const errorsMatching = (re: RegExp) => errorEvents.filter((e) => re.test(e.data)).length;
 const leaseExpiries = Number((await query<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table("job_events")} WHERE type = 'lease_expired'`))[0]!.n);
+
+// The event log, where there is one. Every process has stopped; a sequencer killed with its
+// process may have left events without positions, which the next one (here) numbers.
+const hasEventLog =
+  Number(
+    (
+      await query<{ n: number }>(
+        backend === "postgres"
+          ? `SELECT count(*) AS n FROM information_schema.tables WHERE table_schema = '${schema}' AND table_name = 'events'`
+          : "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'events'",
+      )
+    )[0]!.n,
+  ) > 0;
+const eventLog = { events: 0, checked: false, problems: [] as string[] };
+if (hasEventLog) {
+  const sequence = (setup as unknown as { sequenceEvents?: (n: number) => Promise<number> }).sequenceEvents?.bind(setup);
+  if (sequence) while ((await sequence(10_000)) > 0);
+  const logged = await query<{ position: number | null; job_id: string | null; type: string }>(`SELECT position, job_id, type FROM ${table("events")} ORDER BY position`);
+  const history = await query<{ job_id: string; type: string }>(`SELECT job_id, type FROM ${table("job_events")} ORDER BY id`);
+  eventLog.events = logged.length;
+  eventLog.checked = true;
+  logged.forEach((e, i) => {
+    if (Number(e.position) !== i + 1) eventLog.problems.push(`event ${i + 1} of ${logged.length} has position ${e.position}`);
+  });
+  // Each job's events, projected onto its history's types: the reaper's job.reaped is the
+  // history's lease_expired (its job.failed / job.retrying / job.dead are part of it); otherwise
+  // job.retrying is retry_scheduled and job.dead is dead. job.failed and job.promoted have no
+  // history entry of their own.
+  const projected = new Map<string, string[]>();
+  const justReaped = new Set<string>(); // per job: its last event was job.reaped (or its job.failed)
+  for (const e of logged) {
+    if (!e.job_id) continue;
+    const list = projected.get(e.job_id) ?? [];
+    projected.set(e.job_id, list);
+    const t = e.type;
+    if (t === "job.reaped") {
+      list.push("lease_expired");
+      justReaped.add(e.job_id);
+      continue;
+    }
+    if (t === "job.failed") continue;
+    if (t === "job.retrying" || t === "job.dead") {
+      if (!justReaped.has(e.job_id)) list.push(t === "job.retrying" ? "retry_scheduled" : "dead");
+      justReaped.delete(e.job_id);
+      continue;
+    }
+    justReaped.delete(e.job_id);
+    if (t === "job.promoted") continue;
+    list.push(t.slice("job.".length));
+  }
+  const historyOf = new Map<string, string[]>();
+  for (const h of history) historyOf.set(h.job_id, [...(historyOf.get(h.job_id) ?? []), h.type]);
+  for (const [jobId, types] of historyOf) {
+    const mine = projected.get(jobId) ?? [];
+    if (JSON.stringify(mine) !== JSON.stringify(types)) eventLog.problems.push(`${jobId}: history ${types.join(",")}; event log ${mine.join(",")}`);
+  }
+  for (const jobId of projected.keys()) if (!historyOf.has(jobId)) eventLog.problems.push(`${jobId}: events but no history`);
+}
 reader?.close();
 
 const created = new Set(enqueued.filter((e) => e.created).map((e) => e.jobId));
@@ -395,6 +455,7 @@ if (queueConcurrency > 0) {
   report(`more than ${queueConcurrency} handler runs at once (max seen ${peakRuns})`, peakRuns > queueConcurrency ? [`${peakRuns} runs at once`] : []);
 }
 if (crashes.length > 0) report("processes that crashed (not killed by the test)", crashes);
+if (eventLog.checked) report("event log: positions, and each job's events against its history", eventLog.problems);
 
 // --- report ------------------------------------------------------------------------------
 
@@ -410,6 +471,7 @@ console.log(`  leases reaped        ${leaseExpiries}`);
 console.log(`  timed-out attempts   ${errorsMatching(/timed out/)}`);
 console.log(`  planned failures     ${errorsMatching(/planned failure/)}`);
 console.log(`  log lines cut short  ${malformed}`);
+console.log(`  event log            ${eventLog.checked ? `${eventLog.events} events` : "none (schema before version 10)"}`);
 console.log(`  elapsed              ${(elapsedMs / 1000).toFixed(1)}s${finishedAt === null ? " (deadline reached or a process crashed)" : ""}`);
 console.log(`  throughput           ${Math.round(finished / (elapsedMs / 1000))} jobs/s (finished jobs / elapsed, while enqueueing and killing)`);
 console.log(`  concurrency          at most ${maxActive} active jobs (database samples), ${peakRuns} handler runs at once${queueConcurrency > 0 ? ` (limit ${queueConcurrency})` : " (no limit)"}`);

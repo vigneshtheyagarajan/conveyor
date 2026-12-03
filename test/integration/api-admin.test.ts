@@ -157,13 +157,49 @@ describe("webhooks", () => {
     expect(res.body).toEqual(errorBody("validation_error", message));
   });
 
-  it("GET /:id/deliveries lists deliveries, newest first", async () => {
-    const { id } = (await api.req("POST", "/v1/webhooks", { body: { url: "https://example.test/hook", events: ["*"] } })).body;
-    await api.webhooks.dispatch("job.completed", await api.conveyor.enqueue({ queue: "q", name: "x" }));
+  /** Fan out and deliver what is due (the dispatcher's passes, without its loop). */
+  const pump = async () => {
+    await api.webhooks.fanOut();
+    while ((await api.webhooks.deliverDue()) > 0);
+  };
+
+  it("GET /:id/deliveries lists deliveries, newest first, with the event's id and position", async () => {
+    const { id } = (await api.req("POST", "/v1/webhooks", { body: { url: "https://example.test/hook", events: ["job.enqueued"] } })).body;
+    await api.conveyor.enqueue({ queue: "q", name: "x" });
+    await pump();
+    const [event] = await api.conveyor.store.listEvents();
     const res = await api.req("GET", `/v1/webhooks/${id}/deliveries`);
     expect(res.status).toBe(200);
-    expect(res.body.items).toEqual([expect.objectContaining({ webhookId: id, event: "job.completed", status: "succeeded", attempts: 1 })]);
+    expect(res.body.items).toEqual([
+      expect.objectContaining({ webhookId: id, event: "job.enqueued", eventId: event!.uid, position: event!.position, status: "succeeded", attempts: 1 }),
+    ]);
+    expect(res.body.items[0]).not.toHaveProperty("leaseToken");
     expect((await api.req("GET", "/v1/webhooks/nope/deliveries")).status).toBe(404);
+  });
+
+  it("POST /:id/deliveries/:deliveryId/redeliver sends a failed delivery again, as a fresh delivery", async () => {
+    let fail = true;
+    const failing = await startApi({ config: { webhookMaxAttempts: 1 }, fetchImpl: async () => new Response("", { status: fail ? 500 : 200 }) });
+    try {
+      const { id } = (await failing.req("POST", "/v1/webhooks", { body: { url: "https://example.test/hook", events: ["job.enqueued"] } })).body;
+      await failing.conveyor.enqueue({ queue: "q", name: "x" });
+      await failing.webhooks.fanOut();
+      await failing.webhooks.deliverDue();
+      const [dead] = (await failing.req("GET", `/v1/webhooks/${id}/deliveries`)).body.items;
+      expect(dead).toMatchObject({ status: "failed", attempts: 1, lastStatusCode: 500 });
+      fail = false;
+      const res = await failing.req("POST", `/v1/webhooks/${id}/deliveries/${dead.id}/redeliver`);
+      expect(res.status).toBe(201);
+      expect(res.body).toMatchObject({ status: "pending", attempts: 0, eventId: dead.eventId, body: dead.body });
+      expect(res.body.id).not.toBe(dead.id);
+      await failing.webhooks.deliverDue();
+      const items = (await failing.req("GET", `/v1/webhooks/${id}/deliveries`)).body.items;
+      expect(items.map((d: { id: string; status: string }) => [d.id, d.status]).sort()).toEqual([[dead.id, "failed"], [res.body.id, "succeeded"]].sort());
+      expect((await failing.req("POST", `/v1/webhooks/${id}/deliveries/nope/redeliver`)).status).toBe(404);
+      expect((await failing.req("POST", `/v1/webhooks/nope/deliveries/${dead.id}/redeliver`)).status).toBe(404);
+    } finally {
+      await failing.close();
+    }
   });
 
   it("DELETE removes a webhook, then answers 404", async () => {

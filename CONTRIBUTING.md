@@ -46,6 +46,10 @@ without it; keep it that way when adding one.
   schema. Never edit a released migration: its checksum is recorded in `schema_migrations`, and a
   database that applied it refuses to start with the edited version.
 - Anything added to the `Store` interface must be implemented by every store.
+- A store method that changes jobs or queues records its events in its own transaction: describe
+  the change as a `Transition`, write `eventsFor(transition)` through the store's `recordEvents`
+  helper before the transaction ends, and return them in the result's `events`; callers publish
+  exactly those (`Conveyor.publish`). `test/integration/outbox-contract.ts` must cover it.
 - Run `npm run typecheck && npm run test:coverage` before opening a pull request. CI fails if
   line coverage drops below the threshold in `vitest.config.ts` (85%).
 - Known bugs that are out of scope for a change are recorded as `it.fails` tests tagged

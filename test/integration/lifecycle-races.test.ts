@@ -416,14 +416,34 @@ describe("queue settings", () => {
 
   it("a pause landing while another setting changes: the change itself is kept", async () => {
     const { fired, stored } = await pauseDuringSettingsChange();
-    expect(fired).toBe(1); // the pause really landed between the read and the write
+    expect(fired).toBe(1); // the pause really landed, right after the change's store call
     expect(stored).toMatchObject({ concurrency: 5 });
   });
 
-  // BUG(KB-28): updateQueue reads every setting in one store call and writes them all back in
-  // another, so a change made in between (here the pause) is overwritten with what was read.
-  it.fails("a pause landing while another setting changes is kept [KB-28]", async () => {
+  // Regression (was KB-28): updateQueue read every setting in one store call and wrote them all
+  // back in another, so a change made in between (here the pause) was overwritten with what was
+  // read. It is one store call now (Store.updateQueue: read, merge, check and write in one
+  // transaction, writing only the patched columns), so there is no "in between" left for the
+  // pause to land in; the real-server race is in postgres-races.test.ts.
+  it("a pause landing while another setting changes is kept (was KB-28)", async () => {
     const { stored } = await pauseDuringSettingsChange();
     expect(stored).toMatchObject({ paused: true, concurrency: 5 });
+  });
+
+  it("publishes queue.paused and queue.resumed from the stored state: once per change, never for a no-op", async () => {
+    const seen: string[] = [];
+    conveyor.events.on("queue.paused", (q) => seen.push(`paused ${q}`));
+    conveyor.events.on("queue.resumed", (q) => seen.push(`resumed ${q}`));
+    await conveyor.resume("q"); // never paused: not a change
+    await conveyor.pause("q");
+    await stale.conveyor.pause("q"); // another instance, already paused: not a change
+    await conveyor.updateQueue("q", { concurrency: 3 }); // paused not given
+    await conveyor.resume("q");
+    expect(seen).toEqual(["paused q", "resumed q"]);
+    const logged = (await conveyor.store.listEvents()).filter((e) => e.type.startsWith("queue.")).map((e) => [e.type, e.queue]);
+    expect(logged).toEqual([
+      ["queue.paused", "q"],
+      ["queue.resumed", "q"],
+    ]);
   });
 });

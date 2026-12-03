@@ -7,11 +7,13 @@ import type { Conveyor } from "../core/conveyor.js";
 import { ConveyorError, ForbiddenError } from "../core/errors.js";
 import type { TenantId } from "../core/tenant.js";
 import type { Logger } from "../core/logger.js";
+import { conveyorMetrics } from "../metrics/conveyor-metrics.js";
 import type { MetricsRegistry } from "../metrics/registry.js";
 import { Scheduler } from "../scheduler/scheduler.js";
 import type { WebhookDispatcher } from "../webhooks/dispatcher.js";
 import { Authenticator, isUsable } from "./auth.js";
 import { CursorCodec } from "./cursor.js";
+import { EventStreams } from "./event-stream.js";
 import { registerScheduleRoutes, registerTokenRoutes, registerWebhookRoutes } from "./handlers/admin.js";
 import { registerTenantRoutes } from "./handlers/tenants.js";
 import { registerFlowRoutes } from "./handlers/flows.js";
@@ -32,6 +34,7 @@ const STATUS_BY_CODE: Record<string, number> = {
   queue_paused: 423,
   // A tenant's quota (the body names it, with its limit).
   quota_exceeded: 429,
+  unavailable: 503,
 };
 
 /** A client's x-request-id is used (and echoed) only if it looks like an id: anything else gets a new one. */
@@ -52,10 +55,13 @@ export interface ApiServerOptions {
   webhooks: WebhookDispatcher;
   metrics?: MetricsRegistry;
   maxBodyBytes?: number;
+  /** The event streams of GET /v1/events (made here if not given). */
+  streams?: EventStreams;
 }
 
 export class ApiServer {
   readonly router = new Router();
+  readonly streams: EventStreams;
   private server?: Server;
   /** Requests being handled, so that close() can let them finish. */
   private inflight = new Set<Promise<void>>();
@@ -67,6 +73,7 @@ export class ApiServer {
   private readonly cursors: CursorCodec;
   /** Each tenant's services, made on its first request. */
   private readonly tenants = new Map<TenantId, TenantServices>();
+  private readonly tenantMetrics = new Map<TenantId, MetricsRegistry>();
 
   constructor(private opts: ApiServerOptions) {
     const { conveyor } = opts;
@@ -83,9 +90,12 @@ export class ApiServer {
       this.router.get(
         "/metrics",
         async (ctx) => {
-          // The metrics are this server's Conveyor's (its tenant's): only that tenant's tokens see them.
-          if (tenantOf(ctx).id !== conveyor.tenant) throw new ForbiddenError(`metrics are only served to tenant ${conveyor.tenant}`);
-          return { text: await metrics.render(), headers: { "content-type": "text/plain; version=0.0.4" } };
+          // A tenant's token sees its own tenant's metrics, never another's. The server's own tenant
+          // gets the given registry (with the process-wide and log-wide gauges); any other tenant
+          // one of its own, made on its first scrape, with only its own series.
+          const t = tenantOf(ctx);
+          const registry = t.id === conveyor.tenant ? metrics : this.metricsFor(t);
+          return { text: await registry.render(), headers: { "content-type": "text/plain; version=0.0.4" } };
         },
         "metrics",
       );
@@ -98,6 +108,9 @@ export class ApiServer {
     registerWebhookRoutes(this.router);
     registerTokenRoutes(this.router);
     registerTenantRoutes(this.router, conveyor.system, conveyor.clock, this.cursors);
+    this.streams = opts.streams ?? new EventStreams(conveyor);
+    // The tenant's event log as Server-Sent Events (src/api/event-stream.ts).
+    this.router.get("/v1/events", (ctx) => this.streams.handle(ctx), "jobs:read");
   }
 
   /**
@@ -122,6 +135,13 @@ export class ApiServer {
       this.tenants.set(id, t);
     }
     return t;
+  }
+
+  /** A tenant's metrics registry (a tenant other than the server's own): only its own series. */
+  private metricsFor(t: TenantServices): MetricsRegistry {
+    let m = this.tenantMetrics.get(t.id);
+    if (!m) this.tenantMetrics.set(t.id, (m = conveyorMetrics(t.conveyor, { global: false })));
+    return m;
   }
 
   /** The Host allowlist for a server listening on `host` (see ConveyorConfig.allowedHosts). */
@@ -351,8 +371,11 @@ export class ApiServer {
   async close(): Promise<void> {
     const server = this.server;
     if (!server) return;
+    this.server = undefined; // a second close() does nothing
     const closed = new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
     server.closeIdleConnections();
+    // Event streams would never finish by themselves: end them (their clients reconnect).
+    await this.streams.close();
     await Promise.allSettled([...this.inflight]);
     server.closeAllConnections();
     await closed;

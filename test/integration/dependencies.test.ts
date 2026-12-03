@@ -275,17 +275,6 @@ describe("retryDead", () => {
   });
 });
 
-describe("announce", () => {
-  it("reports a release without a blocked time (from another store) as 0", async () => {
-    const { conveyor } = await ctx();
-    const seen: number[] = [];
-    conveyor.events.on("job.unblocked", (_j, ms) => seen.push(ms));
-    const job = await conveyor.enqueue({ queue: "q", name: "x" });
-    conveyor.announce([{ job, from: "blocked", cause: null }]);
-    expect(seen).toEqual([0]);
-  });
-});
-
 describe("what a released dependent sees of a dependency retried later", () => {
   // Documented limitation: it sees the dependency's current state, not the one it was released on.
   it("lists a failed ignore dependency again, in its current state, once it is retried", async () => {

@@ -1,6 +1,7 @@
 import type { Conveyor } from "../core/conveyor.js";
 import type { Logger } from "../core/logger.js";
 import type { Job } from "../core/types.js";
+import type { EventLogStats } from "../storage/store.js";
 import { backoffDelay, DEFAULT_BACKOFF } from "../util/backoff.js";
 
 export interface MaintenanceOptions {
@@ -9,6 +10,8 @@ export interface MaintenanceOptions {
   janitorIntervalMs?: number;
   /** How often the dependency safety net runs. */
   reconcileIntervalMs?: number;
+  /** How often the event log is pruned and checked (backlog, row cap). Default 60000. */
+  eventLogIntervalMs?: number;
   batchSize?: number;
   /** Audit entries deleted per statement (default 500). */
   auditBatchSize?: number;
@@ -18,9 +21,21 @@ export interface MaintenanceOptions {
 
 // reaper: expired leases -> delayed (retry with backoff) or dead, promoter: delayed -> waiting,
 // janitor: retention for completed and cancelled jobs (dead jobs are kept),
-// reconciler: safety net for blocked jobs whose dependencies have settled
+// reconciler: safety net for blocked jobs whose dependencies have settled,
+// event log: retention of processed events, and warnings about backlogs and the row cap
+// (every tenant's: the log is one, with one order)
+
 /** Batches of audit entries deleted per run, at most. */
 const AUDIT_BATCHES = 20;
+
+/** What one pass over the event log did and found (Maintenance.eventLog). */
+export interface EventLogCheck {
+  expired: number;
+  trimmed: number;
+  stats: EventLogStats;
+  /** The warnings logged, by kind. */
+  warnings: ("over-cap" | "consumer-behind" | "unsequenced")[];
+}
 
 export class Maintenance {
   private timers: NodeJS.Timeout[] = [];
@@ -49,6 +64,7 @@ export class Maintenance {
     if (cfg.auditRetentionMs > 0) {
       this.every(this.opts.janitorIntervalMs ?? 60_000, () => this.cleanupAudit());
     }
+    this.every(this.opts.eventLogIntervalMs ?? 60_000, () => this.eventLog());
   }
 
   /**
@@ -93,7 +109,7 @@ export class Maintenance {
   /** End one expired lease, as the job's own tenant (the sweep found it across tenants). */
   private async expire(job: Job, now: number): Promise<boolean> {
     const owner = this.conveyor.sibling(job.tenantId);
-    const { store, events } = owner;
+    const { store } = owner;
     const dead = job.attempts >= job.maxAttempts;
     let error: string;
     let retryAt: number | null = null;
@@ -119,24 +135,19 @@ export class Maintenance {
     });
     if (!res) return false;
 
-    const updated = res.job;
-    events.emit("job.reaped", updated);
-    events.emit("job.failed", updated, error);
-    if (dead) {
-      this.logger.error("lease expired, job is dead", { jobId: job.id, workerId: job.workerId, attempts: job.attempts });
-      events.emit("job.dead", updated, error);
-    } else {
-      this.logger.warn("lease expired, retry scheduled", { jobId: job.id, workerId: job.workerId, retryInMs: delay });
-      events.emit("job.retrying", updated, error, delay);
-    }
-    owner.announce(res.dependents);
-    owner.announceFlows(res.flowOutcomes);
+    if (dead) this.logger.error("lease expired, job is dead", { jobId: job.id, workerId: job.workerId, attempts: job.attempts });
+    else this.logger.warn("lease expired, retry scheduled", { jobId: job.id, workerId: job.workerId, retryInMs: delay });
+    // job.reaped, job.failed, job.dead or job.retrying, then its dependents and flow verdicts.
+    owner.publish(res.events);
     return true;
   }
 
+  /** Make delayed jobs whose time has come waiting. Returns how many. */
   async promote(): Promise<number> {
     const { system, clock } = this.conveyor;
-    return system.promoteDelayed(clock.now(), this.opts.batchSize ?? 500);
+    const { jobs, events } = await system.promoteDelayed(clock.now(), this.opts.batchSize ?? 500);
+    this.conveyor.publish(events);
+    return jobs.length;
   }
 
   /**
@@ -146,13 +157,66 @@ export class Maintenance {
    */
   async reconcile(): Promise<number> {
     const { system, clock } = this.conveyor;
-    const { jobs, flowOutcomes } = await system.reconcileBlocked(clock.now(), this.opts.batchSize ?? 500);
-    if (jobs.length) {
-      this.logger.warn("settled blocked jobs that were missed", { jobIds: jobs.map((t) => t.job.id) });
-      this.conveyor.announce(jobs);
-      this.conveyor.announceFlows(flowOutcomes);
-    }
+    const { jobs, events } = await system.reconcileBlocked(clock.now(), this.opts.batchSize ?? 500);
+    if (jobs.length) this.logger.warn("settled blocked jobs that were missed", { jobIds: jobs.map((t) => t.job.id) });
+    this.conveyor.publish(events);
     return jobs.length;
+  }
+
+  /**
+   * Retention for the event log, then its checks. Deletes processed events older than
+   * eventRetentionMs (in batches, up to 20 per pass), and processed events beyond eventMaxRows;
+   * an unprocessed event is never deleted (Store.pruneEvents). Then warns when the log is over its
+   * cap with unprocessed events, when a consumer's oldest unprocessed event is older than
+   * eventBacklogWarnMs (with only workers running, nothing consumes and events pile up), and when
+   * events have waited that long for a position (PostgreSQL: no sequencer running).
+   */
+  async eventLog(): Promise<EventLogCheck> {
+    const { system: store, clock, config } = this.conveyor;
+    const now = clock.now();
+    const batch = this.opts.batchSize ?? 1000;
+    // eventRetentionMs 0: no window (nothing is old enough); the row cap still applies.
+    const before = config.eventRetentionMs > 0 ? now - config.eventRetentionMs : Number.MIN_SAFE_INTEGER;
+    let expired = 0;
+    let trimmed = 0;
+    for (let pass = 0; pass < 20; pass++) {
+      const res = await store.pruneEvents(before, batch, config.eventMaxRows);
+      expired += res.expired;
+      trimmed += res.trimmed;
+      if (res.expired + res.trimmed < batch) break;
+    }
+    if (expired + trimmed > 0) this.logger.info("pruned the event log", { expired, trimmed });
+    const stats = await store.eventLogStats();
+    const warnings: EventLogCheck["warnings"] = [];
+    if (config.eventMaxRows > 0 && stats.rows > config.eventMaxRows) {
+      warnings.push("over-cap");
+      this.logger.warn("the event log is over its row cap: the rest are unprocessed events, which are kept until processed", {
+        rows: stats.rows,
+        maxRows: config.eventMaxRows,
+      });
+    }
+    const warnMs = config.eventBacklogWarnMs;
+    if (warnMs > 0) {
+      for (const c of stats.consumers) {
+        if (c.oldestUnprocessedAt !== null && now - c.oldestUnprocessedAt > warnMs) {
+          warnings.push("consumer-behind");
+          this.logger.warn("an event consumer is behind: its events are kept until it processes them (is serve running?)", {
+            consumer: c.name,
+            tenant: c.tenantId || undefined,
+            backlog: c.backlog,
+            oldestMs: now - c.oldestUnprocessedAt,
+          });
+        }
+      }
+      if (stats.oldestUnsequencedAt !== null && now - stats.oldestUnsequencedAt > warnMs) {
+        warnings.push("unsequenced");
+        this.logger.warn("events are waiting for their positions: no sequencer is keeping up (serve and conveyor worker run one)", {
+          unsequenced: stats.unsequenced,
+          oldestMs: now - stats.oldestUnsequencedAt,
+        });
+      }
+    }
+    return { expired, trimmed, stats, warnings };
   }
 
   async cleanup(): Promise<number> {

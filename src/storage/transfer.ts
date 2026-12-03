@@ -43,6 +43,8 @@ interface TableSpec {
    * counts as empty with only these, and they are replaced by the export's.
    */
   seeded?: { column: string; values: string[] };
+  /** What the export reads instead of the table's rows (columns in the table's order). */
+  exportSql?: string;
 }
 
 /** Every table, in the order rows are written and inserted (so foreign keys are satisfied). */
@@ -59,6 +61,19 @@ export const TABLES: TableSpec[] = [
   { name: "flow_events", key: ["flow_id"], booleans: [] },
   { name: "webhook_deliveries", key: ["id"], booleans: [] },
   { name: "audit_log", key: ["id"], booleans: [], identity: "id" },
+  { name: "events", key: ["id"], booleans: [], identity: "id" },
+  // SQLite writes its counter only before deleting events (positions are row ids there): the
+  // last position given is the higher of it and the newest event. PostgreSQL goes on from it.
+  {
+    name: "event_sequence",
+    key: ["id"],
+    booleans: [],
+    exportSql: `SELECT 1 AS id, max(COALESCE((SELECT last_position FROM event_sequence WHERE id = 1), 0), COALESCE((SELECT max(position) FROM events), 0)) AS last_position
+                 WHERE EXISTS (SELECT 1 FROM event_sequence) OR EXISTS (SELECT 1 FROM events)`,
+  },
+  // A consumer's cursor and a tenant's samples belong to a tenant ('' is a system consumer).
+  { name: "event_consumers", key: ["tenant_id", "name"], booleans: [] },
+  { name: "metric_samples", key: ["tenant_id", "name", "queue", "labels", "le"], booleans: [] },
 ];
 
 export interface ExportHeader {
@@ -130,7 +145,7 @@ export async function exportSqlite(db: DatabaseSync, out: Writable, now = Date.n
     for (const spec of TABLES) {
       const { columns } = tables.find((t) => t.name === spec.name)!;
       const hasher = new TableHasher(booleanMask(spec, columns));
-      const stmt = db.prepare(`SELECT ${columns.join(", ")} FROM ${spec.name} ORDER BY ${spec.key.join(", ")}`);
+      const stmt = db.prepare(spec.exportSql ?? `SELECT ${columns.join(", ")} FROM ${spec.name} ORDER BY ${spec.key.join(", ")}`);
       stmt.setReturnArrays?.(true);
       for (const raw of stmt.iterate()) {
         const values = (Array.isArray(raw) ? raw : columns.map((c) => (raw as Record<string, Value>)[c])) as Value[];
@@ -320,7 +335,8 @@ export async function importPostgres(store: PostgresStore, input: Readable, opts
       if (at >= 0) {
         const tenant = String(line.r[at]);
         if (spec.name === "tenants") tenants.add(tenant);
-        else if (!tenants.has(tenant)) {
+        // (An event consumer of tenant '' is a system consumer: of no tenant.)
+        else if (!tenants.has(tenant) && !(spec.name === "event_consumers" && tenant === "")) {
           throw new Error(`the export has a ${spec.name} row of tenant ${JSON.stringify(tenant)}, which is not among its tenants: the file is inconsistent; nothing was imported`);
         }
       }
@@ -333,11 +349,12 @@ export async function importPostgres(store: PostgresStore, input: Readable, opts
     await flush();
     if (!footer) throw new Error("the export ends without its footer: the file is truncated");
     if (!opts.verifyOnly) {
-      // Keep the identity columns' ids (history, audit log), and go on after the highest.
+      // Keep the ids of the history and the event log, and go on after the highest. (Event
+      // positions go on from event_sequence, imported with the rest.)
       for (const spec of TABLES.filter((t) => t.identity)) {
         await tx.query(
-          `SELECT setval(pg_get_serial_sequence($1, $2), COALESCE((SELECT max(${spec.identity}) FROM ${qualified(spec.name)}), 0) + 1, false)`,
-          [`${quoteIdent(store.schema)}.${spec.name}`, spec.identity],
+          `SELECT setval(pg_get_serial_sequence($1, $2), COALESCE((SELECT max(${quoteIdent(spec.identity!)}) FROM ${qualified(spec.name)}), 0) + 1, false)`,
+          [`${quoteIdent(store.schema)}.${quoteIdent(spec.name)}`, spec.identity],
         );
       }
     }

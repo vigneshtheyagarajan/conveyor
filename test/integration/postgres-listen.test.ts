@@ -125,7 +125,7 @@ describe.runIf(TEST_DATABASE_URL)("LISTEN/NOTIFY wake-ups on a PostgreSQL server
         const job = await o.conveyor.enqueue({ queue: "other", name: "x", maxAttempts: 1 });
         const lease = (await o.broker.claim(["other"], "w"))!;
         await o.broker.fail(job.id, lease.token, "boom");
-        await o.store.forTenant(DEFAULT_TENANT).upsertQueue({ ...(await o.conveyor.queueSettings("other")), name: "other" }); // (no effect on q)
+        await o.store.forTenant(DEFAULT_TENANT).updateQueue("other", {}, Date.now()); // (no effect on q)
         return { run: () => o.conveyor.retry(job.id), jobId: job.id, queue: "other" };
       },
     ],

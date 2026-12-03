@@ -10,52 +10,27 @@ IDs are never reused. Fixed bugs are removed from this file (their tests stay, m
 
 | ID | Area | Summary | Owner | Test |
 | --- | --- | --- | --- | --- |
-| KB-23 | CLI worker | Jobs run by `conveyor worker` never produce webhooks | design change (cross-process events) | `test/integration/cli-e2e.test.ts` |
-| KB-28 | Queues | `updateQueue` reads then writes every setting, so a concurrent change (e.g. a pause) can be lost | unassigned | `test/integration/lifecycle-races.test.ts` |
+| KB-30 | Webhooks | On PostgreSQL a new webhook can receive a few events committed just before it was created | event log | none (a race; see below) |
+| KB-31 | Event log | An event consumer nobody runs any more (the `metrics` folder after the last `serve` is gone for good; a suspended tenant's webhooks) keeps every later event; only SQL (or resuming the tenant) removes it | event log | none (needs a design decision) |
 
 ## Details
 
-**KB-23. CLI workers don't trigger webhooks.** Events go over an in-process `EventBus`, and only
-`serve` starts a `WebhookDispatcher`. A job completed, retried or dead-lettered by a
-`conveyor worker` process (and a job enqueued with `conveyor enqueue`) therefore never produces a
-webhook. HTTP workers are not affected, because their calls are handled inside `serve`. The
-end-to-end test runs a real worker and waits 3 seconds for a `job.completed` delivery that never
-arrives.
+**KB-30. A webhook's first events.** A webhook's cursor starts after the last position given
+when it is created. On PostgreSQL, events are given positions after commit: `create` first runs a
+sequencing round, but events that commit (or are being numbered by another process's round) between
+that round and the insert of the cursor get positions after it, and are delivered to the new
+webhook although they happened before it existed. The window is a few milliseconds, and the
+receiver gets real events, just slightly older ones (of the webhook's own tenant only). A fix would
+start the cursor at the highest event *id* committed before the webhook (and skip lower ids later),
+or create webhooks under the sequencer's lock.
 
-This needs a cross-process event path, which is a design change rather than a test fix. Options:
-
-1. **Deliver from the database in `serve`.** Every lifecycle change already writes a
-   `job_events` row in the same process that makes the change. `serve` could tail `job_events`
-   (poll for rows after the last id it handled, remembered in the database) and turn them into
-   webhook deliveries. Deliveries then come from one place, and nothing is lost while `serve`
-   is down; it catches up on start. Costs: a polling delay (up to the poll interval), a new
-   cursor table or column, and `job_events` rows must carry enough data (queue, state, result,
-   last error) to build the webhook body. Today some are `null`.
-2. **Outbox table.** Like option 1, but each process inserts webhook-relevant events into a
-   dedicated `event_outbox` table in the same transaction as the job change. `serve` delivers
-   and deletes them. It keeps `job_events` as history only and makes the delivery contract
-   explicit, at the cost of a new table and of writing inside the existing store transactions.
-3. **A dispatcher in every process.** Start a `WebhookDispatcher` in `conveyor worker` (and for
-   `conveyor enqueue`) too. Simplest change, but every process needs network access to webhook
-   targets. Deliveries stop when a short-lived process exits, so it must wait for them. With
-   KB-18's resume-on-start, several processes could also pick up the same pending delivery.
-4. **Document it.** State that webhooks only fire for changes made through `serve` (API
-   and HTTP workers) and recommend HTTP workers when webhooks matter.
-
-Option 1 or 2 matches the existing architecture (SQLite as the shared medium between
-processes) best. Flow verdicts (`flow.completed`, `flow.failed`) already work like option 2:
-they are recorded in `flow_events` in the transition's transaction and delivered from there by
-any dispatcher (see "Flow verdicts and webhooks" in docs/architecture.md), so they are not
-affected by this bug. Metrics have the same limitation: counters only see events in their own process.
-
-**KB-28. Queue settings: read-modify-write.** `Conveyor.updateQueue()` (and so `pause()`,
-`resume()`, `PUT /v1/queues/:name`, `POST /v1/queues/:name/pause` and `/resume`, and
-`conveyor queue-set`, `pause` and `resume`) reads the queue's settings in one
-store call, applies the patch in memory and writes *every* setting back with `upsertQueue` in a
-second call. Anything written in between, by another request or another process, is overwritten
-with what was read: a pause landing while someone changes the concurrency is undone, and the
-queue keeps running. It affects every backend. A fix needs a store call that changes only the
-given columns in one statement (as `updateSchedule` does), with the validation that compares
-against current values (e.g. `rateLimitMax` needs `rateLimitIntervalMs`) done in that statement
-or its transaction. The `queue.paused`/`queue.resumed` events are decided from the same stale
-read and would need the same care.
+**KB-31. Abandoned consumers hold the log.** Retention never deletes an event a consumer hasn't
+processed, and the log is one for every tenant: the lowest cursor of any consumer holds all of it.
+The `metrics` consumer is created by the first `serve`; if a deployment later runs only workers for
+good, nothing folds and the log grows without bound (the backlog warning and
+`conveyor_event_consumer_backlog_seconds` report it). Likewise the webhooks of a *suspended*
+tenant are not fanned out to (a suspended tenant's rows are left alone by every sweep), so their
+cursors stand still until the tenant is active again or the webhook is deleted. The only remedy for
+the first is SQL: `DELETE FROM event_consumers WHERE tenant_id = '' AND name = 'metrics'`
+(docs/operations.md). An API or CLI command to drop a consumer, or a maximum backlog after which a
+consumer is dropped with a warning, would fix it.

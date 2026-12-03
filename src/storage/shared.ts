@@ -21,12 +21,13 @@ import type {
   AuditEntry,
 } from "../core/types.js";
 import { UNFINISHED_STATES } from "../core/types.js";
+import type { DomainEvent, JobDomainEvent } from "../core/events.js";
 import type { BackoffStrategy } from "../util/backoff.js";
 import { safeParse, type Json } from "../util/json.js";
 import { storedErrorText, withoutNul } from "../util/text.js";
 import { QUOTA_NAMES, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus } from "../core/tenant.js";
 import { MAX_CLAIM_QUEUES } from "../util/validate.js";
-import type { ClaimParams, Credential, NewFlow, SchedulePatch } from "./store.js";
+import type { ClaimParams, Credential, EventConsumer, JobTransition, NewFlow, QueuePatch, SchedulePatch, StoredEvent } from "./store.js";
 
 /** Largest page listJobs and listDependentJobs return. */
 export const MAX_PAGE = 500;
@@ -166,6 +167,290 @@ export function checkFlow(flow: NewFlow): void {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Events: what each change records
+//
+// Every store method that changes jobs or queues describes what it did as a Transition and writes
+// eventsFor(transition) in the same transaction, after the rows it changed (so a job's events are
+// always written while the transaction holds that job's row). The same list is returned to the
+// caller, which publishes it on the EventBus after commit: one function decides both.
+
+/** What a job transition changed, as the store knows it at the end of its transaction. */
+interface Changed {
+  job: Job;
+  from: JobState;
+  dependents: JobTransition[];
+  flowOutcomes: FlowOutcome[];
+}
+
+export type Transition =
+  /** Jobs inserted (insertJob, insertJobs, insertFlow), and those settled in the same transaction. */
+  | { kind: "insert"; inserted: Job[]; settled: JobTransition[]; firedSchedule?: string }
+  | { kind: "claim"; job: Job; workerId: string; at: number }
+  | ({ kind: "complete"; at: number } & Changed)
+  /** Broker.fail with attempts left: the attempt failed and the job waits for its retry. */
+  | { kind: "retry-scheduled"; job: Job; error: string; delayMs: number; at: number }
+  /** Broker.fail without attempts left (or unrecoverable). */
+  | ({ kind: "dead"; error: string; at: number } & Changed)
+  /** The reaper ended an expired lease: a failed attempt, retried after `delayMs` or (null) dead. */
+  | ({ kind: "reaped"; error: string; delayMs: number | null; at: number } & Changed)
+  | ({ kind: "cancel"; at: number } & Changed)
+  | { kind: "cancel-flow"; jobs: JobTransition[]; dependents: JobTransition[]; flowOutcomes: FlowOutcome[]; at: number }
+  /** A dead or cancelled job requeued (Conveyor.retry). */
+  | ({ kind: "retry"; at: number } & Changed)
+  | { kind: "release"; job: Job; workerId: string | null; at: number }
+  | { kind: "promote"; jobs: Job[]; at: number }
+  | { kind: "reconcile"; jobs: JobTransition[]; flowOutcomes: FlowOutcome[]; at: number }
+  | { kind: "schedule-fire"; scheduleId: string; job: Job; at: number }
+  | { kind: "queue-update"; tenantId: TenantId; before: QueueSettings | undefined; after: QueueSettings; patch: QueuePatch; at: number };
+
+/** The events a transition records, in order. Pure: the stores call it inside their transactions. */
+export function eventsFor(t: Transition): DomainEvent[] {
+  switch (t.kind) {
+    case "insert": {
+      const out: DomainEvent[] = [];
+      for (const job of t.inserted) {
+        out.push({ type: "job.enqueued", job, from: null, cause: null, at: job.createdAt });
+        if (t.firedSchedule !== undefined && job.scheduleId === t.firedSchedule) {
+          out.push({ type: "schedule.fired", scheduleId: t.firedSchedule, job, at: job.createdAt });
+        }
+      }
+      // Settled in the insert's transaction, at the jobs' own time (settleChild's `now`).
+      return [...out, ...t.settled.flatMap((d) => dependentEvents([d], d.job.updatedAt))];
+    }
+    case "claim":
+      return [{ type: "job.claimed", job: t.job, from: "waiting", cause: null, workerId: t.workerId, at: t.at }];
+    case "complete":
+      return [{ type: "job.completed", job: t.job, from: t.from, cause: null, at: t.at }, ...consequences(t, t.at)];
+    case "retry-scheduled":
+      return [
+        { type: "job.failed", job: t.job, from: "active", cause: null, error: t.error, at: t.at },
+        { type: "job.retrying", job: t.job, from: "active", cause: null, error: t.error, delayMs: t.delayMs, at: t.at },
+      ];
+    case "dead":
+      return [
+        { type: "job.failed", job: t.job, from: t.from, cause: null, error: t.error, at: t.at },
+        { type: "job.dead", job: t.job, from: t.from, cause: null, error: t.error, at: t.at },
+        ...consequences(t, t.at),
+      ];
+    case "reaped": {
+      const base = { job: t.job, from: t.from, cause: null, at: t.at };
+      return [
+        { type: "job.reaped", ...base },
+        { type: "job.failed", ...base, error: t.error },
+        t.delayMs === null ? { type: "job.dead", ...base, error: t.error } : { type: "job.retrying", ...base, error: t.error, delayMs: t.delayMs },
+        ...consequences(t, t.at),
+      ];
+    }
+    case "cancel":
+      return [{ type: "job.cancelled", job: t.job, from: t.from, cause: null, at: t.at }, ...consequences(t, t.at)];
+    case "cancel-flow":
+      return [
+        ...t.jobs.map((c): DomainEvent => ({ type: "job.cancelled", job: c.job, from: c.from, cause: null, at: t.at })),
+        ...consequences(t, t.at),
+      ];
+    case "retry":
+      return [{ type: "job.enqueued", job: t.job, from: t.from, cause: null, at: t.at }, ...consequences(t, t.at)];
+    case "release":
+      return [{ type: "job.released", job: t.job, from: "active", cause: null, workerId: t.workerId, at: t.at }];
+    case "promote":
+      return t.jobs.map((job) => ({ type: "job.promoted", job, from: "delayed", cause: null, at: t.at }));
+    case "reconcile":
+      return [...dependentEvents(t.jobs, t.at), ...flowEvents(t.flowOutcomes)];
+    case "schedule-fire":
+      return [
+        { type: "job.enqueued", job: t.job, from: null, cause: null, at: t.at },
+        { type: "schedule.fired", scheduleId: t.scheduleId, job: t.job, at: t.at },
+      ];
+    case "queue-update": {
+      const was = t.before?.paused ?? false;
+      if (t.patch.paused === undefined || t.after.paused === was) return [];
+      return [{ type: t.after.paused ? "queue.paused" : "queue.resumed", queue: t.after.name, tenantId: t.tenantId, at: t.at }];
+    }
+  }
+}
+
+/** Dependents a change settled or brought back, then the flow verdicts it recorded. */
+function consequences(t: { dependents: JobTransition[]; flowOutcomes: FlowOutcome[] }, at: number): DomainEvent[] {
+  return [...dependentEvents(t.dependents, at), ...flowEvents(t.flowOutcomes)];
+}
+
+/**
+ * A dependent's change: cancelled by its dependency, released from blocked (unblocked, after
+ * `blockedMs`, 0 if the store didn't say), or brought back by a retry of its dependency (enqueued).
+ */
+function dependentEvents(ts: JobTransition[], at: number): DomainEvent[] {
+  return ts.map(({ job, from, cause, blockedMs }): DomainEvent => {
+    if (job.state === "cancelled") return { type: "job.cancelled", job, from, cause, at };
+    if (from === "blocked") return { type: "job.unblocked", job, from, cause, blockedMs: blockedMs ?? 0, at };
+    return { type: "job.enqueued", job, from, cause, at };
+  });
+}
+
+function flowEvents(outcomes: FlowOutcome[]): DomainEvent[] {
+  return outcomes.map((outcome) => ({ type: outcome.event, outcome, at: outcome.at }));
+}
+
+/** The columns of an event's row in the `events` table. */
+export interface EventRow {
+  type: string;
+  jobId: string | null;
+  queue: string | null;
+  flowId: string | null;
+  /** Events with the same key must be handled in log order (webhook deliveries, later). */
+  orderKey: string;
+  /** JSON text. */
+  data: string;
+  /** The job's trace context, for job events and schedule.fired; null otherwise. */
+  traceparent: string | null;
+  at: number;
+}
+
+/**
+ * A job as events show it: everything but its payload (large, and the producer's business), its
+ * lease token (a secret that lets its holder complete the job), and its result except in
+ * job.completed.
+ */
+export function jobSnapshot(job: Job, withResult: boolean): Json {
+  const { payload: _payload, leaseToken: _token, result, backoff, ...rest } = job;
+  return { ...rest, backoff: backoff as Json, ...(withResult ? { result } : {}) } as Json;
+}
+
+export function eventRow(e: DomainEvent): EventRow {
+  switch (e.type) {
+    case "queue.paused":
+    case "queue.resumed":
+      return { type: e.type, jobId: null, queue: e.queue, flowId: null, orderKey: `queue:${e.queue}`, data: JSON.stringify({ queue: e.queue }), traceparent: null, at: e.at };
+    case "schedule.fired":
+      return {
+        type: e.type,
+        jobId: e.job.id,
+        queue: e.job.queue,
+        flowId: e.job.flowId,
+        orderKey: `schedule:${e.scheduleId}`,
+        data: JSON.stringify({ scheduleId: e.scheduleId, jobId: e.job.id }),
+        traceparent: e.job.traceparent ?? null,
+        at: e.at,
+      };
+    case "flow.completed":
+    case "flow.failed": {
+      const { dispatchedAt: _d, ...outcome } = e.outcome;
+      return { type: e.type, jobId: e.outcome.jobId, queue: null, flowId: e.outcome.flowId, orderKey: `flow:${e.outcome.flowId}`, data: JSON.stringify(outcome), traceparent: null, at: e.at };
+    }
+    default: {
+      const { type, job, from, cause, at } = e;
+      const data = { job: jobSnapshot(job, type === "job.completed"), from, cause, ...jobEventExtras(e) };
+      return { type, jobId: job.id, queue: job.queue, flowId: job.flowId, orderKey: `job:${job.id}`, data: JSON.stringify(data), traceparent: job.traceparent ?? null, at };
+    }
+  }
+}
+
+/** What a job event adds to the job, by type (named, so nothing else can slip into the log). */
+function jobEventExtras(e: JobDomainEvent): Record<string, Json> {
+  switch (e.type) {
+    case "job.claimed":
+    case "job.released":
+      return { workerId: e.workerId };
+    case "job.failed":
+    case "job.dead":
+      return { error: e.error };
+    case "job.retrying":
+      return { error: e.error, delayMs: e.delayMs };
+    case "job.unblocked":
+      return { blockedMs: e.blockedMs };
+    default:
+      return {};
+  }
+}
+
+export function toStoredEvent(r: Row): StoredEvent {
+  return {
+    tenantId: tenantOf(r),
+    id: n(r.id),
+    position: nn(r.position),
+    uid: s(r.uid),
+    type: s(r.type),
+    jobId: sn(r.job_id),
+    queue: sn(r.queue),
+    flowId: sn(r.flow_id),
+    orderKey: s(r.order_key),
+    data: safeParse<Json>(r.data as string, null),
+    traceparent: sn(r.traceparent),
+    at: n(r.at),
+  };
+}
+
+export function toConsumer(r: Row): EventConsumer {
+  return { tenantId: (r.tenant_id === undefined || r.tenant_id === null ? "" : s(r.tenant_id)) as EventConsumer["tenantId"], name: s(r.name), position: n(r.position), updatedAt: n(r.updated_at) };
+}
+
+/**
+ * A consumer's handler runs inside the store's transaction, so it must be synchronous: a promise
+ * would be settled after the transaction (with the cursor moved and nothing written).
+ */
+export function checkSynchronous<T>(result: T): T {
+  if (typeof (result as { then?: unknown } | null)?.then === "function") {
+    throw new TypeError("an event consumer's handler must be synchronous: it runs inside the store's transaction");
+  }
+  return result;
+}
+
+/** Thrown when an event would be written outside the transaction that makes its change. */
+export class EventOutsideTransactionError extends Error {
+  constructor() {
+    super("events must be written inside the transaction that makes their change (a bug in the store)");
+    this.name = "EventOutsideTransactionError";
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Queue settings
+
+/** A queue's settings when none are stored: no limits, not paused. */
+export function defaultQueue(name: string, now: number): QueueSettings {
+  return { name, paused: false, concurrency: 0, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, createdAt: now, updatedAt: now };
+}
+
+/** The settings columns, by field, that updateQueue can write. */
+export const QUEUE_COLUMNS: Record<keyof QueuePatch, string> = {
+  paused: "paused",
+  concurrency: "concurrency",
+  rateLimitMax: "rate_limit_max",
+  rateLimitIntervalMs: "rate_limit_interval_ms",
+  defaultMaxAttempts: "default_max_attempts",
+};
+
+/**
+ * `current` with `patch` applied, checked. Called by updateQueue inside its transaction, with
+ * the current settings read under its lock, so a check that compares two settings (a rate limit
+ * needs its interval) sees the values it will be stored with. Throws a ValidationError.
+ */
+export function mergeQueueSettings(current: QueueSettings, patch: QueuePatch, now: number): QueueSettings {
+  for (const key of Object.keys(patch)) {
+    if (!(key in QUEUE_COLUMNS)) throw new ValidationError(`unknown queue setting ${key}`);
+  }
+  const defined = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
+  const next: QueueSettings = { ...current, ...defined, updatedAt: now };
+  // Whole numbers only: a fractional concurrency or rate limit has no meaning, and every
+  // backend stores these in integer columns. 0 means "no limit" for the first three.
+  for (const key of ["concurrency", "rateLimitMax", "rateLimitIntervalMs"] as const) {
+    if (!Number.isSafeInteger(next[key]) || next[key] < 0) throw new ValidationError(`${key} must be a non-negative integer`);
+  }
+  if (!Number.isSafeInteger(next.defaultMaxAttempts) || next.defaultMaxAttempts < 1) {
+    throw new ValidationError("defaultMaxAttempts must be a positive integer");
+  }
+  if (next.rateLimitMax > 0 && next.rateLimitIntervalMs === 0) {
+    throw new ValidationError("rateLimitIntervalMs is required when rateLimitMax is set");
+  }
+  if (typeof next.paused !== "boolean") throw new ValidationError("paused must be true or false");
+  return next;
+}
+
+/** The patched fields that are set (undefined means "leave it"). */
+export function patchedKeys(patch: QueuePatch): (keyof QueuePatch)[] {
+  return (Object.keys(QUEUE_COLUMNS) as (keyof QueuePatch)[]).filter((k) => patch[k] !== undefined);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Error texts
 
 export const dependencyNotFound = (parentId: string) => `dependency ${parentId} not found`;
@@ -228,6 +513,7 @@ export function toJob(r: Row): Job {
     flowId: sn(r.flow_id),
     flowKey: sn(r.flow_key),
     terminatedBy: sn(r.terminated_by),
+    traceparent: sn(r.traceparent),
   };
 }
 
@@ -333,6 +619,10 @@ export function toDelivery(r: Row): WebhookDelivery {
     event: s(r.event),
     body: s(r.body),
     status: s(r.status) as WebhookDelivery["status"],
+    eventUid: sn(r.event_uid),
+    orderKey: sn(r.order_key),
+    seq: nn(r.seq),
+    traceparent: sn(r.traceparent),
     attempts: n(r.attempts),
     lastStatusCode: nn(r.last_status_code),
     lastError: sn(r.last_error),

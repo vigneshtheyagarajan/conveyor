@@ -3,9 +3,11 @@
 ```
             producers (app code, HTTP API, CLI, scheduler)
                               |
-                         Conveyor  ── EventBus ──> webhooks, metrics
+                         Conveyor  ── EventBus ──> in-process listeners (embedding apps)
                               |
-                            Store (SQLite)
+                            Store (SQLite or PostgreSQL) ── events table: every change's events,
+                              |                             written in the change's transaction,
+                              |                             read by webhooks, GET /v1/events, metrics
                               |
                            Broker  (claim / heartbeat / complete / fail)
                          /         \
@@ -19,7 +21,7 @@
 | Path | Responsibility |
 | --- | --- |
 | `src/core/conveyor.ts` | Producer API: enqueue, cancel, retry, queue settings and stats |
-| `src/core/events.ts` | Typed in-process event bus |
+| `src/core/events.ts` | Typed in-process event bus, and the events the event log records (`DomainEvent`) |
 | `src/core/flow.ts` | Flow validation and ordering (`planFlow`), flow status |
 | `src/core/dependencies.ts` | What a running job sees of its dependencies (`dependencyResult`, `isVisibleToDependent`, `DependencyError`) |
 | `src/storage/` | `Store` interface, SQLite implementation, migrations, and the logic every backend shares (`shared.ts`: the child check, flow verdicts, flow-order validation, error texts, row mapping) |
@@ -30,7 +32,7 @@
 | `src/ratelimit/` | Token bucket and per-queue limiter (in memory, per process) |
 | `src/webhooks/` | Delivery of job events and flow verdicts to HTTP endpoints, signing |
 | `src/api/` | Router, auth, HTTP server and route handlers |
-| `src/metrics/` | Prometheus-format metrics |
+| `src/metrics/` | Prometheus-format metrics: the registry, metrics folded from the event log (`fold.ts`, `folder.ts`), gauges |
 | `src/cli/` | `conveyor` command |
 
 ## Job states
@@ -59,6 +61,141 @@ for lease calls, the lease token) it starts from. A transition whose starting po
 in the meantime (another worker, a reaper, a cancel, a retry, possibly in another process)
 changes nothing and is reported: `LeaseLostError` for lease calls, `ConflictError` for cancel
 and retry.
+
+## Events and the event log
+
+Every change to a job or a queue records its events in the `events` table (the event log, or
+outbox), **in the same transaction as the change**: either both commit or neither does. This is
+what lets events leave the process that made the change. Webhooks are delivered from the log (see
+"Webhook delivery"), and so are the live event stream and the job metrics (see "Event stream" and
+"Metrics").
+
+**One decision, two outputs.** What a change records is decided by one pure function,
+`eventsFor(transition)` in `src/storage/shared.ts`. Each store method describes what it did as a
+transition (the job, its previous state, the dependents it settled, the flow verdicts it
+recorded) at the end of its transaction, writes `eventsFor`'s events through one helper, and
+returns them in its result (`events`). `Conveyor`, `Broker`, `Maintenance` and `Scheduler` then
+publish exactly those on the `EventBus` (`Conveyor.publish`), after the call returned, that is
+after commit. So the bus and the log carry the same events in the same order
+(`event-log.test.ts` goes through every path on each backend and compares them). A call that
+changed nothing (refused, rolled back, lease lost) records and publishes nothing.
+
+The helper refuses to run outside the change's transaction: in SQLite, unless `tx()` is running
+its function; in PostgreSQL, unless the call is inside a `Db.transaction`'s function that has
+not returned yet (an async-context flag set by `wrapDb`), and not on the pool. A forced failure
+of the event insert (a trigger, in the contract tests) rolls the change back with it, on every
+backend (`outbox-contract.ts`).
+
+| Change | Events, in order |
+| --- | --- |
+| enqueue, flow, schedule run | `job.enqueued` for each inserted job (not for one whose unique key was taken); `schedule.fired` after a schedule's job; then jobs settled at insert (`job.unblocked`, `job.cancelled`) |
+| claim | `job.claimed` |
+| complete | `job.completed`, then its dependents, then flow verdicts |
+| fail, attempts left | `job.failed`, `job.retrying` |
+| fail, no attempts left | `job.failed`, `job.dead`, then its dependents (cancelled, transitively), then verdicts |
+| lease expired (reaper) | `job.reaped`, `job.failed`, then `job.retrying` or `job.dead` with its consequences |
+| cancel | `job.cancelled`, then its dependents, then verdicts; `cancelFlow`: each unfinished job, dependents outside the flow, verdicts |
+| retry | `job.enqueued`, then dependents brought back (`job.enqueued` from `cancelled`) |
+| release | `job.released` (new) |
+| delayed job due (promoter) | `job.promoted` (new), one per job |
+| reconcile sweep | the jobs it settled, then verdicts |
+| queue settings | `queue.paused` / `queue.resumed`, only when `paused` was given and changed (decided from the locked row) |
+
+A dependent's event carries the job that caused it (`cause`). `job.progress` is **not** recorded:
+progress changes too often to write each one, so it stays an in-process event of the process that
+received it. Heartbeats, retention deletes and job history entries record nothing.
+
+**Cost on the write path.** Recording events must not cost a round trip of its own. In
+PostgreSQL the events go in the transaction's last statement together with what it still had to
+write: the changed job's history row and the NOTIFY wake-ups (one statement of data-modifying
+CTEs: `recordEvents(tx, transition, { history, wake })`). Enqueueing inserts the jobs and their
+history in one statement; a completion reads the queue's concurrency limit (for the wake-up) in
+its UPDATE's `RETURNING`, and takes the flows to decide from the rows in hand (a job's flow never
+changes) instead of reading them again; `Broker.complete` no longer reads the job before the
+conditional update. Per job (enqueue, claim, completion): 18 statements, against 22 before the
+event log and 25 when it first wrote its events separately. That statement is built from plain
+`VALUES` lists for the usual handful of rows (unnest() arrays only past 50): it runs in nearly
+every transaction, and PostgreSQL plans and runs the `VALUES` form in about a quarter of the time.
+Each event is still written twice on PostgreSQL (inserted, then updated by the sequencer with its
+position): measured as WAL, sequencing is about half of what the event log adds per job. Avoiding
+the second write would need positions kept outside the event row (a narrow table of their own) or
+readers that go by transaction ids, both larger changes than this one. In SQLite, where statements cost
+little and pages written per commit dominate, an event's position is its row id (see below), so
+an event is one row in one table with no secondary index: about 1.3 pages more per commit, where
+the first version wrote 3.4 more (measured as WAL bytes per job).
+
+A row holds the event's type, the job, queue and flow it is about, an ordering key
+(`job:<id>`, `queue:<name>`, `flow:<id>`, `schedule:<id>`), its time, a public `uid` (random, not
+indexed: nothing looks events up by it, and every index is one more page each commit writes), its
+`traceparent` (the job's) and its data as JSON: the job as it is after the
+change, without its payload and lease token (and without its result, except in `job.completed`),
+plus what the event adds (error, delay, time blocked, worker, cause). `job_id` has no foreign key:
+an event outlives its job until it has been handled.
+
+**Positions.** Readers go through the log by `position`, which is the order events committed
+and is never reused. In SQLite the single writer assigns it on insert, inside the write lock, so
+insert order is commit order; it is the row id (`id = position`, a CHECK), one past the highest
+given: the highest row left, or the high-water mark in `event_sequence`, which a trigger
+(`events_high_water`) saves whenever the newest event is deleted, so deleting rows never gives a
+position back. Nothing on the write path writes `event_sequence` there; export writes the real
+last position into it for PostgreSQL. In PostgreSQL `event_sequence` is the counter of positions
+given. In PostgreSQL that doesn't hold: an identity value is drawn when a row is inserted
+and transactions commit in any order, so a reader that went by id could pass an id whose
+transaction commits later, and never see it. So PostgreSQL rows are inserted without a position,
+and `sequenceEvents` gives positions after commit: one round at a time (a transaction-scoped
+advisory lock; a round that finds it held does nothing), each round numbering the committed rows
+that have none, in id order, and committing before the next can start. Positions therefore become
+visible in order, and a reader that has seen position p has seen every event before it. A job's
+events stay in its order: each is written while its transaction holds the job's row, so the
+earlier one was committed, and visible, before the later one was even written. A rolled-back
+transaction leaves no row, so nothing waits for it; a long-running transaction elsewhere doesn't
+hold the sequencer back either.
+
+**The sequencer.** On PostgreSQL, `serve` and every `conveyor worker` run an `EventSequencer`
+(`src/events/sequencer.ts`): a loop that runs a round when nudged, and at least every
+`CONVEYOR_EVENT_POLL_MS` (250 ms), and goes on at once while rounds come back full (500 events
+each). Nudges come from the process's own commits (every event published on its bus) and from
+processes that don't run a sequencer (the CLI's one-shot commands, an application embedding
+Conveyor) through LISTEN/NOTIFY: in such a process the statement that writes a transaction's events
+also sends `NOTIFY` (payload `*events`, which can't be a queue name) on the schema's channel,
+delivered on commit, and each process's one listener connection (the one that wakes idle workers)
+hands it to the sequencer. A process that runs a sequencer doesn't send it: its own sequencer
+already knows, and PostgreSQL wakes every listening connection for every notifying commit, which
+cost throughput when every worker did it. A nudged round that finds nothing (another process's
+round held the lock) is retried once, 50 ms later. Rounds start at most every 50 ms however often it is nudged (a full round is
+followed at once by the next), so its load on the database is bounded by time rather than by the
+commit rate, and an event waits at most about that long for its position. Any number of
+sequencers can run; at most one round runs at a time. On SQLite the sequencer does nothing.
+`stop()` waits for the round in progress and closes the listener.
+
+**Consumers.** A reader that must see every event once keeps its cursor (the position of the last
+event it processed) in `event_consumers`. `registerConsumer(name, "start" | "end")` creates it
+(before the oldest event left, or after the last position given). `consumeEvents(name, limit,
+handle)` reads the next events after the cursor in position order, passes them to `handle`
+(synchronous, no side effects), stores what it returns (webhook deliveries, metric increments) and moves the
+cursor, all in one transaction: a range is processed once however many processes consume under
+the name. On PostgreSQL the cursor row is locked `FOR UPDATE SKIP LOCKED` (a second process finds
+it `busy` and tries again later); on SQLite `BEGIN IMMEDIATE` makes it wait its turn. A reader that
+only needs to look, like a stream, uses `listEvents({ after, limit })` from an explicit position.
+
+**Retention and the size guard.** The maintenance loop (every 60 s, in `serve` and workers)
+deletes events that are both processed (at or below every consumer's cursor) and older than
+`CONVEYOR_EVENT_RETENTION_MS` (7 days). With no consumer registered, nothing waits for an event, and
+only the window applies. An event a consumer hasn't processed is never deleted, however old, and
+neither is one still waiting for its position. The row cap (`CONVEYOR_EVENT_MAX_ROWS`, a million)
+deletes processed events oldest first even inside the window once the log is over it; if the
+unprocessed events alone are over it, they are kept, a warning is logged and
+`conveyor_event_log_over_cap` shows how many. Positions are never reused (PostgreSQL's counter
+isn't touched; SQLite's high-water trigger saves the newest position before it is deleted). Each delete reads the lowest cursor in its own statement; a cursor can only move up
+meanwhile, so what it read is never too high.
+
+**Backlog.** With only workers running, events are written and nothing consumes them: they pile
+up. Every pass warns when a consumer's oldest unprocessed event is older than
+`CONVEYOR_EVENT_BACKLOG_WARN_MS` (10 minutes), and when events have waited that long for a position
+(no sequencer running). `/metrics` shows `conveyor_event_log_rows`,
+`conveyor_event_log_unsequenced`, `conveyor_event_log_last_position`, `conveyor_event_log_over_cap`,
+and per consumer `conveyor_event_consumer_backlog` and `conveyor_event_consumer_backlog_seconds`,
+read from the database at scrape time.
 
 ## Claims
 
@@ -181,14 +318,13 @@ verdict, inserts a row in `flow_events`. The flow id is the primary key, and the
 wrote a row reports the verdict. Of two transactions finishing the last jobs at once, the one
 that commits second is the only one that sees the flow decided.
 
-Delivery can't rely on the in-process event bus, as job webhooks do (KB-23): the deciding
-transaction may run in a `conveyor worker` process with no dispatcher. So `flow_events` is also
-an outbox. Every `WebhookDispatcher` polls it (every second, and immediately when a verdict is
-recorded in its own process) and *claims* each verdict in one transaction that sets
-`dispatched_at` only if it is still null and stores the webhook deliveries. Two dispatchers that
-find the same verdict can't both claim it. From then on, delivery and retries are the normal
-webhook delivery machinery, which survives restarts. The race tests cover recording and
-delivering under concurrency for every combination of the last two jobs completing or dying.
+A verdict is also an event in the event log (written by the same transaction), and is delivered
+to webhooks from there like any other event (see "Webhook delivery"), whichever process decided
+it. (Before the event log, `flow_events` was the verdicts' own outbox, claimed through
+`dispatched_at`; migration 12 moved the verdicts no dispatcher had delivered into the log and marked
+them dispatched. `dispatched_at` is no longer set for new verdicts.) The race tests cover
+recording and delivering under concurrency for every combination of the last two jobs completing
+or dying.
 
 ### Reading dependency results
 
@@ -235,10 +371,102 @@ transition record a second verdict.
   on.
 - A flow's verdict is final. After `flow.failed`, retrying jobs until the flow completes doesn't
   send `flow.completed`.
-- Job webhooks and all metrics only see changes made in their own process (KB-23). Flow
-  webhooks don't have this limitation: they are delivered from the database.
 - Results have no size limit yet (`maxResultBytes` is a follow-up). A job with many large
   dependency results loads them all in `ctx.dependencies()`; over HTTP they are paged.
+
+## Webhook delivery
+
+`WebhookDispatcher` (`src/webhooks/dispatcher.ts`) runs in `serve` only: only it needs network
+access to the receivers. It loops over two passes, every `CONVEYOR_EVENT_POLL_MS` (and at once again
+while a pass finds work). Nothing of it runs in the transactions that change jobs.
+
+**Fan-out.** Every webhook is an event consumer: its cursor (`webhook:<id>` in `event_consumers`)
+is created with it, in the same transaction, after the last position given, so a webhook is sent
+only events after its creation (on PostgreSQL, `create` first numbers the events already
+committed). A pass reads each webhook's next events and, in the transaction that moves its cursor
+(`Store.consumeEvents`), writes a pending delivery for each event the webhook subscribes to (its
+event types, its queues; for a flow verdict, any of the flow's jobs' queues): a crash can neither
+skip nor duplicate an event, and of several dispatchers only one holds a cursor at a time. The
+delivery keeps the event's uid, position (`seq`) and ordering key. A disabled webhook's cursor
+moves on without deliveries; deleting a webhook deletes its cursor (and deliveries), so retention
+no longer keeps events for it. A webhook without a cursor (made before the event log) gets one at
+the oldest event left.
+
+**Delivery.** A pass leases due deliveries (`Store.claimDeliveries`): pending, due, not leased or
+with an expired lease, of an enabled webhook, and not behind a pending delivery of the same
+webhook with the same ordering key and an earlier position (a job's events go in order; a failed
+one holds the later ones until it succeeds or is dead). The lease carries a token and lasts
+`2 × CONVEYOR_WEBHOOK_TIMEOUT_MS + 1 s`, longer than an attempt can take; the attempt is counted at
+the claim, so one cut short by a crash counts. The outcome is recorded only while the lease is
+still held (`Store.finishDelivery`, conditional on the token): a dispatcher that stalled past its
+lease, and whose delivery another one took over, records nothing. PostgreSQL picks the rows `FOR
+UPDATE SKIP LOCKED` in the claiming statement; SQLite claims in one write transaction. A failed
+attempt is retried after `CONVEYOR_WEBHOOK_RETRY_BASE_MS × 2^(attempt-1)` (with jitter, at most
+`CONVEYOR_WEBHOOK_RETRY_MAX_MS`); after `CONVEYOR_WEBHOOK_MAX_ATTEMPTS` the delivery is `dead`,
+shown as `failed` by the API. A pending delivery out of attempts whose lease expired (its sender
+died on the last one) is made dead at the next claim, without another send. Redelivery inserts a
+fresh delivery of the same event (new id and attempts, no ordering key).
+
+**At least once.** A delivery is sent again if its sender dies (or stalls past its lease) after
+sending and before recording: the second send has the same delivery id and event id
+(`conveyor-event-id`, and `id` in the body), so receivers can drop repeats. Two dispatchers never
+hold one delivery's lease at the same time. `webhooks-e2e.test.ts` runs it end to end (serve,
+`conveyor worker`, a receiver) on both backends: one signed delivery per event, retries, and a
+serve killed mid-send whose delivery another serve takes over.
+
+There is no SSRF check on webhook URLs (private or internal addresses): only admins can create
+webhooks.
+
+## Event stream
+
+`GET /v1/events` (`src/api/event-stream.ts`) sends the event log as Server-Sent Events. Each
+`serve` process has one reader of the log (the tail), which hands new events to the streams that
+are live; a stream that starts behind (resuming with `Last-Event-Id` or `?after`) reads the log
+itself, a page at a time at its client's pace, and joins the live ones once its cursor has reached
+the tail's. Every stream keeps a cursor (the last position it looked at, matching its filters or
+not) and skips what is at or below it, so nothing is sent twice at the hand-over; positions become
+visible only in order, so nothing is skipped. A jump past the cursor can only be retention's doing:
+the stream sends one `reset` event and carries on. Reads are single queries on the pool: a waiting
+stream holds no transaction or connection. The tail polls every `CONVEYOR_EVENT_POLL_MS` and is
+nudged by the process's own commits and its sequencer's rounds. Filters are `eventMatches`
+(`src/events/filter.ts`), the function webhooks use. Streams are capped per process, closed when
+their client lets too much pile up, and ended by `ApiServer.close()` (clients reconnect).
+
+## Metrics
+
+Job counters and histograms (`src/metrics/fold.ts`) are folded from the event log by an event
+consumer named `metrics` (`MetricsFolder`): `foldEvents` turns a batch of events into increments
+(a counter +1; a histogram observation: +1 in its bucket, +value in `sum`, +1 in `count`), and the
+store adds them to `metric_samples` (`value = value + excluded.value`) in the transaction that
+moves the consumer's cursor (`consumeEvents` with `metrics`). So each event is counted exactly
+once, by whichever process folds it; a crash before commit folds the batch again from the same
+cursor. Every `serve` folds in the background (every second) and before each scrape, then
+renders the table, so every serve shows the same values. Buckets are stored uncumulated and made
+cumulative when rendered, so increments from any process simply add up.
+
+Webhook delivery latency isn't an event: the dispatcher passes its observation to
+`finishDelivery`, which adds it in the transaction that records the success, and only if it is
+still the delivery's lease holder (a stalled sender records nothing).
+
+Label cardinality: the store reads the distinct queues already in `metric_samples` in the same
+transaction and gives a new queue its own label only while there are fewer than
+`CONVEYOR_METRICS_MAX_QUEUES`; the rest go to `queue="other"` (`capQueues`). On SQLite this is
+exact (one writer). On PostgreSQL two transactions adding different new queues at once can both
+see room, so the cap can be passed by a few labels; it is a bound on growth, not an exact limit.
+
+Gauges (queue depth, deliveries, the event log) are read from the database at scrape time. A few
+metrics are the serve process's own: webhook attempts it made and its event streams.
+
+## Trace context
+
+A job keeps the W3C `traceparent` it was enqueued with (`jobs.traceparent`, normalised to version
+00; an invalid one is dropped, `src/util/traceparent.ts`). Flow jobs get the flow's unless they
+have their own. A retry is the same row, so it keeps it. `eventsFor` copies it onto each of the
+job's events (`events.traceparent`; `schedule.fired` too); queue and flow-verdict events have none.
+Fan-out copies the event's onto its delivery, and each attempt sends a `traceparent` header with the
+same trace id and flags and a new random span id, so a tracing backend shows every attempt as its
+own span of the producer's trace. The worker adds it to the log context of every line of the run.
+Conveyor records no spans itself.
 
 ## Leases
 
@@ -355,9 +583,10 @@ in `schema_migrations` with the SHA-256 of their SQL. A SQLite database migrated
 release, which has only `user_version`, gets its history recorded (without applied times) the first
 time a release with the runner opens it.
 
-Both backends are at the same `SCHEMA_VERSION`. SQLite has its full history (migrations 1-9);
-PostgreSQL starts at a baseline that creates the version-9 schema in one step, and from then on
-every migration is added to both (`schema-parity.test.ts` compares the two schemas).
+Both backends are at the same `SCHEMA_VERSION` (12). SQLite has its full history (migrations
+1-12); PostgreSQL starts at a baseline that creates the version-9 schema in one step, and from then
+on every migration is added to both (10: token expiry and rotation; 11: tenants; 12: the event log; `schema-parity.test.ts` compares the two
+schemas).
 
 ### Tenants
 
@@ -451,8 +680,9 @@ keyed by tenant and queue (`acquire(tenantId, queue)`), so two tenants' queues o
 have separate buckets. Every event names its tenant (jobs, flows, schedules and webhooks carry
 `tenantId`; `queue.paused`/`queue.resumed` and `schedule.fired` have it as an argument;
 `eventTenant(event, args)` reads it), and `events.forTenant(id)` is a view that delivers only that
-tenant's events: the metrics count their own tenant's, and the webhook dispatcher, which runs
-across tenants, matches an event only to webhooks of the event's tenant (a webhook with
+tenant's events (the in-process listeners and the metrics' gauges use it; the webhook dispatcher
+and the metrics counters read the event log instead, see "Tenancy of the event log"), and a
+webhook only ever gets events of its own tenant (a webhook with
 `queues: []`, "every queue", means every queue of its own tenant).
 
 **The API and the CLI.** A request's tenant is its token's, and nothing else's: no header,
@@ -482,9 +712,25 @@ tenant's rows, and checks the tenant first (missing or suspended: an error, noth
 tenant's token and `tokens create --system` a system token. The CLI's output, JSON included, is
 unchanged (rows still don't show `tenantId`).
 
-`/metrics` is the serving process's own Conveyor's, which belongs to `default`. Only that
-tenant's tokens may read it (another tenant's `metrics` token gets `403`). Per-tenant metrics
-would need a registry per tenant.
+`/metrics` is per tenant: the serving process's own tenant (`default`) is rendered from the
+registry the server was given, any other tenant from a registry built on first use
+(`conveyorMetrics(conveyor, { global: false })`). Every folded sample carries its tenant
+(`metric_samples.tenant_id`), so a tenant's scrape counts its own jobs only; the queue-label cap is
+applied per tenant. The log-wide gauges (event log size, backlogs, sequencer) and the process
+counters exist once and are shown to the server's own tenant only.
+
+**Tenancy of the event log.** Each event row has the tenant it is about (`events.tenant_id`, never
+empty, immutable by trigger), set from the event itself in the transaction that records it, so a
+change, its events and its audit entry commit together. Positions stay one global order (SQLite:
+the row id; PostgreSQL: the sequencer, which numbers committed rows under an advisory lock, tenants
+mixed), and every read of the log for a tenant filters on the tenant, so a tenant sees gaps. A
+consumer belongs to a tenant (`event_consumers` is keyed by `(tenant_id, name)`) and is handed that
+tenant's events only; a webhook's consumer is created in the webhook's transaction. The metrics
+folder is a system consumer (`tenant_id = ''`) that reads every tenant's events. The webhook
+dispatcher and the sweeps over the log cover active tenants only (a suspended tenant's webhooks
+wait, with their cursors, until it is resumed). An SSE stream carries its token's tenant, and skips
+(while advancing its cursor over) every event of another tenant. Transfer (`export`/`import`) carries
+the event log, its counter, the consumers and the metric samples, tenant by tenant.
 
 **Quotas.** A tenant's limits are columns of its `tenants` row (`max_unfinished_jobs`,
 `max_schedules`, `max_webhooks`, `max_tokens`, `max_enqueue_per_minute`; NULL is unlimited), changed
@@ -566,6 +812,11 @@ lock, and every decision that reads and then writes happens under it:
 | A job is leased to one worker at a time | The claim's read and update run in one `BEGIN IMMEDIATE` transaction; no other writer can run in between. | The claim picks the job with `FOR NO KEY UPDATE SKIP LOCKED` (a job another claim is taking is skipped, not waited for) and activates it with an `UPDATE` that repeats `state = 'waiting'`, which PostgreSQL re-checks against the latest row. |
 | Queue concurrency limits | Counting a queue's active jobs and activating one happen under the write lock. | Claims take a per-queue (per tenant) advisory lock: exclusive for a queue with a limit, so counting its active jobs and activating one can't interleave with another claim; shared for a queue without one. |
 | Pause is strict (once `pauseQueue` returns, no claim from that queue commits) | Pausing waits for the write lock, so a claim that read the queue as running has already committed. | Changing a queue's settings takes the queue's advisory lock exclusively, so it waits for every claim holding it (even shared); a later claim reads the queue paused. |
+| Changes to a queue's settings don't undo each other | `updateQueue` reads, merges, checks and writes (only the given columns) in one `BEGIN IMMEDIATE` transaction. | `updateQueue` takes the queue's advisory lock exclusively, reads the row `FOR UPDATE` in a new statement (so it sees the update before it), merges, checks, and writes only the given columns. |
+| A change's events commit with it | The event rows are written inside the change's `BEGIN IMMEDIATE` transaction. | The event rows are written through the change's transaction client, before its function returns. |
+| Readers never skip an event | Positions are assigned on insert under the write lock, so in commit order. | Positions are assigned after commit by `sequenceEvents`, one round at a time under an advisory lock (see "Events and the event log"). A round killed before its commit gives nothing: its numbers were never committed, and the counter with them. |
+| A range of the log is consumed once | `consumeEvents` reads the cursor, the events, writes and moves the cursor under the write lock. | The cursor row is locked `FOR UPDATE SKIP LOCKED`, and the events are read after it in a new statement. |
+| Retention never deletes an unprocessed event | Under the write lock. | Each `DELETE` reads the lowest cursor in its own statement; cursors only move up. |
 | Stale leases change nothing | Every lease call's `UPDATE` carries `state = 'active' AND lease_token = $token`, under the write lock. | The same `UPDATE`; after waiting for a concurrent change PostgreSQL re-checks the condition on the new row (the reaper's also repeats the expiry it read), so of a holder and a reaper exactly one changes the job. |
 | One unfinished job per unique key | The partial unique index, and the holder check in the same transaction as the insert or retry. | The same index, plus a transaction-scoped advisory lock per `(queue, key)` taken by everything that makes a keyed job unfinished (insert, retry, revived dependent) before it touches the index; inserts take theirs sorted, up front. Without it an `INSERT ... ON CONFLICT` and a retry's `UPDATE` could wait on each other's uncommitted index entry (a deadlock). A unique violation on retry still runs the transaction again, and the check then refuses. |
 | A dependent is settled once (no lost wakeup) | A transition and the settling of its dependents are one write transaction, so the second parent to finish sees the first finished. | A transition updates its own job, then locks each blocked dependent `FOR UPDATE` and reads its parents in a new statement: of two parents finishing at once, the second to lock the dependent sees both finished. Inserting or retrying a dependent locks its existing parents `FOR SHARE` first (a retry before it locks the job itself: parents first, like every other transaction), so a parent finishing at the same time is either seen finished or waits and then sees the new edge. |
@@ -621,6 +872,8 @@ Nothing reads state in one call and then writes by id in another.
 | Only the current lease holder can change a running job (heartbeat, progress, complete, fail, release) | Each `UPDATE` requires `state = 'active' AND lease_token = ?`; no row changed means `LeaseLostError` | `broker-stale-worker.test.ts`, store contract "without the lease" |
 | An expired lease is ended at most once, and only if it is unchanged since the reaper read it: a heartbeat or completion in between wins, and any number of reapers can run | `expireLease` requires the same token and `lease_expires_at`; only a reaper whose update applied logs and emits | `lifecycle-races.test.ts` "a reaper whose expired lease changed", `claim-race.test.ts` "reapers in several processes" |
 | An expired lease is a failed attempt: retried after backoff, dead after `maxAttempts` | The reaper decides from the attempts it read; the decision is valid because the lease (and so the attempt count) is unchanged when its update applies | `maintenance.test.ts` |
+| A change to a queue's settings never undoes a concurrent one (was KB-28); `queue.paused`/`queue.resumed` are recorded once per change | `updateQueue` reads, merges, checks and writes only the given columns in one transaction (see the PostgreSQL table for its locks); the events are decided from the row it read under the lock | `lifecycle-races.test.ts` "queue settings", store contract `updateQueue`, `postgres-races.test.ts` "a pause racing a concurrency change" |
+| A change and its events commit together, or neither does | Every store method writes its events (`eventsFor`) inside its own transaction, through a helper that refuses to run anywhere else | `outbox-contract.ts` (a forced failure of the event insert rolls the change back), `event-log.test.ts` |
 | Cancel never overwrites a completed or dead job, and a cancelled job is never claimed | `cancelJob`'s `UPDATE` requires `delayed`, `waiting` or `active`; `claimNext` requires `waiting` | `lifecycle-races.test.ts` "cancel", store contract |
 | Of concurrent retries of one job, exactly one requeues it; the others get a 409 | `retryJob`'s `UPDATE` requires `dead` or `cancelled` | `lifecycle-races.test.ts` "retry" |
 | At most one unfinished job per queue and unique key, across processes; a duplicate enqueue gets the existing job back, and retry can't revive a job whose key a newer job holds | Partial unique index (migrations 8 and 9); `insertJobs` and `retryJob` check the key in the same transaction as their write | `cross-process.test.ts`, `lifecycle-races.test.ts` "unique keys", store contract, `migrations.test.ts` |
@@ -659,10 +912,6 @@ finishes.
 
 ### Not enforced across processes
 
-- **Queue settings are read, changed and written back in two steps** (KB-28). A change to a
-  queue's settings that lands while another is being made, in any process, can be lost; for
-  example a pause can be undone by a concurrent concurrency change.
-
 - **Rate limits are per process.** Each process has its own in-memory token buckets, so N
   processes can together claim up to N times `rateLimitMax` per interval. A limited queue does
   not block the other queues in the same claim.
@@ -675,8 +924,6 @@ finishes.
   its idle loops for one of its queues. A notification is only a hint (workers still poll, and
   after the listening connection comes back they look once, since notifications sent meanwhile
   were lost).
-- **Events are per process** (webhooks, metrics). Jobs finished by a `conveyor worker` process
-  produce no webhooks (KB-23).
 - **Lost leases are signalled, not enforced.** Conveyor can't stop a handler that ignores
   `LeaseLostError`; it only makes sure such a handler can no longer change the job.
 - **One clock.** Lease expiry, run times and schedule slots compare times taken by different

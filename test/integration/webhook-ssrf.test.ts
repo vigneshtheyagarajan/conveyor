@@ -5,6 +5,7 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ConveyorConfig } from "../../src/core/config.js";
+import type { Conveyor } from "../../src/core/conveyor.js";
 import type { Job } from "../../src/core/types.js";
 import { WebhookDispatcher, type FetchLike } from "../../src/webhooks/dispatcher.js";
 import { SIGNATURE_HEADER, verify } from "../../src/webhooks/signing.js";
@@ -69,6 +70,14 @@ async function dispatcher(config: Partial<ConveyorConfig>, opts: { resolve?: Res
   const d = new WebhookDispatcher(s.conveyor, opts.fetchImpl, { resolve: opts.resolve });
   const job = (await s.conveyor.enqueue({ queue: "q", name: "send" })) as Job;
   return { ...s, clock, d, job };
+}
+
+/** Make an event (a job enqueued) and deliver it: sequence, fan out to the webhooks, one delivery pass. */
+async function deliver(d: WebhookDispatcher, conveyor: Conveyor): Promise<void> {
+  await conveyor.enqueue({ queue: "q", name: "x" });
+  await conveyor.system.sequenceEvents(1000);
+  await d.fanOut();
+  await d.deliverDue();
 }
 
 describe("registration (POST /v1/webhooks)", () => {
@@ -144,9 +153,9 @@ describe("delivery", () => {
     const target = await server();
     // Public when the webhook is registered, loopback from then on.
     const { resolve, calls } = resolver({ "rebind.test": (n) => (n === 1 ? "93.184.216.34" : "127.0.0.1") });
-    const { d, job } = await dispatcher({ webhookAllowPrivate: false }, { resolve });
+    const { d, conveyor } = await dispatcher({ webhookAllowPrivate: false }, { resolve });
     const hook = await d.create({ url: `http://rebind.test:${target.port}/hook`, events: ["*"], secret: SECRET });
-    await d.dispatch("job.completed", job);
+    await deliver(d, conveyor);
     expect(calls).toEqual(["rebind.test", "rebind.test"]); // registration, then the connection
     expect(target.received).toEqual([]);
     const [delivery] = await d.deliveries(hook.id);
@@ -157,9 +166,9 @@ describe("delivery", () => {
   it("connects to the address the check approved (the lookup hook's answer), sending the URL's host name", async () => {
     const target = await server();
     const { resolve } = resolver({ "hooks.test": "127.0.0.1" });
-    const { d, job } = await dispatcher({ webhookAllowPrivate: true }, { resolve });
+    const { d, conveyor } = await dispatcher({ webhookAllowPrivate: true }, { resolve });
     const hook = await d.create({ url: `http://hooks.test:${target.port}/in`, events: ["*"], secret: SECRET });
-    await d.dispatch("job.completed", job);
+    await deliver(d, conveyor);
     expect(target.received).toHaveLength(1);
     expect(target.received[0]).toMatchObject({ method: "POST", url: "/in", host: `hooks.test:${target.port}` });
     expect((await d.deliveries(hook.id))[0]).toMatchObject({ status: "succeeded", lastStatusCode: 200 });
@@ -167,9 +176,9 @@ describe("delivery", () => {
 
   it("refuses, at delivery, a stored webhook that points at a forbidden literal address (registered before the checks)", async () => {
     const target = await server();
-    const { d, job, conveyor } = await dispatcher({ webhookAllowPrivate: false });
+    const { d, conveyor } = await dispatcher({ webhookAllowPrivate: false });
     await conveyor.store.insertWebhook({ id: "old", url: `http://127.0.0.1:${target.port}/`, secret: SECRET, events: ["*"], queues: [], enabled: true, createdAt: 0, previousSecret: null, previousSecretExpiresAt: null });
-    await d.dispatch("job.completed", job);
+    await deliver(d, conveyor);
     expect(target.received).toEqual([]);
     expect((await d.deliveries("old"))[0]).toMatchObject({ status: "pending", lastError: "refused: address 127.0.0.1 is not allowed (loopback)" });
   });
@@ -180,9 +189,9 @@ describe("delivery", () => {
       r.writeHead(307, { location: `http://127.0.0.1:${internal.port}/admin/flush` });
       r.end();
     });
-    const { d, job } = await dispatcher({ webhookAllowPrivate: true, webhookMaxAttempts: 3 });
+    const { d, conveyor } = await dispatcher({ webhookAllowPrivate: true, webhookMaxAttempts: 3 });
     const hook = await d.create({ url: `http://127.0.0.1:${redirector.port}/hook`, events: ["*"], secret: SECRET });
-    await d.dispatch("job.completed", job);
+    await deliver(d, conveyor);
     expect(redirector.received).toHaveLength(1);
     expect(internal.received).toEqual([]);
     expect((await d.deliveries(hook.id))[0]).toMatchObject({ status: "pending", lastStatusCode: 307, lastError: "HTTP 307: redirects are not followed" });
@@ -195,9 +204,9 @@ describe("delivery", () => {
       r.end();
     });
     // The platform fetch, which follows redirects unless told not to.
-    const { d, job } = await dispatcher({ webhookAllowPrivate: true }, { fetchImpl: (url, init) => fetch(url, init) });
+    const { d, conveyor } = await dispatcher({ webhookAllowPrivate: true }, { fetchImpl: (url, init) => fetch(url, init) });
     const hook = await d.create({ url: `http://127.0.0.1:${redirector.port}/`, events: ["*"], secret: SECRET });
-    await d.dispatch("job.completed", job);
+    await deliver(d, conveyor);
     expect(internal.received).toEqual([]);
     expect((await d.deliveries(hook.id))[0]).toMatchObject({ lastStatusCode: 302, lastError: "HTTP 302: redirects are not followed" });
   });
@@ -210,9 +219,9 @@ describe("delivery", () => {
         cancelled = true;
       },
     });
-    const { d, job } = await dispatcher({ webhookAllowPrivate: true }, { fetchImpl: async () => new Response(body, { status: 200 }) });
+    const { d, conveyor } = await dispatcher({ webhookAllowPrivate: true }, { fetchImpl: async () => new Response(body, { status: 200 }) });
     await d.create({ url: "http://127.0.0.1:1/", events: ["*"], secret: SECRET });
-    await d.dispatch("job.completed", job);
+    await deliver(d, conveyor);
     expect(cancelled).toBe(true);
   });
 
@@ -227,9 +236,9 @@ describe("delivery", () => {
         closed();
       });
     });
-    const { d, job } = await dispatcher({ webhookAllowPrivate: true });
+    const { d, conveyor } = await dispatcher({ webhookAllowPrivate: true });
     const hook = await d.create({ url: `http://127.0.0.1:${endless.port}/`, events: ["*"], secret: SECRET });
-    await d.dispatch("job.completed", job);
+    await deliver(d, conveyor);
     expect((await d.deliveries(hook.id))[0]).toMatchObject({ status: "succeeded", lastStatusCode: 200 });
     await connectionClosed; // the test times out if the socket is kept
   });
@@ -248,9 +257,8 @@ describe("secret rotation", () => {
     expect(rotated.body.previousSecretExpiresAt).toBe(new Date(api.clock.now() + 3_600_000).toISOString());
     expect(JSON.stringify((await api.req("GET", "/v1/webhooks")).body)).not.toContain(SECRET);
 
-    const job = await api.conveyor.enqueue({ queue: "q", name: "x" });
     const nowSec = () => Math.floor(api!.clock.now() / 1000);
-    await api.webhooks.dispatch("job.completed", job);
+    await deliver(api.webhooks, api.conveyor);
     const during = target.received.at(-1)!;
     const header = during.headers[SIGNATURE_HEADER] as string;
     expect(header.match(/v1=/g)).toHaveLength(2);
@@ -258,7 +266,7 @@ describe("secret rotation", () => {
     expect(verify(SECRET, during.body, header, nowSec())).toBe(true);
 
     api.clock.advance(3_600_000);
-    await api.webhooks.dispatch("job.completed", job);
+    await deliver(api.webhooks, api.conveyor);
     const after = target.received.at(-1)!;
     const afterHeader = after.headers[SIGNATURE_HEADER] as string;
     expect(afterHeader.match(/v1=/g)).toHaveLength(1);

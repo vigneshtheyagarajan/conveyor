@@ -2,6 +2,7 @@ import { wholeDelay, type Conveyor } from "../core/conveyor.js";
 import { LeaseLostError, NotFoundError, UnrecoverableError, ValidationError } from "../core/errors.js";
 import { MAX_TIMER_MS } from "../util/limits.js";
 import type { Job } from "../core/types.js";
+import type { ClaimResult } from "../storage/store.js";
 import { LocalRateLimiter, type RateLimiter } from "../ratelimit/limiter.js";
 import { backoffDelay, DEFAULT_BACKOFF } from "../util/backoff.js";
 import { leaseToken } from "../util/ids.js";
@@ -71,7 +72,7 @@ export class Broker {
     const expiresAt = now + this.leaseMs;
     const reserved: string[] = [];
     const exclude: string[] = [];
-    let job: Job | undefined;
+    let claimed: ClaimResult | undefined;
     try {
       for (const name of names) {
         // Take the token as soon as the settings are read, so parallel claims in this process
@@ -80,13 +81,13 @@ export class Broker {
         else exclude.push(name);
       }
       if (exclude.length === names.length) return undefined;
-      job = await this.store.claimNext({ queues: names, workerId, leaseToken: token, leaseExpiresAt: expiresAt, now, exclude });
+      claimed = await this.store.claimNext({ queues: names, workerId, leaseToken: token, leaseExpiresAt: expiresAt, now, exclude });
     } finally {
-      for (const name of reserved) if (name !== job?.queue) await this.rateLimiter.release(this.conveyor.tenant, name);
+      for (const name of reserved) if (name !== claimed?.job.queue) await this.rateLimiter.release(this.conveyor.tenant, name);
     }
-    if (!job) return undefined;
-    this.conveyor.events.emit("job.claimed", job, workerId);
-    return { job, token, expiresAt };
+    if (!claimed) return undefined;
+    this.conveyor.publish(claimed.events);
+    return { job: claimed.job, token, expiresAt };
   }
 
   /**
@@ -128,12 +129,12 @@ export class Broker {
   /** A result larger than config.maxResultBytes is refused (ValidationError): the caller can fail the job instead. */
   async complete(jobId: string, token: string, result: Json | null = null): Promise<Job> {
     checkJsonSize(result, "result", this.conveyor.config.maxResultBytes);
-    await this.owned(jobId, token);
+    // No owned() read first: completeJob is conditional on the lease, and only a completion that
+    // changed nothing reads the job, to tell a lost lease from an unknown job. One round trip less
+    // on the path every job takes.
     const res = await this.store.completeJob(jobId, token, result, this.clock.now());
     if (!res) throw await this.leaseError(jobId);
-    this.conveyor.events.emit("job.completed", res.job);
-    this.conveyor.announce(res.dependents);
-    this.conveyor.announceFlows(res.flowOutcomes);
+    this.conveyor.publish(res.events);
     return res.job;
   }
 
@@ -150,18 +151,14 @@ export class Broker {
     if (unrecoverable || job.attempts >= job.maxAttempts) {
       const res = await this.store.markDead(jobId, token, message, now);
       if (!res) throw await this.leaseError(jobId);
-      this.conveyor.events.emit("job.failed", res.job, message);
-      this.conveyor.events.emit("job.dead", res.job, message);
-      this.conveyor.announce(res.dependents);
-      this.conveyor.announceFlows(res.flowOutcomes);
+      this.conveyor.publish(res.events);
       return res.job;
     }
 
     const delay = retryInMs ?? backoffDelay(job.backoff ?? DEFAULT_BACKOFF, job.attempts, this.random);
     const res = await this.store.scheduleRetry(jobId, token, message, now + delay, now);
     if (!res) throw await this.leaseError(jobId);
-    this.conveyor.events.emit("job.failed", res.job, message);
-    this.conveyor.events.emit("job.retrying", res.job, message, delay);
+    this.conveyor.publish(res.events);
     return res.job;
   }
 
@@ -170,6 +167,7 @@ export class Broker {
     await this.owned(jobId, token);
     const res = await this.store.releaseLease(jobId, token, this.clock.now());
     if (!res) throw await this.leaseError(jobId);
+    this.conveyor.publish(res.events);
   }
 
   /** Why a transition that needed the lease changed nothing (it was lost after `owned()` looked). */

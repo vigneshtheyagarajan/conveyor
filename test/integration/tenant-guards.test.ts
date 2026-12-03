@@ -107,7 +107,7 @@ describe.each(specs)("tenant guards: $name", (spec) => {
   it("quotas: each limited write is refused past its limit (nothing stored), null is unlimited, and usage counts", async () => {
     await store.insertTenant({ id: ACME, name: "acme", status: "active", createdAt: T, updatedAt: T, quotas: { maxUnfinishedJobs: 1, maxSchedules: 1, maxWebhooks: 1, maxTokens: 1 } });
     const v = store.forTenant(ACME);
-    const job = (id: string) => ({ tenantId: ACME, id, queue: "q", name: "x", payload: null, state: "waiting" as const, priority: 0, attempts: 0, maxAttempts: 1, backoff: null, timeoutMs: 0, runAt: T, createdAt: T, updatedAt: T, startedAt: null, finishedAt: null, workerId: null, leaseToken: null, leaseExpiresAt: null, progress: 0, result: null, lastError: null, uniqueKey: null, scheduleId: null, flowId: null, flowKey: null, terminatedBy: null });
+    const job = (id: string) => ({ tenantId: ACME, id, queue: "q", name: "x", payload: null, state: "waiting" as const, priority: 0, attempts: 0, maxAttempts: 1, backoff: null, timeoutMs: 0, runAt: T, createdAt: T, updatedAt: T, startedAt: null, finishedAt: null, workerId: null, leaseToken: null, leaseExpiresAt: null, progress: 0, result: null, lastError: null, uniqueKey: null, scheduleId: null, flowId: null, flowKey: null, terminatedBy: null, traceparent: null });
     await v.insertJob(job("j1"));
     await expect(v.insertJob(job("j2"))).rejects.toThrow(new QuotaExceededError("maxUnfinishedJobs", 1));
     await expect(v.insertJobs([job("j3")], [])).rejects.toThrow(QuotaExceededError);
@@ -127,7 +127,7 @@ describe.each(specs)("tenant guards: $name", (spec) => {
 
   it("audit_log: append-only, never without a tenant; listed per tenant and across tenants; deleted by age", async () => {
     await store.insertTenant({ id: ACME, name: "acme", status: "active", createdAt: T, updatedAt: T }, { actor: { kind: "cli", tokenId: null, requestId: null }, action: "tenant.create", targetId: "acme", at: T });
-    await store.forTenant(ACME).upsertQueue({ name: "q", paused: true, concurrency: 0, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, createdAt: T, updatedAt: T + 5 }, { actor: { kind: "tenant", tokenId: "tok", requestId: "r1" }, action: "queue.pause", targetId: "q", at: T + 5 });
+    await store.forTenant(ACME).updateQueue("q", { paused: true }, T + 5, { actor: { kind: "tenant", tokenId: "tok", requestId: "r1" }, action: "queue.pause", targetId: "q", at: T + 5 });
     const all = await store.listAudit({});
     expect(all.items.map((e) => [e.tenantId, e.action, e.actor, e.requestId])).toEqual([
       ["acme", "queue.pause", { kind: "tenant", tokenId: "tok" }, "r1"],
@@ -145,7 +145,7 @@ describe.each(specs)("tenant guards: $name", (spec) => {
   it("audit_log: the database refuses updates, and deletes other than retention's of entries older than its cutoff", async () => {
     const v = store.forTenant(DEFAULT_TENANT);
     const pause = (name: string, at: number) =>
-      v.upsertQueue({ name, paused: true, concurrency: 0, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, createdAt: at, updatedAt: at }, { actor: { kind: "cli", tokenId: null, requestId: null }, action: "queue.pause", targetId: name, at });
+      v.updateQueue(name, { paused: true }, at, { actor: { kind: "cli", tokenId: null, requestId: null }, action: "queue.pause", targetId: name, at });
     await pause("old", T);
     await pause("new", T + 100);
     const guard = /audit_log entries are deleted only by retention/;
@@ -235,7 +235,9 @@ async function workload(store: Store, tenant: TenantId, clock: ManualClock): Pro
   expect((await conveyor.enqueue({ queue: "emails", name: "send", uniqueKey: "k" })).id).toBe(keyed.id);
   const done = (await broker.claim(["emails"], "w"))!;
   const completed = await broker.complete(done.job.id, done.token, { ok: true });
-  await dispatcher.dispatch("job.completed", completed);
+  await store.sequenceEvents(1000);
+  await dispatcher.fanOut();
+  while ((await dispatcher.deliverDue()) > 0);
 
   const dependent = await conveyor.enqueue({ queue: "emails", name: "after", dependsOn: [keyed.id] });
   const flow = await conveyor.enqueueFlow({
@@ -249,7 +251,9 @@ async function workload(store: Store, tenant: TenantId, clock: ManualClock): Pro
   const b = (await broker.claim(["flows"], "w"))!;
   await broker.fail(b.job.id, b.token, "boom", { unrecoverable: true });
   expect((await conveyor.getFlow(flow.id)).status).toBe("failed");
-  await dispatcher.deliverFlowOutcomes();
+  await store.sequenceEvents(1000);
+  await dispatcher.fanOut();
+  while ((await dispatcher.deliverDue()) > 0);
 
   const cancelled = await conveyor.enqueue({ queue: "other", name: "x" });
   await conveyor.cancel(cancelled.id);
@@ -273,6 +277,10 @@ async function workload(store: Store, tenant: TenantId, clock: ManualClock): Pro
   await scheduler.tick();
   await scheduler.update(schedule.id, { enabled: false });
   await maintenance.reconcile();
+  // Every event of this tenant delivered before the next tenant's turn (a pass delivers every tenant's events, so what is left over would be delivered, and counted, in the next one).
+  await store.sequenceEvents(1000);
+  await dispatcher.fanOut();
+  while ((await dispatcher.deliverDue()) > 0);
 
   const { token } = await createToken(conveyor.store, "ops", ["admin"], clock.now());
   await rotateToken(conveyor.store, token.id, clock.now(), { graceSeconds: 60 });

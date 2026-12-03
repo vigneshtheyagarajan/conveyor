@@ -184,10 +184,14 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
         "api_tokens",
         "audit_log",
         "audit_retention",
+        "event_consumers",
+        "event_sequence",
+        "events",
         "flow_events",
         "job_dependencies",
         "job_events",
         "jobs",
+        "metric_samples",
         "queues",
         "schedules",
         "schema_migrations",
@@ -217,8 +221,8 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
         const job = makeJob();
         await store.forTenant(DEFAULT_TENANT).insertJob(job);
         expect(await store.forTenant(DEFAULT_TENANT).getJob(job.id)).toEqual(job);
-        expect((await store.forTenant(DEFAULT_TENANT).claimNext({ queues: ["q"], workerId: "w", leaseToken: "t", leaseExpiresAt: T + 1, now: T }))?.id).toBe(job.id);
-        expect(await store.promoteDelayed(T, 10)).toBe(0);
+        expect((await store.forTenant(DEFAULT_TENANT).claimNext({ queues: ["q"], workerId: "w", leaseToken: "t", leaseExpiresAt: T + 1, now: T }))?.job.id).toBe(job.id);
+        expect((await store.promoteDelayed(T, 10)).jobs).toEqual([]);
         expect(await store.deleteFinishedBefore(T, 10)).toBe(0);
         expect((await setup.query(`SELECT id, note FROM "${decoy}".jobs`)).rows).toEqual([{ id: 1, note: "app data" }]);
         // Nobody else's connections were affected.
@@ -274,7 +278,7 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
         [orphan.id, "cancelled", gone.id],
       ]);
       expect((await store.forTenant(DEFAULT_TENANT).getJob(orphan.id))!.lastError).toBe(`dependency ${gone.id} no longer exists`);
-      expect(await store.reconcileBlocked(T, 100)).toEqual({ jobs: [], flowOutcomes: [] });
+      expect(await store.reconcileBlocked(T, 100)).toEqual({ jobs: [], flowOutcomes: [], events: [] });
     });
 
     it("handles at most `limit` jobs per call, and records the verdict of a flow it finishes", async () => {
@@ -299,7 +303,7 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
   it("a claim that finds a concurrency limit set since its first look starts again and respects it", async () => {
     const store = await open();
     await store.migrate();
-    await store.forTenant(DEFAULT_TENANT).upsertQueue(makeQueue({ name: "q", concurrency: 0 }));
+    await store.forTenant(DEFAULT_TENANT).updateQueue("q", { concurrency: 0 }, T);
     for (let i = 0; i < 3; i++) await store.forTenant(DEFAULT_TENANT).insertJob(makeJob());
     await store.forTenant(DEFAULT_TENANT).claimNext({ queues: ["q"], workerId: "w", leaseToken: "t0", leaseExpiresAt: T + 1, now: T });
     // Right after the claim's first look, someone sets a limit of 1, already reached.
@@ -477,8 +481,10 @@ describe.runIf(TEST_DATABASE_URL)("PostgreSQL server only: connections", () => {
     const schema = fresh();
     const racers = await Promise.all(Array.from({ length: 6 }, () => open(schema, 1)));
     expect(await Promise.all(racers.map((s) => s.migrate()))).toEqual(racers.map(() => SCHEMA_VERSION));
-    // Each migration applied (and recorded) once, whoever applied it.
-    expect((await admin.query(`SELECT count(*) AS n FROM "${schema}".schema_migrations`)).rows).toEqual([{ n: PG_MIGRATIONS.length }]);
+    // Each migration was applied once (one row each), by whichever process got there first.
+    expect((await admin.query(`SELECT version, count(*) AS n FROM "${schema}".schema_migrations GROUP BY version ORDER BY version`)).rows).toEqual(
+      PG_MIGRATIONS.map((m) => ({ version: m.version, n: 1 })),
+    );
   });
 
   // With a pool of one connection, a connection that wasn't given back would make the next call

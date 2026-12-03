@@ -101,7 +101,7 @@ describe.runIf(TEST_DATABASE_URL)(`tenant control races on a PostgreSQL server (
         timed(() => c[1]!.enqueueBulk([{ queue: "q", name: "x" }])),
         timed(() => c[2]!.retry(dead.id)),
         timed(async () => {
-          const outcome = await c[3]!.store.fireSchedule({ scheduleId: schedule.id, slot: schedule.nextRunAt, cron: schedule.cron, timezone: schedule.timezone, nextRunAt: schedule.nextRunAt + 60_000, now: Date.now(), job });
+          const { outcome } = await c[3]!.store.fireSchedule({ scheduleId: schedule.id, slot: schedule.nextRunAt, cron: schedule.cron, timezone: schedule.timezone, nextRunAt: schedule.nextRunAt + 60_000, now: Date.now(), job });
           if (outcome === "quota") throw Object.assign(new Error("quota"), { code: "quota_exceeded" });
           return outcome;
         }),

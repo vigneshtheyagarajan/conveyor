@@ -61,6 +61,9 @@ describe("events", () => {
     await b.retry(first.id); // the dependent comes back
     lease = (await broker.claim(["q"], "w"))!;
     await broker.complete(first.id, lease.token, null); // completed; the dependent unblocked
+    await b.enqueue({ queue: "r", name: "x" });
+    const held = (await broker.claim(["r"], "w"))!;
+    await broker.release(held.job.id, held.token); // released
     await b.cancel(dependent.id);
     await b.enqueueFlow({ jobs: [{ key: "k", queue: "f", name: "x" }] });
     const fl = (await broker.claim(["f"], "w"))!;

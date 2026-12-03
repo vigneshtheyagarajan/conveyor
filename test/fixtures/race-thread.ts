@@ -68,7 +68,7 @@ parentPort!.on("message", async (msg: RaceOp | "close") => {
         : msg.op === "fail"
           ? (await broker.fail(msg.jobId, msg.token, "boom", { unrecoverable: true })).state
           : msg.op === "deliver"
-            ? String(await dispatcher.deliverFlowOutcomes().then(() => sent))
+            ? String(await dispatcher.fanOut().then(() => dispatcher.deliverDue()).then(() => sent))
             : msg.op === "cancel"
           ? (await conveyor.cancel(msg.jobId)).state
           : msg.op === "flow"

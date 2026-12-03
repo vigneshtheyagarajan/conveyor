@@ -6,10 +6,13 @@ import { Conveyor } from "./core/conveyor.js";
 import { createLogger, type Logger } from "./core/logger.js";
 import { conveyorMetrics } from "./metrics/conveyor-metrics.js";
 import type { MetricsRegistry } from "./metrics/registry.js";
+import { MetricsFolder } from "./metrics/folder.js";
 import { Scheduler } from "./scheduler/scheduler.js";
 import { createStore, type StoreChoice } from "./storage/create-store.js";
 import type { Store } from "./storage/store.js";
 import { WebhookDispatcher } from "./webhooks/dispatcher.js";
+import { EventSequencer } from "./events/sequencer.js";
+import { EventStreams } from "./api/event-stream.js";
 
 /** Everything `conveyor serve` runs, wired together. */
 export interface Runtime {
@@ -22,7 +25,11 @@ export interface Runtime {
   broker: Broker;
   scheduler: Scheduler;
   maintenance: Maintenance;
+  /** Gives events their positions (PostgreSQL; does nothing on SQLite). */
+  sequencer: EventSequencer;
   webhooks: WebhookDispatcher;
+  /** Folds the event log into the stored metrics (conveyor_jobs_*_total, histograms). */
+  metricsFolder: MetricsFolder;
   metrics: MetricsRegistry;
   api: ApiServer;
   start(): Promise<void>;
@@ -44,9 +51,15 @@ export async function createRuntime(overrides: Partial<ConveyorConfig> = {}): Pr
   const broker = new Broker(conveyor);
   const scheduler = new Scheduler(conveyor);
   const maintenance = new Maintenance(conveyor);
+  const sequencer = new EventSequencer(conveyor);
+  // Webhook delivery (fan-out from the event log, and sending) runs in `serve` only.
   const webhooks = new WebhookDispatcher(conveyor);
-  const metrics = conveyorMetrics(conveyor);
-  const api = new ApiServer({ conveyor, broker, scheduler, webhooks, metrics });
+  // GET /v1/events: told when this process's sequencer gives events their positions (PostgreSQL).
+  const streams = new EventStreams(conveyor);
+  sequencer.onSequenced(() => streams.nudge());
+  const metricsFolder = new MetricsFolder(conveyor);
+  const metrics = conveyorMetrics(conveyor, { webhooks, streams, folder: metricsFolder });
+  const api = new ApiServer({ conveyor, broker, scheduler, webhooks, metrics, streams });
 
   return {
     config,
@@ -57,13 +70,17 @@ export async function createRuntime(overrides: Partial<ConveyorConfig> = {}): Pr
     broker,
     scheduler,
     maintenance,
+    sequencer,
     webhooks,
+    metricsFolder,
     metrics,
     api,
     async start() {
       maintenance.start();
+      sequencer.start();
       scheduler.start();
       webhooks.start();
+      metricsFolder.start();
       const addr = await api.listen(config.port, config.host);
       logger.info("conveyor listening", { url: `http://${addr.address}:${addr.port}` });
     },
@@ -75,7 +92,10 @@ export async function createRuntime(overrides: Partial<ConveyorConfig> = {}): Pr
      */
     async stop() {
       await Promise.all([scheduler.stop(), maintenance.stop(), api.close()]);
-      await webhooks.stop();
+      await Promise.all([webhooks.stop(), metricsFolder.stop()]);
+      // Last before the store: what the others committed while stopping gets its positions now
+      // or from the next sequencer to run (here or in another process).
+      await sequencer.stop();
       await store.close();
     },
   };

@@ -1,15 +1,28 @@
-// Retry timers and the request timeout use global timers, so these tests use vitest's fake
-// timers for them. Timestamps and signatures come from the ManualClock. fetch is a fake; no
-// network and no sleeps.
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Conveyor } from "../../src/core/conveyor.js";
+// Webhook delivery from the event log (src/webhooks/dispatcher.ts), on every backend: SQLite,
+// PostgreSQL on PGlite, and a real server with CONVEYOR_TEST_DATABASE_URL. The dispatcher's passes
+// are called directly (fanOut, deliverDue) with a ManualClock and a fake fetch: no timers, no
+// network. The real processes (serve and workers) are in webhooks-e2e.test.ts.
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { deliveryView } from "../../src/api/serialize.js";
+import { Broker } from "../../src/broker/broker.js";
+import { Conveyor } from "../../src/core/conveyor.js";
 import { NotFoundError, ValidationError } from "../../src/core/errors.js";
-import type { Job, Webhook } from "../../src/core/types.js";
-import type { ManualClock } from "../../src/util/clock.js";
-import { WebhookDispatcher, type FetchLike, type WebhookInput } from "../../src/webhooks/dispatcher.js";
+import { conveyorMetrics } from "../../src/metrics/conveyor-metrics.js";
+import { PostgresStore } from "../../src/storage/postgres/postgres-store.js";
+import { SqliteStore } from "../../src/storage/sqlite-store.js";
+import { webhookConsumer, type Store } from "../../src/storage/store.js";
+import { backoffDelay } from "../../src/util/backoff.js";
+import { ManualClock } from "../../src/util/clock.js";
+import { EVENT_ID_HEADER, WebhookDispatcher, type FetchLike, type WebhookInput } from "../../src/webhooks/dispatcher.js";
 import { SIGNATURE_HEADER, verify } from "../../src/webhooks/signing.js";
-import { manualClock, memoryLogger, setup } from "../helpers.js";
+import { memoryLogger } from "../helpers.js";
+import { pgliteSpec, postgresSpec, sqliteFileSpec, TEST_DATABASE_URL, type StoreHarness, type StoreSpec } from "../store-specs.js";
 import { DEFAULT_TENANT } from "../../src/core/tenant.js";
+
+const T = Date.UTC(2026, 0, 5, 12, 0, 0);
+/** A secret long enough to be accepted (MIN_SECRET_BYTES). */
+const SECRET = "whsec_test_secret_0123456789abcdef";
+const CONFIG = { webhookAllowPrivate: true, webhookMaxAttempts: 3, webhookTimeoutMs: 1000, webhookRetryBaseMs: 1000, webhookRetryMaxMs: 60_000 };
 
 interface Call {
   url: string;
@@ -18,482 +31,588 @@ interface Call {
   signal: AbortSignal;
 }
 
-let clock: ManualClock;
+const specs: StoreSpec[] = [sqliteFileSpec, pgliteSpec()];
+if (TEST_DATABASE_URL) specs.push(postgresSpec(TEST_DATABASE_URL));
 
-beforeEach(() => {
-  vi.useFakeTimers();
-  vi.spyOn(Math, "random").mockReturnValue(0.5); // retry jitter
-  clock = manualClock();
-});
-
-afterEach(() => {
-  vi.useRealTimers();
-  vi.restoreAllMocks();
-});
-
-/** Let queued async work (dispatches, retries due now) run. */
-const flush = () => vi.advanceTimersByTimeAsync(0);
-
-async function dispatcher(config = {}) {
-  const { logger, records } = memoryLogger();
-  const s = await setup({ clock, logger, config: { webhookMaxAttempts: 3, webhookTimeoutMs: 1000, ...config } });
-  const calls: Call[] = [];
-  let respond: (call: Call) => Response | Promise<Response> = () => new Response("ok", { status: 200 });
-  const fetchImpl: FetchLike = async (url, init) => {
-    const call = { url, headers: init.headers as Record<string, string>, body: String(init.body), signal: init.signal! };
-    calls.push(call);
-    return respond(call);
-  };
-  const d = new WebhookDispatcher(s.conveyor, fetchImpl);
-  return {
-    ...s,
-    d,
-    calls,
-    records,
-    respond: (fn: typeof respond) => (respond = fn),
-    hook: (over: Partial<WebhookInput> = {}) => d.create({ url: "https://example.test/hook", events: ["*"], ...over }),
-  };
+/** Make every insert of a webhook delivery fail, in the database itself. */
+async function failDeliveryInserts(store: Store, on: boolean): Promise<void> {
+  if (store instanceof SqliteStore) {
+    store.db.exec(on ? "CREATE TRIGGER fail_delivery BEFORE INSERT ON webhook_deliveries BEGIN SELECT RAISE(ABORT, 'forced delivery failure'); END" : "DROP TRIGGER fail_delivery");
+  } else if (store instanceof PostgresStore) {
+    const s = `"${store.schema}"`;
+    await store.db.exec(
+      on
+        ? `CREATE FUNCTION ${s}.fail_delivery() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'forced delivery failure'; END $$;
+           CREATE TRIGGER fail_delivery BEFORE INSERT ON ${s}.webhook_deliveries FOR EACH ROW EXECUTE FUNCTION ${s}.fail_delivery();`
+        : `DROP FUNCTION ${s}.fail_delivery() CASCADE`,
+    );
+  }
 }
 
-/** A secret long enough to be accepted (MIN_SECRET_BYTES). */
-const SECRET = "whsec_test_secret_0123456789abcdef";
+for (const spec of specs) {
+  describe(`webhooks: ${spec.name}`, () => {
+    let h: StoreHarness;
+    let store: Store;
+    let clock: ManualClock;
+    let conveyor: Conveyor;
+    let broker: Broker;
+    let calls: Call[];
+    let respond: (call: Call) => Response | Promise<Response>;
+    let d: WebhookDispatcher;
+    let records: Record<string, unknown>[];
 
-const job = (over: Partial<Job> = {}) =>
-  ({ tenantId: DEFAULT_TENANT, id: "j1", queue: "q", name: "send", state: "completed", attempts: 1, result: { ok: true }, lastError: null, ...over }) as Job;
-
-describe("managing webhooks", () => {
-  it("creates a webhook with a generated secret", async () => {
-    const { d } = await dispatcher();
-    const hook = await d.create({ url: "https://example.test", events: ["job.completed"], queues: ["emails"] });
-    expect(hook).toMatchObject({ url: "https://example.test/", events: ["job.completed"], queues: ["emails"], enabled: true, createdAt: clock.now() });
-    expect(hook.secret).toMatch(/^whsec_[A-Za-z0-9_-]{32}$/);
-    expect(await d.list()).toEqual([hook]);
-  });
-
-  it("uses the secret it is given and defaults to all queues", async () => {
-    const { d } = await dispatcher();
-    expect(await d.create({ url: "http://localhost:9000/h", events: ["*"], secret: SECRET })).toMatchObject({ secret: SECRET, queues: [] });
-  });
-
-  it.each<[string, Partial<WebhookInput>, RegExp]>([
-    ["an invalid URL", { url: "not a url" }, /url must be a valid URL/],
-    ["a non-HTTP URL", { url: "ftp://example.test/x" }, /url must be http or https/],
-    ["no events", { events: [] }, /events must be a non-empty array/],
-    ["an unknown event", { events: ["job.exploded"] }, /unknown event job.exploded/],
-  ])("rejects %s", async (_label, patch, message) => {
-    const { d } = await dispatcher();
-    await expect(d.create({ url: "https://example.test/h", events: ["*"], ...patch })).rejects.toThrow(message);
-    expect(await d.list()).toEqual([]);
-  });
-
-  // Previously accepted, but the dispatcher only sends job lifecycle events, so these
-  // subscriptions silently never fired.
-  it.each(["job.claimed", "job.progress", "job.reaped", "job.unblocked", "queue.paused", "queue.resumed", "schedule.fired"])(
-    "rejects a subscription to %s, which is never delivered",
-    async (event) => {
-      const { d } = await dispatcher();
-      const err = await d.create({ url: "https://example.test/h", events: ["job.completed", event] }).catch((e: unknown) => e);
-      expect(err).toBeInstanceOf(ValidationError);
-      expect((err as Error).message).toMatch(`event ${event} is not delivered to webhooks`);
-    },
-  );
-
-  it("removes webhooks", async () => {
-    const { d } = await dispatcher();
-    const hook = await d.create({ url: "https://example.test/h", events: ["*"] });
-    await d.remove(hook.id);
-    expect(await d.list()).toEqual([]);
-    await expect(d.remove(hook.id)).rejects.toThrow(NotFoundError);
-    await expect(d.deliveries(hook.id)).rejects.toThrow(NotFoundError);
-  });
-});
-
-describe("delivery", () => {
-  it("POSTs a signed JSON body describing the job and records the delivery", async () => {
-    const { d, calls, hook } = await dispatcher();
-    const h = await hook({ secret: SECRET });
-    await d.dispatch("job.completed", job());
-
-    expect(calls).toHaveLength(1);
-    const call = calls[0]!;
-    expect(call.url).toBe("https://example.test/hook");
-    const body = JSON.parse(call.body);
-    expect(body).toEqual({
-      id: expect.stringMatching(/^[0-9a-f-]{36}$/),
-      event: "job.completed",
-      createdAt: new Date(clock.now()).toISOString(),
-      data: { id: "j1", queue: "q", name: "send", state: "completed", attempts: 1, result: { ok: true }, lastError: null },
+    beforeAll(async () => {
+      await spec.prepare?.();
+    }, 120_000);
+    afterAll(async () => {
+      await spec.teardown?.();
     });
-    expect(call.headers).toMatchObject({
-      "content-type": "application/json",
-      "user-agent": "conveyor-webhooks/1",
-      "conveyor-event": "job.completed",
+    beforeEach(async () => {
+      h = await spec.create();
+      store = h.store;
+      clock = new ManualClock(T);
+      const logs = memoryLogger();
+      records = logs.records;
+      conveyor = new Conveyor({ store, clock, config: CONFIG, logger: logs.logger });
+      await conveyor.init();
+      broker = new Broker(conveyor, { random: () => 0.5 });
+      calls = [];
+      respond = () => new Response("ok", { status: 200 });
+      d = dispatcher();
     });
-    const nowSec = Math.floor(clock.now() / 1000);
-    expect(call.headers[SIGNATURE_HEADER]).toMatch(new RegExp(`^t=${nowSec},v1=[0-9a-f]{64}$`));
-    expect(verify(SECRET, call.body, call.headers[SIGNATURE_HEADER]!, nowSec)).toBe(true);
-    expect(verify("wrong", call.body, call.headers[SIGNATURE_HEADER]!, nowSec)).toBe(false);
-
-    const [delivery] = await d.deliveries(h.id);
-    expect(delivery).toEqual({
-      id: call.headers["conveyor-delivery"],
-      webhookId: h.id,
-      event: "job.completed",
-      body: call.body,
-      status: "succeeded",
-      attempts: 1,
-      lastStatusCode: 200,
-      lastError: null,
-      nextAttemptAt: null,
-      createdAt: clock.now(),
-      updatedAt: clock.now(),
+    afterEach(async () => {
+      await h.cleanup();
     });
-  });
 
-  it("only sends to enabled webhooks subscribed to the event and the job's queue", async () => {
-    const { d, calls, conveyor, hook } = await dispatcher();
-    const all = await hook({ url: "https://all.test/" });
-    const completedOnly = await hook({ url: "https://completed.test/", events: ["job.completed"] });
-    await hook({ url: "https://dead.test/", events: ["job.dead"] });
-    const emailsOnly = await hook({ url: "https://emails.test/", queues: ["emails"] });
-    const disabled: Webhook = { ...all, id: "disabled", url: "https://disabled.test/", enabled: false };
-    await conveyor.store.insertWebhook(disabled); // there is no API to disable one yet
-    d.invalidate();
-
-    await d.dispatch("job.completed", job({ queue: "emails" }));
-    await d.dispatch("job.completed", job({ queue: "other" }));
-    const urls = calls.map((c) => c.url);
-    expect(urls.filter((u) => u === all.url)).toHaveLength(2);
-    expect(urls.filter((u) => u === completedOnly.url)).toHaveLength(2);
-    expect(urls.filter((u) => u === emailsOnly.url)).toHaveLength(1);
-    expect(urls).not.toContain("https://dead.test/");
-    expect(urls).not.toContain("https://disabled.test/");
-  });
-
-  it("sends the same event body to every matching webhook", async () => {
-    const { d, calls, hook } = await dispatcher();
-    await hook({ url: "https://a.test/" });
-    await hook({ url: "https://b.test/" });
-    await d.dispatch("job.dead", job({ state: "dead", lastError: "boom" }));
-    expect(calls).toHaveLength(2);
-    expect(calls[0]!.body).toBe(calls[1]!.body);
-    expect(calls[0]!.headers["conveyor-delivery"]).not.toBe(calls[1]!.headers["conveyor-delivery"]);
-  });
-
-  it("does nothing when no webhook matches", async () => {
-    const { d, calls } = await dispatcher();
-    await d.dispatch("job.completed", job());
-    expect(calls).toEqual([]);
-  });
-
-  it("delivers the job lifecycle events as they happen once started", async () => {
-    const { d, calls, conveyor, broker, hook } = await dispatcher();
-    await hook();
-    d.start();
-    const j = await conveyor.enqueue({ queue: "q", name: "x", maxAttempts: 2, backoff: { type: "fixed", delayMs: 0 } });
-    let lease = await broker.claim(["q"], "w");
-    await broker.fail(j.id, lease!.token, "first");
-    await conveyor.system.promoteDelayed(clock.now(), 10);
-    lease = await broker.claim(["q"], "w");
-    await broker.fail(j.id, lease!.token, "second");
-    const other = await conveyor.enqueue({ queue: "q", name: "y" });
-    lease = await broker.claim(["q"], "w");
-    await broker.complete(other.id, lease!.token);
-    const cancelled = await conveyor.enqueue({ queue: "q", name: "z" });
-    await conveyor.cancel(cancelled.id);
-    await flush();
-
-    const events = calls.map((c) => [c.headers["conveyor-event"], JSON.parse(c.body).data.id]);
-    expect(events).toEqual(
-      expect.arrayContaining([
-        ["job.enqueued", j.id],
-        ["job.failed", j.id],
-        ["job.retrying", j.id],
-        ["job.dead", j.id],
-        ["job.completed", other.id],
-        ["job.cancelled", cancelled.id],
-      ]),
-    );
-    expect(events).toHaveLength(9); // 3 enqueued, 2 failed, 1 retrying, 1 dead, 1 completed, 1 cancelled
-    await d.stop();
-  });
-
-  it("picks up webhooks created by another process within 5 seconds", async () => {
-    const { d, calls, conveyor } = await dispatcher();
-    await d.dispatch("job.completed", job()); // caches "no webhooks"
-    await conveyor.store.insertWebhook({ id: "elsewhere", url: "https://x.test/", secret: "s", events: ["*"], queues: [], enabled: true, createdAt: 0, previousSecret: null, previousSecretExpiresAt: null });
-    await d.dispatch("job.completed", job());
-    expect(calls).toHaveLength(0);
-    await vi.advanceTimersByTimeAsync(5001);
-    await d.dispatch("job.completed", job());
-    expect(calls).toHaveLength(1);
-  });
-});
-
-// Regression (was KB-18): retries lived only in an in-memory timer, so a restart dropped them and
-// the deliveries stayed "pending" forever.
-describe("retries across a restart", () => {
-  /** A second dispatcher on the same database, as after a process restart. */
-  function restarted(conveyor: Conveyor, calls: Call[], status = 200) {
-    return new WebhookDispatcher(conveyor, async (url, init) => {
-      calls.push({ url, headers: init.headers as Record<string, string>, body: String(init.body), signal: init.signal! });
-      return new Response(null, { status });
-    });
-  }
-
-  it("resumes a pending retry at its stored next attempt time", async () => {
-    const { d, conveyor, calls, hook, respond } = await dispatcher({ webhookMaxAttempts: 5 });
-    const h = await hook({ secret: SECRET });
-    respond(() => new Response("down", { status: 503 }));
-    await d.dispatch("job.completed", job());
-    const [pending] = await d.deliveries(h.id);
-    expect(pending).toMatchObject({ status: "pending", attempts: 1, nextAttemptAt: clock.now() + 1500 });
-    await d.stop(); // the process stops 1000ms into the 1500ms wait
-
-    clock.advance(1000);
-    const d2 = restarted(conveyor, calls);
-    d2.start();
-    await vi.advanceTimersByTimeAsync(499);
-    expect(calls).toHaveLength(1);
-    clock.advance(500);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(calls).toHaveLength(2);
-    expect(calls[1]!.body).toBe(calls[0]!.body);
-    expect(calls[1]!.headers["conveyor-delivery"]).toBe(pending!.id);
-    expect(verify(SECRET, calls[1]!.body, calls[1]!.headers[SIGNATURE_HEADER]!, Math.floor(clock.now() / 1000))).toBe(true);
-    expect((await d2.deliveries(h.id))[0]).toMatchObject({ id: pending!.id, status: "succeeded", attempts: 2, nextAttemptAt: null });
-    await d2.stop();
-  });
-
-  it("retries straight away a delivery that became due while the process was down", async () => {
-    const { d, conveyor, calls, hook, respond } = await dispatcher({ webhookMaxAttempts: 5 });
-    const h = await hook();
-    respond(() => new Response("down", { status: 503 }));
-    await d.dispatch("job.completed", job());
-    await d.stop();
-
-    clock.advance(60 * 60 * 1000);
-    const d2 = restarted(conveyor, calls);
-    d2.start();
-    await flush();
-    expect(calls).toHaveLength(2);
-    expect((await d2.deliveries(h.id))[0]).toMatchObject({ status: "succeeded", attempts: 2 });
-    await d2.stop();
-  });
-
-  it("keeps counting attempts across the restart and gives up at the limit", async () => {
-    const { d, conveyor, calls, hook, respond } = await dispatcher({ webhookMaxAttempts: 3 });
-    const h = await hook();
-    respond(() => new Response("down", { status: 503 }));
-    await d.dispatch("job.completed", job());
-    clock.advance(1500);
-    await vi.advanceTimersByTimeAsync(1500); // attempt 2
-    await d.stop();
-
-    const d2 = restarted(conveyor, calls, 503);
-    d2.start();
-    clock.advance(60 * 60 * 1000);
-    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
-    expect(calls).toHaveLength(3);
-    expect((await d2.deliveries(h.id))[0]).toMatchObject({ status: "failed", attempts: 3, nextAttemptAt: null });
-    await d2.stop();
-  });
-
-  it("sends a delivery that was stored but never attempted before the process stopped", async () => {
-    const { conveyor, calls, hook } = await dispatcher();
-    const h = await hook();
-    await conveyor.store.insertDelivery({
-      id: "orphan",
-      webhookId: h.id,
-      event: "job.completed",
-      body: '{"event":"job.completed"}',
-      status: "pending",
-      attempts: 0,
-      lastStatusCode: null,
-      lastError: null,
-      nextAttemptAt: clock.now(),
-      createdAt: clock.now(),
-      updatedAt: clock.now(),
-    });
-    const d2 = restarted(conveyor, calls);
-    d2.start();
-    await flush();
-    expect(calls.map((c) => c.headers["conveyor-delivery"])).toEqual(["orphan"]);
-    expect((await d2.deliveries(h.id))[0]).toMatchObject({ status: "succeeded", attempts: 1 });
-    await d2.stop();
-  });
-
-  it("does not resend deliveries that succeeded or failed, or send to a disabled webhook", async () => {
-    const { d, conveyor, calls, hook, respond } = await dispatcher({ webhookMaxAttempts: 1 });
-    const h = await hook();
-    await d.dispatch("job.completed", job()); // succeeds
-    respond(() => new Response("down", { status: 503 }));
-    await d.dispatch("job.completed", job()); // fails permanently (1 attempt)
-    await conveyor.store.insertWebhook({ ...h, id: "off", enabled: false });
-    await conveyor.store.insertDelivery({
-      id: "to-disabled",
-      webhookId: "off",
-      event: "job.completed",
-      body: "{}",
-      status: "pending",
-      attempts: 1,
-      lastStatusCode: 503,
-      lastError: "HTTP 503",
-      nextAttemptAt: clock.now(),
-      createdAt: clock.now(),
-      updatedAt: clock.now(),
-    });
-    await d.stop();
-
-    const before = calls.length;
-    const d2 = restarted(conveyor, calls);
-    d2.start();
-    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
-    expect(calls.length).toBe(before);
-    await d2.stop();
-  });
-});
-
-describe("retries", () => {
-  it("retries a failed delivery with backoff until it succeeds", async () => {
-    const { d, calls, hook, respond } = await dispatcher();
-    const h = await hook({ secret: SECRET });
-    respond(() => new Response("nope", { status: 500 }));
-    await d.dispatch("job.completed", job());
-
-    let [delivery] = await d.deliveries(h.id);
-    // 2s doubled per attempt, jittered between 50% and 100% (Math.random() = 0.5 here): 1500ms.
-    expect(delivery).toMatchObject({ status: "pending", attempts: 1, lastStatusCode: 500, lastError: "HTTP 500", nextAttemptAt: clock.now() + 1500 });
-
-    respond(() => new Response(null, { status: 204 }));
-    clock.advance(1500);
-    await vi.advanceTimersByTimeAsync(1499);
-    expect(calls).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(calls).toHaveLength(2);
-    [delivery] = await d.deliveries(h.id);
-    expect(delivery).toMatchObject({ status: "succeeded", attempts: 2, lastStatusCode: 204, lastError: null, nextAttemptAt: null, updatedAt: clock.now() });
-    // The retry is signed at the time it is sent, with the same body.
-    expect(calls[1]!.body).toBe(calls[0]!.body);
-    expect(verify(SECRET, calls[1]!.body, calls[1]!.headers[SIGNATURE_HEADER]!, Math.floor(clock.now() / 1000))).toBe(true);
-  });
-
-  it("records network errors and retries them", async () => {
-    const { d, hook, respond } = await dispatcher();
-    const h = await hook();
-    respond(() => {
-      throw new TypeError("fetch failed");
-    });
-    await d.dispatch("job.completed", job());
-    expect((await d.deliveries(h.id))[0]).toMatchObject({ status: "pending", attempts: 1, lastStatusCode: null, lastError: "request failed: fetch failed" });
-  });
-
-  it("aborts a request that takes longer than the webhook timeout, and retries it", async () => {
-    const { d, hook, respond } = await dispatcher({ webhookTimeoutMs: 1000 });
-    const h = await hook();
-    let aborted = false;
-    respond(
-      (call) =>
-        new Promise((_, reject) =>
-          call.signal.addEventListener("abort", () => {
-            aborted = true;
-            reject(new DOMException("This operation was aborted", "AbortError"));
-          }),
-        ),
-    );
-    const dispatching = d.dispatch("job.completed", job());
-    await vi.advanceTimersByTimeAsync(999);
-    expect(aborted).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
-    await dispatching;
-    expect(aborted).toBe(true);
-    expect((await d.deliveries(h.id))[0]).toMatchObject({ status: "pending", attempts: 1, lastError: "timed out after 1000ms" });
-  });
-
-  it("gives up after webhookMaxAttempts and marks the delivery failed", async () => {
-    const { d, calls, hook, respond, records } = await dispatcher({ webhookMaxAttempts: 3 });
-    const h = await hook();
-    respond(() => new Response("down", { status: 503 }));
-    await d.dispatch("job.completed", job());
-    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
-    expect(calls).toHaveLength(3);
-    expect((await d.deliveries(h.id))[0]).toMatchObject({ status: "failed", attempts: 3, lastStatusCode: 503, lastError: "HTTP 503", nextAttemptAt: null });
-    expect(records).toContainEqual(expect.objectContaining({ level: "warn", msg: "webhook delivery failed permanently", webhookId: h.id }));
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it("waits longer before each retry", async () => {
-    const { d, calls, hook, respond } = await dispatcher({ webhookMaxAttempts: 4 });
-    await hook();
-    respond(() => new Response("down", { status: 503 }));
-    await d.dispatch("job.completed", job());
-    const gaps: number[] = [];
-    let last = 0;
-    for (let t = 0; t < 60_000 && calls.length < 4; t += 100) {
-      await vi.advanceTimersByTimeAsync(100);
-      if (calls.length > gaps.length + 1) {
-        gaps.push(t + 100 - last);
-        last = t + 100;
-      }
+    function dispatcher(): WebhookDispatcher {
+      const fetchImpl: FetchLike = async (url, init) => {
+        const call = { url, headers: init.headers as Record<string, string>, body: String(init.body), signal: init.signal! };
+        calls.push(call);
+        return respond(call);
+      };
+      return new WebhookDispatcher(conveyor, fetchImpl, { random: () => 0.5 });
     }
-    expect(gaps).toEqual([1500, 3000, 6000]);
+    const hook = (over: Partial<WebhookInput> = {}) => d.create({ url: "https://example.test/hook", events: ["*"], ...over });
+    /**
+     * Number committed events (PostgreSQL), fan out, and deliver what is due, pass after pass
+     * until a pass finds nothing (a job's later event waits for its earlier one's pass), as the
+     * dispatcher's loop does.
+     */
+    async function pump(dispatchers = [d]): Promise<void> {
+      await store.sequenceEvents(10_000);
+      for (const x of dispatchers) await x.fanOut();
+      for (const x of dispatchers) while ((await x.deliverDue()) > 0);
+    }
+    /** A job run to completion: job.enqueued, then (once claimed and completed) job.completed. */
+    async function completeJob(queue = "q", result: unknown = { ok: true }) {
+      const job = await conveyor.enqueue({ queue, name: "send" });
+      const lease = (await broker.claim([queue], "w"))!;
+      return broker.complete(job.id, lease.token, result as never);
+    }
+    const bodies = () => calls.map((c) => JSON.parse(c.body) as { id: string; event: string; position: number; data: Record<string, unknown> });
+
+    describe("managing webhooks", () => {
+      it("creates a webhook with a generated secret, and its cursor in the event log at the end", async () => {
+        await conveyor.enqueue({ queue: "q", name: "before" });
+        await store.sequenceEvents(100);
+        const created = await d.create({ url: "https://example.test", events: ["job.completed"], queues: ["emails"] });
+        expect(created).toMatchObject({ url: "https://example.test/", events: ["job.completed"], queues: ["emails"], enabled: true, createdAt: T });
+        expect(created.secret).toMatch(/^whsec_[A-Za-z0-9_-]{32}$/);
+        expect(await d.list()).toEqual([created]);
+        expect(await store.listConsumers()).toEqual([{ tenantId: DEFAULT_TENANT, name: webhookConsumer(created.id), position: 1, updatedAt: T }]);
+      });
+
+      it.each<[string, Partial<WebhookInput>, RegExp]>([
+        ["an invalid URL", { url: "not a url" }, /url must be a valid URL/],
+        ["a non-HTTP URL", { url: "ftp://example.test/x" }, /url must be http or https/],
+        ["no events", { events: [] }, /events must be a non-empty array/],
+        ["an unknown event", { events: ["job.exploded"] }, /unknown event job.exploded/],
+        ["an event that is never delivered", { events: ["job.claimed"] }, /event job.claimed is not delivered to webhooks/],
+      ])("rejects %s", async (_label, patch, message) => {
+        await expect(hook(patch)).rejects.toThrow(message);
+        await expect(hook(patch)).rejects.toBeInstanceOf(ValidationError);
+        expect(await d.list()).toEqual([]);
+      });
+
+      it("removes a webhook with its deliveries and its cursor (its events are no longer kept for it)", async () => {
+        const x = await hook();
+        await completeJob();
+        await pump();
+        await d.remove(x.id);
+        expect(await d.list()).toEqual([]);
+        expect(await store.listConsumers()).toEqual([]);
+        await expect(d.remove(x.id)).rejects.toThrow(NotFoundError);
+        await expect(d.deliveries(x.id)).rejects.toThrow(NotFoundError);
+      });
+    });
+
+    describe("fan-out and delivery", () => {
+      it("POSTs a signed body with the event's stable id and position, the id in a header too, and records the delivery", async () => {
+        const x = await hook({ secret: SECRET, events: ["job.completed"] });
+        const job = await completeJob();
+        await pump();
+        expect(calls).toHaveLength(1);
+        const call = calls[0]!;
+        const [completed] = (await store.listEvents()).filter((e) => e.type === "job.completed");
+        expect(JSON.parse(call.body)).toEqual({
+          id: completed!.uid,
+          event: "job.completed",
+          position: completed!.position,
+          createdAt: new Date(T).toISOString(),
+          data: { id: job.id, queue: "q", name: "send", state: "completed", attempts: 1, result: { ok: true }, lastError: null },
+        });
+        expect(call.headers).toMatchObject({
+          "content-type": "application/json",
+          "user-agent": "conveyor-webhooks/1",
+          "conveyor-event": "job.completed",
+          [EVENT_ID_HEADER]: completed!.uid,
+        });
+        const nowSec = Math.floor(T / 1000);
+        expect(verify(SECRET, call.body, call.headers[SIGNATURE_HEADER]!, nowSec)).toBe(true);
+        expect(verify("wrong", call.body, call.headers[SIGNATURE_HEADER]!, nowSec)).toBe(false);
+        const [delivery] = await d.deliveries(x.id);
+        expect(deliveryView(delivery!)).toEqual({
+          id: call.headers["conveyor-delivery"],
+          webhookId: x.id,
+          event: "job.completed",
+          eventId: completed!.uid,
+          position: completed!.position,
+          body: call.body,
+          status: "succeeded",
+          attempts: 1,
+          lastStatusCode: 200,
+          lastError: null,
+          nextAttemptAt: null,
+          createdAt: T,
+          updatedAt: T,
+        });
+        // Nothing more to send, however often it looks.
+        await pump();
+        expect(calls).toHaveLength(1);
+      });
+
+      it("sends a new webhook only events after its creation", async () => {
+        await conveyor.enqueue({ queue: "q", name: "before" });
+        await hook();
+        const after = await conveyor.enqueue({ queue: "q", name: "after" });
+        await pump();
+        expect(bodies().map((b) => [b.event, b.data.id])).toEqual([["job.enqueued", after.id]]);
+      });
+
+      it("filters by event type and queue; a disabled webhook's cursor moves on without deliveries", async () => {
+        const completedInEmails = await hook({ events: ["job.completed"], queues: ["emails"] });
+        const all = await hook({ url: "https://example.test/all" });
+        await store.forTenant(DEFAULT_TENANT).insertWebhook({ id: "off", url: "https://example.test/off", secret: "s", events: ["*"], queues: [], enabled: false, createdAt: T, previousSecret: null, previousSecretExpiresAt: null });
+        await completeJob("emails");
+        await completeJob("other");
+        await conveyor.pause("other"); // not a webhook event
+        await pump();
+        expect(calls.filter((c) => c.url === "https://example.test/hook").map((c) => JSON.parse(c.body).event)).toEqual(["job.completed"]);
+        // Ordered per job, not across jobs: both job.enqueued in the first pass, both job.completed
+        // (each after its job's job.enqueued) in the next.
+        expect(calls.filter((c) => c.url === "https://example.test/all").map((c) => JSON.parse(c.body).event)).toEqual([
+          "job.enqueued",
+          "job.enqueued",
+          "job.completed",
+          "job.completed",
+        ]);
+        expect(calls.filter((c) => c.url.endsWith("/off"))).toEqual([]);
+        const last = await store.lastEventPosition();
+        expect((await store.listConsumers()).map((c) => c.position)).toEqual([last, last, last]);
+        expect((await d.deliveries(completedInEmails.id)).length + (await d.deliveries(all.id)).length).toBe(5);
+        expect(await d.deliveries("off")).toEqual([]);
+      });
+
+      it("a failure while writing deliveries leaves the cursor where it was: the next pass makes each delivery once", async () => {
+        await hook();
+        await completeJob();
+        await store.sequenceEvents(100);
+        await failDeliveryInserts(store, true);
+        await expect(d.fanOut()).rejects.toThrow("forced delivery failure");
+        expect((await store.listConsumers())[0]!.position).toBe(0);
+        await failDeliveryInserts(store, false);
+        await pump();
+        await pump();
+        expect(bodies().map((b) => b.event)).toEqual(["job.enqueued", "job.completed"]);
+      });
+
+      it("two dispatchers at once: every event delivered once", async () => {
+        await hook();
+        for (let i = 0; i < 5; i++) await completeJob();
+        const other = dispatcher();
+        await store.sequenceEvents(100);
+        await Promise.all([d.fanOut(), other.fanOut(), d.fanOut()]);
+        await Promise.all([d.deliverDue(), other.deliverDue()]);
+        await pump([d, other]);
+        const ids = bodies().map((b) => b.id);
+        expect(ids).toHaveLength(10);
+        expect(new Set(ids).size).toBe(10);
+        expect(d.stats.fannedOut + other.stats.fannedOut).toBe(10);
+      });
+
+      it("a webhook made before the event log (no cursor) gets one from the oldest event left", async () => {
+        const x = await hook();
+        await store.deleteConsumer(webhookConsumer(x.id));
+        // Events before and after: the webhook existed for both.
+        await completeJob();
+        await pump();
+        expect(bodies().map((b) => b.event)).toEqual(["job.enqueued", "job.completed"]);
+        expect((await store.listConsumers()).map((c) => c.name)).toEqual([webhookConsumer(x.id)]);
+      });
+
+      it("flow verdicts: with the flow's jobs, status and counts; a queue filter matches any of the flow's jobs", async () => {
+        await hook({ events: ["flow.completed"], queues: ["b"] });
+        const flow = await conveyor.enqueueFlow({
+          jobs: [
+            { key: "a", queue: "a", name: "x" },
+            { key: "b", queue: "b", name: "x", dependsOn: ["a"] },
+          ],
+        });
+        for (const q of ["a", "b"]) {
+          const lease = (await broker.claim([q], "w"))!;
+          await broker.complete(lease.job.id, lease.token);
+        }
+        await pump();
+        expect(bodies()).toEqual([
+          {
+            id: expect.any(String),
+            event: "flow.completed",
+            position: expect.any(Number),
+            createdAt: new Date(T).toISOString(),
+            data: {
+              id: flow.id,
+              reason: null,
+              jobId: null,
+              at: new Date(T).toISOString(),
+              status: "completed",
+              counts: expect.objectContaining({ completed: 2 }),
+              jobs: flow.jobs.map((j) => ({ id: j.id, key: j.flowKey, queue: j.queue, name: "x", state: "completed" })),
+            },
+          },
+        ]);
+      });
+
+      // Another dispatcher moved the cursor between this one's look ahead (which loads the jobs of
+      // the flow events it will read) and its transaction: the batch holds a flow event whose jobs
+      // weren't loaded. The pass looks again instead of failing or guessing.
+      it("a flow event whose jobs weren't looked up before the transaction: the pass looks again, and delivers it once", async () => {
+        await hook({ events: ["flow.completed"], queues: ["b"] });
+        const flow = await conveyor.enqueueFlow({ jobs: [{ key: "b", queue: "b", name: "x" }] });
+        const lease = (await broker.claim(["b"], "w"))!;
+        await broker.complete(lease.job.id, lease.token);
+        await store.sequenceEvents(100);
+        // The first look ahead sees nothing (as if the events weren't there yet).
+        let looks = 0;
+        const blind = new Proxy(store, {
+          get: (target, prop, receiver) =>
+            prop === "forTenant"
+              ? (id: Parameters<Store["forTenant"]>[0]) => {
+                  const view = target.forTenant(id);
+                  return new Proxy(view, {
+                    get: (v, p, r) => (p === "listEvents" ? (opts: { after?: number; limit?: number }) => (looks++ === 0 ? Promise.resolve([]) : v.listEvents(opts)) : Reflect.get(v, p, r)),
+                  });
+                }
+              : Reflect.get(target, prop, receiver),
+        });
+        const other = new WebhookDispatcher(new Conveyor({ store: blind, clock, config: CONFIG, logger: memoryLogger().logger }), async (url, init) => {
+          calls.push({ url, headers: init.headers as Record<string, string>, body: String(init.body), signal: init.signal! });
+          return new Response("ok");
+        });
+        await other.fanOut();
+        expect(looks).toBe(2);
+        while ((await other.deliverDue()) > 0);
+        expect(bodies().map((b) => [b.event, (b.data as { id: string }).id])).toEqual([["flow.completed", flow.id]]);
+      });
+
+      it("a job's events go in log order: a later one waits while an earlier one is pending, and goes once it succeeded or died", async () => {
+        await hook();
+        const job = await conveyor.enqueue({ queue: "q", name: "x" });
+        const other = await conveyor.enqueue({ queue: "q", name: "y" });
+        await conveyor.cancel(job.id);
+        respond = (call) => new Response("", { status: JSON.parse(call.body).event === "job.enqueued" && JSON.parse(call.body).data.id === job.id ? 503 : 200 });
+        await pump();
+        // job's job.enqueued failed: its job.cancelled waits; the other job's event went.
+        expect(bodies().map((b) => [b.event, b.data.id])).toEqual([
+          ["job.enqueued", job.id],
+          ["job.enqueued", other.id],
+        ]);
+        clock.advance(60_000);
+        await d.deliverDue(); // the retry fails again (attempt 2 of 3)
+        clock.advance(60_000);
+        await d.deliverDue(); // attempt 3 of 3 fails: dead; job.cancelled can go now
+        await d.deliverDue();
+        expect(bodies().map((b) => [b.event, b.data.id]).slice(2)).toEqual([
+          ["job.enqueued", job.id],
+          ["job.enqueued", job.id],
+          ["job.cancelled", job.id],
+        ]);
+      });
+    });
+
+    describe("retries", () => {
+      it("retries after an exponential delay with jitter until it succeeds", async () => {
+        const x = await hook({ events: ["job.enqueued"] });
+        await conveyor.enqueue({ queue: "q", name: "x" });
+        let failures = 2;
+        respond = () => (failures-- > 0 ? new Response("down", { status: 503 }) : new Response("ok"));
+        await pump();
+        const delay = (attempt: number) => backoffDelay({ type: "exponential", baseMs: 1000, maxMs: 60_000, jitter: true }, attempt, () => 0.5);
+        let [delivery] = await d.deliveries(x.id);
+        expect(delivery).toMatchObject({ status: "pending", attempts: 1, lastStatusCode: 503, lastError: "HTTP 503", nextAttemptAt: T + delay(1) });
+        clock.advance(delay(1) - 1);
+        await d.deliverDue();
+        expect(calls).toHaveLength(1); // not due yet
+        clock.advance(1);
+        await d.deliverDue();
+        [delivery] = await d.deliveries(x.id);
+        expect(delivery).toMatchObject({ status: "pending", attempts: 2, nextAttemptAt: clock.now() + delay(2) });
+        expect(delay(2)).toBeGreaterThan(delay(1));
+        clock.advance(delay(2));
+        await d.deliverDue();
+        [delivery] = await d.deliveries(x.id);
+        expect(delivery).toMatchObject({ status: "succeeded", attempts: 3, lastStatusCode: 200, lastError: null, nextAttemptAt: null });
+        // The same event, the same delivery, each time.
+        expect(new Set(calls.map((c) => c.headers[EVENT_ID_HEADER])).size).toBe(1);
+        expect(new Set(calls.map((c) => c.headers["conveyor-delivery"])).size).toBe(1);
+      });
+
+      it("after webhookMaxAttempts it is dead: shown as failed; network errors and timeouts are failures too", async () => {
+        const x = await hook({ events: ["job.enqueued"] });
+        await conveyor.enqueue({ queue: "q", name: "x" });
+        let n = 0;
+        respond = (call) => {
+          n++;
+          if (n === 1) throw new Error("ECONNREFUSED");
+          if (n === 2) return new Promise((_, reject) => call.signal.addEventListener("abort", () => reject(new Error("timed out")))); // aborted at webhookTimeoutMs
+          return new Response("", { status: 500 });
+        };
+        await pump();
+        for (let i = 0; i < 2; i++) {
+          clock.advance(60_000);
+          await d.deliverDue();
+        }
+        const [delivery] = await d.deliveries(x.id);
+        expect(delivery).toMatchObject({ status: "dead", attempts: 3, lastStatusCode: 500, nextAttemptAt: null });
+        expect(deliveryView(delivery!).status).toBe("failed");
+        expect(records.find((r) => r.msg === "webhook delivery failed permanently")).toMatchObject({ deliveryId: delivery!.id, attempts: 3 });
+        clock.advance(600_000);
+        await d.deliverDue();
+        expect(calls).toHaveLength(3);
+        expect(d.stats).toMatchObject({ succeeded: 0, failed: 3, dead: 1 });
+      });
+
+      it("redeliver: a fresh delivery of the same event (same id and body), sent at the next pass", async () => {
+        const x = await hook({ events: ["job.enqueued"] });
+        await conveyor.enqueue({ queue: "q", name: "x" });
+        respond = () => new Response("", { status: 500 });
+        await pump();
+        for (let i = 0; i < 2; i++) {
+          clock.advance(60_000);
+          await d.deliverDue();
+        }
+        const [dead] = await d.deliveries(x.id);
+        respond = () => new Response("ok");
+        const fresh = await d.redeliver(x.id, dead!.id);
+        expect(fresh).toMatchObject({ status: "pending", attempts: 0, eventUid: dead!.eventUid, body: dead!.body, webhookId: x.id });
+        expect(fresh.id).not.toBe(dead!.id);
+        await d.deliverDue();
+        expect(calls.at(-1)!.headers).toMatchObject({ [EVENT_ID_HEADER]: dead!.eventUid, "conveyor-delivery": fresh.id });
+        expect((await store.forTenant(DEFAULT_TENANT).getDelivery(x.id, fresh.id))!.status).toBe("succeeded");
+        expect((await store.forTenant(DEFAULT_TENANT).getDelivery(x.id, dead!.id))!.status).toBe("dead");
+        await expect(d.redeliver(x.id, "nope")).rejects.toThrow(NotFoundError);
+        await expect(d.redeliver("nope", dead!.id)).rejects.toThrow(NotFoundError);
+      });
+    });
+
+    describe("trace and latency", () => {
+      const TP = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+      const latency = async () =>
+        (await store.listMetricSamples()).filter((m) => m.name === "conveyor_webhook_delivery_seconds").map((m) => [m.queue, m.le, m.value]);
+
+      it("each attempt sends the job's trace with a span of its own; an event without a trace sends none", async () => {
+        const x = await hook({ events: ["job.enqueued"] });
+        await conveyor.enqueue({ queue: "q", name: "traced", traceparent: TP });
+        await conveyor.enqueue({ queue: "q", name: "untraced" });
+        // The traced one's first attempt fails: it is sent twice.
+        let failed = false;
+        respond = (call) => (JSON.parse(call.body).data.name === "traced" && !failed ? ((failed = true), new Response("", { status: 503 })) : new Response("ok"));
+        await pump();
+        clock.advance(60_000);
+        await pump();
+        const traced = calls.filter((c) => JSON.parse(c.body).data.name === "traced").map((c) => c.headers.traceparent!);
+        expect(traced).toHaveLength(2);
+        for (const t of traced) expect(t).toMatch(/^00-4bf92f3577b34da6a3ce929d0e0e4736-[0-9a-f]{16}-01$/);
+        expect(new Set([TP, ...traced]).size).toBe(3);
+        const untraced = calls.filter((c) => JSON.parse(c.body).data.name === "untraced");
+        expect(untraced.length).toBeGreaterThan(0);
+        for (const c of untraced) expect(c.headers).not.toHaveProperty("traceparent");
+        expect((await d.deliveries(x.id)).map((del) => del.traceparent).sort()).toEqual([TP, null].sort());
+      });
+
+      it("a success adds the time from the event to it to the latency histogram, by the event's queue; a failure doesn't", async () => {
+        await hook({ events: ["job.enqueued"] });
+        await conveyor.enqueue({ queue: "emails", name: "x" });
+        respond = () => new Response("", { status: 500 });
+        await pump();
+        expect(await latency()).toEqual([]);
+        clock.advance(45_000); // the retry is due: delivered 45 s after the event
+        respond = () => new Response("ok");
+        await d.deliverDue();
+        expect(await latency()).toEqual(expect.arrayContaining([["emails", "60", 1], ["emails", "sum", 45], ["emails", "count", 1]]));
+        expect(await latency()).toHaveLength(3);
+      });
+
+      it("a sender that lost its lease records no latency, even for a success; the one that took over does", async () => {
+        await hook({ events: ["job.enqueued"] });
+        await conveyor.enqueue({ queue: "q", name: "x" });
+        let release!: (r: Response) => void;
+        respond = () => new Promise<Response>((r) => (release = r));
+        await store.sequenceEvents(100);
+        await d.fanOut();
+        const slow = d.deliverDue();
+        await new Promise((r) => setTimeout(r, 50));
+        clock.advance(d.leaseMs + 1);
+        respond = () => new Response("ok");
+        expect(await dispatcher().deliverDue()).toBe(1);
+        release(new Response("ok"));
+        await slow;
+        expect(d.stats.leaseLost).toBe(1);
+        expect((await latency()).filter(([, le]) => le === "count")).toEqual([["q", "count", 1]]);
+      });
+    });
+
+    describe("leases", () => {
+      it("a dispatcher whose lease expired can't record its result: the one that took over decides", async () => {
+        const x = await hook({ events: ["job.enqueued"] });
+        await conveyor.enqueue({ queue: "q", name: "x" });
+        let release!: (r: Response) => void;
+        respond = () => new Promise<Response>((r) => (release = r));
+        await store.sequenceEvents(100);
+        await d.fanOut();
+        const slow = d.deliverDue(); // sending, stalled
+        await new Promise((r) => setTimeout(r, 50));
+        expect(calls).toHaveLength(1);
+        // Its lease runs out; another dispatcher takes the delivery over and sends it.
+        clock.advance(d.leaseMs + 1);
+        const other = dispatcher();
+        respond = () => new Response("ok");
+        expect(await other.deliverDue()).toBe(1);
+        // The stalled one comes back with a failure: it is not recorded.
+        release(new Response("", { status: 500 }));
+        await slow;
+        expect(d.stats.leaseLost).toBe(1);
+        const [delivery] = await d.deliveries(x.id);
+        expect(delivery).toMatchObject({ status: "succeeded", attempts: 2, lastStatusCode: 200 });
+        expect(calls.map((c) => [c.headers["conveyor-delivery"], c.headers[EVENT_ID_HEADER]])).toEqual([
+          [delivery!.id, delivery!.eventUid],
+          [delivery!.id, delivery!.eventUid],
+        ]);
+      });
+
+      // The fencing token is what refuses it here: the delivery is still pending (the new holder
+      // hasn't answered), so a status check alone would let the stale result through, end the new
+      // holder's lease and let a third dispatcher send it at the same time.
+      it("a stale sender's result is refused while the new holder is still sending; the new holder's is recorded", async () => {
+        const x = await hook({ events: ["job.enqueued"] });
+        await conveyor.enqueue({ queue: "q", name: "x" });
+        const pending: ((r: Response) => void)[] = [];
+        respond = () => new Promise<Response>((r) => pending.push(r));
+        await store.sequenceEvents(100);
+        await d.fanOut();
+        const stale = d.deliverDue();
+        await new Promise((r) => setTimeout(r, 50));
+        clock.advance(d.leaseMs + 1);
+        const other = dispatcher();
+        const current = other.deliverDue();
+        await new Promise((r) => setTimeout(r, 50));
+        expect(pending).toHaveLength(2);
+        pending[0]!(new Response("", { status: 500 }));
+        await stale;
+        expect(d.stats.leaseLost).toBe(1);
+        const [during] = await d.deliveries(x.id);
+        expect(during).toMatchObject({ status: "pending", attempts: 2, lastStatusCode: null });
+        // Still leased to the new holder: nobody else can claim it.
+        expect(await dispatcher().deliverDue()).toBe(0);
+        pending[1]!(new Response("ok"));
+        await current;
+        expect(await d.deliveries(x.id)).toEqual([expect.objectContaining({ status: "succeeded", attempts: 2, lastStatusCode: 200 })]);
+        expect(calls).toHaveLength(2);
+      });
+
+      it("a delivery whose sender died on its last attempt goes dead at the next claim, without another send", async () => {
+        const x = await hook({ events: ["job.enqueued"] });
+        await conveyor.enqueue({ queue: "q", name: "x" });
+        await store.sequenceEvents(100);
+        await d.fanOut();
+        const [delivery] = await d.deliveries(x.id);
+        // As if two attempts failed, and a dispatcher claimed the third and died.
+        await store.claimDeliveries({ now: T, limit: 10, leaseMs: 1000, leaseToken: "a", maxAttempts: 3 });
+        await store.forTenant(DEFAULT_TENANT).finishDelivery({ ...delivery!, status: "pending", attempts: 1, nextAttemptAt: T, updatedAt: T }, "a");
+        await store.claimDeliveries({ now: T, limit: 10, leaseMs: 1000, leaseToken: "b", maxAttempts: 3 });
+        await store.forTenant(DEFAULT_TENANT).finishDelivery({ ...delivery!, status: "pending", attempts: 2, nextAttemptAt: T, updatedAt: T }, "b");
+        expect(await store.claimDeliveries({ now: T, limit: 10, leaseMs: 1000, leaseToken: "c", maxAttempts: 3 })).toHaveLength(1);
+        clock.advance(1001);
+        expect(await d.deliverDue()).toBe(0);
+        expect(await store.forTenant(DEFAULT_TENANT).getDelivery(x.id, delivery!.id)).toMatchObject({ status: "dead", attempts: 3, lastError: "the sender of the last attempt lost its lease" });
+        expect(calls).toEqual([]);
+      });
+
+      it("a disabled or deleted webhook's deliveries aren't sent", async () => {
+        await store.forTenant(DEFAULT_TENANT).insertWebhook({ id: "off", url: "https://example.test/off", secret: "s", events: ["*"], queues: [], enabled: false, createdAt: T, previousSecret: null, previousSecretExpiresAt: null });
+        await store.forTenant(DEFAULT_TENANT).insertDelivery({
+          id: "d1",
+          webhookId: "off",
+          event: "job.completed",
+          body: "{}",
+          status: "pending",
+          attempts: 0,
+          lastStatusCode: null,
+          lastError: null,
+          nextAttemptAt: T,
+          createdAt: T,
+          updatedAt: T,
+          eventUid: null,
+          orderKey: null,
+          seq: null,
+          traceparent: null,
+        });
+        expect(await d.deliverDue()).toBe(0);
+        expect(calls).toEqual([]);
+      });
+    });
+
+    it("metrics: deliveries by status (dead shown as failed), and this process's attempts", async () => {
+      await hook({ events: ["job.enqueued"] });
+      await conveyor.enqueue({ queue: "q", name: "ok" });
+      await conveyor.enqueue({ queue: "q", name: "bad" });
+      respond = (call) => new Response("", { status: JSON.parse(call.body).data.name === "bad" ? 500 : 200 });
+      await pump();
+      for (let i = 0; i < 2; i++) {
+        clock.advance(60_000);
+        await d.deliverDue();
+      }
+      const text = await conveyorMetrics(conveyor, { webhooks: d }).render();
+      const line = (prefix: string) => text.split("\n").find((l) => l.startsWith(prefix));
+      expect(line('conveyor_webhook_deliveries{status="succeeded"}')).toBe('conveyor_webhook_deliveries{status="succeeded"} 1');
+      expect(line('conveyor_webhook_deliveries{status="failed"}')).toBe('conveyor_webhook_deliveries{status="failed"} 1');
+      expect(line('conveyor_webhook_deliveries{status="pending"}')).toBe('conveyor_webhook_deliveries{status="pending"} 0');
+      expect(line('conveyor_webhook_attempts_total{outcome="succeeded"}')).toBe('conveyor_webhook_attempts_total{outcome="succeeded"} 1');
+      expect(line('conveyor_webhook_attempts_total{outcome="failed"}')).toBe('conveyor_webhook_attempts_total{outcome="failed"} 3');
+    });
+
+    it("start() runs fan-out and delivery on its own; stop() waits for the pass in progress", async () => {
+      await hook({ events: ["job.enqueued"] });
+      const loop = new WebhookDispatcher(conveyor, async (url, init) => (calls.push({ url, headers: init.headers as Record<string, string>, body: String(init.body), signal: init.signal! }), new Response("ok")), { pollMs: 10 });
+      loop.start();
+      await conveyor.enqueue({ queue: "q", name: "x" });
+      const deadline = Date.now() + 5000;
+      while (calls.length === 0 && Date.now() < deadline) {
+        await store.sequenceEvents(100);
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await loop.stop();
+      expect(calls).toHaveLength(1);
+      await loop.stop(); // again: fine
+    });
   });
-
-  // Previously a deleted webhook kept receiving retries until it ran out of attempts.
-  it("stops retrying when the webhook is deleted", async () => {
-    const { d, calls, hook, respond } = await dispatcher({ webhookMaxAttempts: 5 });
-    const h = await hook();
-    respond(() => new Response("down", { status: 503 }));
-    await d.dispatch("job.completed", job());
-    await d.remove(h.id);
-    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
-    expect(calls).toHaveLength(1);
-  });
-
-  it("stops retrying when the webhook is disabled", async () => {
-    const { d, calls, conveyor, hook, respond } = await dispatcher({ webhookMaxAttempts: 5 });
-    const h = await hook();
-    respond(() => new Response("down", { status: 503 }));
-    await d.dispatch("job.completed", job());
-    // No API disables a webhook yet; rewrite the row as another process might.
-    await conveyor.store.deleteWebhook(h.id);
-    await conveyor.store.insertWebhook({ ...h, enabled: false });
-    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
-    expect(calls).toHaveLength(1);
-  });
-
-  it("stop() cancels pending retries, stops listening and waits for deliveries in flight", async () => {
-    const { d, calls, conveyor, hook, respond } = await dispatcher({ webhookMaxAttempts: 5 });
-    await hook();
-    d.start();
-    respond(() => new Response("down", { status: 503 }));
-    await d.dispatch("job.completed", job());
-
-    let finish!: () => void;
-    respond(() => new Promise((r) => (finish = () => r(new Response("ok")))));
-    await conveyor.enqueue({ queue: "q", name: "x" }); // in flight until finish()
-    await flush();
-    let stopped = false;
-    const stopping = d.stop().then(() => (stopped = true));
-    await flush();
-    expect(stopped).toBe(false);
-    finish();
-    await stopping;
-
-    const before = calls.length;
-    await conveyor.enqueue({ queue: "q", name: "x" });
-    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
-    expect(calls.length).toBe(before);
-  });
-
-  it("logs a dispatch that fails before sending instead of throwing", async () => {
-    const { d, conveyor, records, hook } = await dispatcher();
-    await hook();
-    d.start();
-    vi.spyOn(conveyor.store, "insertDelivery").mockRejectedValueOnce(new Error("disk full"));
-    await conveyor.enqueue({ queue: "q", name: "x" });
-    await flush();
-    expect(records).toContainEqual(expect.objectContaining({ level: "error", msg: "webhook dispatch failed", err: expect.objectContaining({ message: "disk full" }) }));
-    await d.stop();
-  });
-});
+}

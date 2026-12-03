@@ -1,7 +1,7 @@
 // A flow's verdict (flow.completed / flow.failed): when it is recorded, that it is recorded
-// once, and how it is delivered to webhooks. Verdicts are delivered from the database, so
-// these tests call deliverFlowOutcomes() directly with a fake fetch; the last one runs the
-// dispatcher on fake timers to check it polls and wakes up by itself.
+// once, and how it is delivered to webhooks. A verdict is an event in the event log, delivered
+// like any other: these tests run the dispatcher's passes (fan-out, delivery) directly with a
+// fake fetch.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Broker } from "../../src/broker/broker.js";
 import { Conveyor } from "../../src/core/conveyor.js";
@@ -123,32 +123,43 @@ describe("flow verdicts", () => {
 });
 
 describe("delivering verdicts to webhooks", () => {
+  /** Fan out and deliver until nothing is left to send (as the dispatcher's loop does). */
+  const pump = async (...ds: WebhookDispatcher[]) => {
+    for (const d of ds) await d.fanOut();
+    for (const d of ds) while ((await d.deliverDue()) > 0);
+  };
+
   it("delivers each verdict once, to the webhooks subscribed to it, with the flow in the body", async () => {
     const { conveyor, d, calls, finish, clock } = await ctx();
-    const hooks = await Promise.all([
-      d.create({ url: "https://example.test/all", events: ["*"] }),
-      d.create({ url: "https://example.test/completed", events: ["flow.completed"] }),
-      d.create({ url: "https://example.test/failed", events: ["flow.failed"] }),
-      d.create({ url: "https://example.test/jobs-only", events: ["job.completed"] }),
-      d.create({ url: "https://example.test/q2", events: ["*"], queues: ["q2"] }),
-      d.create({ url: "https://example.test/elsewhere", events: ["*"], queues: ["elsewhere"] }),
-    ]);
+    const hooks = [];
+    for (const [url, events, queues] of [
+      ["all", ["*"], []],
+      ["completed", ["flow.completed"], []],
+      ["failed", ["flow.failed"], []],
+      ["jobs-only", ["job.completed"], []],
+      ["q2", ["*"], ["q2"]],
+      ["elsewhere", ["*"], ["elsewhere"]],
+    ] as const) {
+      hooks.push(await d.create({ url: `https://example.test/${url}`, events: [...events], queues: [...queues] }));
+    }
     const flow = await conveyor.enqueueFlow({ jobs: [node("a"), node("b", ["a"], { queue: "q2" })] });
     await finish();
     clock.advance(5);
     await finish("complete", "q2");
     clock.advance(5);
 
-    expect(await d.deliverFlowOutcomes()).toBe(1);
-    expect(await d.deliverFlowOutcomes()).toBe(0); // claimed: never delivered again
+    await pump(d);
+    await pump(d); // nothing more: each verdict once
+    const verdicts = calls.filter((c) => c.event.startsWith("flow."));
     // "*", flow.completed, and the hook for q2 (one of the flow's queues).
-    expect(calls).toHaveLength(3);
-    const [first] = calls;
+    expect(verdicts).toHaveLength(3);
+    const [event] = (await conveyor.store.listEvents()).filter((e) => e.type === "flow.completed");
     const jobs = (await conveyor.getFlow(flow.id)).jobs;
-    expect(first!.body).toEqual({
-      id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    expect(verdicts[0]!.body).toEqual({
+      id: event!.uid,
       event: "flow.completed",
-      createdAt: new Date(clock.now()).toISOString(),
+      position: event!.position,
+      createdAt: new Date(clock.now() - 5).toISOString(),
       data: {
         id: flow.id,
         reason: null,
@@ -160,7 +171,7 @@ describe("delivering verdicts to webhooks", () => {
       },
     });
     const byHook = new Map<string, number>();
-    for (const h of hooks) byHook.set(h.url, (await d.deliveries(h.id)).length);
+    for (const h of hooks) byHook.set(h.url, (await d.deliveries(h.id)).filter((x) => x.event.startsWith("flow.")).length);
     expect(Object.fromEntries(byHook)).toEqual({
       "https://example.test/all": 1,
       "https://example.test/completed": 1,
@@ -169,99 +180,40 @@ describe("delivering verdicts to webhooks", () => {
       "https://example.test/q2": 1,
       "https://example.test/elsewhere": 0,
     });
-    expect((await d.deliveries(hooks[0]!.id))[0]).toMatchObject({ event: "flow.completed", status: "succeeded", attempts: 1 });
-    expect((await conveyor.getFlow(flow.id)).outcome?.dispatchedAt).toBe(clock.now());
+    expect((await d.deliveries(hooks[1]!.id))[0]).toMatchObject({ event: "flow.completed", status: "succeeded", attempts: 1 });
   });
 
-  it("claims a verdict even when no webhook wants it, so it isn't looked at again", async () => {
+  it("two dispatchers on the same database deliver a verdict once", async () => {
     const { conveyor, d, calls, finish } = await ctx();
-    const flow = await conveyor.enqueueFlow({ jobs: [node("a")] });
-    await finish("die");
-    expect(await d.deliverFlowOutcomes()).toBe(1);
-    expect(calls).toEqual([]);
-    expect(await conveyor.system.listPendingFlowOutcomes(10)).toEqual([]);
-    expect((await conveyor.getFlow(flow.id)).outcome).toMatchObject({ event: "flow.failed", dispatchedAt: expect.any(Number) });
-  });
-
-  it("a second dispatcher on the same database doesn't deliver a verdict the first claimed", async () => {
-    const { conveyor, d, calls, finish } = await ctx();
-    await d.create({ url: "https://example.test/all", events: ["*"] });
+    await d.create({ url: "https://example.test/flows", events: ["flow.completed"] });
     await conveyor.enqueueFlow({ jobs: [node("a")] });
     await finish();
     const otherCalls: unknown[] = [];
     const other = new WebhookDispatcher(conveyor, async () => (otherCalls.push(1), new Response("ok")));
-    const results = await Promise.all([d.deliverFlowOutcomes(), other.deliverFlowOutcomes()]);
-    expect(results.sort()).toEqual([0, 1]);
+    await Promise.all([d.fanOut(), other.fanOut()]);
+    await Promise.all([d.deliverDue(), other.deliverDue()]);
+    await pump(d, other);
     expect(calls.length + otherCalls.length).toBe(1);
   });
 
   it("retries a failed delivery like any other", async () => {
-    vi.useFakeTimers();
     const { conveyor, d, finish } = await ctx();
     const hook = await d.create({ url: "https://example.test/all", events: ["flow.completed"] });
     const flaky = new WebhookDispatcher(conveyor, async () => new Response("down", { status: 503 }));
     await conveyor.enqueueFlow({ jobs: [node("a")] });
     await finish();
-    expect(await flaky.deliverFlowOutcomes()).toBe(1);
+    await pump(flaky);
     expect((await d.deliveries(hook.id))[0]).toMatchObject({ status: "pending", attempts: 1, lastStatusCode: 503 });
-    await flaky.stop();
   });
 
-  it("once started, delivers verdicts recorded here at once, and others at the next poll", async () => {
-    vi.useFakeTimers();
-    const { conveyor, d, calls, finish } = await ctx();
+  it("delivers a verdict recorded by another process (another Conveyor and event bus on the same database)", async () => {
+    const { conveyor, d, calls } = await ctx();
     await d.create({ url: "https://example.test/all", events: ["flow.completed", "flow.failed"] });
-    d.start();
-    await vi.advanceTimersByTimeAsync(0);
-    await conveyor.enqueueFlow({ jobs: [node("a")] });
-    await finish(); // recorded in this process: the event wakes the dispatcher
-    await vi.advanceTimersByTimeAsync(0);
-    expect(calls.map((c) => c.event)).toEqual(["flow.completed"]);
-
-    // Recorded by "another process": a Conveyor with its own event bus on the same store.
     const elsewhere = new Conveyor({ store: conveyor.system, clock: conveyor.clock });
     const flow = await elsewhere.enqueueFlow({ jobs: [node("b")] });
     const lease = (await new Broker(elsewhere).claim(["q"], "w"))!;
     await new Broker(elsewhere).fail(lease.job.id, lease.token, "boom", { unrecoverable: true });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(calls).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(calls.map((c) => [c.event, c.body.data.id])).toEqual([
-      ["flow.completed", expect.any(String)],
-      ["flow.failed", flow.id],
-    ]);
-    await d.stop();
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it("a verdict recorded while a delivery is in flight is delivered right after it", async () => {
-    vi.useFakeTimers();
-    const { conveyor, broker } = await ctx();
-    const calls: string[] = [];
-    let release!: () => void;
-    const slow = new Promise<void>((r) => (release = r));
-    const d = new WebhookDispatcher(conveyor, async (_url, init) => {
-      calls.push(JSON.parse(String(init.body)).data.id);
-      if (calls.length === 1) await slow;
-      return new Response("ok");
-    });
-    await d.create({ url: "https://example.test/flows", events: ["flow.completed", "flow.failed"] });
-    d.start();
-    const first = await conveyor.enqueueFlow({ jobs: [node("a")] });
-    const second = await conveyor.enqueueFlow({ jobs: [node("b", undefined, { queue: "q2" })] });
-    const finishIn = async (queue: string) => {
-      const lease = (await broker.claim([queue], "w"))!;
-      await broker.complete(lease.job.id, lease.token);
-    };
-    await finishIn("q");
-    await vi.advanceTimersByTimeAsync(0);
-    expect(calls).toEqual([first.id]); // and still waiting for the response
-    await finishIn("q2"); // wakes the dispatcher while it is busy
-    await vi.advanceTimersByTimeAsync(0);
-    expect(calls).toEqual([first.id]);
-    release();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(calls).toEqual([first.id, second.id]); // without waiting for the next poll
-    await d.stop();
+    await pump(d);
+    expect(calls.map((c) => [c.event, c.body.data.id])).toEqual([["flow.failed", flow.id]]);
   });
 });

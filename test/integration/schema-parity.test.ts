@@ -125,11 +125,13 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
   let pgStore: PostgresStore;
   let sqlite: Schema;
   let postgres: Schema;
+  let sqliteEventsSql: string;
 
   beforeAll(async () => {
     const s = new SqliteStore();
     expect(await s.migrate()).toBe(SCHEMA_VERSION);
     sqlite = sqliteSchema(s);
+    sqliteEventsSql = String((s.db.prepare("SELECT sql FROM sqlite_master WHERE name = 'events'").get() as { sql: string }).sql);
     await s.close();
     pg = await createPGlite();
     const p = (pgStore = new PostgresStore({ db: pgliteDb(pg, { shared: true }), schema: "parity" }));
@@ -164,7 +166,13 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
 
   it("has the same primary keys, unique constraints (partial where SQLite's are) and foreign keys", () => {
     expect(postgres.primaryKeys).toEqual(sqlite.primaryKeys);
-    expect(postgres.unique).toEqual(sqlite.unique);
+    // The one difference: SQLite gives an event's position on insert and makes it the row id
+    // (CHECK (position = id)), so it is unique through the primary key, without an index of its
+    // own (one page less written per commit). PostgreSQL gives positions after commit, in a
+    // column with a unique index.
+    expect(postgres.unique).toContain("events(position)");
+    expect(postgres.unique.filter((u) => u !== "events(position)")).toEqual(sqlite.unique);
+    expect(sqliteEventsSql).toContain("CHECK (position = id)");
     expect(postgres.foreignKeys).toEqual(sqlite.foreignKeys);
   });
 
@@ -172,10 +180,17 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
     const TENANT_TABLES = ["api_tokens", "flow_events", "job_dependencies", "jobs", "queues", "schedules", "webhooks"];
     // audit_log has a tenant too, created with it (NOT NULL, and a CHECK against '' on both), and
     // an append-only trigger instead of the per-column ones: no row of it changes at all.
-    const WITH_TENANT = [...TENANT_TABLES, "audit_log"].sort();
+    // The event log's tables (schema version 12) carry a tenant as well: an event's is never empty
+    // and never changes (a trigger, like the rows' above); a consumer's may be empty (a system
+    // consumer: the metrics folder); folded samples are per tenant (never empty).
+    const EVENT_TABLES = ["event_consumers", "events", "metric_samples"];
+    const WITH_TENANT = [...TENANT_TABLES, "audit_log", ...EVENT_TABLES].sort();
+    const NOT_EMPTY = WITH_TENANT.filter((t) => t !== "event_consumers");
     const APPEND_ONLY = "audit_log: audit_log_append_only";
     // The other guards, the same on both: the audit log's deletes only by retention (and its
     // cutoff only moving forward), and dependency edges within one tenant.
+    // SQLite alone: the high-water mark of the event positions, saved as the newest events are deleted.
+    const SQLITE_ONLY = "events: events_high_water";
     const OTHER_GUARDS = [
       APPEND_ONLY,
       "audit_log: audit_log_delete_retained",
@@ -198,7 +213,7 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
 
     it("guards every tenant-scoped table with the same triggers: no row changes tenant, on either", () => {
       const immutable = (s: Schema) => s.triggers.filter((t) => t.endsWith("_tenant_immutable"));
-      expect(immutable(sqlite)).toEqual(TENANT_TABLES.map((t) => `${t}: ${t}_tenant_immutable`));
+      expect(immutable(sqlite)).toEqual([...TENANT_TABLES, "events"].sort().map((t) => `${t}: ${t}_tenant_immutable`));
       expect(immutable(postgres)).toEqual(immutable(sqlite));
       // Every trigger is one of these, the audit log's (or SQLite's "required" below): none unaccounted for.
       expect(postgres.triggers).toEqual([...immutable(postgres), ...OTHER_GUARDS].sort());
@@ -212,7 +227,7 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
             WHERE ns.nspname = 'parity' AND c.contype = 'c' AND c.conname LIKE '%tenant_id_not_empty' ORDER BY t.relname`,
         )
       ).rows.map((r) => `${String(r.relname)}: ${String(r.conname)}`);
-      expect(checks).toEqual(WITH_TENANT.map((t) => `${t}: ${t}_tenant_id_not_empty`));
+      expect(checks).toEqual(NOT_EMPTY.map((t) => `${t}: ${t}_tenant_id_not_empty`));
       expect(sqlite.triggers.filter((t) => t.endsWith("_tenant_required"))).toEqual(TENANT_TABLES.map((t) => `${t}: ${t}_tenant_required`));
     });
 
@@ -226,7 +241,7 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
       // rebuilt ones (queues, schedules) have none. Every table has the trigger either way.
       for (const t of TENANT_TABLES) expect([null, "''"], t).toContain(sqlite.tenantDefaults[t]);
       expect(sqlite.triggers.filter((t) => t.endsWith("_tenant_required"))).toEqual(TENANT_TABLES.map((t) => `${t}: ${t}_tenant_required`));
-      expect(sqlite.triggers).toEqual([...sqlite.triggers.filter((t) => t.endsWith("_tenant_required")), ...sqlite.triggers.filter((t) => t.endsWith("_tenant_immutable")), ...OTHER_GUARDS].sort());
+      expect(sqlite.triggers).toEqual([...sqlite.triggers.filter((t) => t.endsWith("_tenant_required")), ...sqlite.triggers.filter((t) => t.endsWith("_tenant_immutable")), ...OTHER_GUARDS, SQLITE_ONLY].sort());
     });
   });
 });

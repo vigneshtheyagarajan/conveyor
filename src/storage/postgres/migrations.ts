@@ -342,6 +342,69 @@ CREATE UNIQUE INDEX idx_jobs_unique_unfinished ON {{schema}}.jobs (tenant_id, qu
   WHERE unique_key IS NOT NULL AND state IN ('blocked', 'delayed', 'waiting', 'active');
 `,
   },
+  {
+    // The event log (SQLite migration 12). Here position is assigned after commit by
+    // PostgresStore.sequenceEvents: identity values are drawn at insert, and transactions commit
+    // in any order, so ids are not the order in which events become visible. Rows waiting for a
+    // position are found through idx_events_unsequenced.
+    version: 12,
+    name: "event log",
+    sql: `
+CREATE TABLE {{schema}}.events (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  position bigint UNIQUE,
+  uid text COLLATE "C" NOT NULL,
+  type text COLLATE "C" NOT NULL,
+  job_id text COLLATE "C",
+  queue text COLLATE "C",
+  flow_id text COLLATE "C",
+  order_key text COLLATE "C" NOT NULL,
+  data text NOT NULL,
+  traceparent text,
+  at bigint NOT NULL,
+  tenant_id text COLLATE "C" NOT NULL CONSTRAINT events_tenant_id_not_empty CHECK (tenant_id <> '')
+);
+CREATE TRIGGER events_tenant_immutable BEFORE UPDATE OF tenant_id ON {{schema}}.events
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.tenant_id_immutable();
+CREATE INDEX idx_events_unsequenced ON {{schema}}.events (id) WHERE position IS NULL;
+CREATE TABLE {{schema}}.event_sequence (
+  id bigint PRIMARY KEY CHECK (id = 1),
+  last_position bigint NOT NULL
+);
+CREATE TABLE {{schema}}.event_consumers (
+  name text COLLATE "C" NOT NULL,
+  position bigint NOT NULL DEFAULT 0,
+  updated_at bigint NOT NULL,
+  tenant_id text COLLATE "C" NOT NULL,
+  PRIMARY KEY (tenant_id, name)
+);
+ALTER TABLE {{schema}}.jobs ADD COLUMN traceparent text;
+ALTER TABLE {{schema}}.webhook_deliveries
+  ADD COLUMN event_uid text COLLATE "C",
+  ADD COLUMN order_key text COLLATE "C",
+  ADD COLUMN seq bigint,
+  ADD COLUMN lease_token text COLLATE "C",
+  ADD COLUMN lease_expires_at bigint,
+  ADD COLUMN traceparent text;
+CREATE TABLE {{schema}}.metric_samples (
+  tenant_id text COLLATE "C" NOT NULL CONSTRAINT metric_samples_tenant_id_not_empty CHECK (tenant_id <> ''),
+  name text COLLATE "C" NOT NULL,
+  queue text COLLATE "C" NOT NULL,
+  labels text COLLATE "C" NOT NULL,
+  le text COLLATE "C" NOT NULL,
+  value double precision NOT NULL,
+  PRIMARY KEY (tenant_id, name, queue, labels, le)
+);
+CREATE INDEX idx_deliveries_order ON {{schema}}.webhook_deliveries (webhook_id, order_key, seq) WHERE status = 'pending';
+-- Flow verdicts not delivered yet: into the log (SQLite migration 12); the sequencer numbers them.
+INSERT INTO {{schema}}.events (uid, type, job_id, flow_id, order_key, data, at, tenant_id)
+  SELECT gen_random_uuid()::text, event, job_id, flow_id, 'flow:' || flow_id,
+         json_build_object('tenantId', tenant_id, 'flowId', flow_id, 'event', event, 'reason', reason, 'jobId', job_id, 'at', at)::text, at, tenant_id
+    FROM {{schema}}.flow_events WHERE dispatched_at IS NULL ORDER BY at, flow_id;
+UPDATE {{schema}}.flow_events SET dispatched_at = at WHERE dispatched_at IS NULL;
+DROP INDEX {{schema}}.idx_flow_events_pending;
+`,
+  },
 ]);
 
 /** Where the runner records applied migrations (the same columns as SQLite's). */

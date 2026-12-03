@@ -14,9 +14,39 @@ export interface ConveyorConfig {
   reaperIntervalMs: number;
   schedulerIntervalMs: number;
   webhookTimeoutMs: number;
+  /** Attempts per webhook delivery; after the last one fails, the delivery is dead ("failed" in the API). */
   webhookMaxAttempts: number;
+  /** First retry delay of a failed webhook delivery; each retry waits twice as long (with jitter), up to webhookRetryMaxMs. */
+  webhookRetryBaseMs: number;
+  webhookRetryMaxMs: number;
   /** Completed and cancelled jobs older than this are deleted by the janitor (dead jobs are kept). 0 disables. */
   retentionMs: number;
+  /**
+   * Events older than this are deleted from the event log once every consumer has processed
+   * them (never before). 0: processed events are kept (the row cap still applies).
+   */
+  eventRetentionMs: number;
+  /**
+   * Size guard of the event log: above this many rows, processed events are deleted oldest first
+   * even within the retention window. Unprocessed events are never deleted: if they alone are
+   * over the cap, it is only reported (a warning and a gauge). 0: no cap.
+   */
+  eventMaxRows: number;
+  /** PostgreSQL: how often the sequencer looks for events to give positions to, between nudges. */
+  eventPollMs: number;
+  /** Warn when an event consumer's oldest unprocessed event is older than this. 0: never. */
+  eventBacklogWarnMs: number;
+  /** Event streams (GET /v1/events) a serve process keeps open at once; more are refused with 503. */
+  streamMaxConnections: number;
+  /** An event stream whose client has not read this many bytes yet is closed (the client is too slow). */
+  streamMaxBufferBytes: number;
+  /** How often an event stream sends a heartbeat comment. */
+  streamHeartbeatMs: number;
+  /**
+   * The most distinct queue labels the folded metrics (counters and histograms by queue) keep;
+   * queues seen after that are counted as queue="other". Bounds the number of series.
+   */
+  metricsMaxQueues: number;
   maxPayloadBytes: number;
   /**
    * A postgres:// or postgresql:// URL: use PostgreSQL instead of the SQLite file at `dbPath`.
@@ -93,7 +123,17 @@ export const DEFAULT_CONFIG: ConveyorConfig = {
   schedulerIntervalMs: 1_000,
   webhookTimeoutMs: 5_000,
   webhookMaxAttempts: 5,
+  webhookRetryBaseMs: 2_000,
+  webhookRetryMaxMs: 300_000,
   retentionMs: 7 * 24 * 60 * 60 * 1000,
+  eventRetentionMs: 7 * 24 * 60 * 60 * 1000,
+  eventMaxRows: 1_000_000,
+  eventPollMs: 250,
+  eventBacklogWarnMs: 10 * 60 * 1000,
+  streamMaxConnections: 100,
+  streamMaxBufferBytes: 1024 * 1024,
+  streamHeartbeatMs: 15_000,
+  metricsMaxQueues: 100,
   maxPayloadBytes: 256 * 1024,
   databaseUrl: null,
   databaseSchema: "conveyor",
@@ -129,10 +169,20 @@ const NUMBER_SETTINGS: { key: NumericKey; env: string; min: number; max: number 
   { key: "schedulerIntervalMs", env: "CONVEYOR_SCHEDULER_INTERVAL_MS", min: 1, max: MAX_TIMER_MS },
   { key: "webhookTimeoutMs", env: "CONVEYOR_WEBHOOK_TIMEOUT_MS", min: 1, max: MAX_TIMER_MS },
   { key: "webhookMaxAttempts", env: "CONVEYOR_WEBHOOK_MAX_ATTEMPTS", min: 1, max: Number.MAX_SAFE_INTEGER },
+  { key: "webhookRetryBaseMs", env: "CONVEYOR_WEBHOOK_RETRY_BASE_MS", min: 1, max: MAX_TIMER_MS },
+  { key: "webhookRetryMaxMs", env: "CONVEYOR_WEBHOOK_RETRY_MAX_MS", min: 1, max: MAX_TIMER_MS },
   // 0 disables retention.
   { key: "retentionMs", env: "CONVEYOR_RETENTION_MS", min: 0, max: Number.MAX_SAFE_INTEGER },
   // 0 keeps the audit log forever.
   { key: "auditRetentionMs", env: "CONVEYOR_AUDIT_RETENTION_MS", min: 0, max: Number.MAX_SAFE_INTEGER },
+  { key: "eventRetentionMs", env: "CONVEYOR_EVENT_RETENTION_MS", min: 0, max: Number.MAX_SAFE_INTEGER },
+  { key: "eventMaxRows", env: "CONVEYOR_EVENT_MAX_ROWS", min: 0, max: Number.MAX_SAFE_INTEGER },
+  { key: "eventPollMs", env: "CONVEYOR_EVENT_POLL_MS", min: 1, max: MAX_TIMER_MS },
+  { key: "eventBacklogWarnMs", env: "CONVEYOR_EVENT_BACKLOG_WARN_MS", min: 0, max: Number.MAX_SAFE_INTEGER },
+  { key: "streamMaxConnections", env: "CONVEYOR_STREAM_MAX_CONNECTIONS", min: 1, max: 100_000 },
+  { key: "streamMaxBufferBytes", env: "CONVEYOR_STREAM_MAX_BUFFER_BYTES", min: 1024, max: Number.MAX_SAFE_INTEGER },
+  { key: "streamHeartbeatMs", env: "CONVEYOR_STREAM_HEARTBEAT_MS", min: 1, max: MAX_TIMER_MS },
+  { key: "metricsMaxQueues", env: "CONVEYOR_METRICS_MAX_QUEUES", min: 1, max: 100_000 },
   { key: "maxPayloadBytes", env: "CONVEYOR_MAX_PAYLOAD_BYTES", min: 1, max: Number.MAX_SAFE_INTEGER },
   { key: "databasePoolSize", env: "CONVEYOR_DATABASE_POOL_SIZE", min: 1, max: 1000 },
   { key: "databaseConnectTimeoutMs", env: "CONVEYOR_DATABASE_CONNECT_TIMEOUT_MS", min: 1, max: MAX_TIMER_MS },

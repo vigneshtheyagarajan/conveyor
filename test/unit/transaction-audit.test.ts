@@ -42,7 +42,11 @@ export function audit(file: string, source: string): Finding[] {
   // Functions by name: class methods, function declarations, and `const f = (...) => ...`.
   const functions = new Map<string, Fn>();
   (function collect(n: ts.Node) {
-    if ((ts.isMethodDeclaration(n) || ts.isFunctionDeclaration(n)) && n.name && n.body) functions.set(n.name.getText(sf), n);
+    if ((ts.isMethodDeclaration(n) || ts.isFunctionDeclaration(n)) && n.name && n.body) {
+      functions.set(n.name.getText(sf), n);
+      // The event log's helper (PgEventLog) shares the file with the stores, and its methods share names with theirs.
+      if (ts.isClassDeclaration(n.parent) && n.parent.name?.text === "PgEventLog") functions.set(`PgEventLog.${n.name.getText(sf)}`, n);
+    }
     if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && (ts.isArrowFunction(n.initializer) || ts.isFunctionExpression(n.initializer))) {
       functions.set(n.name.text, n.initializer);
     }
@@ -91,8 +95,10 @@ export function audit(file: string, source: string): Finding[] {
     }
     // A helper of this store (`this.helper(tx)`), or of one of its tenant views
     // (`this.view(tenant).helper(tx)`: PostgresTenantStore, in the same file).
+    // Or of the event log it shares (`this.log.recordEvents(tx, ...)`: PgEventLog).
     const viaView = /^this\.view\([^()]*\)\.(\w+)$/.exec(callee);
-    const name = viaView ? viaView[1]! : callee.startsWith("this.") ? callee.slice(5) : callee;
+    const viaLog = /^this\.log\.(\w+)$/.exec(callee);
+    const name = viaLog ? `PgEventLog.${viaLog[1]}` : viaView ? viaView[1]! : callee.startsWith("this.") ? callee.slice(5) : callee;
     const fn = functions.get(name);
     if (!fn) return false;
     // The client passed on: which of the helper's parameters receive it.

@@ -5,7 +5,7 @@ import type { Json } from "../../util/json.js";
 import { asObject, bool, int, str, strArray } from "../../util/validate.js";
 import { createToken, MAX_TOKEN_GRACE_SEC, revokeToken, rotateToken } from "../auth.js";
 import { actorOf, tenantOf, type Router } from "../router.js";
-import { scheduleView, tokenView, webhookView } from "../serialize.js";
+import { deliveryView, scheduleView, tokenView, webhookView } from "../serialize.js";
 import { MAX_SECRET_GRACE_SEC } from "../../webhooks/dispatcher.js";
 
 export function registerScheduleRoutes(router: Router): void {
@@ -118,7 +118,15 @@ export function registerWebhookRoutes(router: Router): void {
 
   router.get(
     "/v1/webhooks/:id/deliveries",
-    async (ctx) => ({ body: { items: await tenantOf(ctx).webhooks.deliveries(ctx.params.id!) } }),
+    async (ctx) => ({ body: { items: (await tenantOf(ctx).webhooks.deliveries(ctx.params.id!)).map(deliveryView) } }),
+    "admin",
+  );
+
+  // Send a delivery again (typically a failed one), as a fresh delivery with its own attempts. Only
+  // this tenant's webhooks' deliveries can be found.
+  router.post(
+    "/v1/webhooks/:id/deliveries/:deliveryId/redeliver",
+    async (ctx) => ({ status: 201, body: deliveryView(await tenantOf(ctx).webhooks.redeliver(ctx.params.id!, ctx.params.deliveryId!)) }),
     "admin",
   );
 }

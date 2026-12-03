@@ -19,7 +19,9 @@
 // How a statement passes:
 //   tenant    touches a tenant table (TENANT_TABLES), its text has tenant_id (outside any
 //             conditional part), and its parameters bind this.tenantId (outside any conditional
-//             push). Where the placeholder can be matched to its parameter (`tenant_id = $n` or
+//             push). In the helpers the event log's tenant views share (SqliteConnection,
+//             PgEventLog), whose methods take the tenant as a parameter named `tenant`, that
+//             parameter stands for this.tenantId: the views pass their own. Where the placeholder can be matched to its parameter (`tenant_id = $n` or
 //             `tenant_id = ?` against a literal argument list, or the tenant_id column of an
 //             INSERT), it must be this.tenantId: "checked"; otherwise "bound".
 //   parent    touches job_events or webhook_deliveries, which have no tenant column: it must
@@ -39,10 +41,10 @@ export type Backend = "sqlite" | "postgres";
 export type Verdict = "tenant" | "parent" | "lock-key" | "control" | "exempt" | "gap";
 
 /** Tables with a tenant_id column. */
-export const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "audit_log"];
+export const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "audit_log", "events", "event_consumers", "metric_samples"];
 /** Tables without one, and the parent through which a statement must reach the tenant. */
 export const CHILD_TABLES: Record<string, string> = { job_events: "jobs", webhook_deliveries: "webhooks" };
-const ALL_TABLES = [...TENANT_TABLES, ...Object.keys(CHILD_TABLES), "tenants", "system_tokens", "audit_retention", "schema_migrations", "sqlite_master", "pg_namespace"];
+const ALL_TABLES = [...TENANT_TABLES, ...Object.keys(CHILD_TABLES), "event_sequence", "tenants", "system_tokens", "audit_retention", "schema_migrations", "sqlite_master", "pg_namespace"];
 
 export interface Exemption {
   backend: Backend;
@@ -64,7 +66,6 @@ export const EXEMPTIONS: Exemption[] = [
       { backend, at: `${store}.getTenant`, reason: "tenants registry" },
       { backend, at: `${store}.listTenants`, reason: "tenants registry" },
       { backend, at: `${store}.updateTenant`, reason: "tenants registry: status and quotas, changed by system tokens and the CLI only" },
-      { backend, at: `${store}.writeAudit`, reason: "audit entry about a tenant (its creation, status, quotas), written with the tenant's id in the change's transaction" },
       { backend, at: `${store}.listAudit`, reason: "audit log across tenants, for system tokens (optionally one tenant's)" },
       { backend, at: `${store}.deleteAuditBefore`, reason: "retention sweep of the audit log, across tenants, in small batches" },
       { backend, at: `${store}.findExpiredLeases`, reason: "sweep across active tenants: returns rows with their tenant; the reaper acts through each row's tenant view" },
@@ -72,7 +73,12 @@ export const EXEMPTIONS: Exemption[] = [
       { backend, at: `${store}.deleteFinishedBefore`, reason: "sweep across active tenants (retention), a fair share each; dependents matched within the row's tenant" },
       { backend, at: `${store}.reconcileBlocked`, reason: "sweep across active tenants: finds blocked jobs (dependencies matched within the row's tenant), settled through each tenant's view" },
       { backend, at: `${store}.findDueSchedules`, reason: "sweep across active tenants: returns schedules with their tenant; the scheduler fires each through its tenant's view" },
-      { backend, at: `${store}.listPendingFlowOutcomes`, reason: "sweep across active tenants: returns verdicts with their tenant; dispatched through each tenant's view" },
+      { backend, at: `${store}.deleteConsumer`, reason: "system consumers (tenant_id ''): the metrics folder's; a tenant's consumers are removed through its own view" },
+      { backend, at: `${store}.eventLogStats`, reason: "the event log as a whole: rows, positions and every consumer's backlog, for the log-wide gauges and the operator" },
+      { backend, at: `${store}.pruneEvents`, reason: "retention of the event log across tenants: by age and row cap, below every consumer's cursor (any tenant's)" },
+      { backend, at: `${store}.listAllWebhooks`, reason: "sweep across active tenants: returns webhooks with their tenant; the dispatcher fans out through each tenant's view" },
+      { backend, at: `${store}.claimDeliveries`, reason: "sweep across active tenants: leases due deliveries and returns them with their webhook's tenant; they are sent and recorded through each tenant's view" },
+      { backend, at: `${store}.countDeliveries`, reason: "deliveries by status across tenants, for the operator; a tenant's view counts its own" },
       { backend, at: `${store}.findPendingDeliveries`, reason: "sweep across active tenants: returns deliveries with their webhook's tenant; sent through each tenant's view" },
       { backend, at: `${store}.findTokenByHash`, reason: "token lookup by hash: authentication, before the tenant is known; the token row names its tenant" },
       { backend, at: `${store}.findCredential`, reason: "credential lookup by hash: authentication, before the tenant is known; returns the token's tenant and its status, or a system token" },
@@ -83,6 +89,23 @@ export const EXEMPTIONS: Exemption[] = [
     ];
   }),
   { backend: "postgres", at: "PostgresStore.schemaExists", reason: "migrations: whether the schema exists" },
+  { backend: "postgres", at: "PostgresStore.sequenceEvents", reason: "gives committed events their positions, every tenant's, in commit order: one global order" },
+  // The event log's helpers, shared by the store and every tenant view. Their methods take the
+  // tenant as a parameter (see the header); what is exempt is only the part that is not one tenant's.
+  ...(["SqliteConnection", "PgEventLog"] as const).flatMap((cls): Exemption[] => {
+    const backend = cls === "SqliteConnection" ? ("sqlite" as const) : ("postgres" as const);
+    return [
+      { backend, at: `${cls}.lastPosition`, reason: "the log's position counter: one global order for every tenant" },
+      { backend, at: `${cls}.listEvents`, reason: "no tenant given: every tenant's events, for the system consumers (the metrics folder), the sequencer's readers and the event stream's tail, which filter by tenant themselves" },
+      { backend, at: `${cls}.listConsumers`, reason: "no tenant given: every tenant's consumers, for the dispatcher's sweep and the log's statistics" },
+      { backend, at: `${cls}.listMetricSamples`, reason: "no tenant given: every tenant's folded samples (each carries its tenant)" },
+    ];
+  }),
+  { backend: "sqlite", at: "SqliteConnection.registerConsumer", reason: "the oldest event in the log: where a new consumer of any tenant starts (a position, not a row)" },
+  { backend: "postgres", at: "PgEventLog.consumeEvents", reason: "a system consumer (tenant '') reads every tenant's events; and the log's last position, which is one global counter" },
+  { backend: "postgres", at: "PgEventLog.addMetricSamples", reason: "one statement for the samples of every tenant of a batch (a system consumer folds them): each sample is written with its own tenant" },
+  { backend: "sqlite", at: "SqliteConnection.writeEvents", reason: "writes each event with the tenant it is about (domainEventTenant), in the change's transaction" },
+  { backend: "postgres", at: "PgEventLog.recordEvents", reason: "writes each event with the tenant it is about (domainEventTenant), in the change's transaction; the history rows it carries are checked against the caller's tenant (checkTenant)" },
 ];
 
 export interface Statement {
@@ -99,6 +122,19 @@ export interface Statement {
   /** How it passes (or why it doesn't). */
   note: string;
 }
+
+/**
+ * Methods that assemble SQL from fragments at run time (a statement built by pushing pieces onto
+ * arrays, or by a helper returning text): the audit can't rebuild the statement, so its literals
+ * are accepted as fragments, and the statement itself must be exempt or delegated (see below).
+ */
+export const ASSEMBLED: Exemption[] = [
+  { backend: "postgres", at: "PgEventLog.recordEvents", reason: "the statement that records a change's events (and its history rows) is assembled from CTEs; every event is written with the tenant it is about" },
+  { backend: "postgres", at: "PgEventLog.historySql", reason: "builds the INSERT of history rows; with a tenant, rows are written only for that tenant's jobs (joined on tenant_id)" },
+];
+
+/** A tenant view's call whose SQL comes from this helper passes if it hands the helper this.tenantId. */
+const HISTORY_SQL = "this.log.historySql";
 
 export interface Forwarder {
   backend: Backend;
@@ -378,9 +414,9 @@ function tablesOf(sql: string): string[] {
  * could be matched to its parameter, "bound" where it only could be seen that both are there, or
  * a reason it doesn't.
  */
-function tenantBinding(sql: Piece, params: { sure: string[]; maybe: string[]; spread: boolean } | undefined, call: Call): { ok: boolean; how: string } {
+function tenantBinding(sql: Piece, params: { sure: string[]; maybe: string[]; spread: boolean } | undefined, call: Call): { ok: boolean; how: string; source?: string } {
   if (!/\btenant_id\b/.test(sql.sure)) return { ok: false, how: /\btenant_id\b/.test(sql.text) ? "tenant_id only in a conditional part" : "no tenant_id in the statement" };
-  const bindsTenant = (p: string) => /\bthis\.tenantId\b/.test(p);
+  const bindsTenant = (p: string) => /\bthis\.tenantId\b/.test(p) || p === "tenant";
   if (!params || !params.sure.some(bindsTenant)) return { ok: false, how: params?.maybe.some(bindsTenant) ? "this.tenantId only in a conditional push" : "this.tenantId not among the parameters" };
   // Match placeholders to parameters where the parameter list is literal and complete (and, for
   // `?`, nothing the audit couldn't rebuild comes before the placeholder in the text).
@@ -406,10 +442,13 @@ function tenantBinding(sql: Piece, params: { sure: string[]; maybe: string[]; sp
   if (positions.length > 0) {
     const bound = positions.filter((i) => params.sure[i] !== undefined && bindsTenant(params.sure[i]!));
     if (bound.length === 0) return { ok: false, how: `tenant_id placeholder bound to ${positions.map((i) => params.sure[i] ?? "nothing").join(", ")}, not this.tenantId` };
-    return { ok: true, how: "checked" };
+    return { ok: true, how: "checked", source: sourceOf(bound.map((i) => params.sure[i]!)) };
   }
-  return { ok: true, how: "bound" };
+  return { ok: true, how: "bound", source: sourceOf(params.sure.filter(bindsTenant)) };
 }
+
+/** What the tenant is, where a statement binds it: the store's own, or a helper's `tenant` parameter. */
+const sourceOf = (bound: string[]) => (bound.some((p) => /\bthis\.tenantId\b/.test(p)) ? "this.tenantId" : "the tenant parameter");
 
 const NOT_ALIAS = new Set(["where", "on", "join", "left", "right", "inner", "outer", "cross", "order", "group", "set", "using", "limit", "union", "returning", "for", "and", "or", "as", "select", "values", "natural", "full", "lateral", "having", "window", "except", "intersect", "indexed", "not"]);
 
@@ -482,13 +521,13 @@ function judge(sql: Piece, tables: string[], params: ReturnType<typeof paramText
     if (!binding.ok) return { verdict: "gap", note: binding.how };
     const loose = unconstrainedRefs(sql.sure);
     if (loose.length > 0) return { verdict: "gap", note: `not constrained to the tenant: ${loose.join(", ")}` };
-    return { verdict: "parent", note: `via ${children.map((c) => CHILD_TABLES[c]).join(", ")}: tenant_id ← this.tenantId (${binding.how})` };
+    return { verdict: "parent", note: `via ${children.map((c) => CHILD_TABLES[c]).join(", ")}: tenant_id ← ${binding.source} (${binding.how})` };
   }
   if (tables.some((t) => TENANT_TABLES.includes(t))) {
     if (!binding.ok) return { verdict: "gap", note: binding.how };
     const loose = unconstrainedRefs(sql.sure);
     if (loose.length > 0) return { verdict: "gap", note: `not constrained to the tenant: ${loose.join(", ")}` };
-    return { verdict: "tenant", note: `tenant_id ← this.tenantId (${binding.how})` };
+    return { verdict: "tenant", note: `tenant_id ← ${binding.source} (${binding.how})` };
   }
   if (tables.length === 0 && params?.sure.some((p) => /\bthis\.tenantId\b/.test(p))) return { verdict: "lock-key", note: "no table; binds this.tenantId" };
   // A tenant's own row in tenants (its quotas): id bound to this.tenantId.
@@ -500,6 +539,13 @@ function judge(sql: Piece, tables: string[], params: ReturnType<typeof paramText
   return { verdict: "gap", note: tables.length === 0 ? "no table, and this.tenantId not among the parameters" : `only ${tables.join(", ")}` };
 }
 
+/** The text of the expression a local const was initialised with (an array built by a call), if `arg` is one. */
+function localInitializer(r: Resolver, arg: ts.Expression): string | undefined {
+  if (!ts.isIdentifier(arg)) return undefined;
+  const init = r.declaration(arg)?.initializer;
+  return init ? init.getText().replace(/\s+/g, " ") : undefined;
+}
+
 /** The parameters' source texts: for a literal array or a local array (with its pushes), each element. */
 function paramTexts(r: Resolver, call: Call): { sure: string[]; maybe: string[]; spread: boolean } | undefined {
   const text = (e: ts.Expression) => e.getText().replace(/\s+/g, " ");
@@ -507,7 +553,7 @@ function paramTexts(r: Resolver, call: Call): { sure: string[]; maybe: string[];
   if (call.style === "array") {
     const arg = call.params[0];
     if (!arg) return { sure: [], maybe: [], spread: false };
-    return r.arrayItems(arg, text) ?? { sure: [text(arg)], maybe: [], spread: true };
+    return r.arrayItems(arg, text) ?? { sure: [localInitializer(r, arg) ?? text(arg)], maybe: [], spread: true };
   }
   const out = { sure: [] as string[], maybe: [] as string[], spread: false };
   for (const a of call.params) {
@@ -529,6 +575,7 @@ export function audit(sources: Record<Backend, string> = readSources(), exemptio
   const statements: Statement[] = [];
   const forwarders: Forwarder[] = [];
   const stray: Stray[] = [];
+  const usedAssembled = new Set<string>();
   for (const backend of ["sqlite", "postgres"] as const) {
     const sf = ts.createSourceFile(STORE_FILES[backend], sources[backend], ts.ScriptTarget.ES2022, true);
     const r = new Resolver(sf, backend === "postgres" ? pgTables(sf) : {});
@@ -539,6 +586,25 @@ export function audit(sources: Record<Backend, string> = readSources(), exemptio
       // A helper passing its caller's SQL on: the caller's call is the statement.
       if (ts.isIdentifier(call.sqlArg) && r.declaration(call.sqlArg) === undefined && isParameterOf(enclosingFunction(call.node)!, call.sqlArg.text)) {
         forwarders.push({ backend, at, call: call.node.getText().replace(/\s+/g, " ") });
+        continue;
+      }
+      // History rows through the shared builder: the tenant is its third argument.
+      if (ts.isCallExpression(call.sqlArg) && call.sqlArg.expression.getText() === HISTORY_SQL) {
+        const own = call.sqlArg.arguments[2]?.getText() === "this.tenantId";
+        const n = (counts.get(at) ?? 0) + 1;
+        counts.set(at, n);
+        statements.push({
+          backend,
+          file: STORE_FILES[backend],
+          id: `${at}#${n}`,
+          cls,
+          method,
+          line: sf.getLineAndCharacterOfPosition(call.node.getStart()).line + 1,
+          sql: `‹${call.sqlArg.getText().replace(/\s+/g, " ")}›`,
+          tables: ["job_events", "jobs"],
+          verdict: own ? "parent" : "gap",
+          note: own ? "via jobs: history rows from PgEventLog.historySql, written only for jobs whose tenant_id = this.tenantId (the helper's tenant argument)" : "history rows written without the tenant argument",
+        });
         continue;
       }
       const sql = r.resolve(call.sqlArg);
@@ -560,7 +626,9 @@ export function audit(sources: Record<Backend, string> = readSources(), exemptio
         const head = ts.isTemplateExpression(n) ? n.head.text : n.text;
         if (SQL_START.test(head)) {
           const { cls, method } = owner(n);
-          stray.push({ backend, at: `${cls}.${method}`, line: sf.getLineAndCharacterOfPosition(n.getStart()).line + 1, text: n.getText().replace(/\s+/g, " ").slice(0, 120) });
+          const assembled = ASSEMBLED.find((a) => a.backend === backend && a.at === `${cls}.${method}`);
+          if (assembled) usedAssembled.add(`${backend}:${assembled.at}`);
+          else stray.push({ backend, at: `${cls}.${method}`, line: sf.getLineAndCharacterOfPosition(n.getStart()).line + 1, text: n.getText().replace(/\s+/g, " ").slice(0, 120) });
         }
       }
       ts.forEachChild(n, visit);
@@ -571,7 +639,7 @@ export function audit(sources: Record<Backend, string> = readSources(), exemptio
   return {
     statements,
     gaps: statements.filter((s) => s.verdict === "gap"),
-    stale: exemptions.filter((e) => !used.has(`${e.backend}:${e.at}`)),
+    stale: [...exemptions.filter((e) => !used.has(`${e.backend}:${e.at}`)), ...ASSEMBLED.filter((a) => !usedAssembled.has(`${a.backend}:${a.at}`))],
     stray,
     forwarders,
   };

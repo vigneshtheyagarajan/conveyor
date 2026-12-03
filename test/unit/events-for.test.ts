@@ -1,0 +1,286 @@
+// eventsFor (storage/shared.ts): the one function that decides what every change records in the
+// event log and publishes on the EventBus. Pure, so every transition kind is checked here; the
+// stores' use of it (inside their transactions) is checked by test/integration/outbox-contract.ts.
+import { describe, expect, it } from "vitest";
+import { ValidationError } from "../../src/core/errors.js";
+import { busArgs, type DomainEvent } from "../../src/core/events.js";
+import type { FlowOutcome, Job, JobState } from "../../src/core/types.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
+import { defaultQueue, eventRow, eventsFor, jobSnapshot, mergeQueueSettings, type Transition } from "../../src/storage/shared.js";
+import type { JobTransition } from "../../src/storage/store.js";
+
+const T = 1_000_000;
+
+function job(id: string, over: Partial<Job> = {}): Job {
+  return {
+    tenantId: DEFAULT_TENANT,
+    id,
+    queue: "q",
+    name: "n",
+    payload: { secret: "payload" },
+    state: "waiting",
+    priority: 0,
+    attempts: 0,
+    maxAttempts: 3,
+    backoff: null,
+    timeoutMs: 0,
+    runAt: T,
+    createdAt: T,
+    updatedAt: T,
+    startedAt: null,
+    finishedAt: null,
+    workerId: null,
+    leaseToken: null,
+    leaseExpiresAt: null,
+    progress: 0,
+    result: null,
+    lastError: null,
+    uniqueKey: null,
+    scheduleId: null,
+    flowId: null,
+    flowKey: null,
+    terminatedBy: null,
+    traceparent: null,
+    ...over,
+  };
+}
+
+const dep = (j: Job, from: JobState, cause: string | null, blockedMs?: number): JobTransition => ({ job: j, from, cause, ...(blockedMs === undefined ? {} : { blockedMs }) });
+const verdict = (flowId: string, event: FlowOutcome["event"] = "flow.completed"): FlowOutcome => ({ tenantId: DEFAULT_TENANT, flowId, event, reason: null, jobId: null, at: T + 1, dispatchedAt: null });
+
+/** [type, the job's id / queue / flow id, from, cause] of each event. */
+function shape(events: DomainEvent[]): unknown[] {
+  return events.map((e) => {
+    if (e.type === "queue.paused" || e.type === "queue.resumed") return [e.type, e.queue];
+    if (e.type === "flow.completed" || e.type === "flow.failed") return [e.type, e.outcome.flowId];
+    if (e.type === "schedule.fired") return [e.type, e.job.id, e.scheduleId];
+    if (!("from" in e)) throw new Error(`unexpected event ${e.type}`);
+    return [e.type, e.job.id, e.from, e.cause];
+  });
+}
+
+describe("eventsFor", () => {
+  it("insert: job.enqueued for each inserted job, then the jobs settled in the same transaction", () => {
+    const a = job("a");
+    const b = job("b", { state: "blocked" });
+    const released = job("b", { state: "waiting", updatedAt: T + 3 });
+    const cancelled = job("c", { state: "cancelled", updatedAt: T + 3 });
+    const events = eventsFor({ kind: "insert", inserted: [a, b], settled: [dep(released, "blocked", null, 0), dep(cancelled, "blocked", "x")] });
+    expect(shape(events)).toEqual([
+      ["job.enqueued", "a", null, null],
+      ["job.enqueued", "b", null, null],
+      ["job.unblocked", "b", "blocked", null],
+      ["job.cancelled", "c", "blocked", "x"],
+    ]);
+    // Each at its job's own time: enqueued when created, settled when the store settled it.
+    expect(events.map((e) => e.at)).toEqual([T, T, T + 3, T + 3]);
+  });
+
+  it("insert of a schedule's manual run: schedule.fired right after that job's job.enqueued", () => {
+    const run = job("r", { scheduleId: "s1" });
+    const other = job("o", { scheduleId: "s2" });
+    expect(shape(eventsFor({ kind: "insert", inserted: [run, other], settled: [], firedSchedule: "s1" }))).toEqual([
+      ["job.enqueued", "r", null, null],
+      ["schedule.fired", "r", "s1"],
+      ["job.enqueued", "o", null, null],
+    ]);
+  });
+
+  it("a release without a blocked time (from another store) counts as 0 ms blocked", () => {
+    const [e] = eventsFor({ kind: "insert", inserted: [], settled: [dep(job("b"), "blocked", null)] });
+    expect(e).toMatchObject({ type: "job.unblocked", blockedMs: 0 });
+    expect(busArgs(e!)).toEqual([job("b"), 0]);
+  });
+
+  it("claim, release and promote", () => {
+    expect(eventsFor({ kind: "claim", job: job("a", { state: "active" }), workerId: "w", at: T })).toEqual([
+      { type: "job.claimed", job: job("a", { state: "active" }), from: "waiting", cause: null, workerId: "w", at: T },
+    ]);
+    expect(eventsFor({ kind: "release", job: job("a"), workerId: "w", at: T })).toEqual([{ type: "job.released", job: job("a"), from: "active", cause: null, workerId: "w", at: T }]);
+    expect(shape(eventsFor({ kind: "promote", jobs: [job("a"), job("b")], at: T }))).toEqual([
+      ["job.promoted", "a", "delayed", null],
+      ["job.promoted", "b", "delayed", null],
+    ]);
+    expect(eventsFor({ kind: "promote", jobs: [], at: T })).toEqual([]);
+  });
+
+  it("complete, dead and cancel: the job, then its dependents (unblocked, cancelled, or brought back), then flow verdicts", () => {
+    const changed = {
+      job: job("p", { state: "completed" }),
+      from: "active" as const,
+      dependents: [dep(job("c1"), "blocked", "p", 5), dep(job("c2", { state: "cancelled" }), "blocked", "p"), dep(job("c3", { state: "blocked" }), "cancelled", "p")],
+      flowOutcomes: [verdict("f")],
+      at: T,
+    };
+    const tail = [
+      ["job.unblocked", "c1", "blocked", "p"],
+      ["job.cancelled", "c2", "blocked", "p"],
+      ["job.enqueued", "c3", "cancelled", "p"],
+      ["flow.completed", "f"],
+    ];
+    expect(shape(eventsFor({ kind: "complete", ...changed }))).toEqual([["job.completed", "p", "active", null], ...tail]);
+    expect(shape(eventsFor({ kind: "dead", ...changed, error: "e" }))).toEqual([["job.failed", "p", "active", null], ["job.dead", "p", "active", null], ...tail]);
+    expect(shape(eventsFor({ kind: "cancel", ...changed, from: "waiting" }))).toEqual([["job.cancelled", "p", "waiting", null], ...tail]);
+    expect(shape(eventsFor({ kind: "retry", ...changed, from: "dead" }))).toEqual([["job.enqueued", "p", "dead", null], ...tail]);
+    const dead = eventsFor({ kind: "dead", ...changed, error: "boom" });
+    expect(dead.slice(0, 2).map(busArgs)).toEqual([
+      [changed.job, "boom"],
+      [changed.job, "boom"],
+    ]);
+  });
+
+  it("a failed attempt with attempts left: job.failed, then job.retrying with the delay", () => {
+    const events = eventsFor({ kind: "retry-scheduled", job: job("a", { state: "delayed" }), error: "e", delayMs: 250, at: T });
+    expect(shape(events)).toEqual([
+      ["job.failed", "a", "active", null],
+      ["job.retrying", "a", "active", null],
+    ]);
+    expect(busArgs(events[1]!)).toEqual([job("a", { state: "delayed" }), "e", 250]);
+  });
+
+  it("the reaper: job.reaped and job.failed, then job.retrying or (no delay) job.dead with its consequences", () => {
+    const base = { job: job("a"), from: "active" as const, dependents: [], flowOutcomes: [], error: "lease expired", at: T };
+    expect(shape(eventsFor({ kind: "reaped", ...base, delayMs: 100 }))).toEqual([
+      ["job.reaped", "a", "active", null],
+      ["job.failed", "a", "active", null],
+      ["job.retrying", "a", "active", null],
+    ]);
+    expect(shape(eventsFor({ kind: "reaped", ...base, delayMs: null, dependents: [dep(job("c", { state: "cancelled" }), "blocked", "a")], flowOutcomes: [verdict("f", "flow.failed")] }))).toEqual([
+      ["job.reaped", "a", "active", null],
+      ["job.failed", "a", "active", null],
+      ["job.dead", "a", "active", null],
+      ["job.cancelled", "c", "blocked", "a"],
+      ["flow.failed", "f"],
+    ]);
+  });
+
+  it("cancel-flow: each job cancelled directly (no cause), then the dependents outside the flow, then verdicts", () => {
+    expect(
+      shape(
+        eventsFor({
+          kind: "cancel-flow",
+          jobs: [dep(job("a", { state: "cancelled" }), "active", null), dep(job("b", { state: "cancelled" }), "blocked", null)],
+          dependents: [dep(job("x", { state: "cancelled" }), "blocked", "b")],
+          flowOutcomes: [verdict("f", "flow.failed"), verdict("g", "flow.failed")],
+          at: T,
+        }),
+      ),
+    ).toEqual([
+      ["job.cancelled", "a", "active", null],
+      ["job.cancelled", "b", "blocked", null],
+      ["job.cancelled", "x", "blocked", "b"],
+      ["flow.failed", "f"],
+      ["flow.failed", "g"],
+    ]);
+  });
+
+  it("reconcile: the jobs the sweep settled, then verdicts", () => {
+    expect(shape(eventsFor({ kind: "reconcile", jobs: [dep(job("a"), "blocked", null, 9)], flowOutcomes: [], at: T }))).toEqual([["job.unblocked", "a", "blocked", null]]);
+  });
+
+  it("schedule-fire: job.enqueued, then schedule.fired", () => {
+    const j = job("a", { scheduleId: "s" });
+    const events = eventsFor({ kind: "schedule-fire", scheduleId: "s", job: j, at: T });
+    expect(shape(events)).toEqual([
+      ["job.enqueued", "a", null, null],
+      ["schedule.fired", "a", "s"],
+    ]);
+    expect(busArgs(events[1]!)).toEqual(["s", "a", DEFAULT_TENANT]);
+  });
+
+  it("queue-update: queue.paused / queue.resumed only when `paused` was given and changed", () => {
+    const q = defaultQueue("q", T);
+    const update = (before: typeof q | undefined, patch: object, after: typeof q) => shape(eventsFor({ kind: "queue-update", tenantId: DEFAULT_TENANT, before, after, patch, at: T }));
+    expect(update(q, { paused: true }, { ...q, paused: true })).toEqual([["queue.paused", "q"]]);
+    expect(update({ ...q, paused: true }, { paused: false }, q)).toEqual([["queue.resumed", "q"]]);
+    expect(update(undefined, { paused: true }, { ...q, paused: true })).toEqual([["queue.paused", "q"]]); // no row yet: defaults (running)
+    expect(update(undefined, { paused: false }, q)).toEqual([]);
+    expect(update({ ...q, paused: true }, { paused: true }, { ...q, paused: true })).toEqual([]);
+    expect(update(q, { concurrency: 2 }, { ...q, concurrency: 2 })).toEqual([]);
+    expect(busArgs(eventsFor({ kind: "queue-update", tenantId: DEFAULT_TENANT, before: q, after: { ...q, paused: true }, patch: { paused: true }, at: T })[0]!)).toEqual(["q", DEFAULT_TENANT]);
+  });
+
+  it("every kind of transition is covered", () => {
+    // A new kind must be added to eventsFor's switch; TypeScript checks that, and this lists them.
+    const kinds: Transition["kind"][] = [
+      "insert",
+      "claim",
+      "complete",
+      "retry-scheduled",
+      "dead",
+      "reaped",
+      "cancel",
+      "cancel-flow",
+      "retry",
+      "release",
+      "promote",
+      "reconcile",
+      "schedule-fire",
+      "queue-update",
+    ];
+    expect(new Set(kinds).size).toBe(14);
+  });
+});
+
+describe("eventRow: what the log stores", () => {
+  it("keeps neither the payload nor the lease token, and the result only in job.completed", () => {
+    const active = job("a", { state: "completed", leaseToken: "secret-token", result: { r: 1 } });
+    const completed = JSON.parse(eventRow({ type: "job.completed", job: active, from: "active", cause: null, at: T }).data);
+    expect(completed.job).toEqual(jobSnapshot(active, true));
+    expect(completed.job).not.toHaveProperty("payload");
+    expect(completed.job).not.toHaveProperty("leaseToken");
+    expect(completed.job.result).toEqual({ r: 1 });
+    const cancelled = JSON.parse(eventRow({ type: "job.cancelled", job: active, from: "active", cause: null, at: T }).data);
+    expect(cancelled.job).not.toHaveProperty("result");
+  });
+
+  it("has the job, queue and flow of the event, and a key for ordering", () => {
+    const j = job("a", { flowId: "f" });
+    expect(eventRow({ type: "job.failed", job: j, from: "active", cause: null, error: "e", at: T })).toMatchObject({
+      type: "job.failed",
+      jobId: "a",
+      queue: "q",
+      flowId: "f",
+      orderKey: "job:a",
+      at: T,
+    });
+    expect(JSON.parse(eventRow({ type: "job.failed", job: j, from: "active", cause: null, error: "e", at: T }).data)).toMatchObject({ error: "e", from: "active" });
+    expect(eventRow({ type: "queue.paused", queue: "q", tenantId: DEFAULT_TENANT, at: T })).toEqual({ type: "queue.paused", jobId: null, queue: "q", flowId: null, orderKey: "queue:q", data: '{"queue":"q"}', traceparent: null, at: T });
+    expect(eventRow({ type: "flow.failed", outcome: { ...verdict("f", "flow.failed"), reason: "dead", jobId: "a" }, at: T })).toMatchObject({
+      jobId: "a",
+      flowId: "f",
+      orderKey: "flow:f",
+    });
+    expect(eventRow({ type: "schedule.fired", scheduleId: "s", job: j, at: T })).toMatchObject({ jobId: "a", orderKey: "schedule:s" });
+  });
+
+  it("carries the job's traceparent on job events and schedule.fired, none on queue and flow events", () => {
+    const tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const j = job("a", { flowId: "f", traceparent: tp });
+    expect(eventRow({ type: "job.completed", job: j, from: "active", cause: null, at: T }).traceparent).toBe(tp);
+    expect(eventRow({ type: "schedule.fired", scheduleId: "s", job: j, at: T }).traceparent).toBe(tp);
+    expect(eventRow({ type: "job.completed", job: job("b"), from: "active", cause: null, at: T }).traceparent).toBeNull();
+    expect(eventRow({ type: "flow.completed", outcome: verdict("f"), at: T }).traceparent).toBeNull();
+  });
+});
+
+describe("mergeQueueSettings", () => {
+  const q = defaultQueue("q", T);
+
+  it("applies the given settings, leaves the rest (undefined means leave it) and sets updatedAt", () => {
+    expect(mergeQueueSettings(q, { concurrency: 2, paused: undefined }, T + 1)).toEqual({ ...q, concurrency: 2, updatedAt: T + 1 });
+  });
+
+  it("checks the merged settings, so a check that compares two sees the current value of the other", () => {
+    const limited = { ...q, rateLimitMax: 5, rateLimitIntervalMs: 100 };
+    expect(() => mergeQueueSettings(limited, { rateLimitIntervalMs: 0 }, T)).toThrow(ValidationError);
+    expect(mergeQueueSettings(limited, { rateLimitMax: 0, rateLimitIntervalMs: 0 }, T)).toMatchObject({ rateLimitMax: 0, rateLimitIntervalMs: 0 });
+    expect(() => mergeQueueSettings(q, { rateLimitMax: 1 }, T)).toThrow("rateLimitIntervalMs is required when rateLimitMax is set");
+  });
+
+  it("refuses what no backend can store or that has no meaning", () => {
+    for (const patch of [{ concurrency: -1 }, { concurrency: 1.5 }, { rateLimitMax: Number.MAX_SAFE_INTEGER + 2 }, { defaultMaxAttempts: 0 }, { paused: "yes" as unknown as boolean }, { nope: 1 } as object]) {
+      expect(() => mergeQueueSettings(q, patch, T)).toThrow(ValidationError);
+    }
+  });
+});

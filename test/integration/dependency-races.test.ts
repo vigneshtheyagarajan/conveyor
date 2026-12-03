@@ -217,6 +217,8 @@ describe("two connections, one database file", { timeout: 120_000 }, () => {
     ["one completes and one dies", ["complete", "fail"], "flow.failed"],
     ["both die", ["fail", "fail"], "flow.failed"],
   ])("a flow's last two jobs finishing at the same moment: %s", (_label, ops, expected) => {
+    // Delivery: both threads run a fan-out pass (the verdict is in the event log; one cursor per
+    // webhook, held by one at a time) and a delivery pass (deliveries are leased to one at a time).
     it(`records ${expected} once, and two dispatchers deliver it once`, async () => {
       const store = conveyor.store;
       await store.insertWebhook({

@@ -35,6 +35,11 @@ export class Counter implements Metric {
     return this.values.get(key(labels)) ?? 0;
   }
 
+  /** Set the total, for a count kept elsewhere (it must only go up). */
+  setTotal(labels: Labels, total: number): void {
+    this.values.set(key(labels), total);
+  }
+
   render(): string[] {
     return [...this.values].map(([k, v]) => `${this.name}${k ? `{${k}}` : ""} ${v}`);
   }
@@ -99,6 +104,8 @@ export class Histogram implements Metric {
 
 export class MetricsRegistry {
   private metrics: Metric[] = [];
+  /** Sections rendered as they are (their own HELP and TYPE lines), after the metrics. */
+  private sections: (() => string[])[] = [];
   private collectors: (() => Promise<void>)[] = [];
 
   counter(name: string, help: string): Counter {
@@ -111,6 +118,11 @@ export class MetricsRegistry {
 
   histogram(name: string, help: string, bounds?: number[]): Histogram {
     return this.add(new Histogram(name, help, bounds));
+  }
+
+  /** Lines rendered as they are, after the metrics (for metrics kept elsewhere, with their own HELP and TYPE). */
+  section(render: () => string[]): void {
+    this.sections.push(render);
   }
 
   /** Run before each scrape to refresh gauges. */
@@ -129,6 +141,7 @@ export class MetricsRegistry {
     for (const m of this.metrics) {
       out.push(`# HELP ${m.name} ${m.help}`, `# TYPE ${m.name} ${m.type}`, ...m.render());
     }
+    for (const section of this.sections) out.push(...section());
     return out.join("\n") + "\n";
   }
 }

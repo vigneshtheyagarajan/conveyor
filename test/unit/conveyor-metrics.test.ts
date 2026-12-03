@@ -1,47 +1,89 @@
 import { describe, expect, it } from "vitest";
 import type { Conveyor } from "../../src/core/conveyor.js";
-import { EventBus } from "../../src/core/events.js";
 import type { Job, QueueCounts, QueueSettings } from "../../src/core/types.js";
 import { conveyorMetrics } from "../../src/metrics/conveyor-metrics.js";
-import { emptyCounts } from "../../src/storage/store.js";
+import { foldEvents, type MetricSample } from "../../src/metrics/fold.js";
+import type { MetricsFolder } from "../../src/metrics/folder.js";
+import { emptyCounts, type EventLogStats, type StoredEvent } from "../../src/storage/store.js";
 import { DEFAULT_TENANT, tenantId } from "../../src/core/tenant.js";
 
-function fakeConveyor(queues: Record<string, Partial<QueueCounts>>) {
-  const events = new EventBus();
+const noEvents: EventLogStats = { rows: 0, unsequenced: 0, oldestUnsequencedAt: null, lastPosition: 0, oldestPosition: null, consumers: [] };
+
+/**
+ * A conveyor whose store answers the scrape's reads. The folded metrics come from `samples` (what
+ * the stores keep in metric_samples); the folder is a stub that counts its calls.
+ */
+function fakeConveyor(queues: Record<string, Partial<QueueCounts>>, log: EventLogStats = noEvents, eventMaxRows = 1_000_000, samples: MetricSample[] = []) {
   const store = {
     listQueues: async () => Object.keys(queues).map((name) => ({ name }) as QueueSettings),
     countJobs: async (q: string) => ({ ...emptyCounts(), ...queues[q] }),
+    eventLogStats: async () => log,
+    countDeliveries: async () => ({}),
+    listMetricSamples: async () => samples,
   };
-  return { conveyor: { events, store, tenant: DEFAULT_TENANT } as unknown as Conveyor, events, queues };
+  const clock = { now: () => 100_000 };
+  const folds = { n: 0 };
+  const folder = { fold: async () => (folds.n++, 0) } as unknown as MetricsFolder;
+  return { conveyor: { store, system: store, tenant: DEFAULT_TENANT, clock, config: { eventMaxRows } } as unknown as Conveyor, queues, folder, folds };
 }
 
+let id = 0;
 const job = (over: Partial<Job>) => ({ tenantId: DEFAULT_TENANT, queue: "q", runAt: 0, startedAt: null, finishedAt: null, terminatedBy: null, ...over }) as Job;
+const ev = (type: string, j: Partial<Job> = {}, extra: Record<string, unknown> = {}): StoredEvent => ({
+  id: ++id,
+  tenantId: j.tenantId ?? DEFAULT_TENANT,
+  position: id,
+  uid: `e${id}`,
+  type,
+  jobId: "j",
+  queue: j.queue ?? "q",
+  flowId: null,
+  orderKey: "j",
+  data: { job: job(j), from: null, cause: null, ...extra } as never,
+  traceparent: null,
+  at: 0,
+});
 const line = (text: string, prefix: string) => text.split("\n").find((l) => l.startsWith(prefix));
 
+/** /metrics as it renders the samples folded from `events`. */
+async function scrape(events: StoredEvent[]): Promise<string> {
+  const { conveyor, folder } = fakeConveyor({}, noEvents, 1_000_000, foldEvents(events));
+  return conveyorMetrics(conveyor, { folder }).render();
+}
+
 describe("conveyorMetrics", () => {
-  it("counts only its own tenant's events: another tenant's queue of the same name is not in it", async () => {
-    const { conveyor, events } = fakeConveyor({});
-    const reg = conveyorMetrics(conveyor);
+  it("folds before it reads the samples at each scrape", async () => {
+    const { conveyor, folder, folds } = fakeConveyor({});
+    const reg = conveyorMetrics(conveyor, { folder });
+    await reg.render();
+    await reg.render();
+    expect(folds.n).toBe(2);
+  });
+
+  it("a tenant's registry (global: false) has only its own consumers and none of the log-wide or process-wide gauges", async () => {
     const other = tenantId("acme");
-    events.emit("job.enqueued", job({ tenantId: other }));
-    events.emit("job.completed", job({ tenantId: other, startedAt: 0, finishedAt: 1000 }));
-    events.emit("flow.completed", { tenantId: other, flowId: "f", event: "flow.completed", reason: null, jobId: null, at: 0, dispatchedAt: null });
-    events.emit("job.enqueued", job({}));
-    const text = await reg.render();
-    expect(line(text, 'conveyor_jobs_enqueued_total{queue="q"}')).toBe('conveyor_jobs_enqueued_total{queue="q"} 1');
-    expect(line(text, "conveyor_jobs_completed_total{")).toBeUndefined();
-    expect(line(text, "conveyor_flows_finished_total{")).toBeUndefined();
+    const log: EventLogStats = {
+      rows: 12,
+      unsequenced: 2,
+      oldestUnsequencedAt: null,
+      lastPosition: 40,
+      oldestPosition: 30,
+      consumers: [
+        { tenantId: DEFAULT_TENANT, name: "webhook:mine", position: 35, updatedAt: 0, backlog: 7, oldestUnprocessedAt: null },
+        { tenantId: other, name: "webhook:theirs", position: 35, updatedAt: 0, backlog: 9, oldestUnprocessedAt: null },
+        { tenantId: "" as never, name: "metrics", position: 40, updatedAt: 0, backlog: 2, oldestUnprocessedAt: null },
+      ],
+    };
+    const f = fakeConveyor({}, log);
+    const text = await conveyorMetrics(f.conveyor, { folder: f.folder, global: false }).render();
+    expect(line(text, "conveyor_event_consumer_backlog{")).toBe('conveyor_event_consumer_backlog{consumer="webhook:mine"} 7');
+    expect(text).not.toContain("webhook:theirs");
+    expect(text).not.toContain('consumer="metrics"');
+    expect(text).not.toMatch(/^conveyor_event_log_rows /m); // log-wide: declared, but no series for a tenant
   });
 
   it("counts lifecycle events per queue", async () => {
-    const { conveyor, events } = fakeConveyor({});
-    const reg = conveyorMetrics(conveyor);
-    events.emit("job.enqueued", job({}));
-    events.emit("job.enqueued", job({ queue: "other" }));
-    events.emit("job.failed", job({}), "e");
-    events.emit("job.dead", job({}), "e");
-    events.emit("job.reaped", job({}));
-    const text = await reg.render();
+    const text = await scrape([ev("job.enqueued"), ev("job.enqueued", { queue: "other" }), ev("job.failed"), ev("job.dead"), ev("job.reaped")]);
     expect(line(text, 'conveyor_jobs_enqueued_total{queue="q"}')).toBe('conveyor_jobs_enqueued_total{queue="q"} 1');
     expect(line(text, 'conveyor_jobs_enqueued_total{queue="other"}')).toBe('conveyor_jobs_enqueued_total{queue="other"} 1');
     expect(line(text, "conveyor_jobs_failed_total{")).toBe('conveyor_jobs_failed_total{queue="q"} 1');
@@ -49,29 +91,29 @@ describe("conveyorMetrics", () => {
     expect(line(text, "conveyor_jobs_reaped_total{")).toBe('conveyor_jobs_reaped_total{queue="q"} 1');
   });
 
-  it("observes wait time (run_at to claim) and duration (claim to completion) in seconds", async () => {
-    const { conveyor, events } = fakeConveyor({});
-    const reg = conveyorMetrics(conveyor);
-    events.emit("job.claimed", job({ runAt: 1000, startedAt: 3500 }), "w");
-    events.emit("job.claimed", job({ runAt: 5000, startedAt: 4000 }), "w"); // clock skew: clamp to 0
-    events.emit("job.claimed", job({ startedAt: null }), "w"); // ignored
-    events.emit("job.completed", job({ startedAt: 1000, finishedAt: 1250 }));
-    events.emit("job.completed", job({ startedAt: null, finishedAt: 1250 }));
-    const text = await reg.render();
+  it("observes wait time (run_at to start) and duration (start to completion) in seconds", async () => {
+    const text = await scrape([
+      ev("job.claimed", { runAt: 1000, startedAt: 3500 }),
+      ev("job.claimed", { runAt: 5000, startedAt: 4000 }), // clock skew: clamped to 0
+      ev("job.claimed", { startedAt: null }), // ignored
+      ev("job.completed", { startedAt: 1000, finishedAt: 1250 }),
+      ev("job.completed", { startedAt: null, finishedAt: 1250 }),
+    ]);
     expect(line(text, "conveyor_job_wait_seconds_sum")).toBe('conveyor_job_wait_seconds_sum{queue="q"} 2.5');
     expect(line(text, "conveyor_job_wait_seconds_count")).toBe('conveyor_job_wait_seconds_count{queue="q"} 2');
+    expect(line(text, 'conveyor_job_wait_seconds_bucket{queue="q",le="0.005"}')).toBe('conveyor_job_wait_seconds_bucket{queue="q",le="0.005"} 1');
+    expect(line(text, 'conveyor_job_wait_seconds_bucket{queue="q",le="2.5"}')).toBe('conveyor_job_wait_seconds_bucket{queue="q",le="2.5"} 2');
     expect(line(text, "conveyor_job_duration_seconds_sum")).toBe('conveyor_job_duration_seconds_sum{queue="q"} 0.25');
     expect(line(text, "conveyor_job_duration_seconds_count")).toBe('conveyor_job_duration_seconds_count{queue="q"} 1');
     expect(line(text, "conveyor_jobs_completed_total{")).toBe('conveyor_jobs_completed_total{queue="q"} 2');
   });
 
   it("observes time spent blocked, in seconds, when a job is released", async () => {
-    const { conveyor, events } = fakeConveyor({});
-    const reg = conveyorMetrics(conveyor);
-    events.emit("job.unblocked", job({}), 2500);
-    events.emit("job.unblocked", job({}), 0); // released at insert: its dependencies had finished
-    events.emit("job.unblocked", job({ queue: "other" }), 7_200_000);
-    const text = await reg.render();
+    const text = await scrape([
+      ev("job.unblocked", {}, { blockedMs: 2500 }),
+      ev("job.unblocked", {}, { blockedMs: 0 }), // released at insert: its dependencies had finished
+      ev("job.unblocked", { queue: "other" }, { blockedMs: 7_200_000 }),
+    ]);
     expect(line(text, 'conveyor_job_blocked_seconds_sum{queue="q"}')).toBe('conveyor_job_blocked_seconds_sum{queue="q"} 2.5');
     expect(line(text, 'conveyor_job_blocked_seconds_count{queue="q"}')).toBe('conveyor_job_blocked_seconds_count{queue="q"} 2');
     expect(line(text, 'conveyor_job_blocked_seconds_bucket{queue="q",le="1"}')).toBe('conveyor_job_blocked_seconds_bucket{queue="q",le="1"} 1');
@@ -80,37 +122,33 @@ describe("conveyorMetrics", () => {
   });
 
   it("counts jobs cancelled by a dependency, but not jobs cancelled directly", async () => {
-    const { conveyor, events } = fakeConveyor({});
-    const reg = conveyorMetrics(conveyor);
-    events.emit("job.cancelled", job({ terminatedBy: "parent" }));
-    events.emit("job.cancelled", job({ terminatedBy: "parent" }));
-    events.emit("job.cancelled", job({ terminatedBy: null }));
-    const text = await reg.render();
+    const text = await scrape([ev("job.cancelled", { terminatedBy: "parent" }), ev("job.cancelled", { terminatedBy: "parent" }), ev("job.cancelled")]);
     expect(line(text, "conveyor_jobs_cancelled_by_dependency_total{")).toBe('conveyor_jobs_cancelled_by_dependency_total{queue="q"} 2');
   });
 
   it("counts flow verdicts by event", async () => {
-    const { conveyor, events } = fakeConveyor({});
-    const reg = conveyorMetrics(conveyor);
-    const outcome = { tenantId: DEFAULT_TENANT, flowId: "f", reason: null, jobId: null, at: 0, dispatchedAt: null };
-    events.emit("flow.completed", { ...outcome, event: "flow.completed" });
-    events.emit("flow.failed", { ...outcome, event: "flow.failed", reason: "dead" });
-    events.emit("flow.failed", { ...outcome, event: "flow.failed", reason: "cancelled" });
-    const text = await reg.render();
+    const text = await scrape([ev("flow.completed"), ev("flow.failed"), ev("flow.failed")]);
     expect(line(text, 'conveyor_flows_finished_total{event="flow.completed"}')).toBe('conveyor_flows_finished_total{event="flow.completed"} 1');
     expect(line(text, 'conveyor_flows_finished_total{event="flow.failed"}')).toBe('conveyor_flows_finished_total{event="flow.failed"} 2');
   });
 
+  it("declares each metric once", async () => {
+    const text = await scrape([ev("job.enqueued")]);
+    const types = text.split("\n").filter((l) => l.startsWith("# TYPE "));
+    expect(new Set(types).size).toBe(types.length);
+    expect(new Set(types.map((l) => l.split(" ")[2])).size).toBe(types.length);
+  });
+
   it("reports blocked jobs per queue in conveyor_queue_jobs", async () => {
     const { conveyor } = fakeConveyor({ q: { blocked: 4 }, r: {} });
-    const text = await conveyorMetrics(conveyor).render();
+    const text = await conveyorMetrics(conveyor, { folder: fakeConveyor({}).folder }).render();
     expect(line(text, 'conveyor_queue_jobs{queue="q",state="blocked"}')).toBe('conveyor_queue_jobs{queue="q",state="blocked"} 4');
     expect(line(text, 'conveyor_queue_jobs{queue="r",state="blocked"}')).toBe('conveyor_queue_jobs{queue="r",state="blocked"} 0');
   });
 
   it("reports queue depth by state from the store at scrape time", async () => {
-    const { conveyor, queues } = fakeConveyor({ q: { waiting: 3, active: 1 } });
-    const reg = conveyorMetrics(conveyor);
+    const { conveyor, queues, folder } = fakeConveyor({ q: { waiting: 3, active: 1 } });
+    const reg = conveyorMetrics(conveyor, { folder });
     let text = await reg.render();
     expect(line(text, 'conveyor_queue_jobs{queue="q",state="waiting"}')).toBe('conveyor_queue_jobs{queue="q",state="waiting"} 3');
     expect(line(text, 'conveyor_queue_jobs{queue="q",state="dead"}')).toBe('conveyor_queue_jobs{queue="q",state="dead"} 0');
@@ -121,5 +159,31 @@ describe("conveyorMetrics", () => {
     text = await reg.render();
     expect(text).not.toContain('queue="q",state=');
     expect(line(text, 'conveyor_queue_jobs{queue="r",state="completed"}')).toBe('conveyor_queue_jobs{queue="r",state="completed"} 2');
+  });
+
+  it("reports the event log from the database at scrape time: rows, unsequenced, rows over the cap, each consumer's backlog and its age", async () => {
+    const log: EventLogStats = {
+      rows: 12,
+      unsequenced: 2,
+      oldestUnsequencedAt: 99_000,
+      lastPosition: 40,
+      oldestPosition: 30,
+      consumers: [
+        { tenantId: "" as never, name: "webhooks", position: 35, updatedAt: 0, backlog: 7, oldestUnprocessedAt: 70_000 },
+        { tenantId: "" as never, name: "metrics", position: 40, updatedAt: 0, backlog: 2, oldestUnprocessedAt: null },
+      ],
+    };
+    const f = fakeConveyor({}, log, 10);
+    const text = await conveyorMetrics(f.conveyor, { folder: f.folder }).render();
+    expect(line(text, "conveyor_event_log_rows ")).toBe("conveyor_event_log_rows 12");
+    expect(line(text, "conveyor_event_log_unsequenced ")).toBe("conveyor_event_log_unsequenced 2");
+    expect(line(text, "conveyor_event_log_last_position ")).toBe("conveyor_event_log_last_position 40");
+    expect(line(text, "conveyor_event_log_over_cap ")).toBe("conveyor_event_log_over_cap 2");
+    expect(line(text, 'conveyor_event_consumer_backlog{consumer="webhooks"}')).toBe('conveyor_event_consumer_backlog{consumer="webhooks"} 7');
+    expect(line(text, 'conveyor_event_consumer_backlog_seconds{consumer="webhooks"}')).toBe('conveyor_event_consumer_backlog_seconds{consumer="webhooks"} 30');
+    expect(line(text, 'conveyor_event_consumer_backlog_seconds{consumer="metrics"}')).toBe('conveyor_event_consumer_backlog_seconds{consumer="metrics"} 0');
+    // No cap: nothing is over it.
+    const g = fakeConveyor({}, log, 0);
+    expect(line(await conveyorMetrics(g.conveyor, { folder: g.folder }).render(), "conveyor_event_log_over_cap ")).toBe("conveyor_event_log_over_cap 0");
   });
 });

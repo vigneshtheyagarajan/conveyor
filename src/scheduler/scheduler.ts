@@ -88,7 +88,7 @@ export class Scheduler {
       payload: schedule.payload,
       scheduleId: schedule.id,
     });
-    const outcome = await owner.store.fireSchedule({
+    const { outcome, events } = await owner.store.fireSchedule({
       scheduleId: schedule.id,
       slot: schedule.nextRunAt,
       cron: schedule.cron,
@@ -112,8 +112,8 @@ export class Scheduler {
       this.logger.warn("skipping run; the tenant is at its job quota", { schedule: schedule.name, tenant: schedule.tenantId });
       return null;
     }
-    owner.announceEnqueued(job);
-    owner.events.emit("schedule.fired", schedule.id, job.id, owner.tenant);
+    // job.enqueued, then schedule.fired (published on the bus of the schedule's tenant).
+    owner.publish(events);
     return job.id;
   }
 
@@ -201,13 +201,13 @@ export class Scheduler {
   /** Enqueue a run now without changing the schedule's timing. */
   async trigger(id: string): Promise<string> {
     const s = await this.get(id);
-    const job = await this.conveyor.enqueue({
+    // The job and schedule.fired are recorded (and published) together.
+    const job = await this.conveyor.enqueueScheduleRun({
       queue: s.queue,
       name: s.jobName,
       payload: s.payload,
       scheduleId: s.id,
     });
-    this.conveyor.events.emit("schedule.fired", s.id, job.id, this.conveyor.tenant);
     return job.id;
   }
 

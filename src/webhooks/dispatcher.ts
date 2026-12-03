@@ -9,7 +9,11 @@ import type { EventName } from "../core/events.js";
 import { ALL_EVENTS } from "../core/events.js";
 import type { Logger } from "../core/logger.js";
 import { flowStatus, stateCounts } from "../core/flow.js";
-import { LIBRARY_ACTOR, type AuditActor, type FlowOutcome, type Job, type Webhook, type WebhookDelivery } from "../core/types.js";
+import { LIBRARY_ACTOR, type AuditActor, type Job, type Webhook, type WebhookDelivery } from "../core/types.js";
+import { webhookConsumer, type MetricIncrements, type StoredEvent, type TenantDelivery } from "../storage/store.js";
+import { METRICS, observe } from "../metrics/fold.js";
+import { childTraceparent } from "../util/traceparent.js";
+import { eventMatches, isFlowEvent, loadFlows, MissingFlow } from "../events/filter.js";
 import { backoffDelay } from "../util/backoff.js";
 import { checkSecret, SIGNATURE_HEADER, sign } from "./signing.js";
 
@@ -35,9 +39,6 @@ export interface RotateSecretInput {
   graceSeconds?: number;
 }
 
-/** At most this many pending deliveries are resumed by start(). */
-const RESUME_LIMIT = 10_000;
-
 const JOB_EVENTS = [
   "job.enqueued",
   "job.completed",
@@ -52,34 +53,64 @@ const FLOW_EVENTS = ["flow.completed", "flow.failed"] as const satisfies readonl
 /** The events a webhook can subscribe to (or "*" for all of them). */
 export const WEBHOOK_EVENTS: readonly EventName[] = [...JOB_EVENTS, ...FLOW_EVENTS];
 
+/** The header with the event's stable id: the same for every delivery (and redelivery) of an event. */
+export const EVENT_ID_HEADER = "conveyor-event-id";
+
 export interface WebhookDispatcherOptions {
-  /** How often to look for flow verdicts to deliver, recorded by this or any other process. Default 1000. */
-  flowPollMs?: number;
   /**
    * How host names are resolved, when a webhook is registered and when a delivery connects
    * (dns.lookup by default). Tests replace it to point names at chosen addresses.
    */
   resolve?: Resolver;
+  /** How often fan-out and delivery look for work. Default: the config's eventPollMs. */
+  pollMs?: number;
+  /** Events read per webhook per fan-out pass. Default 200. */
+  batchSize?: number;
+  /** Deliveries leased per delivery pass (sent concurrently). Default 20. */
+  claimSize?: number;
+  /** Jitter source for retry delays (tests pass a fixed one). */
+  random?: () => number;
 }
 
-// Delivers job lifecycle events and flow verdicts to registered HTTP endpoints.
+/** Counters of what this dispatcher did (for metrics). */
+export interface DispatcherStats {
+  /** Delivery rows created by fan-out. */
+  fannedOut: number;
+  /** Attempts answered 2xx. */
+  succeeded: number;
+  /** Attempts that failed (non-2xx, network error, timeout). */
+  failed: number;
+  /** Deliveries that ran out of attempts. */
+  dead: number;
+  /** Results not recorded because this dispatcher's lease had expired and was taken over. */
+  leaseLost: number;
+}
+
+// Delivers events from the event log to registered HTTP endpoints. Runs in `serve` only.
 //
-// Job events are delivered from this process's event bus, so only changes made in this process
-// are sent (KB-23). Flow verdicts are delivered from the database instead: the transition that
-// decides a verdict records it in flow_events, in the same transaction, whichever process it
-// runs in, and every dispatcher polls for unclaimed verdicts. A dispatcher claims a verdict and
-// stores its deliveries in one transaction, so each verdict is delivered once, however many
-// processes record or dispatch.
+// Fan-out: every webhook is a consumer of the event log (its cursor, webhookConsumer(id), is
+// created with it, after the last position: a webhook gets only events after its creation). A
+// pass reads each webhook's next events and, in the transaction that moves its cursor, writes a
+// pending delivery for each event it subscribes to (Store.consumeEvents): a crash can neither
+// skip nor duplicate an event. Several dispatchers (several `serve` processes) can run: a cursor
+// is held by one at a time.
+//
+// Delivery: a pass leases due deliveries (Store.claimDeliveries: the attempt is counted, the
+// lease carries a token), sends them, and records each outcome only while still holding the
+// lease (Store.finishDelivery): a dispatcher whose lease expired (it stalled, or died and another
+// took over) can't record anything. A failed attempt is retried after an exponential delay with
+// jitter; after webhookMaxAttempts the delivery is dead. Within one webhook, deliveries of one
+// job (or flow, queue, schedule) go in log order. Delivery is at least once: a dispatcher that
+// dies after sending but before recording is followed by a second send of the same delivery, with
+// the same event id (the `conveyor-event-id` header, and `id` in the body), for receivers to dedupe.
+//
+// Nothing here runs in the transactions that change jobs: fan-out reads the log afterwards.
 export class WebhookDispatcher {
-  private offs: (() => void)[] = [];
+  readonly stats: DispatcherStats = { fannedOut: 0, succeeded: 0, failed: 0, dead: 0, leaseLost: 0 };
   private logger: Logger;
-  private inflight = new Set<Promise<void>>();
-  private retryTimers = new Set<NodeJS.Timeout>();
-  /** Each tenant's webhooks, read at most every 5 seconds. */
-  private cache = new Map<TenantId, { at: number; hooks: Webhook[] }>();
-  private flowTimer?: NodeJS.Timeout;
-  private polling = false;
-  private pollAgain = false;
+  private running = false;
+  private loopDone?: Promise<void>;
+  private wakeUp?: () => void;
 
   private fetchImpl: FetchLike;
   private resolve: Resolver;
@@ -103,187 +134,166 @@ export class WebhookDispatcher {
     return { allowPrivate: this.conveyor.config.webhookAllowPrivate, requireHttps: this.conveyor.config.webhookRequireHttps };
   }
 
+  /** How long a delivery stays leased: longer than an attempt can take (its timeout), with room. */
+  get leaseMs(): number {
+    return 2 * this.conveyor.config.webhookTimeoutMs + 1000;
+  }
+
   start(): void {
-    for (const event of JOB_EVENTS) {
-      this.offs.push(
-        this.conveyor.events.on(event, (...args: unknown[]) => {
-          this.track(this.dispatch(event, args[0] as Job));
-        }),
-      );
-    }
-    // A verdict recorded in this process is picked up at once; others at the next poll.
-    for (const event of FLOW_EVENTS) this.offs.push(this.conveyor.events.on(event, () => this.pollFlows()));
-    this.flowTimer = setInterval(() => this.pollFlows(), this.opts.flowPollMs ?? 1000);
-    this.flowTimer.unref();
-    this.track(this.resumePending());
-    this.pollFlows();
+    if (this.running) return;
+    this.running = true;
+    this.loopDone = this.loop();
   }
 
-  /** Start delivering pending flow verdicts, unless that is already running (then run again after it). */
-  private pollFlows(): void {
-    if (this.polling) {
-      this.pollAgain = true;
-      return;
-    }
-    this.polling = true;
-    this.track(
-      this.deliverFlowOutcomes()
-        .then(() => undefined)
-        .finally(() => {
-          this.polling = false;
-          if (this.pollAgain) {
-            this.pollAgain = false;
-            this.pollFlows();
-          }
-        }),
-    );
-  }
-
-  /**
-   * Deliver every flow verdict no dispatcher has claimed yet. Returns how many this call
-   * claimed; a verdict another dispatcher claimed first is left to it.
-   */
-  async deliverFlowOutcomes(): Promise<number> {
-    const batch = 100;
-    let claimed = 0;
-    for (;;) {
-      // Across tenants: each verdict is delivered to its own tenant's webhooks.
-      const pending = await this.conveyor.system.listPendingFlowOutcomes(batch);
-      for (const outcome of pending) if (await this.deliverFlowOutcome(outcome)) claimed++;
-      if (pending.length < batch) return claimed;
-    }
-  }
-
-  private async deliverFlowOutcome(outcome: FlowOutcome): Promise<boolean> {
-    const { clock } = this.conveyor;
-    const store = this.conveyor.system.forTenant(outcome.tenantId);
-    const jobs = await store.listFlowJobs(outcome.flowId);
-    const queues = new Set(jobs.map((j) => j.queue));
-    // A webhook limited to some queues gets a flow's events if any of its jobs is in one.
-    const hooks = (await this.hooks(outcome.tenantId)).filter(
-      (h) =>
-        h.enabled &&
-        (h.events.includes("*") || h.events.includes(outcome.event)) &&
-        (h.queues.length === 0 || h.queues.some((q) => queues.has(q))),
-    );
-    const now = clock.now();
-    const body = JSON.stringify({
-      id: randomUUID(),
-      event: outcome.event,
-      createdAt: new Date(now).toISOString(),
-      data: {
-        id: outcome.flowId,
-        reason: outcome.reason,
-        jobId: outcome.jobId,
-        at: new Date(outcome.at).toISOString(),
-        status: flowStatus(jobs),
-        counts: stateCounts(jobs),
-        jobs: jobs.map((j) => ({ id: j.id, key: j.flowKey, queue: j.queue, name: j.name, state: j.state })),
-      },
-    });
-    const deliveries = hooks.map((hook) => newDelivery(hook.id, outcome.event, body, now));
-    if (!(await store.claimFlowOutcome(outcome.flowId, now, deliveries))) return false;
-    await Promise.all(deliveries.map((d, i) => this.attempt(hooks[i]!, d)));
-    return true;
-  }
-
-  /**
-   * Pick up deliveries that were still pending when the process last stopped, each at its
-   * stored next attempt time (immediately if that has passed).
-   */
-  private async resumePending(): Promise<void> {
-    const pending = await this.conveyor.system.findPendingDeliveries(RESUME_LIMIT);
-    if (pending.length === RESUME_LIMIT) {
-      this.logger.warn("more pending webhook deliveries than can be resumed at once", { resumed: RESUME_LIMIT });
-    }
-    const now = this.conveyor.clock.now();
-    for (const delivery of pending) {
-      const { tenantId, ...rest } = delivery;
-      this.scheduleRetry(tenantId, delivery.webhookId, rest, Math.max(0, (delivery.nextAttemptAt ?? now) - now));
-    }
-    if (pending.length) this.logger.info("resuming pending webhook deliveries", { count: pending.length });
-  }
-
-  private scheduleRetry(tenantId: TenantId, webhookId: string, delivery: WebhookDelivery, delayMs: number): void {
-    const t = setTimeout(() => {
-      this.retryTimers.delete(t);
-      this.track(this.retry(tenantId, webhookId, delivery));
-    }, delayMs);
-    t.unref();
-    this.retryTimers.add(t);
-  }
-
+  /** Stop the loop; resolves once the pass in progress (and its requests) has finished. */
   async stop(): Promise<void> {
-    this.offs.forEach((off) => off());
-    this.offs = [];
-    if (this.flowTimer) clearInterval(this.flowTimer);
-    this.flowTimer = undefined;
-    this.retryTimers.forEach(clearTimeout);
-    this.retryTimers.clear();
-    await Promise.allSettled([...this.inflight]);
+    if (!this.running) return;
+    this.running = false;
+    this.wakeUp?.();
+    await this.loopDone;
   }
 
-  private track(p: Promise<void>): void {
-    this.inflight.add(p);
-    p.catch((err) => this.logger.error("webhook dispatch failed", { err })).finally(() => this.inflight.delete(p));
-  }
-
-  /** A tenant's webhooks (only that tenant's: a job's events never reach another tenant's webhooks). */
-  private async hooks(tenantId: TenantId): Promise<Webhook[]> {
-    const now = Date.now();
-    let cached = this.cache.get(tenantId);
-    if (!cached || now - cached.at > 5000) {
-      cached = { at: now, hooks: await this.conveyor.system.forTenant(tenantId).listWebhooks() };
-      this.cache.set(tenantId, cached);
+  private async loop(): Promise<void> {
+    const pollMs = this.opts.pollMs ?? this.conveyor.config.eventPollMs;
+    while (this.running) {
+      let busy = false;
+      try {
+        busy = (await this.fanOut()) > 0;
+        busy = (await this.deliverDue()) > 0 || busy;
+      } catch (err) {
+        this.logger.error("webhook dispatch failed", { err });
+      }
+      if (!this.running) break;
+      if (busy) continue;
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(t);
+          this.wakeUp = undefined;
+          resolve();
+        };
+        const t = setTimeout(done, pollMs);
+        t.unref();
+        this.wakeUp = done;
+      });
     }
-    return cached.hooks;
   }
 
-  /** Forget the cached webhooks (of one tenant, or all). */
-  invalidate(tenantId?: TenantId): void {
-    if (tenantId === undefined) this.cache.clear();
-    else this.cache.delete(tenantId);
+  /**
+   * One fan-out pass: for each webhook behind the end of the log, turn its next events into
+   * pending deliveries and move its cursor, in one transaction. A webhook without a cursor (made
+   * before the event log existed) gets one from the oldest event left. A disabled webhook's cursor
+   * moves on without deliveries. Returns how many events were read (stats.fannedOut counts the
+   * deliveries made of them).
+   */
+  async fanOut(): Promise<number> {
+    const { system, clock } = this.conveyor;
+    const last = await system.lastEventPosition();
+    // Every tenant's consumers (a webhook's cursor belongs to its tenant), by tenant and name.
+    const cursors = new Map((await system.listConsumers()).map((c) => [`${c.tenantId}\u0000${c.name}`, c.position]));
+    let read = 0;
+    // Only the webhooks of active tenants: a suspended tenant's keep their cursors and deliveries until it is back.
+    for (const hook of await system.listAllWebhooks()) {
+      const name = webhookConsumer(hook.id);
+      const position = cursors.get(`${hook.tenantId}\u0000${name}`) ?? (await system.forTenant(hook.tenantId).registerConsumer(name, "start", clock.now())).position;
+      if (position >= last) continue;
+      const res = await this.fanOutTo(hook, name, position);
+      read += res.read;
+      this.stats.fannedOut += res.created;
+    }
+    return read;
   }
 
-  /** Deliver a job event to the webhooks of the job's tenant. */
-  async dispatch(event: EventName, job: Job): Promise<void> {
-    const hooks = (await this.hooks(job.tenantId)).filter(
-      (h) =>
-        h.enabled &&
-        (h.events.includes("*") || h.events.includes(event)) &&
-        (h.queues.length === 0 || h.queues.includes(job.queue)),
-    );
-    if (hooks.length === 0) return;
-    const now = this.conveyor.clock.now();
-    const body = JSON.stringify({
-      id: randomUUID(),
-      event,
-      createdAt: new Date(now).toISOString(),
-      data: {
-        id: job.id,
-        queue: job.queue,
-        name: job.name,
-        state: job.state,
-        attempts: job.attempts,
-        result: job.result,
-        lastError: job.lastError,
-      },
-    });
-    await Promise.all(
-      hooks.map(async (hook) => {
-        const delivery = newDelivery(hook.id, event, body, now);
-        await this.conveyor.system.forTenant(hook.tenantId).insertDelivery(delivery);
-        await this.attempt(hook, delivery);
-      }),
-    );
-  }
-
-  private async attempt(hook: Webhook, delivery: WebhookDelivery): Promise<void> {
-    const { config, clock } = this.conveyor;
+  private async fanOutTo(hook: Webhook, name: string, position: number): Promise<{ read: number; created: number }> {
+    const { clock } = this.conveyor;
+    // The webhook's tenant's view: it is handed that tenant's events only, and its deliveries are written for its webhooks only.
     const store = this.conveyor.system.forTenant(hook.tenantId);
-    delivery.attempts++;
+    const batch = this.opts.batchSize ?? 200;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      // The flows of the flow events ahead, read before the transaction (the handler can't read).
+      const flows = await loadFlows(store, await store.listEvents({ after: position, limit: batch }));
+      const now = clock.now();
+      let made = 0; // set, not added to: the handler runs again if the transaction is retried
+      try {
+        const res = await store.consumeEvents(
+          name,
+          batch,
+          (events) => {
+            const deliveries = hook.enabled ? events.flatMap((e) => this.deliveryFor(hook, e, flows, now) ?? []) : [];
+            made = deliveries.length;
+            return { deliveries };
+          },
+          now,
+        );
+        return res.status === "consumed" ? { read: res.events.length, created: made } : { read: 0, created: 0 };
+      } catch (err) {
+        // Another dispatcher moved the cursor between the look ahead and the transaction, onto
+        // flow events not looked at: look again.
+        if (!(err instanceof MissingFlow)) throw err;
+        position = (await store.listConsumers()).find((c) => c.name === name)?.position ?? position;
+      }
+    }
+    return { read: 0, created: 0 };
+  }
+
+  /**
+   * Whether `hook` wants `event`: one that is sent to webhooks at all, and that the webhook's
+   * filter (its event types and queues) wants (eventMatches, as for the event stream).
+   */
+  private matches(hook: Webhook, e: StoredEvent, flows: Map<string, Job[]>): boolean {
+    return (WEBHOOK_EVENTS as readonly string[]).includes(e.type) && eventMatches(hook, e, flows);
+  }
+
+  private deliveryFor(hook: Webhook, e: StoredEvent, flows: Map<string, Job[]>, now: number): WebhookDelivery | undefined {
+    if (!this.matches(hook, e, flows)) return undefined;
+    return {
+      id: randomUUID(),
+      webhookId: hook.id,
+      event: e.type,
+      body: deliveryBody(e, flows),
+      status: "pending",
+      attempts: 0,
+      lastStatusCode: null,
+      lastError: null,
+      nextAttemptAt: now,
+      createdAt: now,
+      updatedAt: now,
+      eventUid: e.uid,
+      orderKey: e.orderKey,
+      seq: e.position,
+      traceparent: e.traceparent,
+    };
+  }
+
+  /** One delivery pass: lease due deliveries, send them, record the outcomes. Returns how many were sent. */
+  async deliverDue(): Promise<number> {
+    const { system, clock, config } = this.conveyor;
+    const token = randomUUID();
+    // Across tenants (their active ones): each delivery comes with its webhook's tenant.
+    const claimed = await system.claimDeliveries({
+      now: clock.now(),
+      limit: this.opts.claimSize ?? 20,
+      leaseMs: this.leaseMs,
+      leaseToken: token,
+      maxAttempts: config.webhookMaxAttempts,
+    });
+    if (claimed.length === 0) return 0;
+    const hooks = new Map((await system.listAllWebhooks()).map((h) => [h.id, h]));
+    await Promise.all(claimed.map(({ tenantId: _tenant, ...d }) => this.attempt(hooks.get(d.webhookId), d, token)));
+    return claimed.length;
+  }
+
+  /** Send one leased delivery (its attempt already counted) and record the outcome under the lease. */
+  private async attempt(hook: Webhook | undefined, delivery: WebhookDelivery, token: string): Promise<void> {
+    const { config, clock, system } = this.conveyor;
+    if (!hook) return; // deleted since the claim: its deliveries went with it
+    // The webhook's tenant's view: the outcome is written only for a delivery of its webhooks.
+    const store = system.forTenant(hook.tenantId);
+    const outcome = { ...delivery };
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), config.webhookTimeoutMs);
+    let ok = false;
+    // The event's trace, with a span of this attempt's own.
+    const traceparent = delivery.traceparent ? childTraceparent(delivery.traceparent) : null;
     try {
       // Checked again at every attempt: the webhook may predate the checks, or the settings changed.
       checkUrl(hook.url, this.policy());
@@ -296,6 +306,8 @@ export class WebhookDispatcher {
           [SIGNATURE_HEADER]: sign(signingSecrets(hook, clock.now()), delivery.body, ts),
           "conveyor-delivery": delivery.id,
           "conveyor-event": delivery.event,
+          ...(delivery.eventUid ? { [EVENT_ID_HEADER]: delivery.eventUid } : {}),
+          ...(traceparent ? { traceparent } : {}),
         },
         body: delivery.body,
         signal: controller.signal,
@@ -304,46 +316,61 @@ export class WebhookDispatcher {
       });
       // The body is never needed; release it (and its connection) now.
       await res.body?.cancel().catch(() => undefined);
-      delivery.lastStatusCode = res.status;
-      if (res.status >= 200 && res.status <= 299) {
-        delivery.status = "succeeded";
-        delivery.lastError = null;
-        delivery.nextAttemptAt = null;
-      } else if (res.status >= 300 && res.status <= 399) {
-        delivery.lastError = `HTTP ${res.status}: redirects are not followed`;
-      } else {
-        delivery.lastError = `HTTP ${res.status}`;
-      }
+      outcome.lastStatusCode = res.status;
+      ok = res.status >= 200 && res.status <= 299;
+      if (ok) outcome.lastError = null;
+      else if (res.status >= 300 && res.status <= 399) outcome.lastError = `HTTP ${res.status}: redirects are not followed`;
+      else outcome.lastError = `HTTP ${res.status}`;
     } catch (err) {
-      delivery.lastError = deliveryError(err, controller.signal.aborted, config.webhookTimeoutMs);
+      outcome.lastError = deliveryError(err, controller.signal.aborted, config.webhookTimeoutMs);
     } finally {
       clearTimeout(timer);
     }
-
     const now = clock.now();
-    delivery.updatedAt = now;
-    if (delivery.status !== "succeeded") {
-      if (delivery.attempts >= config.webhookMaxAttempts) {
-        delivery.status = "failed";
-        delivery.nextAttemptAt = null;
-        this.logger.warn("webhook delivery failed permanently", { webhookId: hook.id, deliveryId: delivery.id });
-      } else {
-        const delay = backoffDelay({ type: "exponential", baseMs: 2000, maxMs: 300_000, jitter: true }, delivery.attempts);
-        delivery.nextAttemptAt = now + delay;
-        this.scheduleRetry(hook.tenantId, hook.id, delivery, delay);
-      }
+    outcome.updatedAt = now;
+    if (ok) {
+      outcome.status = "succeeded";
+      outcome.nextAttemptAt = null;
+      this.stats.succeeded++;
+    } else if (delivery.attempts >= config.webhookMaxAttempts) {
+      outcome.status = "dead";
+      outcome.nextAttemptAt = null;
+      this.stats.failed++;
+    } else {
+      const delay = backoffDelay(
+        { type: "exponential", baseMs: config.webhookRetryBaseMs, maxMs: config.webhookRetryMaxMs, jitter: true },
+        delivery.attempts,
+        this.opts.random,
+      );
+      outcome.nextAttemptAt = now + delay;
+      this.stats.failed++;
     }
-    await store.updateDelivery(delivery);
-  }
-
-  /** Retry with the webhook's current state; give up quietly if it was deleted or disabled. */
-  private async retry(tenantId: TenantId, webhookId: string, delivery: WebhookDelivery): Promise<void> {
-    const hook = await this.conveyor.system.forTenant(tenantId).getWebhook(webhookId);
-    if (!hook || !hook.enabled) {
-      this.logger.info("webhook removed or disabled; not retrying", { webhookId, deliveryId: delivery.id });
+    if (!(await store.finishDelivery(outcome, token, ok ? this.latency(hook.tenantId, delivery, now) : undefined))) {
+      this.stats.leaseLost++;
+      this.logger.warn("webhook delivery's lease was lost before its outcome was recorded; another dispatcher has it", {
+        webhookId: hook.id,
+        deliveryId: delivery.id,
+      });
       return;
     }
-    await this.attempt(hook, delivery);
+    if (outcome.status === "dead") {
+      this.stats.dead++;
+      this.logger.warn("webhook delivery failed permanently", { webhookId: hook.id, deliveryId: delivery.id, attempts: delivery.attempts });
+    }
+  }
+
+  /** A delivered event's latency (from the event to now), for the folded metrics; by the event's queue. */
+  private latency(tenantId: TenantId, delivery: WebhookDelivery, now: number): MetricIncrements | undefined {
+    let body: { createdAt?: string; data?: { queue?: unknown } };
+    try {
+      body = JSON.parse(delivery.body) as typeof body;
+    } catch {
+      return undefined;
+    }
+    const at = body.createdAt ? Date.parse(body.createdAt) : NaN;
+    if (!delivery.eventUid || Number.isNaN(at)) return undefined; // made before the event log
+    const queue = typeof body.data?.queue === "string" ? body.data.queue : "";
+    return { samples: observe(METRICS.webhookLatency, tenantId, queue, (now - at) / 1000), maxQueues: this.conveyor.config.metricsMaxQueues };
   }
 
   async create(input: WebhookInput, c: Conveyor = this.conveyor, actor: AuditActor = LIBRARY_ACTOR): Promise<Webhook> {
@@ -380,15 +407,19 @@ export class WebhookDispatcher {
       previousSecret: null,
       previousSecretExpiresAt: null,
     };
+    // Events committed but not yet given positions (PostgreSQL) were made before this webhook:
+    // number them first, so that its cursor starts after them. (Best effort: a round in progress
+    // elsewhere may number some after the cursor is set.)
+    if (!c.system.positionsOnInsert) await c.system.sequenceEvents(10_000);
     await c.store.insertWebhook(hook, { actor, action: "webhook.create", targetId: hook.id, at: hook.createdAt });
-    this.invalidate(c.tenant);
     return hook;
   }
 
   /**
    * Give a webhook a new secret. Deliveries are signed with both the new and the old secret until
    * the grace period ends, so a receiver can switch to the new secret whenever it likes within it.
-   * Returns the webhook with its new secret.
+   * Returns the webhook with its new secret. (Deliveries read the webhook when they are sent: the
+   * new secret signs the next one.)
    */
   async rotateSecret(id: string, input: RotateSecretInput = {}, c: Conveyor = this.conveyor, actor: AuditActor = LIBRARY_ACTOR): Promise<Webhook> {
     if (input.secret !== undefined) checkGivenSecret(input.secret);
@@ -404,13 +435,11 @@ export class WebhookDispatcher {
       at: now,
     });
     if (!hook) throw new NotFoundError(`webhook ${id} not found`);
-    this.invalidate(c.tenant);
     return hook;
   }
 
   async remove(id: string, c: Conveyor = this.conveyor, actor: AuditActor = LIBRARY_ACTOR): Promise<void> {
     if (!(await c.store.deleteWebhook(id, { actor, action: "webhook.delete", targetId: id, at: c.clock.now() }))) throw new NotFoundError(`webhook ${id} not found`);
-    this.invalidate(c.tenant);
   }
 
   list(c: Conveyor = this.conveyor): Promise<Webhook[]> {
@@ -420,6 +449,34 @@ export class WebhookDispatcher {
   async deliveries(id: string, limit = 50, c: Conveyor = this.conveyor): Promise<WebhookDelivery[]> {
     if (!(await c.store.getWebhook(id))) throw new NotFoundError(`webhook ${id} not found`);
     return c.store.listDeliveries(id, limit);
+  }
+
+  /**
+   * Send a delivery again, as a fresh delivery: a new id and its own attempts, due now, with the
+   * same event (the same event id and body). Outside the webhook's ordering: it is a manual resend.
+   * Only a delivery of one of `c`'s tenant's webhooks can be found.
+   */
+  async redeliver(webhookId: string, deliveryId: string, c: Conveyor = this.conveyor): Promise<WebhookDelivery> {
+    const { store, clock } = c;
+    if (!(await store.getWebhook(webhookId))) throw new NotFoundError(`webhook ${webhookId} not found`);
+    const original = await store.getDelivery(webhookId, deliveryId);
+    if (!original) throw new NotFoundError(`delivery ${deliveryId} of webhook ${webhookId} not found`);
+    const now = clock.now();
+    const fresh: WebhookDelivery = {
+      ...original,
+      id: randomUUID(),
+      status: "pending",
+      attempts: 0,
+      lastStatusCode: null,
+      lastError: null,
+      nextAttemptAt: now,
+      createdAt: now,
+      updatedAt: now,
+      orderKey: null,
+    };
+    await store.insertDelivery(fresh);
+    this.wakeUp?.();
+    return fresh;
   }
 
   /**
@@ -433,6 +490,7 @@ export class WebhookDispatcher {
       remove: (id, actor) => this.remove(id, conveyor, actor),
       list: () => this.list(conveyor),
       deliveries: (id, limit) => this.deliveries(id, limit, conveyor),
+      redeliver: (id, deliveryId) => this.redeliver(id, deliveryId, conveyor),
     };
   }
 }
@@ -467,20 +525,36 @@ function deliveryError(err: unknown, timedOut: boolean, timeoutMs: number): stri
   return code ? `request failed (${code})` : `request failed: ${e.message ?? String(err)}`;
 }
 
-function newDelivery(webhookId: string, event: string, body: string, now: number): WebhookDelivery {
-  return {
-    id: randomUUID(),
-    webhookId,
-    event,
-    body,
-    status: "pending",
-    attempts: 0,
-    lastStatusCode: null,
-    lastError: null,
-    nextAttemptAt: now,
-    createdAt: now,
-    updatedAt: now,
-  };
+const iso = (ms: number) => new Date(ms).toISOString();
+
+/**
+ * The JSON a receiver gets: the event's stable id (its uid), type, position in the log and time,
+ * and what happened. A job event shows the job as the event recorded it; a flow verdict shows the
+ * verdict and the flow's jobs as they were when it was fanned out.
+ */
+export function deliveryBody(e: StoredEvent, flows: Map<string, Job[]>): string {
+  const base = { id: e.uid, event: e.type, position: e.position, createdAt: iso(e.at) };
+  if (isFlowEvent(e.type)) {
+    const o = e.data as { flowId: string; reason: string | null; jobId: string | null; at: number };
+    const jobs = flows.get(o.flowId) ?? [];
+    return JSON.stringify({
+      ...base,
+      data: {
+        id: o.flowId,
+        reason: o.reason,
+        jobId: o.jobId,
+        at: iso(o.at),
+        status: flowStatus(jobs),
+        counts: stateCounts(jobs),
+        jobs: jobs.map((j) => ({ id: j.id, key: j.flowKey, queue: j.queue, name: j.name, state: j.state })),
+      },
+    });
+  }
+  const { job } = e.data as unknown as { job: Job };
+  return JSON.stringify({
+    ...base,
+    data: { id: job.id, queue: job.queue, name: job.name, state: job.state, attempts: job.attempts, result: job.result ?? null, lastError: job.lastError },
+  });
 }
 
 /** One tenant's webhooks (see WebhookDispatcher.forTenant). */
@@ -490,4 +564,5 @@ export interface TenantWebhooks {
   remove(id: string, actor?: AuditActor): Promise<void>;
   list(): Promise<Webhook[]>;
   deliveries(id: string, limit?: number): Promise<WebhookDelivery[]>;
+  redeliver(id: string, deliveryId: string): Promise<WebhookDelivery>;
 }

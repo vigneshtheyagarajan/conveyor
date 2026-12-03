@@ -206,31 +206,6 @@ describe("conveyor (built binary)", () => {
     await worker.logLine("worker stopped");
   });
 
-  // BUG(KB-23): the `worker` command never starts a WebhookDispatcher and events are
-  // in-process, so jobs run by `conveyor worker` never produce webhooks (only events raised
-  // inside `serve` do). Waits up to 3 seconds for a delivery that never comes.
-  it.fails("delivers webhooks for jobs completed by a CLI worker [KB-23]", async () => {
-    const received: string[] = [];
-    const { createServer } = await import("node:http");
-    const receiver = createServer((req, res) => {
-      received.push(String(req.headers["conveyor-event"]));
-      res.end("ok");
-    });
-    await new Promise<void>((r) => receiver.listen(0, "127.0.0.1", r));
-    try {
-      const port = (receiver.address() as { port: number }).port;
-      await withStore((s) =>
-        s.insertWebhook({ id: "h", url: `http://127.0.0.1:${port}/`, secret: "s", events: ["job.completed"], queues: [], enabled: true, createdAt: 0, previousSecret: null, previousSecretExpiresAt: null }),
-      );
-      await run(["enqueue", "q", "echo"]);
-      const worker = start(["worker", "--handlers", HANDLERS, "--queues", "q"]);
-      const deadline = Date.now() + 3000;
-      while (!received.includes("job.completed") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
-      worker.child.kill("SIGTERM");
-      await worker.exited;
-      expect(received).toContain("job.completed");
-    } finally {
-      receiver.close();
-    }
-  });
+  // Webhooks for jobs completed by `conveyor worker` (was KB-23): see webhooks-e2e.test.ts, which
+  // runs serve, a worker and a receiver end to end on both backends.
 });

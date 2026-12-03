@@ -221,8 +221,16 @@ target's id, the time and the request id.
     crashed worker's.
   - Suspension deletes nothing. Schedules don't fire, retention doesn't run and webhooks aren't
     delivered until the tenant is resumed.
-- **Metrics are the server's own tenant's** (`default`): `/metrics` is served only to that tenant's
-  tokens, and another tenant's `metrics` token gets `403`. There are no per-tenant metrics.
+- **Metrics are per tenant**: `/metrics` is served to a token's own tenant, counting that tenant's
+  jobs, flows and webhook deliveries only (the folded samples carry the tenant of the event they
+  came from). The log-wide and process-wide gauges (the event log's size, consumer backlogs, open
+  streams, the process's counters) are shown to the server's own tenant (`default`) only, because
+  they describe the whole installation. A system token has no metrics.
+- **The event log is tenant-scoped**: every event carries its tenant (never empty, never changed),
+  and a tenant's webhooks, `GET /v1/events` streams and consumers receive that tenant's events
+  only. Positions are one global order, so a tenant sees gaps in them: that leaks, at most, how
+  many events other tenants wrote between two of its own, not what they are. The metrics folder is
+  the one consumer that reads every tenant's events (a system consumer, `tenant_id = ''`).
 - **Rate limits are per process**, per tenant and queue, not global.
 - **Cross-tenant dependency edges** are refused twice: by the store (its parent lookup binds the
   tenant) and by the database (a trigger on `job_dependencies` refuses an edge whose child or

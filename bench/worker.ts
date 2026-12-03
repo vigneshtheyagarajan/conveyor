@@ -37,6 +37,9 @@ handlers.register("noop", () => {
 });
 // Default poll settings, as `conveyor worker` uses.
 const worker = new Worker(new Broker(conveyor), { queues: [opts.queue], handlers, concurrency: opts.concurrency });
+// And the event sequencer, as `conveyor worker` runs it (PostgreSQL; nothing on SQLite). Imported
+// only if it exists, so these scripts still run against commits from before it.
+const sequencer = await import("../src/events/sequencer.js").then((m) => new m.EventSequencer(conveyor)).catch(() => undefined);
 
 const stdin = createInterface({ input: process.stdin });
 const go = new Promise<void>((resolve) => stdin.on("line", (l) => l.trim() === "go" && resolve()));
@@ -44,9 +47,11 @@ process.stdout.write("ready\n");
 await go;
 stdin.close();
 
+sequencer?.start();
 worker.start();
 while ((await store.forTenant(DEFAULT_TENANT).countJobs(opts.queue)).completed < opts.total) await new Promise((r) => setTimeout(r, 20));
 await worker.stop();
+await sequencer?.stop();
 await store.close();
 process.stdout.write(`runs ${runs}\n`);
 process.exit(0);

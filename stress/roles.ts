@@ -71,11 +71,16 @@ if (role === "worker") {
     heartbeatMs: opts.heartbeatMs,
     shutdownTimeoutMs: 5000,
   });
+  // Like `conveyor worker`: the event sequencer runs here too (PostgreSQL; nothing on SQLite).
+  // Imported only if it exists, so this script still runs against commits from before it.
+  const sequencer = await import("../src/events/sequencer.js").then((m) => new m.EventSequencer(conveyor)).catch(() => undefined);
   process.stdout.write("ready\n");
   await go;
+  sequencer?.start();
   worker.start();
   await stop;
   await worker.stop();
+  await sequencer?.stop();
 } else if (role === "reaper") {
   const maintenance = new Maintenance(conveyor, { reaperIntervalMs: 100, promoteIntervalMs: 50 });
   process.stdout.write("ready\n");

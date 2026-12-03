@@ -22,7 +22,7 @@ import { tenantId, type TenantId } from "../../src/core/tenant.js";
 import { LocalRateLimiter } from "../../src/ratelimit/limiter.js";
 import { Scheduler } from "../../src/scheduler/scheduler.js";
 import { dependencyNotFound } from "../../src/storage/shared.js";
-import type { Store, TenantStore } from "../../src/storage/store.js";
+import { webhookConsumer, type Store, type TenantStore } from "../../src/storage/store.js";
 import { ManualClock } from "../../src/util/clock.js";
 import { WebhookDispatcher } from "../../src/webhooks/dispatcher.js";
 import { raw } from "../raw-sql.js";
@@ -32,7 +32,7 @@ import { makeDelivery, makeJob, makeQueue, makeSchedule, makeToken, makeWebhook,
 
 export const A = tenantId("acme");
 export const B = tenantId("bravo");
-const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens"];
+const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "events", "event_consumers", "metric_samples"];
 
 type MethodName = Exclude<keyof TenantStore, "tenantId">;
 
@@ -62,8 +62,8 @@ async function seed(store: Store, tenant: TenantId, p: "a" | "b"): Promise<void>
   const v = store.forTenant(tenant);
   const older = p === "a" ? -60_000 : 0;
   const job = (over: Parameters<typeof makeJob>[0]) => makeJob({ tenantId: tenant, ...over });
-  await v.upsertQueue(makeQueue({ name: "emails", concurrency: 5 }));
-  await v.upsertQueue(makeQueue({ name: "audited", paused: true }), audit("queue.pause", "audited"));
+  await v.updateQueue("emails", { concurrency: 5 }, T);
+  await v.updateQueue("audited", { paused: true }, T, audit("queue.pause", "audited"));
   const parent = job({ id: `${p}-parent`, queue: "emails", uniqueKey: "k", priority: p === "a" ? 100 : 0, runAt: T + older, createdAt: T + older });
   await v.insertJobs([parent], [{ jobId: parent.id, type: "enqueued", data: null, at: T }]);
   await v.insertJobs([job({ id: `${p}-child`, queue: "emails", state: "blocked" })], [], [{ childId: `${p}-child`, parentId: parent.id, onFailure: "fail" }]);
@@ -128,13 +128,12 @@ const CASES: Record<MethodName, (b: TenantStore) => Promise<unknown>> = {
   releaseLease: (b) => b.releaseLease("a-active", "a-lease", T + 5),
   // flow verdicts
   getFlowOutcome: (b) => b.getFlowOutcome("a-vflow"),
-  claimFlowOutcome: (b) => b.claimFlowOutcome("a-vflow", T + 5, [makeDelivery("b-hook", { id: "b-d2" })]),
   // history
   appendJobEvent: (b) => b.appendJobEvent("a-parent", "note", null, T + 5),
   listJobEvents: (b) => b.listJobEvents("a-parent"),
   // queues (A has "emails" too)
   getQueue: (b) => b.getQueue("emails"),
-  upsertQueue: (b) => b.upsertQueue(makeQueue({ name: "emails", paused: true, updatedAt: T + 5 })),
+  updateQueue: async (b) => (await b.updateQueue("emails", { paused: true }, T + 5)).after,
   listQueues: (b) => b.listQueues(),
   // schedules
   insertSchedule: (b) => b.insertSchedule(makeSchedule({ tenantId: B, id: "b-s3", name: "only-a" })),
@@ -152,6 +151,9 @@ const CASES: Record<MethodName, (b: TenantStore) => Promise<unknown>> = {
   deleteWebhook: (b) => b.deleteWebhook("a-hook", audit("webhook.delete", "a-hook")),
   rotateWebhookSecret: (b) => b.rotateWebhookSecret("a-hook", "whsec_stolen_secret_0123456789abcdef", T + 1000, audit("webhook.rotate_secret", "a-hook")),
   insertDelivery: (b) => b.insertDelivery(makeDelivery("a-hook", { id: "b-d3" })),
+  getDelivery: (b) => b.getDelivery("a-hook", "a-delivery"),
+  finishDelivery: (b) => b.finishDelivery({ ...makeDelivery("a-hook", { id: "a-delivery" }), status: "succeeded", attempts: 1 }, "a-lease-token"),
+  countDeliveries: (b) => b.countDeliveries(),
   updateDelivery: (b) => b.updateDelivery({ ...makeDelivery("a-hook", { id: "a-delivery" }), status: "failed", attempts: 99 }),
   listDeliveries: (b) => b.listDeliveries("a-hook", 10),
   // tokens
@@ -160,6 +162,18 @@ const CASES: Record<MethodName, (b: TenantStore) => Promise<unknown>> = {
   revokeToken: (b) => b.revokeToken("a-token", T + 5, audit("token.revoke", "a-token")),
   touchToken: (b) => b.touchToken("a-token", T + 9),
   rotateToken: (b) => b.rotateToken("a-token", makeToken({ tenantId: B, id: "b-token3", hash: "b-hash3" }), T + 10, T + 5, audit("token.rotate", "a-token")),
+  // the event log: B sees its own events (uids and positions are drawn, so they are left out), never A's
+  listEvents: async (b) => (await b.listEvents()).map(({ id: _id, uid: _uid, position: _position, ...e }) => e),
+  // (a position in the log's one global order: not tenant data, but it moves with the other tenants' events)
+  lastEventPosition: async (b) => (await b.lastEventPosition()) >= 0,
+  registerConsumer: async (b) => {
+    const { name, tenantId: tenant } = await b.registerConsumer("mine", "start", T + 5);
+    return { name, tenant };
+  },
+  listConsumers: async (b) => (await b.listConsumers()).map(({ position: _position, ...c }) => c),
+  deleteConsumer: (b) => b.deleteConsumer(webhookConsumer("a-hook")),
+  consumeEvents: (b) => b.consumeEvents(webhookConsumer("a-hook"), 10, () => ({}), T + 5),
+  listMetricSamples: (b) => b.listMetricSamples(),
   // usage and audit (ids left out: they count every tenant's entries)
   usage: (b) => b.usage(T),
   listAudit: async (b) => (await b.listAudit({ limit: 100 })).items.map(({ id: _id, ...e }) => e),
@@ -168,7 +182,9 @@ const CASES: Record<MethodName, (b: TenantStore) => Promise<unknown>> = {
 /** Every row of `tenant`, as stored; history and deliveries through their job and webhook. */
 async function snapshot(store: Store, tenant: TenantId) {
   const out: Record<string, unknown> = {};
-  for (const table of TENANT_TABLES) out[table] = await raw(store, `SELECT * FROM {${table}} WHERE tenant_id = '${tenant}' ORDER BY 1, 2`);
+  for (const table of TENANT_TABLES.filter((t) => t !== "events")) out[table] = await raw(store, `SELECT * FROM {${table}} WHERE tenant_id = '${tenant}' ORDER BY 1, 2`);
+  // The log's ids, uids and positions depend on what else was written: compared by content, in order.
+  out.events = await raw(store, `SELECT type, job_id, queue, flow_id, order_key, data, at, traceparent, tenant_id FROM {events} WHERE tenant_id = '${tenant}' ORDER BY id`);
   // Audit ids, like history ids, depend on what else was written.
   out.audit_log = await raw(store, `SELECT tenant_id, actor_kind, token_id, action, target_id, at, request_id FROM {audit_log} WHERE tenant_id = '${tenant}' ORDER BY id`);
   // History ids depend on what else was written: compared by order, not value.
@@ -183,6 +199,8 @@ function normalize(value: unknown): unknown {
     JSON.stringify(value, function (key, v) {
       if (typeof v === "bigint") return Number(v);
       if (key === "id" && typeof v === "number") return "#";
+      if (key === "uid" && typeof v === "string") return "#"; // a recorded event's uid is drawn
+      if (key === "position" && typeof v === "number") return "#"; // and on SQLite its position is its row id
       return v;
     }) ?? "null",
   );
@@ -355,26 +373,27 @@ export function describeTenantContract(spec: StoreSpec): void {
         sent.push({ url, event: (init.headers as Record<string, string>)["conveyor-event"]! });
         return new Response("ok");
       };
-      const engine = new WebhookDispatcher(a, fetchImpl, { flowPollMs: 60_000 });
+      const engine = new WebhookDispatcher(a, fetchImpl);
       const hookA = await engine.create({ url: "https://a.example.test/hook", events: ["*"], queues: [] });
       const hookB = await new WebhookDispatcher(b, fetchImpl).create({ url: "https://b.example.test/hook", events: ["*"], queues: [] });
-      engine.start();
-      try {
-        const flow = await b.enqueueFlow({ jobs: [{ key: "only", queue: "emails", name: "x" }] });
-        const lease = (await brokerB.claim(["emails"], "wb"))!;
-        await brokerB.complete(lease.job.id, lease.token, "done");
-        await engine.deliverFlowOutcomes();
-        await engine.stop();
-        expect(sent.length).toBeGreaterThan(0);
-        expect(sent.every((s) => s.url === "https://b.example.test/hook")).toBe(true);
-        expect(sent.map((s) => s.event)).toEqual(expect.arrayContaining(["job.enqueued", "job.completed", "flow.completed"]));
-        expect(await a.store.listDeliveries(hookA.id, 100)).toEqual([]);
-        expect((await b.store.listDeliveries(hookB.id, 100)).length).toBe(sent.length);
-        expect(await b.store.getFlowOutcome(flow.id)).toMatchObject({ tenantId: B, event: "flow.completed" });
-        expect(await a.store.getFlowOutcome(flow.id)).toBeUndefined();
-      } finally {
-        await engine.stop();
-      }
+      const flow = await b.enqueueFlow({ jobs: [{ key: "only", queue: "emails", name: "x" }] });
+      const lease = (await brokerB.claim(["emails"], "wb"))!;
+      await brokerB.complete(lease.job.id, lease.token, "done");
+      // One dispatcher serves every tenant: it fans out and sends for both webhooks.
+      await a.system.sequenceEvents(1000);
+      await engine.fanOut();
+      while ((await engine.deliverDue()) > 0);
+      expect(sent.length).toBeGreaterThan(0);
+      expect(sent.every((s) => s.url === "https://b.example.test/hook")).toBe(true);
+      expect(sent.map((s) => s.event)).toEqual(expect.arrayContaining(["job.enqueued", "job.completed", "flow.completed"]));
+      expect(await a.store.listDeliveries(hookA.id, 100)).toEqual([]);
+      expect((await b.store.listDeliveries(hookB.id, 100)).length).toBe(sent.length);
+      expect(await b.store.getFlowOutcome(flow.id)).toMatchObject({ tenantId: B, event: "flow.completed" });
+      expect(await a.store.getFlowOutcome(flow.id)).toBeUndefined();
+      // The events and cursors too: A's log has none of B's, and A's webhook cursor sits at the end of the log.
+      expect(await a.store.listEvents()).toEqual([]);
+      expect((await b.store.listEvents()).map((e) => e.tenantId)).toEqual(expect.arrayContaining([B]));
+      expect((await b.store.listEvents()).every((e) => e.tenantId === B)).toBe(true);
     });
 
     it("a tenant that doesn't exist or is suspended is refused, and the sweeps leave a suspended tenant's rows alone", async () => {
@@ -393,7 +412,7 @@ export function describeTenantContract(spec: StoreSpec): void {
       await expect(brokerA.claim(["q"], "wa")).rejects.toThrow(TenantUnavailableError);
       clock.advance(120_000);
       expect(await store.findExpiredLeases(clock.now(), 10)).toEqual([]);
-      expect(await store.promoteDelayed(clock.now(), 10)).toBe(0);
+      expect((await store.promoteDelayed(clock.now(), 10)).jobs).toEqual([]);
       expect(await store.findDueSchedules(clock.now(), 10)).toEqual([]);
       expect(await new Maintenance(b).reap()).toBe(0);
       // B is untouched by A's suspension.
@@ -401,7 +420,7 @@ export function describeTenantContract(spec: StoreSpec): void {
       expect((await b.listJobs({})).items).toHaveLength(1);
       await store.setTenantStatus(A, "active", T);
       expect((await a.getJob(delayed.id)).state).toBe("delayed");
-      expect(await store.promoteDelayed(clock.now(), 10)).toBe(1);
+      expect((await store.promoteDelayed(clock.now(), 10)).jobs).toHaveLength(1);
       expect((await store.findExpiredLeases(clock.now(), 10)).map((j) => j.id)).toEqual([running.job.id]);
     });
 
@@ -413,7 +432,7 @@ export function describeTenantContract(spec: StoreSpec): void {
       // A: 300 delayed jobs due long ago; B: one, due later than all of them.
       await va.insertJobs(Array.from({ length: 300 }, (_, i) => makeJob({ tenantId: A, id: `a-${String(i).padStart(4, "0")}`, state: "delayed", runAt: T - 100_000 + i })), []);
       await vb.insertJob(makeJob({ tenantId: B, id: "b-late", state: "delayed", runAt: T - 1 }));
-      expect(await store.promoteDelayed(T, 100)).toBe(51); // 50 each (A 50, B its only 1)
+      expect((await store.promoteDelayed(T, 100)).jobs).toHaveLength(51); // 50 each (A 50, B its only 1)
       expect((await vb.getJob("b-late"))?.state).toBe("waiting");
       expect((await va.countJobs()).waiting).toBe(50);
       // Retention the same way: A's 300 finished jobs don't keep B's one from being deleted.

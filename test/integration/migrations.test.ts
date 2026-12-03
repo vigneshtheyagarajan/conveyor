@@ -84,6 +84,7 @@ const EXPECTED_OLD_JOB: Job = {
   flowId: null,
   flowKey: null,
   terminatedBy: null,
+  traceparent: null,
 };
 
 function insertRawRow(db: DatabaseSync, table: string, row: Record<string, string | number | null>) {
@@ -266,6 +267,11 @@ async function expectSeededData(store: SqliteStore, version: number) {
         lastStatusCode: 503,
         lastError: "HTTP 503",
         nextAttemptAt: null,
+        // Columns of the event log (migration 10): empty for deliveries made before it.
+        eventUid: null,
+        orderKey: null,
+        seq: null,
+        traceparent: null,
         createdAt: T - 5000,
         updatedAt: T - 4000,
       },
@@ -310,7 +316,7 @@ describe("migrations", () => {
   });
 
   it("has one entry per schema version, ending at the version every backend shares", () => {
-    expect(LATEST).toBe(11);
+    expect(LATEST).toBe(12);
     expect(LATEST).toBe(SCHEMA_VERSION);
     for (const m of MIGRATIONS) expect(m.trim().length).toBeGreaterThan(0);
   });
@@ -400,7 +406,7 @@ describe("migrations", () => {
         { id: "job-unique", state: "waiting", flow_id: null, flow_key: null, terminated_by: null },
       ]);
       expect(s.db.prepare("SELECT COUNT(*) AS n FROM job_dependencies").get()).toEqual({ n: 0 });
-      expect(await s.reconcileBlocked(T, 100)).toEqual({ jobs: [], flowOutcomes: [] });
+      expect(await s.reconcileBlocked(T, 100)).toEqual({ jobs: [], flowOutcomes: [], events: [] });
       await expectSeededData(s, 8);
     });
 
@@ -561,9 +567,9 @@ describe("migrations", () => {
       expect(historyOf(store.db)).toEqual(rows);
     });
 
-    // SQLite users see nothing change but the new table: a database an older release left at
-    // version 9 (MIGRATIONS are byte-identical to that release's) has exactly the same schema
-    // objects afterwards, plus schema_migrations, and the same user_version and data.
+    // SQLite users see nothing change but the new table: a database an older release left at the
+    // latest version has exactly the same schema objects afterwards, plus schema_migrations, and
+    // the same user_version and data.
     it("changes nothing in a database an older release left at the latest version but adding schema_migrations", async () => {
       const file = tmp.file();
       const old = createAtVersion(file, LATEST);
@@ -580,6 +586,46 @@ describe("migrations", () => {
       expect(before.filter((b) => !after.some((o) => JSON.stringify(b) === JSON.stringify(o)))).toEqual([]);
       expect(userVersion(store.db)).toBe(LATEST);
       expect(store.db.prepare("SELECT * FROM jobs ORDER BY id").all()).toEqual(rowsBefore);
+    });
+
+    // A database an older release left at version 9 (the last release without schema_migrations;
+    // MIGRATIONS 1-9 are byte-identical to that release's) gets schema_migrations, tenants, the
+    // audit log (migrations 10, 11) and the event log (12): its jobs keep every value they had
+    // (gaining an empty traceparent), and the events log starts empty.
+    it("upgrades a version-9 database: the event log and metric samples are added, the pending-verdicts index goes, the jobs keep their values", async () => {
+      const file = tmp.file();
+      const old = createAtVersion(file, 9);
+      seed(old, 9);
+      const before = schemaOf(old);
+      const rowsBefore = old.prepare("SELECT * FROM jobs ORDER BY id").all();
+      old.close();
+      store = new SqliteStore(file);
+      await store.migrate();
+      const after = schemaOf(store.db);
+      const added = after.filter((o) => !before.some((b) => JSON.stringify(b) === JSON.stringify(o))).map((o) => `${String(o.type)} ${String(o.name)}`);
+      for (const name of [
+        "index idx_deliveries_order",
+        "table event_consumers",
+        "table event_sequence",
+        "table events",
+        "table metric_samples",
+        "table schema_migrations",
+        "trigger events_high_water",
+        "trigger events_tenant_immutable",
+      ]) {
+        expect(added).toContain(name);
+      }
+      // Gone: the index only the old way of delivering flow verdicts used (the other changed
+      // objects are tables with new columns).
+      const gone = before.filter((b) => !after.some((o) => o.name === b.name)).map((b) => String(b.name));
+      expect(gone).toEqual(["idx_flow_events_pending"]);
+      expect(userVersion(store.db)).toBe(LATEST);
+      const rowsAfter = store.db.prepare("SELECT * FROM jobs ORDER BY id").all() as Record<string, unknown>[];
+      expect(rowsAfter).toHaveLength(rowsBefore.length);
+      for (const [i, r] of (rowsBefore as Record<string, unknown>[]).entries()) {
+        expect(rowsAfter[i]).toMatchObject({ ...r, traceparent: null });
+      }
+      expect(store.db.prepare("SELECT COUNT(*) AS n FROM events").get()).toEqual({ n: 0 });
     });
 
     it("refuses a database whose applied migration was edited since, changing nothing", async () => {

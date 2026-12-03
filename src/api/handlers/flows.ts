@@ -3,7 +3,7 @@ import type { FailurePolicy, FlowDependencyInput, FlowJobInput } from "../../cor
 import { asObject, str } from "../../util/validate.js";
 import { tenantOf, type Router } from "../router.js";
 import { flowView } from "../serialize.js";
-import { parseEnqueue } from "./jobs.js";
+import { parseEnqueue, traceparentOf } from "./jobs.js";
 
 /** One job of a POST /v1/flows body: an enqueue request with a key and key-based dependsOn. */
 function parseFlowJob(raw: unknown, i: number): FlowJobInput {
@@ -32,6 +32,7 @@ export function registerFlowRoutes(router: Router): void {
       const flow = await tenantOf(ctx).conveyor.enqueueFlow({
         jobs: o.jobs.map(parseFlowJob),
         onFailure: str(o, "onFailure") as FailurePolicy | undefined,
+        ...traceparentOf(ctx),
       });
       return { status: 201, body: flowView(flow) };
     },

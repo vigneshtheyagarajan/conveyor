@@ -91,6 +91,29 @@ and from running work twice. "Completed twice" did not show up in that run: the 
 (the old reaper reviving a job that completed between its read and its write) has a narrow
 window. `test/integration/lifecycle-races.test.ts` forces it deterministically.
 
+### With the event log (measured at schema version 10, before tenants)
+
+Against the commit before the event log (295aa3a, its own stress scripts), same seeds, default
+options, one after the other in one session. The current code adds a check: every event has its
+position, positions run 1..n without gap or duplicate, and each job's events, projected onto its
+history's types, are its `job_events` history in the same order.
+
+| Seed | Backend | Code | Completed / dead | Kills / restarts | Reaped | Elapsed | Jobs/s | Event log | Result |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1436829396 | SQLite | before | 2178 / 295 | 27 / 26 | 100 | 28.5s | 87 | (none) | all checks pass |
+| 1436829396 | SQLite | after | 2183 / 292 | 26 / 25 | 95 | 28.8s | 86 | 15288 events | all checks pass |
+| 777 | SQLite | before | 2187 / 289 | 24 / 24 | 87 | 31.2s | 79 | (none) | all checks pass |
+| 777 | SQLite | after | 2187 / 288 | 24 / 24 | 91 | 29.3s | 84 | 15376 events | all checks pass |
+| 777 | PostgreSQL | before | 2199 / 289 | 32 / 32 | 102 | 40.3s | 62 | (none) | all checks pass |
+| 777 | PostgreSQL | after | 2200 / 289 | 34 / 34 | 110 | 41.6s | 60 | 15458 events | all checks pass |
+| 1436829396 | PostgreSQL | before | 2183 / 294 | 31 / 31 | 108 | 35.6s | 70 | (none) | all checks pass |
+| 1436829396 | PostgreSQL | after | 2191 / 294 | 34 / 34 | 110 | 39.8s | 63 | 15379 events | all checks pass |
+
+No job lost, stuck, completed twice, run twice for one attempt or in overlap, before or after;
+the event log matched every job's history under SIGKILLs of workers (and of their sequencers).
+Jobs per second here is bounded by the enqueue rate, so the event log's cost shows in
+`npm run bench`, not here.
+
 ### Both backends, with and without a queue concurrency limit
 
 Same machine; PostgreSQL 16 on the same host (`scripts/pg-dev.sh`), each run against a fresh
@@ -108,3 +131,34 @@ queue and no more than 6 handlers ran at once. Runs take longer on PostgreSQL be
 slower (see `bench/README.md`), and longer runs see more kills. "Most active" without a limit
 can exceed 16 (4 × 4 loops) because a killed worker's jobs stay active until their leases are
 reaped.
+
+## Several `serve` processes killed (`stress/kill-serves.ts`)
+
+```sh
+npm run build
+CONVEYOR_DATABASE_URL=postgres://... npx tsx stress/kill-serves.ts [--rounds 50] [--serves 3] [--jobs-per-round 8] [--seed n] [--keep]
+```
+
+Three `serve` processes and one `conveyor worker` on a PostgreSQL schema made for the run, a webhook
+for every deliverable event pointing at a receiver in the script (it answers after 0-400 ms and
+dedupes on `conveyor-event-id`), and an event-stream client (`GET /v1/events` from position 0)
+that reconnects to another live serve with `Last-Event-Id` whenever its serve dies. Each round
+enqueues jobs, waits 0.3-1.5 s, kills a random serve with SIGKILL and starts a new one. Once
+everything has drained it checks: every deliverable event delivered at least once and nothing
+else, each handled once after deduping, one delivery row per event; positions 1..N with no gap;
+the stream saw exactly 1..N across its reconnects; the folded metrics equal the log; and it
+reports the rounds whose kill cut a request off mid-delivery (overlap).
+
+## Event log retention under load (`stress/soak-retention.ts`)
+
+```sh
+npm run build
+npx tsx stress/soak-retention.ts [--minutes 4] [--rate 40] [--retention-ms 15000]
+CONVEYOR_DATABASE_URL=postgres://... npx tsx stress/soak-retention.ts ...
+```
+
+One `serve` (a webhook and the metrics folder consume the log) and two workers, with
+`CONVEYOR_EVENT_RETENTION_MS` set low, under a steady enqueue rate. It prints the log's rows every
+10 s and checks at the end that no job was lost or run twice, every completion was delivered and
+counted once, and the rows stayed below (retention window + the one-minute pruning interval) × the
+event rate.

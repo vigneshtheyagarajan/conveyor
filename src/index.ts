@@ -2,12 +2,28 @@ export { Conveyor, MAX_DELAY_MS, MAX_DEPENDENCIES, MAX_FLOW_JOBS, MAX_RUN_AT, MA
 export { flowStatus, planFlow, type FlowPlan, type PlannedEdge } from "./core/flow.js";
 export { loadConfig, DEFAULT_CONFIG, type ConveyorConfig } from "./core/config.js";
 export * from "./core/errors.js";
-export { EventBus, type ConveyorEvents, type EventName } from "./core/events.js";
+export { EventBus, type ConveyorEvents, type EventName, type DomainEvent, type RecordedEvent, type RecordedEventName } from "./core/events.js";
+export { EventSequencer, type EventSequencerOptions } from "./events/sequencer.js";
 export { createLogger, silentLogger, type Logger, type LogLevel } from "./core/logger.js";
 export * from "./core/types.js";
 export { Broker, type Lease, type FailOptions } from "./broker/broker.js";
-export { Maintenance } from "./broker/maintenance.js";
-export type { FlowCancellation, JobTransition, NewFlow, Store, SystemStore, TenantDelivery, TenantStore, TransitionResult } from "./storage/store.js";
+export { Maintenance, type EventLogCheck } from "./broker/maintenance.js";
+export type {
+  ConsumeResult,
+  ConsumerWrites,
+  EventConsumer,
+  EventLogStats,
+  FlowCancellation,
+  JobTransition,
+  NewFlow,
+  PruneResult,
+  Store,
+  StoredEvent,
+  SystemStore,
+  TenantDelivery,
+  TenantStore,
+  TransitionResult,
+} from "./storage/store.js";
 export { DEFAULT_TENANT, isTenantId, TENANT_ID_PATTERN, tenantId, type Tenant, type TenantId, type TenantStatus } from "./core/tenant.js";
 export { SCHEMA_VERSION } from "./storage/store.js";
 export { SqliteStore, type SqliteStoreOptions } from "./storage/sqlite-store.js";
@@ -36,6 +52,9 @@ export { ApiServer } from "./api/server.js";
 export { createToken } from "./api/auth.js";
 export { MetricsRegistry } from "./metrics/registry.js";
 export { conveyorMetrics } from "./metrics/conveyor-metrics.js";
+export { MetricsFolder, type MetricsFolderOptions } from "./metrics/folder.js";
+export { METRICS, foldEvent, foldEvents, renderSamples, type MetricSample, type FoldedMetric } from "./metrics/fold.js";
+export { parseTraceparent, normalizeTraceparent, childTraceparent } from "./util/traceparent.js";
 export { createRuntime, type Runtime } from "./runtime.js";
 export { ManualClock, systemClock, type Clock } from "./util/clock.js";
 export type { BackoffStrategy } from "./util/backoff.js";

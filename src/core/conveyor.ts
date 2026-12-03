@@ -1,5 +1,5 @@
 import { ConflictError, NotFoundError, QueuePausedError, QuotaExceededError, ValidationError } from "./errors.js";
-import { EventBus } from "./events.js";
+import { EventBus, type RecordedEvent } from "./events.js";
 import { silentLogger, type Logger } from "./logger.js";
 import { DEFAULT_CONFIG, validateConfig, type ConveyorConfig } from "./config.js";
 import { MAX_TIMER_MS } from "../util/limits.js";
@@ -23,12 +23,13 @@ import type {
 } from "./types.js";
 import { FAILURE_POLICIES, LIBRARY_ACTOR, type AuditActor } from "./types.js";
 import { assertUpToDate } from "../storage/migrate.js";
-import type { JobTransition, SystemStore, TenantStore } from "../storage/store.js";
+import type { InsertOptions, JobTransition, QueuePatch, SystemStore, TenantStore } from "../storage/store.js";
 import { DEFAULT_TENANT, type TenantId } from "./tenant.js";
 import { systemClock, type Clock } from "../util/clock.js";
 import { jobId } from "../util/ids.js";
 import { DEFAULT_BACKOFF } from "../util/backoff.js";
 import { checkJsonSize, NAME_PATTERN } from "../util/validate.js";
+import { normalizeTraceparent } from "../util/traceparent.js";
 
 export interface ConveyorOptions {
   /** The store (its SystemStore); this Conveyor works in `tenant`'s view of it. */
@@ -166,7 +167,16 @@ export class Conveyor {
     return this.enqueueMany(reqs);
   }
 
-  private async enqueueMany(reqs: EnqueueRequest[]): Promise<Job[]> {
+  /**
+   * Enqueue a manual run of a schedule (Scheduler.trigger): the job and schedule.fired are
+   * recorded in one transaction.
+   */
+  async enqueueScheduleRun(req: EnqueueRequest & { scheduleId: string }): Promise<Job> {
+    const [job] = await this.enqueueMany([req], { firedSchedule: req.scheduleId });
+    return job!;
+  }
+
+  private async enqueueMany(reqs: EnqueueRequest[], options: InsertOptions = {}): Promise<Job[]> {
     const checked = reqs.map((r) => this.validate(r));
     const deps = checked.map((c) => c.deps);
     const now = this.clock.now();
@@ -184,34 +194,26 @@ export class Conveyor {
     // unfinished job already holds (or one earlier in this batch) is not inserted, and that
     // job is returned in its place. Dependencies are checked and settled in the same
     // transaction: a job whose dependencies have all finished already comes back unblocked.
-    const { jobs: stored, settled } = await this.store.insertJobs(
+    const { jobs: stored, settled, events } = await this.store.insertJobs(
       jobs,
       jobs.map((job) => ({ jobId: job.id, type: "enqueued", data: { state: job.state }, at: now })),
       edges,
+      options,
     );
-    stored.forEach((job, i) => {
-      if (job.id === jobs[i]!.id) this.announceEnqueued(job);
-    });
-    this.announce(settled);
+    this.publish(events);
     const latest = new Map(settled.map((t) => [t.job.id, t.job]));
     return stored.map((job) => latest.get(job.id) ?? job);
   }
 
   /**
    * Validate a request and build the job it would create, without storing it. For callers that
-   * store the job themselves as part of a larger atomic step (the scheduler), and then call
-   * announceEnqueued().
+   * store the job themselves as part of a larger atomic step (the scheduler), and then publish
+   * the events the store recorded.
    */
   async buildJob(request: EnqueueRequest): Promise<Job> {
     const { req, deps } = this.validate(request);
     if (deps.length > 0) throw new ValidationError("this job can't have dependencies");
     return this.newJob(req, await this.queueSettings(req.queue), this.clock.now(), false);
-  }
-
-  /** Emit job.enqueued for a job that has been stored. */
-  announceEnqueued(job: Job): void {
-    this.events.emit("job.enqueued", job);
-    this.logger.debug("job enqueued", { jobId: job.id, queue: job.queue, name: job.name });
   }
 
   private newJob(req: EnqueueRequest, queue: QueueSettings, now: number, blocked: boolean): Job {
@@ -244,30 +246,24 @@ export class Conveyor {
       flowId: null,
       flowKey: null,
       terminatedBy: null,
+      // Kept only if valid: an invalid traceparent is ignored, not an error.
+      traceparent: normalizeTraceparent(req.traceparent),
     };
   }
 
-  /** Emit flow.completed / flow.failed for verdicts a transition recorded. Call after it committed. */
-  announceFlows(outcomes: FlowOutcome[]): void {
-    for (const outcome of outcomes) {
-      this.events.emit(outcome.event, outcome);
-      this.logger.info(outcome.event, { flowId: outcome.flowId, reason: outcome.reason, jobId: outcome.jobId });
-    }
-  }
-
   /**
-   * Emit the events for jobs a transition changed as a side effect: dependents unblocked or
-   * cancelled, and dependents brought back by a retry. Call after the transition committed.
+   * Publish on the EventBus the events a store call recorded, in their order. Call once the call
+   * has returned (committed): the bus then carries exactly what the event log holds.
    */
-  announce(transitions: JobTransition[]): void {
-    for (const { job, from, cause, blockedMs } of transitions) {
-      if (job.state === "cancelled") {
-        this.events.emit("job.cancelled", job);
-        this.logger.info("job cancelled by its dependency", { jobId: job.id, dependencyId: cause });
-      } else if (from === "blocked") {
-        this.events.emit("job.unblocked", job, blockedMs ?? 0);
-      } else {
-        this.events.emit("job.enqueued", job);
+  publish(events: RecordedEvent[]): void {
+    for (const event of events) {
+      this.events.publish(event);
+      if (event.type === "job.enqueued" && event.from === null) {
+        this.logger.debug("job enqueued", { jobId: event.job.id, queue: event.job.queue, name: event.job.name });
+      } else if (event.type === "job.cancelled" && event.cause !== null) {
+        this.logger.info("job cancelled by its dependency", { jobId: event.job.id, dependencyId: event.cause });
+      } else if (event.type === "flow.completed" || event.type === "flow.failed") {
+        this.logger.info(event.type, { flowId: event.outcome.flowId, reason: event.outcome.reason, jobId: event.outcome.jobId });
       }
     }
   }
@@ -285,7 +281,8 @@ export class Conveyor {
     for (const node of plan.jobs) {
       const { key, dependsOn: _deps, ...request } = node;
       try {
-        checked.set(key, this.validate(request).req);
+        // The flow's trace, unless the job has its own.
+        checked.set(key, this.validate({ ...request, traceparent: request.traceparent ?? req.traceparent }).req);
       } catch (err) {
         // validate() only throws ValidationErrors; name the job it was about.
         throw new ValidationError(`job ${node.key}: ${(err as Error).message}`);
@@ -311,14 +308,13 @@ export class Conveyor {
       parentId: "key" in e.parent ? ids.get(e.parent.key)! : e.parent.jobId,
       onFailure: e.onFailure,
     }));
-    const settled = await this.store.insertFlow({
+    const { events } = await this.store.insertFlow({
       id: flowId,
       jobs,
       dependencies,
       events: jobs.map((job) => ({ jobId: job.id, type: "enqueued", data: { state: job.state, flowId }, at: now })),
     });
-    for (const job of jobs) this.events.emit("job.enqueued", job);
-    this.announce(settled);
+    this.publish(events);
     this.logger.debug("flow enqueued", { flowId, jobs: jobs.length });
     return this.getFlow(flowId);
   }
@@ -345,9 +341,7 @@ export class Conveyor {
     const res = await this.store.cancelFlow(id, this.clock.now());
     if (!res) throw new NotFoundError(`flow ${id} not found`);
     if (res.jobs.length === 0) throw new ConflictError(`flow ${id} has already finished`);
-    for (const t of res.jobs) this.events.emit("job.cancelled", t.job);
-    this.announce(res.dependents);
-    this.announceFlows(res.flowOutcomes);
+    this.publish(res.events);
     return this.getFlow(id);
   }
 
@@ -398,9 +392,7 @@ export class Conveyor {
   async cancel(id: string): Promise<Job> {
     const res = await this.store.cancelJob(id, this.clock.now());
     if (!res) throw new ConflictError(`job ${id} is already ${(await this.getJob(id)).state}`);
-    this.events.emit("job.cancelled", res.job);
-    this.announce(res.dependents);
-    this.announceFlows(res.flowOutcomes);
+    this.publish(res.events);
     return res.job;
   }
 
@@ -416,8 +408,7 @@ export class Conveyor {
       const job = await this.getJob(id);
       throw new ConflictError(`only dead or cancelled jobs can be retried (job is ${job.state})`);
     }
-    this.events.emit("job.enqueued", res.job);
-    this.announce(res.dependents);
+    this.publish(res.events);
     return res.job;
   }
 
@@ -475,35 +466,26 @@ export class Conveyor {
     };
   }
 
+  /**
+   * Change some of a queue's settings. One store call (KB-28): the current settings are read,
+   * patched, checked and written in one transaction, so a change made at the same moment by
+   * another request or process is kept; only the given settings are written. queue.paused and
+   * queue.resumed are published when `paused` was given and changed. The change is audited in the
+   * same transaction (a pause or a resume on its own as such; anything else as an update).
+   */
   async updateQueue(
     name: string,
-    patch: Partial<Pick<QueueSettings, "concurrency" | "rateLimitMax" | "rateLimitIntervalMs" | "defaultMaxAttempts" | "paused">>,
+    patch: QueuePatch,
     /** Who is making the change, for the audit log (default: code using the library). */
     actor: AuditActor = LIBRARY_ACTOR,
   ): Promise<QueueSettings> {
     if (!NAME_PATTERN.test(name)) throw new ValidationError("invalid queue name");
-    const current = await this.queueSettings(name);
-    const next: QueueSettings = { ...current, ...patch, updatedAt: this.clock.now() };
-    // Whole numbers only: a fractional concurrency or rate limit has no meaning, and every
-    // backend stores these in integer columns. 0 means "no limit" for the first three.
-    for (const key of ["concurrency", "rateLimitMax", "rateLimitIntervalMs"] as const) {
-      if (!Number.isSafeInteger(next[key]) || next[key] < 0) throw new ValidationError(`${key} must be a non-negative integer`);
-    }
-    if (!Number.isSafeInteger(next.defaultMaxAttempts) || next.defaultMaxAttempts < 1) {
-      throw new ValidationError("defaultMaxAttempts must be a positive integer");
-    }
-    if (next.rateLimitMax > 0 && next.rateLimitIntervalMs === 0) {
-      throw new ValidationError("rateLimitIntervalMs is required when rateLimitMax is set");
-    }
-    if (typeof next.paused !== "boolean") throw new ValidationError("paused must be true or false");
-    // A pause or a resume on its own is recorded as such; anything else as an update.
-    const keys = Object.keys(patch).filter((k) => patch[k as keyof typeof patch] !== undefined);
+    const keys = Object.keys(patch).filter((k) => patch[k as keyof QueuePatch] !== undefined);
     const action = keys.length === 1 && keys[0] === "paused" ? (patch.paused ? "queue.pause" : "queue.resume") : "queue.update";
-    await this.store.upsertQueue(next, { actor, action, targetId: name, at: next.updatedAt });
-    if (patch.paused !== undefined && patch.paused !== current.paused) {
-      this.events.emit(patch.paused ? "queue.paused" : "queue.resumed", name, this.tenant);
-    }
-    return next;
+    const now = this.clock.now();
+    const { after, events } = await this.store.updateQueue(name, patch, now, { actor, action, targetId: name, at: now });
+    this.publish(events);
+    return after;
   }
 
   pause(name: string, actor?: AuditActor) {

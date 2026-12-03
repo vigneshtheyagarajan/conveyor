@@ -77,9 +77,30 @@ describe("the tenant comes from the token, and from nothing else", () => {
     expect(res.body).toEqual(errorBody("unauthorized", "missing or invalid API token"));
   });
 
-  it("/metrics (this server's tenant's) is refused to another tenant's metrics token", async () => {
-    expect((await api.req("GET", "/metrics", as("acme-scraper"))).status).toBe(403);
-    expect((await api.req("GET", "/metrics", { as: "scraper" })).status).toBe(200);
+  // Metrics are per tenant: a metrics token reads its own tenant's counters, folded from the event
+  // log (whichever process wrote the events), and never another's. The log-wide gauges describe the
+  // whole installation, so only the server's own tenant (default) gets them.
+  it("/metrics is per tenant: a metrics token counts its own tenant's jobs only, and the log-wide gauges are the server's own tenant's", async () => {
+    for (const t of ["acme-admin", "bravo-admin"]) await api.req("POST", "/v1/jobs", { ...as(t), body: { queue: "emails", name: "send" } });
+    await api.req("POST", "/v1/jobs", { ...as("bravo-admin"), body: { queue: "emails", name: "send" } });
+    await api.req("POST", "/v1/jobs", { ...as("bravo-admin"), body: { queue: "bravo-only", name: "send" } });
+    await api.system.sequenceEvents(1000);
+    const scrape = async (token: string) => {
+      const res = await api.req("GET", "/metrics", { token });
+      expect(res.status).toBe(200);
+      return res.text;
+    };
+    const acme = await scrape(secret["acme-scraper"]!);
+    const bravo = await scrape(secret["bravo-scraper"]!);
+    const own = await scrape(api.secrets.scraper!);
+    expect(acme).toContain('conveyor_jobs_enqueued_total{queue="emails"} 1');
+    expect(bravo).toContain('conveyor_jobs_enqueued_total{queue="emails"} 2');
+    expect(bravo).toContain('conveyor_jobs_enqueued_total{queue="bravo-only"} 1');
+    expect(acme).not.toContain("bravo-only");
+    expect(own).not.toContain("conveyor_jobs_enqueued_total{");
+    expect(own).toMatch(/^conveyor_event_log_rows \d+$/m);
+    expect(acme).not.toMatch(/^conveyor_event_log_rows /m);
+    expect(bravo).not.toMatch(/^conveyor_event_log_rows /m);
   });
 });
 

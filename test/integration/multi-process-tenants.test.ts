@@ -6,8 +6,9 @@
 // deliveries, audit entries. A suspended tenant's token gets 403 on every route, and one tenant
 // hitting its quota doesn't slow the other.
 //
-// (Jobs completed by the CLI worker send no job.completed webhook: known bug KB-23, events are
-// in-process. The HTTP workers' completions go through serve, whose dispatcher sends them.)
+// (Every process records its events in the event log, so the jobs the CLI worker completes send
+// their webhooks too: serve's dispatcher delivers them from the log, each to its own tenant's
+// webhooks only.)
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";

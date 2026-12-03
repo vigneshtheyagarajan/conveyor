@@ -54,6 +54,13 @@ export class QueuePausedError extends ConveyorError {
   }
 }
 
+/** The server can't take this request now (e.g. too many event streams); try again later. */
+export class UnavailableError extends ConveyorError {
+  constructor(message: string) {
+    super("unavailable", message);
+  }
+}
+
 /** Thrown by job handlers to fail a job without retrying it. */
 export class UnrecoverableError extends Error {
   constructor(message: string) {

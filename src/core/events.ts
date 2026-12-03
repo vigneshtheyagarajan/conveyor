@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import type { FlowOutcome, Job } from "./types.js";
+import type { FlowOutcome, Job, JobState } from "./types.js";
 import type { TenantId } from "./tenant.js";
 
 export interface ConveyorEvents {
@@ -16,6 +16,11 @@ export interface ConveyorEvents {
    */
   "job.unblocked": [job: Job, blockedMs: number];
   "job.reaped": [job: Job];
+  /** A running job was handed back without using an attempt (e.g. its worker shut down). */
+  "job.released": [job: Job, workerId: string | null];
+  /** A delayed job's run time came: it is waiting now. */
+  "job.promoted": [job: Job];
+  /** In-process only: never written to the event log (progress changes too often for that). */
   "job.progress": [job: Job, progress: number];
   "queue.paused": [queue: string, tenantId: TenantId];
   "queue.resumed": [queue: string, tenantId: TenantId];
@@ -102,6 +107,88 @@ export class EventBus {
   emit<E extends EventName>(event: E, ...args: ConveyorEvents[E]): void {
     this.emitter.emit(event, ...args);
   }
+
+  /** Emit a recorded event with the arguments its listeners take (see busArgs). */
+  publish(event: DomainEvent): void {
+    this.emitter.emit(event.type, ...busArgs(event));
+  }
+}
+
+/**
+ * What a change recorded: one entry of the event log (the `events` table), written in the same
+ * transaction as the change (see eventsFor in storage/shared.ts). After the transaction commits,
+ * the same entries are published on the EventBus, so the two never disagree. Every event except
+ * job.progress is recorded.
+ */
+export type DomainEvent =
+  | (JobEventBase & { type: "job.enqueued" | "job.completed" | "job.cancelled" | "job.reaped" | "job.promoted" })
+  | (JobEventBase & { type: "job.claimed"; workerId: string })
+  | (JobEventBase & { type: "job.released"; workerId: string | null })
+  | (JobEventBase & { type: "job.failed" | "job.dead"; error: string })
+  | (JobEventBase & { type: "job.retrying"; error: string; delayMs: number })
+  | (JobEventBase & { type: "job.unblocked"; blockedMs: number })
+  | { type: "queue.paused" | "queue.resumed"; queue: string; tenantId: TenantId; at: number }
+  | { type: "schedule.fired"; scheduleId: string; job: Job; at: number }
+  | { type: "flow.completed" | "flow.failed"; outcome: FlowOutcome; at: number };
+
+/** Job events (DomainEvent) with what each one adds to the job: see eventRow for their data. */
+export type JobDomainEvent = Extract<DomainEvent, { job: Job; from: unknown }>;
+
+interface JobEventBase {
+  /** When the change was made (ms since the epoch, the changing process's clock). */
+  at: number;
+  /** The job after the change. */
+  job: Job;
+  /** Its state before the change; null for a job that was just inserted. */
+  from: JobState | null;
+  /** The job whose change caused this one (a dependency), if any. */
+  cause: string | null;
+}
+
+/** The names of recorded events: every event but job.progress. */
+export type RecordedEventName = DomainEvent["type"];
+
+/** A DomainEvent as written to the event log. */
+export type RecordedEvent = DomainEvent & {
+  /** Row id: insertion order. */
+  id: number;
+  /** The tenant the event is about (the log's tenant_id): events are only ever seen within it. */
+  tenantId: TenantId;
+  /** Public id, the same wherever the event is seen (webhooks, the stream). */
+  uid: string;
+  /**
+   * Position in the log: the order events are read in, which is the order they committed. SQLite
+   * assigns it on insert; PostgreSQL assigns it after commit (Store.sequenceEvents), so it is null
+   * there until then.
+   */
+  position: number | null;
+  traceparent: string | null;
+};
+
+/** The arguments EventBus listeners of `event.type` get. */
+export function busArgs(event: DomainEvent): unknown[] {
+  switch (event.type) {
+    case "job.claimed":
+    case "job.released":
+      return [event.job, event.workerId];
+    case "job.failed":
+    case "job.dead":
+      return [event.job, event.error];
+    case "job.retrying":
+      return [event.job, event.error, event.delayMs];
+    case "job.unblocked":
+      return [event.job, event.blockedMs];
+    case "queue.paused":
+    case "queue.resumed":
+      return [event.queue, event.tenantId];
+    case "schedule.fired":
+      return [event.scheduleId, event.job.id, event.job.tenantId];
+    case "flow.completed":
+    case "flow.failed":
+      return [event.outcome];
+    default:
+      return [event.job];
+  }
 }
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
@@ -118,6 +205,8 @@ export const ALL_EVENTS: EventName[] = [
   "job.cancelled",
   "job.unblocked",
   "job.reaped",
+  "job.released",
+  "job.promoted",
   "job.progress",
   "queue.paused",
   "queue.resumed",
@@ -125,3 +214,17 @@ export const ALL_EVENTS: EventName[] = [
   "flow.completed",
   "flow.failed",
 ];
+
+/** The tenant a domain event is about: its job's, its verdict's, or (queue events) its own. */
+export function domainEventTenant(event: DomainEvent): TenantId {
+  switch (event.type) {
+    case "queue.paused":
+    case "queue.resumed":
+      return event.tenantId;
+    case "flow.completed":
+    case "flow.failed":
+      return event.outcome.tenantId;
+    default:
+      return event.job.tenantId;
+  }
+}

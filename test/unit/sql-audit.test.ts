@@ -31,8 +31,8 @@ describe("SQL audit of the stores", () => {
     expect(views.filter((s) => !["tenant", "parent", "lock-key"].includes(s.verdict)).map((s) => `${s.backend} ${s.id}: ${s.verdict}`)).toEqual([]);
   });
 
-  it("exemptions are only for the store itself (sweeps, tokens by hash, migrations, tenants)", () => {
-    expect(EXEMPTIONS.filter((e) => !["SqliteStore", "PostgresStore"].includes(e.at.split(".")[0]!))).toEqual([]);
+  it("exemptions are only for the store itself (sweeps, tokens by hash, migrations, tenants) and the event log's shared helpers (the parts that are not one tenant's)", () => {
+    expect(EXEMPTIONS.filter((e) => !["SqliteStore", "PostgresStore", "SqliteConnection", "PgEventLog"].includes(e.at.split(".")[0]!))).toEqual([]);
   });
 });
 
