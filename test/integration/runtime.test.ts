@@ -1,9 +1,11 @@
 // createRuntime() is what `conveyor serve` runs. These tests start it for real: a temporary
 // database file and an HTTP server on 127.0.0.1 with a random port. No sleeps.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createToken } from "../../src/api/auth.js";
 import { createRuntime, type Runtime } from "../../src/runtime.js";
 import { SqliteStore } from "../../src/storage/sqlite-store.js";
 import { tempDir } from "../helpers.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
 describe("createRuntime", () => {
   let tmp: ReturnType<typeof tempDir>;
@@ -17,7 +19,7 @@ describe("createRuntime", () => {
   });
 
   afterEach(async () => {
-    if (runtime?.conveyor.store && (runtime.conveyor.store as SqliteStore).db.isOpen) await runtime.stop();
+    if (runtime?.conveyor.system && (runtime.conveyor.system as SqliteStore).db.isOpen) await runtime.stop();
     runtime = undefined;
     vi.unstubAllEnvs();
     tmp.cleanup();
@@ -41,7 +43,7 @@ describe("createRuntime", () => {
 
     const store = new SqliteStore(tmp.file());
     try {
-      expect((await store.getJob(job.id))?.name).toBe("x");
+      expect((await store.forTenant(DEFAULT_TENANT).getJob(job.id))?.name).toBe("x");
     } finally {
       await store.close();
     }
@@ -55,18 +57,21 @@ describe("createRuntime", () => {
     expect(runtime.broker.leaseMs).toBe(45_000);
   });
 
-  it("serves the API, health and metrics once started", async () => {
-    const { base } = await started();
+  it("serves the API, health and metrics once started, to a token created like `conveyor token-create` does", async () => {
+    const { base, runtime: rt } = await started();
     expect((await fetch(`${base}/health`)).status).toBe(200);
+    expect((await fetch(`${base}/v1/jobs`)).status).toBe(401);
+    const { secret } = await createToken(rt.conveyor.store, "ops", ["admin"]);
+    const authorization = `Bearer ${secret}`;
 
     const res = await fetch(`${base}/v1/jobs`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", authorization },
       body: JSON.stringify({ queue: "emails", name: "send" }),
     });
     expect(res.status).toBe(201);
 
-    const metrics = await (await fetch(`${base}/metrics`)).text();
+    const metrics = await (await fetch(`${base}/metrics`, { headers: { authorization } })).text();
     expect(metrics).toContain('conveyor_jobs_enqueued_total{queue="emails"} 1');
     expect(metrics).toContain('conveyor_queue_jobs{queue="emails",state="waiting"} 1');
   });
@@ -92,7 +97,7 @@ describe("createRuntime", () => {
     expect(spies.maintenanceStop).toHaveBeenCalledOnce();
     expect(spies.webhooksStop).toHaveBeenCalledOnce();
     expect(spies.apiClose).toHaveBeenCalledOnce();
-    expect((runtime.conveyor.store as SqliteStore).db.isOpen).toBe(false);
+    expect((runtime.conveyor.system as SqliteStore).db.isOpen).toBe(false);
   });
 
   it("stops accepting connections after stop()", async () => {

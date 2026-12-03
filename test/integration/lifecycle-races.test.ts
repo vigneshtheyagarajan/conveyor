@@ -14,6 +14,7 @@ import { Scheduler } from "../../src/scheduler/scheduler.js";
 import { SqliteStore } from "../../src/storage/sqlite-store.js";
 import type { ManualClock } from "../../src/util/clock.js";
 import { interruptible, manualClock, memoryLogger } from "../helpers.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
 const LEASE_MS = 1000;
 const config = { leaseMs: LEASE_MS, heartbeatMs: 200 };
@@ -376,7 +377,7 @@ describe("scheduler", () => {
   // The trigger is injected after each store call the tick makes in turn; whenever the tick
   // enqueues, it must have done so before the triggered run existed.
   it("overlap skip: the tick never enqueues next to a run that already exists", async () => {
-    const insertOrder = async (jobId: string) => (await sqlite.listJobEvents(jobId)).find((e) => e.type === "enqueued")!.id;
+    const insertOrder = async (jobId: string) => (await sqlite.forTenant(DEFAULT_TENANT).listJobEvents(jobId)).find((e) => e.type === "enqueued")!.id;
     for (let k = 0; k < 8; k++) {
       const { id } = await dueSchedule(`skip-${k}`, "skip");
       let triggered: string | undefined;

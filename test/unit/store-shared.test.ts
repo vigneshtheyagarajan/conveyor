@@ -142,7 +142,7 @@ describe("row mappers", () => {
     const q = toQueue({ name: "q", paused: yes, concurrency: five, rate_limit_max: five, rate_limit_interval_ms: five, default_max_attempts: five, created_at: five, updated_at: five });
     expect(q).toEqual({ name: "q", paused: true, concurrency: 5, rateLimitMax: 5, rateLimitIntervalMs: 5, defaultMaxAttempts: 5, createdAt: 5, updatedAt: 5 });
     expect(toQueue({ ...q, paused: yes === 1 ? 0 : false }).paused).toBe(false);
-    expect(toWebhook({ id: "w", url: "u", secret: "s", events: "[]", queues: "[]", enabled: yes, created_at: five }).enabled).toBe(true);
+    expect(toWebhook({ id: "w", url: "u", secret: "s", events: "[]", queues: "[]", enabled: yes, created_at: five, tenant_id: "default" }).enabled).toBe(true);
   });
 
   it("round-trips a job row, falling back on unparseable JSON and keeping nulls", () => {
@@ -159,9 +159,10 @@ describe("row mappers", () => {
 
   it("maps schedules and tokens with their JSON and nullable columns", () => {
     expect(
-      toSchedule({ id: "s", name: "n", queue: "q", job_name: "j", payload: "null", cron: "* * * * *", timezone: "UTC", enabled: 0, overlap: "skip", next_run_at: "7", last_run_at: null, last_job_id: null, created_at: 1, updated_at: 2 }),
+      toSchedule({ id: "s", name: "n", queue: "q", job_name: "j", payload: "null", cron: "* * * * *", timezone: "UTC", enabled: 0, overlap: "skip", next_run_at: "7", last_run_at: null, last_job_id: null, created_at: 1, updated_at: 2, tenant_id: "default" }),
     ).toMatchObject({ enabled: false, nextRunAt: 7, lastRunAt: null, lastJobId: null, payload: null });
-    expect(toToken({ id: "t", name: "n", hash: "h", scopes: '["admin"]', created_at: 1, last_used_at: "9", revoked_at: null })).toEqual({
+    expect(toToken({ id: "t", name: "n", hash: "h", scopes: '["admin"]', created_at: 1, last_used_at: "9", revoked_at: null, tenant_id: "default" })).toEqual({
+      tenantId: "default",
       id: "t",
       name: "n",
       hash: "h",
@@ -169,6 +170,19 @@ describe("row mappers", () => {
       createdAt: 1,
       lastUsedAt: 9,
       revokedAt: null,
+      expiresAt: null,
+      replacedBy: null,
     });
+    expect(toToken({ id: "t", name: "n", hash: "h", scopes: "[]", created_at: 1, last_used_at: null, revoked_at: null, expires_at: "50", replaced_by: "t2", tenant_id: "default" })).toMatchObject({
+      expiresAt: 50,
+      replacedBy: "t2",
+    });
+  });
+
+  it("refuses a tenant-scoped row without its tenant, instead of inventing one", () => {
+    const row = { id: "t", name: "n", hash: "h", scopes: "[]", created_at: 1, last_used_at: null, revoked_at: null };
+    expect(() => toToken(row)).toThrow("row has no tenant_id");
+    expect(() => toToken({ ...row, tenant_id: null })).toThrow("row has no tenant_id");
+    expect(() => toToken({ ...row, tenant_id: "" })).toThrow("row has no tenant_id");
   });
 });

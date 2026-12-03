@@ -12,10 +12,15 @@ import type {
   QueueCounts,
   QueueSettings,
   Schedule,
+  SystemToken,
   Webhook,
   WebhookDelivery,
+  AuditAction,
+  AuditEntry,
+  AuditInput,
 } from "../core/types.js";
-import { JOB_STATES } from "../core/types.js";
+import { JOB_STATES, type Unscoped } from "../core/types.js";
+import type { NewTenant, Tenant, TenantId, TenantQuotas, TenantStatus, TenantUsage } from "../core/tenant.js";
 import type { MigrationStatus } from "./migrate.js";
 import type { Json } from "../util/json.js";
 
@@ -30,7 +35,7 @@ export interface ClaimParams {
 }
 
 /** Columns of a schedule to change; everything else is left as it is. */
-export type SchedulePatch = Partial<Omit<Schedule, "id" | "createdAt">>;
+export type SchedulePatch = Partial<Omit<Schedule, "id" | "createdAt" | "tenantId">>;
 
 export interface FireScheduleParams {
   scheduleId: string;
@@ -41,8 +46,8 @@ export interface FireScheduleParams {
   /** The slot after this one. */
   nextRunAt: number;
   now: number;
-  /** The job to enqueue for the slot. */
-  job: Job;
+  /** The job to enqueue for the slot (in the schedule's tenant). */
+  job: Unscoped<Job>;
 }
 
 /**
@@ -52,7 +57,8 @@ export interface FireScheduleParams {
  * stale: nothing changed. The slot was fired already (by another process), or the schedule was
  *   disabled, retimed or deleted since it was read.
  */
-export type FireOutcome = "fired" | "skipped" | "stale";
+/** "quota": the slot is passed over (the schedule moves on) because the tenant is at a job quota. */
+export type FireOutcome = "fired" | "skipped" | "stale" | "quota";
 
 export interface ExpireLeaseParams {
   id: string;
@@ -79,7 +85,7 @@ export interface NewJobEvent {
 export interface NewFlow {
   id: string;
   /** Every job has `flowId` = `id` and a `flowKey` unique in the flow. */
-  jobs: Job[];
+  jobs: Unscoped<Job>[];
   dependencies: DependencyEdge[];
   events: NewJobEvent[];
 }
@@ -140,12 +146,12 @@ export interface InsertResult {
  * (tables, columns, constraints) in every backend, so a migration that changes it is added to each
  * backend's list in the same change, and this number goes up by one. `migrate()` returns it.
  */
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 11;
 
 /** Called when another process may have made work available. */
 export interface QueueWatchHandlers {
-  /** Jobs may have become claimable in `queue` (a hint to look, never data). */
-  onWake(queue: string): void;
+  /** Jobs may have become claimable in `queue` of `tenantId` (a hint to look, never data). */
+  onWake(queue: string, tenantId: TenantId): void;
   /** Hints may have been missed (the connection was lost and is back): look once, everywhere. */
   onReconnect?(): void;
 }
@@ -154,23 +160,22 @@ export interface QueueWatch {
   close(): Promise<void>;
 }
 
-// Persistence contract
-export interface Store {
-  /**
-   * Optional: be told as soon as another process (or connection) makes jobs claimable, so idle
-   * workers needn't wait for their next poll. Undefined (or resolving to undefined) where the
-   * backend can't: workers then find work by polling, as with SQLite.
-   */
-  watchQueues?(handlers: QueueWatchHandlers): Promise<QueueWatch | undefined>;
-  /** Bring the schema up to date (see storage/migrate.ts) and return its version. */
-  migrate(): Promise<number>;
-  /** Where the schema stands (applied, pending, refused), changing nothing. */
-  migrationStatus(): Promise<MigrationStatus>;
-  close(): Promise<void>;
+/**
+ * One tenant's view of the store. Every statement binds the tenant: rows of other tenants are
+ * never read, changed or returned, and an id (job, flow, schedule, webhook, token) that belongs to
+ * another tenant behaves exactly like one that doesn't exist. Rows handed in without a tenant
+ * (Unscoped) are written in this one; a row whose tenantId is another tenant's is refused.
+ *
+ * job_events and webhook_deliveries have no tenant column: each belongs to its job or webhook (a
+ * foreign key), whose tenant never changes, and the statements that read or write them reach them
+ * through it.
+ */
+export interface TenantStore {
+  readonly tenantId: TenantId;
 
   // jobs
   /** Insert one job as it is. The database refuses a second unfinished job with the same queue and unique key. */
-  insertJob(job: Job): Promise<void>;
+  insertJob(job: Unscoped<Job>): Promise<void>;
   /**
    * Insert jobs, their history entries and their dependency edges in one transaction: either
    * everything is stored or nothing is.
@@ -185,7 +190,7 @@ export interface Store {
    * its `updatedAt`) and those changes are returned as `settled`. Throws a ValidationError if a
    * parent doesn't exist and a ConflictError if a `fail` parent is already dead or cancelled.
    */
-  insertJobs(jobs: Job[], events: NewJobEvent[], dependencies?: DependencyEdge[]): Promise<InsertResult>;
+  insertJobs(jobs: Unscoped<Job>[], events: NewJobEvent[], dependencies?: DependencyEdge[]): Promise<InsertResult>;
   /**
    * Insert a flow in one transaction, like insertJobs, after checking that it is one: every
    * job belongs to it, keys are unique, and `jobs` is in dependency order (each edge between
@@ -273,32 +278,17 @@ export interface Store {
   retryJob(id: string, now: number): Promise<TransitionResult | undefined>;
   /** active (holding `leaseToken`) -> waiting without counting the claim: attempts goes down by one (not below 0). */
   releaseLease(id: string, leaseToken: string, now: number): Promise<TransitionResult | undefined>;
-  /**
-   * Safety net: settle up to `limit` blocked jobs whose parents no longer keep them blocked.
-   * The transitions above already do this, so in normal operation it finds nothing.
-   */
-  reconcileBlocked(now: number, limit: number): Promise<ReconcileResult>;
 
   // Flow verdicts. Every transition that finishes a flow job (or cancels a flow) records the
   // flow's verdict, if it decides one, in its own transaction. The primary key on the flow id
   // makes a second verdict impossible, however many processes race.
 
   getFlowOutcome(flowId: string): Promise<FlowOutcome | undefined>;
-  /** Verdicts no dispatcher has claimed yet, oldest first. */
-  listPendingFlowOutcomes(limit: number): Promise<FlowOutcome[]>;
   /**
    * Claim a verdict for delivery and store its webhook deliveries, in one transaction. False,
    * storing nothing, if another dispatcher claimed it first.
    */
   claimFlowOutcome(flowId: string, now: number, deliveries: WebhookDelivery[]): Promise<boolean>;
-
-  findExpiredLeases(now: number, limit: number): Promise<Job[]>;
-  promoteDelayed(now: number, limit: number): Promise<number>;
-  /**
-   * Deletes completed and cancelled jobs finished before `ts`, except those with a dependent that
-   * is unfinished. Dead jobs are kept.
-   */
-  deleteFinishedBefore(ts: number, limit: number): Promise<number>;
 
   // job events
   appendJobEvent(jobId: string, type: string, data: Json | null, at: number): Promise<void>;
@@ -306,13 +296,15 @@ export interface Store {
 
   // queues
   getQueue(name: string): Promise<QueueSettings | undefined>;
-  upsertQueue(settings: QueueSettings): Promise<void>;
+  upsertQueue(settings: QueueSettings, audit?: AuditInput): Promise<void>;
   listQueues(): Promise<QueueSettings[]>;
 
   // schedules
-  insertSchedule(schedule: Schedule): Promise<void>;
-  /** Change only the given columns. Returns false if there is no such schedule. */
-  updateSchedule(id: string, patch: SchedulePatch): Promise<boolean>;
+  /** Throws a ConflictError if another schedule has the name (the unique constraint decides, so two creates at once can't both succeed). */
+  /** QuotaExceededError at the tenant's maxSchedules. */
+  insertSchedule(schedule: Unscoped<Schedule>, audit?: AuditInput): Promise<void>;
+  /** Change only the given columns. Returns false if there is no such schedule; a ConflictError for a name another schedule has. */
+  updateSchedule(id: string, patch: SchedulePatch, audit?: AuditInput): Promise<boolean>;
   /**
    * Fire one slot of a schedule, atomically: only if the schedule is still enabled, on this slot
    * and on the same cron and timezone (so the slot fires once however many schedulers run);
@@ -323,27 +315,158 @@ export interface Store {
   getSchedule(id: string): Promise<Schedule | undefined>;
   getScheduleByName(name: string): Promise<Schedule | undefined>;
   listSchedules(): Promise<Schedule[]>;
-  deleteSchedule(id: string): Promise<boolean>;
-  findDueSchedules(now: number, limit: number): Promise<Schedule[]>;
+  deleteSchedule(id: string, audit?: AuditInput): Promise<boolean>;
 
   // webhooks
-  insertWebhook(webhook: Webhook): Promise<void>;
+  /** QuotaExceededError at the tenant's maxWebhooks. */
+  insertWebhook(webhook: Unscoped<Webhook>, audit?: AuditInput): Promise<void>;
   listWebhooks(): Promise<Webhook[]>;
   getWebhook(id: string): Promise<Webhook | undefined>;
-  deleteWebhook(id: string): Promise<boolean>;
+  deleteWebhook(id: string, audit?: AuditInput): Promise<boolean>;
+  /**
+   * Replace a webhook's secret in one statement: the current secret becomes the previous one,
+   * valid (used for signing too) until `previousExpiresAt`; null drops it at once. Returns the
+   * webhook as changed, or undefined if there is no such webhook.
+   */
+  rotateWebhookSecret(id: string, secret: string, previousExpiresAt: number | null, audit?: AuditInput): Promise<Webhook | undefined>;
   insertDelivery(delivery: WebhookDelivery): Promise<void>;
   updateDelivery(delivery: WebhookDelivery): Promise<void>;
   listDeliveries(webhookId: string, limit: number): Promise<WebhookDelivery[]>;
-  /** Deliveries still to be (re)tried, across all webhooks, soonest `nextAttemptAt` first. */
-  findPendingDeliveries(limit: number): Promise<WebhookDelivery[]>;
 
   // tokens
-  insertToken(token: ApiToken): Promise<void>;
-  findTokenByHash(hash: string): Promise<ApiToken | undefined>;
+  /** QuotaExceededError at the tenant's maxTokens (usable tokens). */
+  insertToken(token: Unscoped<ApiToken>, audit?: AuditInput): Promise<void>;
   listTokens(): Promise<ApiToken[]>;
-  revokeToken(id: string, now: number): Promise<boolean>;
+  revokeToken(id: string, now: number, audit?: AuditInput): Promise<boolean>;
   touchToken(id: string, now: number): Promise<void>;
+  /**
+   * Replace token `id` with `replacement`, in one transaction: only if `id` is still usable (not
+   * revoked, not expired at `now`, not already replaced), mark it replaced by the new token, bring
+   * its expiry forward to `expiresAt` (never later than it was), and insert the replacement.
+   * False, changing nothing, otherwise; of two rotations of one token at once, one succeeds.
+   */
+  rotateToken(id: string, replacement: Unscoped<ApiToken>, expiresAt: number, now: number, audit?: AuditInput): Promise<boolean>;
+
+  // usage and audit
+  /**
+   * The tenant's counts against its quotas: unfinished jobs, schedules, webhooks, usable tokens,
+   * and jobs created in the 60 seconds before `now`. Each is counted through an index.
+   */
+  usage(now: number): Promise<TenantUsage>;
+  /** This tenant's audit log, newest first. The cursor is an entry's id. */
+  listAudit(page: { cursor?: string; limit?: number }): Promise<Page<AuditEntry>>;
 }
+
+/**
+ * What is not one tenant's: the schema, the connection, tenant views, and the sweeps that the
+ * maintenance tasks, the scheduler and the webhook dispatcher run across every tenant. Every row a
+ * sweep returns carries its tenantId, and the write that follows is made through
+ * forTenant(row.tenantId).
+ */
+export interface SystemStore {
+  /**
+   * The view of one tenant. No query is made here (this is synchronous); every call of the view
+   * first checks that the tenant exists and is active, and throws TenantUnavailableError if not,
+   * before any of its SQL runs. The check is cached per process for a short time (see
+   * storage/tenant-gate.ts), so it costs one lookup per tenant per interval, not one per call.
+   */
+  forTenant(tenantId: TenantId): TenantStore;
+
+  // Tenants.
+  /** Create a tenant. ConflictError if one with this id exists. */
+  insertTenant(tenant: NewTenant, audit?: AuditInput): Promise<void>;
+  getTenant(id: TenantId): Promise<Tenant | undefined>;
+  listTenants(): Promise<Tenant[]>;
+  /**
+   * Suspend a tenant (its views refuse every call, and the sweeps leave its rows alone) or make it
+   * active again. False if there is no such tenant. Takes effect at once in this process, and
+   * within the view check's cache time in others.
+   */
+  setTenantStatus(id: TenantId, status: TenantStatus, now: number, audit?: AuditInput): Promise<boolean>;
+  /**
+   * Change a tenant's status and/or quotas (given quotas replace those keys only; null clears
+   * one), with their audit entries, in one transaction. Undefined if there is no such tenant.
+   */
+  updateTenant(id: TenantId, patch: { status?: TenantStatus; quotas?: Partial<TenantQuotas> }, now: number, audit?: AuditInput[]): Promise<Tenant | undefined>;
+  /** A tenant's counts against its quotas, whatever its status (TenantStore.usage of any tenant). */
+  tenantUsage(id: TenantId, now: number): Promise<TenantUsage>;
+  /** The audit log, newest first: one tenant's, or every tenant's. The cursor is an entry's id. */
+  listAudit(filter: { tenantId?: TenantId; action?: AuditAction; cursor?: string; limit?: number }): Promise<Page<AuditEntry>>;
+  /** Retention: delete at most `limit` audit entries older than `ts` (oldest first). */
+  deleteAuditBefore(ts: number, limit: number): Promise<number>;
+  /** Throws TenantUnavailableError unless the tenant exists and is active (the views' check, cached). */
+  assertTenant(id: TenantId): Promise<void>;
+  /**
+   * Optional: be told as soon as another process (or connection) makes jobs claimable, so idle
+   * workers needn't wait for their next poll. Undefined (or resolving to undefined) where the
+   * backend can't: workers then find work by polling, as with SQLite.
+   */
+  watchQueues?(handlers: QueueWatchHandlers): Promise<QueueWatch | undefined>;
+  /** Bring the schema up to date (see storage/migrate.ts) and return its version. */
+  migrate(): Promise<number>;
+  /** Where the schema stands (applied, pending, refused), changing nothing. */
+  migrationStatus(): Promise<MigrationStatus>;
+  close(): Promise<void>;
+
+  // Sweeps, across tenants. Only active tenants' rows: a suspended tenant's jobs are left as they
+  // are (no lease is ended, nothing is promoted, deleted or fired, no verdict or delivery is sent)
+  // until it is active again.
+  /** Active jobs whose lease expired before `now`, oldest expiry first; end each with forTenant(job.tenantId).expireLease(). */
+  findExpiredLeases(now: number, limit: number): Promise<Job[]>;
+  /**
+   * Delayed jobs whose run time has come -> waiting. Fair between tenants: each tenant with due
+   * jobs gets an equal share of `limit` (tenantShare), oldest first within it, so
+   * one tenant's backlog can't keep another's due jobs waiting for later passes.
+   */
+  promoteDelayed(now: number, limit: number): Promise<number>;
+  /**
+   * Deletes completed and cancelled jobs finished before `ts`, except those with a dependent that
+   * is unfinished. Dead jobs are kept. Fair between tenants, like promoteDelayed.
+   */
+  deleteFinishedBefore(ts: number, limit: number): Promise<number>;
+  /**
+   * Safety net: settle up to `limit` blocked jobs whose parents no longer keep them blocked.
+   * The transitions above already do this, so in normal operation it finds nothing.
+   */
+  reconcileBlocked(now: number, limit: number): Promise<ReconcileResult>;
+  findDueSchedules(now: number, limit: number): Promise<Schedule[]>;
+  /** Verdicts no dispatcher has claimed yet, oldest first. */
+  listPendingFlowOutcomes(limit: number): Promise<FlowOutcome[]>;
+  /** Deliveries still to be (re)tried, across all webhooks, soonest `nextAttemptAt` first. */
+  findPendingDeliveries(limit: number): Promise<TenantDelivery[]>;
+  /** The token with this hash, in whichever tenant it is (the caller checks it may use it). */
+  findTokenByHash(hash: string): Promise<ApiToken | undefined>;
+  /**
+   * Whatever credential has this hash, in one lookup: a tenant's token with its tenant's status
+   * (null: the tenant doesn't exist), or a system token. The caller checks it may be used.
+   */
+  findCredential(hash: string): Promise<Credential | undefined>;
+
+  // System-admin tokens (they belong to no tenant).
+  insertSystemToken(token: SystemToken): Promise<void>;
+  listSystemTokens(): Promise<SystemToken[]>;
+  /** False if there is no such token or it is already revoked. */
+  revokeSystemToken(id: string, now: number): Promise<boolean>;
+  touchSystemToken(id: string, now: number): Promise<void>;
+}
+
+/** A credential found by its hash (see SystemStore.findCredential). */
+export type Credential = { kind: "tenant"; token: ApiToken; tenantStatus: TenantStatus | null } | { kind: "system"; token: SystemToken };
+
+/**
+ * Each tenant's share of a promotion or retention pass of `limit` rows, split between the
+ * `tenants` tenants that have rows to handle: equal, and at least one. A pass so handles at most
+ * max(limit, tenants) rows, and with one tenant exactly what it did before tenants: `limit`.
+ */
+export function tenantShare(limit: number, tenants: number): number {
+  return Math.max(1, Math.ceil(limit / Math.max(1, tenants)));
+}
+
+/** A delivery returned by a sweep, with the tenant of its webhook. */
+export type TenantDelivery = WebhookDelivery & { tenantId: TenantId };
+
+/** The root store a backend implements. */
+export type Store = SystemStore;
 
 export function emptyCounts(): QueueCounts {
   return Object.fromEntries(JOB_STATES.map((s) => [s, 0])) as QueueCounts;

@@ -15,8 +15,13 @@ import type {
   QueueCounts,
   QueueSettings,
   Schedule,
+  Unscoped,
   Webhook,
   WebhookDelivery,
+  SystemToken,
+  AuditAction,
+  AuditEntry,
+  AuditInput,
 } from "../core/types.js";
 import { UNFINISHED_STATES } from "../core/types.js";
 import type { Json } from "../util/json.js";
@@ -47,8 +52,21 @@ import {
   toQueue,
   toSchedule,
   toToken,
+  toSystemToken,
+  toCredential,
   toWebhook,
+  checkOwnTenant,
+  toTenant,
   type ParentState,
+  QUOTA_SELECT,
+  toQuotas,
+  limitedQuotas,
+  overQuota,
+  ENQUEUE_RATE_WINDOW_MS,
+  toAuditEntry,
+  auditCursor,
+  checkQuotas,
+  QUOTA_COLUMNS,
 } from "./shared.js";
 import {
   emptyCounts,
@@ -63,13 +81,23 @@ import {
   type NewFlow,
   type NewJobEvent,
   type SchedulePatch,
-  type Store,
+  type SystemStore,
+  type TenantDelivery,
+  type TenantStore,
   type TransitionResult,
+  tenantShare,
+  Credential,
 } from "./store.js";
+import { isTenantId, NO_QUOTAS, QUOTA_NAMES, type NewTenant, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus, type TenantUsage } from "../core/tenant.js";
+import { TenantGate } from "./tenant-gate.js";
 
 type Row = Record<string, SQLInputValue>;
 
 const SQLITE_BUSY = 5;
+/** Extended result code of a UNIQUE (or PRIMARY KEY on a rowid table) constraint failure. */
+const SQLITE_CONSTRAINT_UNIQUE = 2067;
+/** Extended result code of a PRIMARY KEY constraint failure (a text key). */
+const SQLITE_CONSTRAINT_PRIMARYKEY = 1555;
 
 const sqlList = (states: JobState[]) => states.map((st) => `'${st}'`).join(", ");
 const UNFINISHED_SQL = sqlList(UNFINISHED_STATES);
@@ -83,13 +111,89 @@ export interface SqliteStoreOptions {
    * database, as `conveyor migrate --status` does. Every write fails.
    */
   readOnly?: boolean;
+  /** How long a tenant seen active is trusted before its views check it again (ms; see tenant-gate.ts). */
+  tenantCheckMs?: number;
 }
 
-export class SqliteStore implements Store {
-  readonly db: DatabaseSync;
+/**
+ * The connection, and what every statement goes through: a cache of prepared statements and the
+ * write transaction. Shared by the store and every tenant view of it.
+ */
+class SqliteConnection {
   private statements = new Map<string, StatementSync>();
 
+  constructor(readonly db: DatabaseSync) {}
+
+  stmt(sql: string): StatementSync {
+    let s = this.statements.get(sql);
+    if (!s) {
+      s = this.db.prepare(sql);
+      this.statements.set(sql, s);
+    }
+    return s;
+  }
+
+  run(sql: string, ...params: SQLInputValue[]) {
+    return this.stmt(sql).run(...params);
+  }
+
+  get(sql: string, ...params: SQLInputValue[]): Row | undefined {
+    return this.stmt(sql).get(...params) as Row | undefined;
+  }
+
+  all(sql: string, ...params: SQLInputValue[]): Row[] {
+    return this.stmt(sql).all(...params) as Row[];
+  }
+
+  changed(sql: string, ...params: SQLInputValue[]): boolean {
+    return Number(this.run(sql, ...params).changes) > 0;
+  }
+
+  /**
+   * Run `fn` in a write transaction and return its result.
+   *
+   * BEGIN IMMEDIATE takes the database's write lock before the first read, so the transaction
+   * reads the latest committed data and nothing can commit between its reads and its writes.
+   * (With a deferred BEGIN, a transaction that reads and then writes fails with SQLITE_BUSY if
+   * another connection committed in between; busy_timeout doesn't help with that.) Another
+   * process's transaction waits for the lock, up to busy_timeout.
+   *
+   * `fn` must be synchronous. This connection is shared by every caller in the process, and an
+   * await inside would let another caller's statements run inside this transaction.
+   */
+  tx<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // SQLite already rolled back; report the original error.
+      }
+      throw err;
+    }
+  }
+
+  clear(): void {
+    this.statements.clear();
+  }
+}
+
+/**
+ * The SQLite store: the schema, the connection, and the sweeps across tenants (see SystemStore).
+ * Everything else is done through a tenant's view, forTenant(id).
+ */
+export class SqliteStore implements SystemStore {
+  readonly db: DatabaseSync;
+  private readonly c: SqliteConnection;
+  private readonly views = new Map<TenantId, SqliteTenantStore>();
+  private readonly gate: TenantGate;
+
   constructor(path = ":memory:", options: SqliteStoreOptions = {}) {
+    this.gate = new TenantGate(async (id) => this.tenantStatus(id), options.tenantCheckMs);
     const busyTimeoutMs = options.busyTimeoutMs ?? 5000;
     this.db = new DatabaseSync(path, options.readOnly ? { readOnly: true } : {});
     try {
@@ -97,6 +201,7 @@ export class SqliteStore implements Store {
       if (path !== ":memory:" && !options.readOnly) this.retryWhileBusy(() => this.db.exec("PRAGMA journal_mode = WAL"), busyTimeoutMs);
       this.db.exec("PRAGMA foreign_keys = ON");
       this.db.exec("PRAGMA synchronous = NORMAL");
+      this.c = new SqliteConnection(this.db);
     } catch (err) {
       this.db.close();
       throw err;
@@ -123,25 +228,33 @@ export class SqliteStore implements Store {
     }
   }
 
-  private stmt(sql: string): StatementSync {
-    let s = this.statements.get(sql);
-    if (!s) {
-      s = this.db.prepare(sql);
-      this.statements.set(sql, s);
-    }
-    return s;
+  /** The tenant's view; every call first passes the gate (the tenant exists and is active). */
+  forTenant(id: TenantId): TenantStore {
+    return this.gate.view(id, () => this.view(id));
+  }
+
+  /** The ungated view, for the sweeps' own transactions (which only pick active tenants' rows). */
+  private view(id: TenantId): SqliteTenantStore {
+    if (!isTenantId(id)) throw new ValidationError(`invalid tenant id ${JSON.stringify(id)}`);
+    let v = this.views.get(id);
+    if (!v) this.views.set(id, (v = new SqliteTenantStore(this.c, id)));
+    return v;
+  }
+
+  private tx<T>(fn: () => T): T {
+    return this.c.tx(fn);
   }
 
   private run(sql: string, ...params: SQLInputValue[]) {
-    return this.stmt(sql).run(...params);
-  }
-
-  private get(sql: string, ...params: SQLInputValue[]): Row | undefined {
-    return this.stmt(sql).get(...params) as Row | undefined;
+    return this.c.run(sql, ...params);
   }
 
   private all(sql: string, ...params: SQLInputValue[]): Row[] {
-    return this.stmt(sql).all(...params) as Row[];
+    return this.c.all(sql, ...params);
+  }
+
+  private get(sql: string, ...params: SQLInputValue[]): Row | undefined {
+    return this.c.get(sql, ...params);
   }
 
   /**
@@ -209,51 +322,362 @@ export class SqliteStore implements Store {
   }
 
   async close(): Promise<void> {
-    this.statements.clear();
+    this.c.clear();
     this.db.close();
   }
 
-  /**
-   * Run `fn` in a write transaction and return its result.
-   *
-   * BEGIN IMMEDIATE takes the database's write lock before the first read, so the transaction
-   * reads the latest committed data and nothing can commit between its reads and its writes.
-   * (With a deferred BEGIN, a transaction that reads and then writes fails with SQLITE_BUSY if
-   * another connection committed in between; busy_timeout doesn't help with that.) Another
-   * process's transaction waits for the lock, up to busy_timeout.
-   *
-   * `fn` must be synchronous. This connection is shared by every caller in the process, and an
-   * await inside would let another caller's statements run inside this transaction.
-   */
-  private tx<T>(fn: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE");
+  // ---------------------------------------------------------------------------------------------
+  // Tenants
+
+  private tenantStatus(id: TenantId): TenantStatus | undefined {
+    const row = this.get("SELECT status FROM tenants WHERE id = ?", id);
+    return row ? (s(row.status) as TenantStatus) : undefined;
+  }
+
+  async insertTenant(t: NewTenant, audit?: AuditInput): Promise<void> {
+    if (!isTenantId(t.id)) throw new ValidationError(`invalid tenant id ${JSON.stringify(t.id)}`);
+    const quotas: TenantQuotas = { ...NO_QUOTAS, ...t.quotas };
+    checkQuotas(quotas);
     try {
-      const result = fn();
-      this.db.exec("COMMIT");
-      return result;
+      this.tx(() => {
+        this.run(
+          `INSERT INTO tenants (id, name, status, created_at, updated_at, ${QUOTA_SELECT}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          t.id,
+          t.name,
+          t.status,
+          t.createdAt,
+          t.updatedAt,
+          ...QUOTA_NAMES.map((q) => quotas[q]),
+        );
+        if (audit) this.writeAudit(t.id, audit);
+      });
     } catch (err) {
-      try {
-        this.db.exec("ROLLBACK");
-      } catch {
-        // SQLite already rolled back; report the original error.
-      }
+      if ((err as { errcode?: number }).errcode === SQLITE_CONSTRAINT_PRIMARYKEY) throw new ConflictError(`tenant ${t.id} already exists`);
       throw err;
     }
   }
 
-  async insertJob(job: Job): Promise<void> {
-    checkStorable(job);
-    this.insertJobRow(job);
+  async getTenant(id: TenantId): Promise<Tenant | undefined> {
+    const row = this.get("SELECT * FROM tenants WHERE id = ?", id);
+    return row ? toTenant(row) : undefined;
   }
 
-  async insertJobs(jobs: Job[], events: NewJobEvent[], dependencies: DependencyEdge[] = []): Promise<InsertResult> {
-    return this.tx(() => this.insertBatch(jobs, events, dependencies, true));
+  async listTenants(): Promise<Tenant[]> {
+    return this.all("SELECT * FROM tenants ORDER BY id").map(toTenant);
+  }
+
+  async setTenantStatus(id: TenantId, status: TenantStatus, now: number, audit?: AuditInput): Promise<boolean> {
+    return (await this.updateTenant(id, { status }, now, audit ? [audit] : [])) !== undefined;
+  }
+
+  async updateTenant(id: TenantId, patch: { status?: TenantStatus; quotas?: Partial<TenantQuotas> }, now: number, audit: AuditInput[] = []): Promise<Tenant | undefined> {
+    const quotas = patch.quotas ?? {};
+    checkQuotas(quotas);
+    // One statement whatever is changed: each quota column is set only if the patch names it.
+    const sets = QUOTA_NAMES.flatMap((q) => [q in quotas ? 1 : 0, quotas[q] ?? null]);
+    const row = this.tx(() => {
+      const updated = this.get(
+        `UPDATE tenants SET status = COALESCE(?, status),
+           ${QUOTA_COLUMNS.maxUnfinishedJobs} = CASE WHEN ? THEN ? ELSE ${QUOTA_COLUMNS.maxUnfinishedJobs} END,
+           ${QUOTA_COLUMNS.maxSchedules} = CASE WHEN ? THEN ? ELSE ${QUOTA_COLUMNS.maxSchedules} END,
+           ${QUOTA_COLUMNS.maxWebhooks} = CASE WHEN ? THEN ? ELSE ${QUOTA_COLUMNS.maxWebhooks} END,
+           ${QUOTA_COLUMNS.maxTokens} = CASE WHEN ? THEN ? ELSE ${QUOTA_COLUMNS.maxTokens} END,
+           ${QUOTA_COLUMNS.maxEnqueuePerMinute} = CASE WHEN ? THEN ? ELSE ${QUOTA_COLUMNS.maxEnqueuePerMinute} END,
+           updated_at = ?
+         WHERE id = ? RETURNING *`,
+        patch.status ?? null,
+        ...sets,
+        now,
+        id,
+      );
+      if (updated) for (const a of audit) this.writeAudit(id, a);
+      return updated;
+    });
+    this.gate.forget(id);
+    return row ? toTenant(row) : undefined;
+  }
+
+  async tenantUsage(id: TenantId, now: number): Promise<TenantUsage> {
+    return this.view(id).usage(now);
+  }
+
+  /** An audit entry about a tenant (its creation, status or quotas), in the caller's transaction. */
+  private writeAudit(tenant: TenantId, a: AuditInput): void {
+    this.run(
+      "INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      tenant,
+      a.actor.kind,
+      a.actor.tokenId,
+      a.action,
+      a.targetId,
+      a.at,
+      a.actor.requestId,
+    );
+  }
+
+  async listAudit(filter: { tenantId?: TenantId; action?: AuditAction; cursor?: string; limit?: number }): Promise<Page<AuditEntry>> {
+    const limit = Math.min(Math.max(filter.limit ?? 50, 1), MAX_PAGE);
+    const rows = this.all(
+      "SELECT * FROM audit_log WHERE (? IS NULL OR tenant_id = ?) AND (? IS NULL OR action = ?) AND id < ? ORDER BY id DESC LIMIT ?",
+      filter.tenantId ?? null,
+      filter.tenantId ?? null,
+      filter.action ?? null,
+      filter.action ?? null,
+      auditCursor(filter.cursor) ?? Number.MAX_SAFE_INTEGER,
+      limit + 1,
+    );
+    const items = rows.slice(0, limit).map(toAuditEntry);
+    return { items, nextCursor: rows.length > limit ? items[items.length - 1]!.id : null };
+  }
+
+  /**
+   * The retention sweep: moves the retention cutoff forward to `ts` (never back), which is what lets
+   * the database's guard allow the delete, then deletes at most `limit` entries older than it.
+   */
+  async deleteAuditBefore(ts: number, limit: number): Promise<number> {
+    return this.tx(() => {
+      this.run("UPDATE audit_retention SET cutoff = MAX(cutoff, ?) WHERE id = 1", ts);
+      return Number(this.run("DELETE FROM audit_log WHERE id IN (SELECT id FROM audit_log WHERE at < ? ORDER BY at, id LIMIT ?)", ts, limit).changes);
+    });
+  }
+
+  async assertTenant(id: TenantId): Promise<void> {
+    return this.gate.check(id);
+  }
+
+
+  // ---------------------------------------------------------------------------------------------
+  // Sweeps, across tenants: each row carries its tenant, and writes that follow go through its view.
+
+  async findExpiredLeases(now: number, limit: number): Promise<Job[]> {
+    return this.all(
+      `SELECT j.* FROM jobs j JOIN tenants t ON t.id = j.tenant_id AND t.status = 'active'
+        WHERE j.state = 'active' AND j.lease_expires_at < ?
+        ORDER BY j.lease_expires_at, j.id LIMIT ?`,
+      now,
+      limit,
+    ).map(toJob);
+  }
+
+  /** Fair between tenants (see SystemStore.promoteDelayed): each active tenant with due jobs gets its share. */
+  async promoteDelayed(now: number, limit: number): Promise<number> {
+    return this.tx(() => {
+      const tenants = this.all(
+        `SELECT t.id FROM tenants t WHERE t.status = 'active'
+            AND EXISTS (SELECT 1 FROM jobs j WHERE j.tenant_id = t.id AND j.state = 'delayed' AND j.run_at <= ?)
+          ORDER BY t.id`,
+        now,
+      );
+      const share = tenantShare(limit, tenants.length);
+      let promoted = 0;
+      for (const t of tenants) {
+        const res = this.run(
+          `UPDATE jobs SET state = 'waiting', updated_at = ?
+            WHERE id IN (SELECT id FROM jobs WHERE tenant_id = ? AND state = 'delayed' AND run_at <= ? ORDER BY run_at, id LIMIT ?)`,
+          now,
+          s(t.id),
+          now,
+          share,
+        );
+        promoted += Number(res.changes);
+      }
+      return promoted;
+    });
+  }
+
+  /**
+   * Retention: deletes completed and cancelled jobs. Dead jobs are kept for inspection, and so is
+   * any job with an unfinished dependent, which may still read its result or state.
+   */
+  async deleteFinishedBefore(ts: number, limit: number): Promise<number> {
+    return this.tx(() => {
+      // Fair between tenants, like promoteDelayed: each active tenant with expired jobs gets its share.
+      const tenants = this.all(
+        `SELECT t.id FROM tenants t WHERE t.status = 'active'
+            AND EXISTS (SELECT 1 FROM jobs j WHERE j.tenant_id = t.id AND j.state IN ('completed', 'cancelled') AND j.finished_at < ?)
+          ORDER BY t.id`,
+        ts,
+      );
+      const share = tenantShare(limit, tenants.length);
+      let deleted = 0;
+      for (const t of tenants) {
+        const res = this.run(
+          `DELETE FROM jobs WHERE id IN (
+             SELECT j.id FROM jobs j
+              WHERE j.tenant_id = ? AND j.state IN ('completed', 'cancelled') AND j.finished_at < ?
+                AND NOT EXISTS (SELECT 1 FROM job_dependencies d JOIN jobs c ON c.id = d.child_id AND c.tenant_id = d.tenant_id
+                                 WHERE d.parent_id = j.id AND d.tenant_id = j.tenant_id AND c.state IN (${UNFINISHED_SQL}))
+              ORDER BY j.finished_at, j.id LIMIT ?)`,
+          s(t.id),
+          ts,
+          share,
+        );
+        deleted += Number(res.changes);
+      }
+      // A verdict goes once its flow has no jobs left: while any remain, it must stay, or a later
+      // transition could record a second one.
+      this.run(
+        `DELETE FROM flow_events WHERE at < ?
+            AND tenant_id IN (SELECT id FROM tenants WHERE status = 'active')
+            AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.flow_id = flow_events.flow_id AND jobs.tenant_id = flow_events.tenant_id)`,
+        ts,
+      );
+      return deleted;
+    });
+  }
+
+  /**
+   * Find blocked jobs whose parents (in their own tenant) no longer keep them blocked, then settle
+   * each through its tenant's view, all in one transaction.
+   */
+  async reconcileBlocked(now: number, limit: number): Promise<ReconcileResult> {
+    return this.tx(() => {
+      const rows = this.all(
+        `SELECT j.tenant_id, j.id FROM jobs j JOIN tenants t ON t.id = j.tenant_id AND t.status = 'active'
+          WHERE j.state = 'blocked' AND (
+           NOT EXISTS (SELECT 1 FROM job_dependencies d JOIN jobs p ON p.id = d.parent_id AND p.tenant_id = d.tenant_id
+                        WHERE d.child_id = j.id AND d.tenant_id = j.tenant_id AND p.state IN (${UNFINISHED_SQL}))
+           OR EXISTS (SELECT 1 FROM job_dependencies d JOIN jobs p ON p.id = d.parent_id AND p.tenant_id = d.tenant_id
+                       WHERE d.child_id = j.id AND d.tenant_id = j.tenant_id AND d.on_failure = 'fail' AND p.state IN (${FAILED_SQL}))
+           OR EXISTS (SELECT 1 FROM job_dependencies d
+                       WHERE d.child_id = j.id AND d.tenant_id = j.tenant_id
+                         AND NOT EXISTS (SELECT 1 FROM jobs p WHERE p.id = d.parent_id AND p.tenant_id = d.tenant_id)))
+         ORDER BY j.id LIMIT ?`,
+        limit,
+      );
+      const byTenant = new Map<TenantId, string[]>();
+      for (const r of rows) {
+        const tenant = s(r.tenant_id) as TenantId;
+        byTenant.set(tenant, [...(byTenant.get(tenant) ?? []), s(r.id)]);
+      }
+      const result: ReconcileResult = { jobs: [], flowOutcomes: [] };
+      for (const [tenant, ids] of byTenant) {
+        const settled = this.view(tenant).settleBlocked(ids, now);
+        result.jobs.push(...settled.jobs);
+        result.flowOutcomes.push(...settled.flowOutcomes);
+      }
+      return result;
+    });
+  }
+
+  async findDueSchedules(now: number, limit: number): Promise<Schedule[]> {
+    return this.all(
+      `SELECT s.* FROM schedules s JOIN tenants t ON t.id = s.tenant_id AND t.status = 'active'
+        WHERE s.enabled = 1 AND s.next_run_at <= ? ORDER BY s.next_run_at, s.id LIMIT ?`,
+      now,
+      limit,
+    ).map(toSchedule);
+  }
+
+  async listPendingFlowOutcomes(limit: number): Promise<FlowOutcome[]> {
+    return this.all(
+      `SELECT f.* FROM flow_events f JOIN tenants t ON t.id = f.tenant_id AND t.status = 'active'
+        WHERE f.dispatched_at IS NULL ORDER BY f.at, f.flow_id LIMIT ?`,
+      limit,
+    ).map(toFlowOutcome);
+  }
+
+  async findPendingDeliveries(limit: number): Promise<TenantDelivery[]> {
+    return this.all(
+      `SELECT d.*, w.tenant_id FROM webhook_deliveries d JOIN webhooks w ON w.id = d.webhook_id
+         JOIN tenants t ON t.id = w.tenant_id AND t.status = 'active'
+        WHERE d.status = 'pending'
+        ORDER BY d.next_attempt_at, d.created_at, d.id LIMIT ?`,
+      limit,
+    ).map((r) => ({ ...toDelivery(r), tenantId: s(r.tenant_id) as TenantId }));
+  }
+
+  async findTokenByHash(hash: string): Promise<ApiToken | undefined> {
+    const row = this.get("SELECT * FROM api_tokens WHERE hash = ?", hash);
+    return row ? toToken(row) : undefined;
+  }
+
+  async findCredential(hash: string): Promise<Credential | undefined> {
+    // One statement: a tenant token with its tenant's status (NULL: no such tenant), or a system token.
+    const row = this.get(
+      `SELECT 'tenant' AS kind, k.id, k.name, k.hash, k.scopes, k.created_at, k.last_used_at, k.revoked_at, k.expires_at, k.replaced_by, k.tenant_id, t.status AS tenant_status
+         FROM api_tokens k LEFT JOIN tenants t ON t.id = k.tenant_id WHERE k.hash = ?
+       UNION ALL
+       SELECT 'system', s.id, s.name, s.hash, NULL, s.created_at, s.last_used_at, s.revoked_at, s.expires_at, NULL, NULL, NULL
+         FROM system_tokens s WHERE s.hash = ?`,
+      hash,
+      hash,
+    );
+    return row ? toCredential(row) : undefined;
+  }
+
+  async insertSystemToken(token: SystemToken): Promise<void> {
+    this.run(
+      "INSERT INTO system_tokens (id, name, hash, created_at, last_used_at, revoked_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      token.id,
+      token.name,
+      token.hash,
+      token.createdAt,
+      token.lastUsedAt,
+      token.revokedAt,
+      token.expiresAt,
+    );
+  }
+
+  async listSystemTokens(): Promise<SystemToken[]> {
+    return this.all("SELECT * FROM system_tokens ORDER BY created_at, id").map(toSystemToken);
+  }
+
+  async revokeSystemToken(id: string, now: number): Promise<boolean> {
+    return this.c.changed("UPDATE system_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", now, id);
+  }
+
+  async touchSystemToken(id: string, now: number): Promise<void> {
+    this.run("UPDATE system_tokens SET last_used_at = ? WHERE id = ?", now, id);
+  }
+}
+
+/** One tenant's view of a SqliteStore: every statement binds the tenant (see TenantStore). */
+class SqliteTenantStore implements TenantStore {
+  constructor(
+    private readonly c: SqliteConnection,
+    readonly tenantId: TenantId,
+  ) {}
+
+  private tx<T>(fn: () => T): T {
+    return this.c.tx(fn);
+  }
+
+  private run(sql: string, ...params: SQLInputValue[]) {
+    return this.c.run(sql, ...params);
+  }
+
+  private get(sql: string, ...params: SQLInputValue[]): Row | undefined {
+    return this.c.get(sql, ...params);
+  }
+
+  private all(sql: string, ...params: SQLInputValue[]): Row[] {
+    return this.c.all(sql, ...params);
+  }
+
+
+  async insertJob(job: Unscoped<Job>): Promise<void> {
+    checkStorable(job);
+    this.tx(() => {
+      this.insertJobRow(job);
+      this.enforce(JOB_QUOTAS, job.createdAt);
+    });
+  }
+
+  async insertJobs(jobs: Unscoped<Job>[], events: NewJobEvent[], dependencies: DependencyEdge[] = []): Promise<InsertResult> {
+    return this.tx(() => {
+      const result = this.insertBatch(jobs, events, dependencies, true);
+      this.enforce(JOB_QUOTAS, latest(jobs));
+      return result;
+    });
   }
 
   async insertFlow(flow: NewFlow): Promise<JobTransition[]> {
     return this.tx(() => {
       checkFlow(flow);
-      return this.insertBatch(flow.jobs, flow.events, flow.dependencies, false).settled;
+      const settled = this.insertBatch(flow.jobs, flow.events, flow.dependencies, false).settled;
+      this.enforce(JOB_QUOTAS, latest(flow.jobs));
+      return settled;
     });
   }
 
@@ -264,7 +688,7 @@ export class SqliteStore implements Store {
    * key in between; the unique index would refuse it anyway, this turns that into "here is the
    * existing job" instead of an error), and neither are its events and edges.
    */
-  private insertBatch(jobs: Job[], events: NewJobEvent[], dependencies: DependencyEdge[], checkKeys: boolean): InsertResult {
+  private insertBatch(jobs: Unscoped<Job>[], events: NewJobEvent[], dependencies: DependencyEdge[], checkKeys: boolean): InsertResult {
     jobs.forEach(checkStorable);
     const notInserted = new Set<string>();
     const stored = jobs.map((job) => {
@@ -275,7 +699,7 @@ export class SqliteStore implements Store {
         return holder;
       }
       this.insertJobRow(job);
-      return job;
+      return { ...job, tenantId: this.tenantId };
     });
     for (const e of events) if (!notInserted.has(e.jobId)) this.insertEventRow(e.jobId, e.type, e.data, e.at);
     const children = new Set<string>();
@@ -283,16 +707,18 @@ export class SqliteStore implements Store {
       if (notInserted.has(d.childId)) continue;
       // Read inside the transaction: a parent that finishes after this read can't commit
       // until this insert has, and then it sees the new edge and settles the child itself.
-      const parent = this.get("SELECT state FROM jobs WHERE id = ?", d.parentId);
+      // A parent in another tenant is not found, exactly like one that doesn't exist.
+      const parent = this.get("SELECT state FROM jobs WHERE id = ? AND tenant_id = ?", d.parentId, this.tenantId);
       if (!parent) throw new ValidationError(dependencyNotFound(d.parentId));
       if (d.onFailure === "fail" && FAILED_STATES.includes(parent.state as JobState)) {
         throw new ConflictError(dependencyAlreadyFailed(d.parentId, parent.state as JobState));
       }
       this.run(
-        "INSERT INTO job_dependencies (child_id, parent_id, on_failure) VALUES (?, ?, ?)",
+        "INSERT INTO job_dependencies (child_id, parent_id, on_failure, tenant_id) VALUES (?, ?, ?, ?)",
         d.childId,
         d.parentId,
         d.onFailure,
+        this.tenantId,
       );
       children.add(d.childId);
     }
@@ -308,7 +734,8 @@ export class SqliteStore implements Store {
   /** The unfinished job holding a queue's unique key, if any. */
   private holderOfKey(queue: string, uniqueKey: string): Job | undefined {
     const row = this.get(
-      `SELECT * FROM jobs WHERE queue = ? AND unique_key = ? AND state IN (${UNFINISHED_SQL}) ORDER BY id LIMIT 1`,
+      `SELECT * FROM jobs WHERE tenant_id = ? AND queue = ? AND unique_key = ? AND state IN (${UNFINISHED_SQL}) ORDER BY id LIMIT 1`,
+      this.tenantId,
       queue,
       uniqueKey,
     );
@@ -317,7 +744,7 @@ export class SqliteStore implements Store {
 
   async cancelFlow(flowId: string, now: number): Promise<FlowCancellation | undefined> {
     return this.tx(() => {
-      const jobs = this.all("SELECT * FROM jobs WHERE flow_id = ? ORDER BY id", flowId).map(toJob);
+      const jobs = this.all("SELECT * FROM jobs WHERE flow_id = ? AND tenant_id = ? ORDER BY id", flowId, this.tenantId).map(toJob);
       if (jobs.length === 0) return undefined;
       const cancelled: JobTransition[] = [];
       // Cancel every unfinished job directly first, so that none of them is instead cancelled
@@ -326,11 +753,12 @@ export class SqliteStore implements Store {
         this.run(
           `UPDATE jobs SET state = 'cancelled', finished_at = ?, updated_at = ?,
              lease_token = NULL, lease_expires_at = NULL
-           WHERE id = ? AND state = ?`,
+           WHERE id = ? AND state = ? AND tenant_id = ?`,
           now,
           now,
           job.id,
           job.state,
+          this.tenantId,
         );
         this.insertEventRow(job.id, "cancelled", { previousState: job.state, flowId }, now);
         cancelled.push({ job: this.jobRow(job.id)!, from: job.state, cause: null });
@@ -348,24 +776,27 @@ export class SqliteStore implements Store {
   }
 
   async listFlowJobs(flowId: string): Promise<Job[]> {
-    return this.all("SELECT * FROM jobs WHERE flow_id = ? ORDER BY id", flowId).map(toJob);
+    return this.all("SELECT * FROM jobs WHERE flow_id = ? AND tenant_id = ? ORDER BY id", flowId, this.tenantId).map(toJob);
   }
 
   async listFlowDependencies(flowId: string): Promise<DependencyEdge[]> {
     return this.all(
       `SELECT d.child_id, d.parent_id, d.on_failure FROM job_dependencies d
-         JOIN jobs c ON c.id = d.child_id WHERE c.flow_id = ? ORDER BY d.child_id, d.parent_id`,
+         JOIN jobs c ON c.id = d.child_id AND c.tenant_id = d.tenant_id
+        WHERE c.flow_id = ? AND d.tenant_id = ? ORDER BY d.child_id, d.parent_id`,
       flowId,
+      this.tenantId,
     ).map((r) => ({ childId: s(r.child_id), parentId: s(r.parent_id), onFailure: s(r.on_failure) as FailurePolicy }));
   }
 
-  private insertJobRow(job: Job): void {
+  private insertJobRow(job: Unscoped<Job>): void {
+    checkOwnTenant(job, this.tenantId, `job ${job.id}`);
     this.run(
       `INSERT INTO jobs (id, queue, name, payload, state, priority, attempts, max_attempts, backoff,
         timeout_ms, run_at, created_at, updated_at, started_at, finished_at, worker_id, lease_token,
         lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key,
-        terminated_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        terminated_by, tenant_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       job.id,
       job.queue,
       job.name,
@@ -392,6 +823,7 @@ export class SqliteStore implements Store {
       job.flowId ?? null,
       job.flowKey ?? null,
       job.terminatedBy ?? null,
+      this.tenantId,
     );
   }
 
@@ -400,12 +832,12 @@ export class SqliteStore implements Store {
   }
 
   private jobRow(id: string): Job | undefined {
-    const row = this.get("SELECT * FROM jobs WHERE id = ?", id);
+    const row = this.get("SELECT * FROM jobs WHERE id = ? AND tenant_id = ?", id, this.tenantId);
     return row ? toJob(row) : undefined;
   }
 
   async listDependencies(jobId: string): Promise<Dependency[]> {
-    return this.all("SELECT parent_id, on_failure FROM job_dependencies WHERE child_id = ? ORDER BY parent_id", jobId).map(
+    return this.all("SELECT parent_id, on_failure FROM job_dependencies WHERE child_id = ? AND tenant_id = ? ORDER BY parent_id", jobId, this.tenantId).map(
       (r) => ({ jobId: s(r.parent_id), onFailure: s(r.on_failure) as FailurePolicy }),
     );
   }
@@ -413,11 +845,12 @@ export class SqliteStore implements Store {
   async listDependencyJobs(jobId: string, opts: { after?: string; limit?: number; visibleOnly?: boolean } = {}): Promise<LinkedJob[]> {
     return this.all(
       `SELECT d.on_failure AS edge_on_failure, p.* FROM job_dependencies d
-         JOIN jobs p ON p.id = d.parent_id
-        WHERE d.child_id = ? AND (? IS NULL OR d.parent_id > ?)
+         JOIN jobs p ON p.id = d.parent_id AND p.tenant_id = d.tenant_id
+        WHERE d.child_id = ? AND d.tenant_id = ? AND (? IS NULL OR d.parent_id > ?)
           AND (? = 0 OR d.on_failure <> 'ignore' OR p.state NOT IN (${FAILED_SQL}))
         ORDER BY d.parent_id LIMIT ?`,
       jobId,
+      this.tenantId,
       opts.after ?? null,
       opts.after ?? null,
       opts.visibleOnly ? 1 : 0,
@@ -429,10 +862,11 @@ export class SqliteStore implements Store {
     const limit = Math.min(Math.max(page.limit ?? 50, 1), MAX_PAGE);
     const rows = this.all(
       `SELECT d.on_failure AS edge_on_failure, c.* FROM job_dependencies d
-         JOIN jobs c ON c.id = d.child_id
-        WHERE d.parent_id = ? AND (? IS NULL OR d.child_id < ?)
+         JOIN jobs c ON c.id = d.child_id AND c.tenant_id = d.tenant_id
+        WHERE d.parent_id = ? AND d.tenant_id = ? AND (? IS NULL OR d.child_id < ?)
         ORDER BY d.child_id DESC LIMIT ?`,
       jobId,
+      this.tenantId,
       page.cursor ?? null,
       page.cursor ?? null,
       limit + 1,
@@ -442,8 +876,8 @@ export class SqliteStore implements Store {
   }
 
   async listJobs(filter: JobFilter): Promise<Page<Job>> {
-    const where: string[] = [];
-    const params: SQLInputValue[] = [];
+    const where: string[] = ["tenant_id = ?"];
+    const params: SQLInputValue[] = [this.tenantId];
     if (filter.queue) {
       where.push("queue = ?");
       params.push(filter.queue);
@@ -465,11 +899,8 @@ export class SqliteStore implements Store {
       params.push(filter.cursor);
     }
     const limit = Math.min(Math.max(filter.limit ?? 50, 1), MAX_PAGE);
-    const sql =
-      "SELECT * FROM jobs" +
-      (where.length ? ` WHERE ${where.join(" AND ")}` : "") +
-      " ORDER BY id DESC LIMIT ?";
-    const rows = this.db.prepare(sql).all(...params, limit + 1) as Row[];
+    const sql = `SELECT * FROM jobs WHERE ${where.join(" AND ")} ORDER BY id DESC LIMIT ?`;
+    const rows = this.c.db.prepare(sql).all(...params, limit + 1) as Row[];
     const items = rows.slice(0, limit).map(toJob);
     const nextCursor = rows.length > limit ? items[items.length - 1]!.id : null;
     return { items, nextCursor };
@@ -477,8 +908,8 @@ export class SqliteStore implements Store {
 
   async countJobs(queue?: string): Promise<QueueCounts> {
     const rows = queue
-      ? this.all("SELECT state, COUNT(*) AS n FROM jobs WHERE queue = ? GROUP BY state", queue)
-      : this.all("SELECT state, COUNT(*) AS n FROM jobs GROUP BY state");
+      ? this.all("SELECT state, COUNT(*) AS n FROM jobs WHERE tenant_id = ? AND queue = ? GROUP BY state", this.tenantId, queue)
+      : this.all("SELECT state, COUNT(*) AS n FROM jobs WHERE tenant_id = ? GROUP BY state", this.tenantId);
     const counts = emptyCounts();
     for (const r of rows) counts[r.state as JobState] = Number(r.n);
     return counts;
@@ -489,13 +920,14 @@ export class SqliteStore implements Store {
   }
 
   private activeIn(queue: string): number {
-    const row = this.get("SELECT COUNT(*) AS n FROM jobs WHERE queue = ? AND state = 'active'", queue);
+    const row = this.get("SELECT COUNT(*) AS n FROM jobs WHERE tenant_id = ? AND queue = ? AND state = 'active'", this.tenantId, queue);
     return Number(row?.n ?? 0);
   }
 
   async oldestWaiting(queue: string): Promise<number | null> {
     const row = this.get(
-      "SELECT MIN(run_at) AS t FROM jobs WHERE queue = ? AND state = 'waiting'",
+      "SELECT MIN(run_at) AS t FROM jobs WHERE tenant_id = ? AND queue = ? AND state = 'waiting'",
+      this.tenantId,
       queue,
     );
     return row?.t == null ? null : Number(row.t);
@@ -513,7 +945,7 @@ export class SqliteStore implements Store {
       const row = this.get(
         `UPDATE jobs SET state = 'active', attempts = attempts + 1, worker_id = ?, lease_token = ?,
            lease_expires_at = ?, started_at = ?, updated_at = ?, progress = 0
-         WHERE id = ? AND state = 'waiting'
+         WHERE id = ? AND state = 'waiting' AND tenant_id = ?
          RETURNING *`,
         p.workerId,
         p.leaseToken,
@@ -521,6 +953,7 @@ export class SqliteStore implements Store {
         p.now,
         p.now,
         id,
+        this.tenantId,
       );
       // Can't happen while the transaction holds the write lock; the state check is a second
       // line of defence.
@@ -538,9 +971,10 @@ export class SqliteStore implements Store {
     const placeholders = queues.map(() => "?").join(", ");
     const row = this.get(
       `SELECT id FROM jobs
-        WHERE queue IN (${placeholders}) AND state = 'waiting' AND run_at <= ?
+        WHERE tenant_id = ? AND queue IN (${placeholders}) AND state = 'waiting' AND run_at <= ?
         ORDER BY priority DESC, run_at ASC, id ASC
         LIMIT 1`,
+      this.tenantId,
       ...queues,
       p.now,
     );
@@ -549,7 +983,7 @@ export class SqliteStore implements Store {
 
   /** Whether a queue may start another job: not paused, and below its concurrency limit (0 = none). */
   private hasRoom(queue: string): boolean {
-    const q = this.get("SELECT paused, concurrency FROM queues WHERE name = ?", queue);
+    const q = this.get("SELECT paused, concurrency FROM queues WHERE tenant_id = ? AND name = ?", this.tenantId, queue);
     if (!q) return true; // never configured: defaults, no limits
     if (Number(q.paused) === 1) return false;
     const limit = Number(q.concurrency);
@@ -562,26 +996,28 @@ export class SqliteStore implements Store {
   async extendLease(id: string, leaseToken: string, leaseExpiresAt: number, now: number): Promise<boolean> {
     return this.changed(
       `UPDATE jobs SET lease_expires_at = ?, updated_at = ?
-        WHERE id = ? AND state = 'active' AND lease_token = ?`,
+        WHERE id = ? AND state = 'active' AND lease_token = ? AND tenant_id = ?`,
       leaseExpiresAt,
       now,
       id,
       leaseToken,
+      this.tenantId,
     );
   }
 
   async updateProgress(id: string, leaseToken: string, progress: number, now: number): Promise<boolean> {
     return this.changed(
-      "UPDATE jobs SET progress = ?, updated_at = ? WHERE id = ? AND state = 'active' AND lease_token = ?",
+      "UPDATE jobs SET progress = ?, updated_at = ? WHERE id = ? AND state = 'active' AND lease_token = ? AND tenant_id = ?",
       progress,
       now,
       id,
       leaseToken,
+      this.tenantId,
     );
   }
 
   private changed(sql: string, ...params: SQLInputValue[]): boolean {
-    return Number(this.run(sql, ...params).changes) > 0;
+    return this.c.changed(sql, ...params);
   }
 
   async completeJob(id: string, leaseToken: string, result: Json | null, now: number): Promise<TransitionResult | undefined> {
@@ -589,12 +1025,13 @@ export class SqliteStore implements Store {
       const res = this.run(
         `UPDATE jobs SET state = 'completed', result = ?, finished_at = ?, updated_at = ?,
            progress = 1, lease_token = NULL, lease_expires_at = NULL, last_error = NULL
-         WHERE id = ? AND state = 'active' AND lease_token = ?`,
+         WHERE id = ? AND state = 'active' AND lease_token = ? AND tenant_id = ?`,
         result === null || result === undefined ? null : JSON.stringify(result),
         now,
         now,
         id,
         leaseToken,
+        this.tenantId,
       );
       if (Number(res.changes) === 0) return undefined;
       this.insertEventRow(id, "completed", null, now);
@@ -608,12 +1045,13 @@ export class SqliteStore implements Store {
       const res = this.run(
         `UPDATE jobs SET state = 'delayed', run_at = ?, last_error = ?, updated_at = ?,
            worker_id = NULL, lease_token = NULL, lease_expires_at = NULL
-         WHERE id = ? AND state = 'active' AND lease_token = ?`,
+         WHERE id = ? AND state = 'active' AND lease_token = ? AND tenant_id = ?`,
         runAt,
         error,
         now,
         id,
         leaseToken,
+        this.tenantId,
       );
       if (Number(res.changes) === 0) return undefined;
       this.insertEventRow(id, "retry_scheduled", { error, delayMs: runAt - now }, now);
@@ -627,15 +1065,16 @@ export class SqliteStore implements Store {
       const res = this.run(
         `UPDATE jobs SET state = 'dead', last_error = ?, finished_at = ?, updated_at = ?,
            lease_token = NULL, lease_expires_at = NULL
-         WHERE id = ? AND state = 'active' AND lease_token = ?`,
+         WHERE id = ? AND state = 'active' AND lease_token = ? AND tenant_id = ?`,
         error,
         now,
         now,
         id,
         leaseToken,
+        this.tenantId,
       );
       if (Number(res.changes) === 0) return undefined;
-      const attempts = Number(this.get("SELECT attempts FROM jobs WHERE id = ?", id)!.attempts);
+      const attempts = Number(this.get("SELECT attempts FROM jobs WHERE id = ? AND tenant_id = ?", id, this.tenantId)!.attempts);
       this.insertEventRow(id, "dead", { error, attempts }, now);
       return this.transitioned(id, "active", this.settleDependents(id, now), now);
     });
@@ -648,11 +1087,12 @@ export class SqliteStore implements Store {
       this.run(
         `UPDATE jobs SET state = 'cancelled', finished_at = ?, updated_at = ?,
            lease_token = NULL, lease_expires_at = NULL
-         WHERE id = ? AND state = ?`,
+         WHERE id = ? AND state = ? AND tenant_id = ?`,
         now,
         now,
         id,
         before.state,
+        this.tenantId,
       );
       this.insertEventRow(id, "cancelled", { previousState: before.state }, now);
       return this.transitioned(id, before.state, this.settleDependents(id, now), now);
@@ -676,15 +1116,19 @@ export class SqliteStore implements Store {
       this.run(
         `UPDATE jobs SET state = ?, run_at = ?, updated_at = ?, finished_at = NULL, worker_id = NULL,
            lease_token = NULL, lease_expires_at = NULL, attempts = 0, terminated_by = NULL
-         WHERE id = ? AND state = ?`,
+         WHERE id = ? AND state = ? AND tenant_id = ?`,
         state,
         now,
         now,
         id,
         before.state,
+        this.tenantId,
       );
       this.insertEventRow(id, "retried", { previousState: before.state, state }, now);
-      return this.transitioned(id, before.state, this.reviveDependents(id, now));
+      const result = this.transitioned(id, before.state, this.reviveDependents(id, now));
+      // A retried job (and the dependents it revives) is unfinished again: it counts.
+      this.enforce(["maxUnfinishedJobs"], now);
+      return result;
     });
   }
 
@@ -698,7 +1142,7 @@ export class SqliteStore implements Store {
     const queue = [id];
     for (let i = 0; i < queue.length; i++) {
       const parentId = queue[i]!;
-      for (const r of this.all("SELECT id FROM jobs WHERE terminated_by = ? AND state = 'cancelled' ORDER BY id", parentId)) {
+      for (const r of this.all("SELECT id FROM jobs WHERE terminated_by = ? AND state = 'cancelled' AND tenant_id = ? ORDER BY id", parentId, this.tenantId)) {
         const childId = s(r.id);
         const child = this.jobRow(childId)!;
         // Its unique key was taken while it was cancelled: it stays cancelled (it can be retried
@@ -707,9 +1151,10 @@ export class SqliteStore implements Store {
         this.run(
           `UPDATE jobs SET state = 'blocked', updated_at = ?, finished_at = NULL, terminated_by = NULL,
              last_error = NULL, attempts = 0
-           WHERE id = ? AND state = 'cancelled'`,
+           WHERE id = ? AND state = 'cancelled' AND tenant_id = ?`,
           now,
           childId,
+          this.tenantId,
         );
         this.insertEventRow(childId, "retried", { previousState: "cancelled", state: "blocked", dependencyId: parentId }, now);
         out.push({ job: this.jobRow(childId)!, from: "cancelled", cause: parentId });
@@ -726,7 +1171,7 @@ export class SqliteStore implements Store {
     return this.tx(() => {
       // Exactly the lease that was read: a heartbeat since then moved lease_expires_at, a new
       // claim changed lease_token, and finishing, failing or cancelling changed the state.
-      const sameLease = "WHERE id = ? AND state = 'active' AND lease_token IS ? AND lease_expires_at = ?";
+      const sameLease = "WHERE id = ? AND state = 'active' AND lease_token IS ? AND lease_expires_at = ? AND tenant_id = ?";
       const dead = p.retryAt === null;
       const changed = dead
         ? this.changed(
@@ -739,6 +1184,7 @@ export class SqliteStore implements Store {
             p.id,
             p.leaseToken,
             p.leaseExpiresAt,
+            this.tenantId,
           )
         : this.changed(
             `UPDATE jobs SET state = 'delayed', run_at = ?, last_error = ?, updated_at = ?,
@@ -750,6 +1196,7 @@ export class SqliteStore implements Store {
             p.id,
             p.leaseToken,
             p.leaseExpiresAt,
+            this.tenantId,
           );
       if (!changed) return undefined;
       this.insertEventRow(p.id, "lease_expired", p.event, p.now);
@@ -764,38 +1211,15 @@ export class SqliteStore implements Store {
       const res = this.run(
         `UPDATE jobs SET state = 'waiting', updated_at = ?, worker_id = NULL, lease_token = NULL,
            lease_expires_at = NULL, attempts = MAX(attempts - 1, 0)
-         WHERE id = ? AND state = 'active' AND lease_token = ?`,
+         WHERE id = ? AND state = 'active' AND lease_token = ? AND tenant_id = ?`,
         now,
         id,
         leaseToken,
+        this.tenantId,
       );
       if (Number(res.changes) === 0) return undefined;
       this.insertEventRow(id, "released", null, now);
       return this.transitioned(id, "active", []);
-    });
-  }
-
-  async reconcileBlocked(now: number, limit: number): Promise<ReconcileResult> {
-    return this.tx(() => {
-      const rows = this.all(
-        `SELECT j.id FROM jobs j WHERE j.state = 'blocked' AND (
-           NOT EXISTS (SELECT 1 FROM job_dependencies d JOIN jobs p ON p.id = d.parent_id
-                        WHERE d.child_id = j.id AND p.state IN (${UNFINISHED_SQL}))
-           OR EXISTS (SELECT 1 FROM job_dependencies d JOIN jobs p ON p.id = d.parent_id
-                       WHERE d.child_id = j.id AND d.on_failure = 'fail' AND p.state IN (${FAILED_SQL}))
-           OR EXISTS (SELECT 1 FROM job_dependencies d
-                       WHERE d.child_id = j.id AND NOT EXISTS (SELECT 1 FROM jobs p WHERE p.id = d.parent_id)))
-         ORDER BY j.id LIMIT ?`,
-        limit,
-      );
-      const out: JobTransition[] = [];
-      for (const r of rows) {
-        const t = this.settleChild(s(r.id), now, null);
-        if (!t) continue; // already settled by an earlier job's cascade in this batch
-        out.push(t);
-        if (t.job.state === "cancelled") out.push(...this.settleDependents(t.job.id, now));
-      }
-      return { jobs: out, flowOutcomes: this.recordFlowOutcomes(out.map((t) => t.job.id), now) };
     });
   }
 
@@ -812,7 +1236,7 @@ export class SqliteStore implements Store {
   private recordFlowOutcomes(jobIds: string[], now: number): FlowOutcome[] {
     const flows = new Set<string>();
     for (const id of jobIds) {
-      const flowId = this.get("SELECT flow_id FROM jobs WHERE id = ?", id)?.flow_id;
+      const flowId = this.get("SELECT flow_id FROM jobs WHERE id = ? AND tenant_id = ?", id, this.tenantId)?.flow_id;
       if (flowId !== null && flowId !== undefined) flows.add(s(flowId));
     }
     return [...flows].flatMap((flowId) => this.decideFlowOutcome(flowId, now) ?? []);
@@ -823,13 +1247,14 @@ export class SqliteStore implements Store {
    * flow.completed once every job has completed; otherwise no verdict yet.
    */
   private decideFlowOutcome(flowId: string, now: number): FlowOutcome | undefined {
-    if (this.get("SELECT 1 AS x FROM flow_events WHERE flow_id = ?", flowId)) return undefined;
+    if (this.get("SELECT 1 AS x FROM flow_events WHERE flow_id = ? AND tenant_id = ?", flowId, this.tenantId)) return undefined;
     const r = this.get(
       `SELECT MIN(CASE WHEN state = 'dead' THEN id END) AS dead_id,
               MIN(CASE WHEN state = 'cancelled' THEN id END) AS cancelled_id,
               SUM(CASE WHEN state = 'completed' THEN 0 ELSE 1 END) AS not_completed
-         FROM jobs WHERE flow_id = ?`,
+         FROM jobs WHERE flow_id = ? AND tenant_id = ?`,
       flowId,
+      this.tenantId,
     )!;
     const verdict = decideFlowVerdict({
       deadId: r.dead_id === null ? null : s(r.dead_id),
@@ -845,28 +1270,25 @@ export class SqliteStore implements Store {
    */
   private insertFlowOutcome(flowId: string, event: FlowOutcome["event"], reason: FlowOutcome["reason"], jobId: string | null, now: number): FlowOutcome | undefined {
     const res = this.run(
-      "INSERT INTO flow_events (flow_id, event, reason, job_id, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (flow_id) DO NOTHING",
+      "INSERT INTO flow_events (flow_id, event, reason, job_id, at, tenant_id) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (flow_id) DO NOTHING",
       flowId,
       event,
       reason,
       jobId,
       now,
+      this.tenantId,
     );
-    return Number(res.changes) === 0 ? undefined : { flowId, event, reason, jobId, at: now, dispatchedAt: null };
+    return Number(res.changes) === 0 ? undefined : { tenantId: this.tenantId, flowId, event, reason, jobId, at: now, dispatchedAt: null };
   }
 
   async getFlowOutcome(flowId: string): Promise<FlowOutcome | undefined> {
-    const row = this.get("SELECT * FROM flow_events WHERE flow_id = ?", flowId);
+    const row = this.get("SELECT * FROM flow_events WHERE flow_id = ? AND tenant_id = ?", flowId, this.tenantId);
     return row ? toFlowOutcome(row) : undefined;
-  }
-
-  async listPendingFlowOutcomes(limit: number): Promise<FlowOutcome[]> {
-    return this.all("SELECT * FROM flow_events WHERE dispatched_at IS NULL ORDER BY at, flow_id LIMIT ?", limit).map(toFlowOutcome);
   }
 
   async claimFlowOutcome(flowId: string, now: number, deliveries: WebhookDelivery[]): Promise<boolean> {
     return this.tx(() => {
-      const res = this.run("UPDATE flow_events SET dispatched_at = ? WHERE flow_id = ? AND dispatched_at IS NULL", now, flowId);
+      const res = this.run("UPDATE flow_events SET dispatched_at = ? WHERE flow_id = ? AND tenant_id = ? AND dispatched_at IS NULL", now, flowId, this.tenantId);
       if (Number(res.changes) === 0) return false;
       for (const d of deliveries) this.insertDeliveryRow(d);
       return true;
@@ -877,8 +1299,10 @@ export class SqliteStore implements Store {
   private parentRows(childId: string): ParentState[] {
     return this.all(
       `SELECT d.parent_id, d.on_failure, p.state, p.last_error FROM job_dependencies d
-         LEFT JOIN jobs p ON p.id = d.parent_id WHERE d.child_id = ? ORDER BY d.parent_id`,
+         LEFT JOIN jobs p ON p.id = d.parent_id AND p.tenant_id = d.tenant_id
+        WHERE d.child_id = ? AND d.tenant_id = ? ORDER BY d.parent_id`,
       childId,
+      this.tenantId,
     ).map(toParentState);
   }
 
@@ -889,7 +1313,7 @@ export class SqliteStore implements Store {
    * change, or undefined if there was none. Must run inside a transaction.
    */
   private settleChild(childId: string, now: number, cause: string | null): JobTransition | undefined {
-    const row = this.get("SELECT state FROM jobs WHERE id = ?", childId);
+    const row = this.get("SELECT state FROM jobs WHERE id = ? AND tenant_id = ?", childId, this.tenantId);
     if (row?.state !== "blocked") return undefined;
     // (A deleted dependency cancels the job. Retention doesn't delete a job an unfinished job
     // depends on, so only a deletion behind the store's back gets there.)
@@ -898,26 +1322,28 @@ export class SqliteStore implements Store {
     if (decision.action === "cancel") {
       this.run(
         `UPDATE jobs SET state = 'cancelled', finished_at = ?, updated_at = ?, terminated_by = ?, last_error = ?
-         WHERE id = ? AND state = 'blocked'`,
+         WHERE id = ? AND state = 'blocked' AND tenant_id = ?`,
         now,
         now,
         decision.dependency.id,
         decision.error,
         childId,
+        this.tenantId,
       );
       this.insertEventRow(childId, "cancelled", decision.event, now);
       return { job: this.jobRow(childId)!, from: "blocked", cause: decision.dependency.id };
     }
     // Nothing updates a blocked job, so updated_at is when it became blocked.
-    const blocked = this.get("SELECT run_at, updated_at FROM jobs WHERE id = ?", childId)!;
+    const blocked = this.get("SELECT run_at, updated_at FROM jobs WHERE id = ? AND tenant_id = ?", childId, this.tenantId)!;
     const blockedSince = Number(blocked.updated_at);
     const release = decideRelease(Number(blocked.run_at), blockedSince, now);
     this.run(
-      "UPDATE jobs SET state = ?, run_at = ?, updated_at = ? WHERE id = ? AND state = 'blocked'",
+      "UPDATE jobs SET state = ?, run_at = ?, updated_at = ? WHERE id = ? AND state = 'blocked' AND tenant_id = ?",
       release.state,
       release.runAt,
       now,
       childId,
+      this.tenantId,
     );
     const job = this.jobRow(childId)!;
     this.insertEventRow(childId, "unblocked", { state: job.state }, now);
@@ -928,12 +1354,28 @@ export class SqliteStore implements Store {
    * Settle every dependent of `parentId` after it finished; dependents that get cancelled
    * settle theirs in turn. Must run inside the transaction that finished `parentId`.
    */
+  /**
+   * The reconcile sweep's work in this tenant (SqliteStore.reconcileBlocked): settle these blocked
+   * jobs, and the dependents of those cancelled, and record the verdicts that decides. Must run
+   * inside the sweep's transaction.
+   */
+  settleBlocked(ids: string[], now: number): ReconcileResult {
+    const out: JobTransition[] = [];
+    for (const id of ids) {
+      const t = this.settleChild(id, now, null);
+      if (!t) continue; // already settled by an earlier job's cascade in this batch
+      out.push(t);
+      if (t.job.state === "cancelled") out.push(...this.settleDependents(t.job.id, now));
+    }
+    return { jobs: out, flowOutcomes: this.recordFlowOutcomes(out.map((t) => t.job.id), now) };
+  }
+
   private settleDependents(parentId: string, now: number): JobTransition[] {
     const out: JobTransition[] = [];
     const queue = [parentId];
     for (let i = 0; i < queue.length; i++) {
       const parent = queue[i]!;
-      for (const r of this.all("SELECT child_id FROM job_dependencies WHERE parent_id = ? ORDER BY child_id", parent)) {
+      for (const r of this.all("SELECT child_id FROM job_dependencies WHERE parent_id = ? AND tenant_id = ? ORDER BY child_id", parent, this.tenantId)) {
         const t = this.settleChild(s(r.child_id), now, parent);
         if (!t) continue;
         out.push(t);
@@ -943,79 +1385,53 @@ export class SqliteStore implements Store {
     return out;
   }
 
-  async findExpiredLeases(now: number, limit: number): Promise<Job[]> {
-    return this.all(
-      `SELECT * FROM jobs WHERE state = 'active' AND lease_expires_at < ?
-        ORDER BY lease_expires_at, id LIMIT ?`,
-      now,
-      limit,
-    ).map(toJob);
-  }
-
-  async promoteDelayed(now: number, limit: number): Promise<number> {
-    const res = this.run(
-      `UPDATE jobs SET state = 'waiting', updated_at = ?
-        WHERE id IN (SELECT id FROM jobs WHERE state = 'delayed' AND run_at <= ? ORDER BY run_at, id LIMIT ?)`,
-      now,
-      now,
-      limit,
-    );
-    return Number(res.changes);
-  }
-
-  /**
-   * Retention: deletes completed and cancelled jobs. Dead jobs are kept for inspection, and so is
-   * any job with an unfinished dependent, which may still read its result or state.
-   */
-  async deleteFinishedBefore(ts: number, limit: number): Promise<number> {
-    const res = this.run(
-      `DELETE FROM jobs WHERE id IN (
-         SELECT j.id FROM jobs j
-          WHERE j.state IN ('completed', 'cancelled') AND j.finished_at < ?
-            AND NOT EXISTS (SELECT 1 FROM job_dependencies d JOIN jobs c ON c.id = d.child_id
-                             WHERE d.parent_id = j.id AND c.state IN (${UNFINISHED_SQL}))
-          ORDER BY j.finished_at, j.id LIMIT ?)`,
-      ts,
-      limit,
-    );
-    // A verdict goes once its flow has no jobs left: while any remain, it must stay, or a later
-    // transition could record a second one.
-    this.run(
-      "DELETE FROM flow_events WHERE at < ? AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.flow_id = flow_events.flow_id)",
-      ts,
-    );
-    return Number(res.changes);
-  }
-
   async appendJobEvent(jobId: string, type: string, data: Json | null, at: number): Promise<void> {
     this.insertEventRow(jobId, type, data, at);
   }
 
+  /**
+   * A history entry for one of this tenant's jobs. job_events has no tenant column: the entry is
+   * written only if the job is this tenant's (INSERT ... SELECT from the job's row), so no path
+   * can attach history to another tenant's job. Throws if the job isn't found.
+   */
   private insertEventRow(jobId: string, type: string, data: Json | null, at: number): void {
-    this.run(
-      "INSERT INTO job_events (job_id, type, data, at) VALUES (?, ?, ?, ?)",
-      jobId,
+    const res = this.run(
+      "INSERT INTO job_events (job_id, type, data, at) SELECT id, ?, ?, ? FROM jobs WHERE id = ? AND tenant_id = ?",
       type,
       data === null ? null : JSON.stringify(data),
       at,
+      jobId,
+      this.tenantId,
     );
+    if (Number(res.changes) !== 1) throw new Error(`job ${jobId} not found`);
   }
 
   async listJobEvents(jobId: string): Promise<JobEvent[]> {
-    return this.all("SELECT * FROM job_events WHERE job_id = ? ORDER BY id", jobId).map(toJobEvent);
+    return this.all(
+      "SELECT e.* FROM job_events e JOIN jobs j ON j.id = e.job_id WHERE e.job_id = ? AND j.tenant_id = ? ORDER BY e.id",
+      jobId,
+      this.tenantId,
+    ).map(toJobEvent);
   }
 
   async getQueue(name: string): Promise<QueueSettings | undefined> {
-    const row = this.get("SELECT * FROM queues WHERE name = ?", name);
+    const row = this.get("SELECT * FROM queues WHERE tenant_id = ? AND name = ?", this.tenantId, name);
     return row ? toQueue(row) : undefined;
   }
 
-  async upsertQueue(q: QueueSettings): Promise<void> {
+  async upsertQueue(q: QueueSettings, audit?: AuditInput): Promise<void> {
+    this.tx(() => {
+      this.upsertQueueRow(q);
+      if (audit) this.writeAudit(audit);
+    });
+  }
+
+  private upsertQueueRow(q: QueueSettings): void {
     this.run(
       `INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms,
-         default_max_attempts, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(name) DO UPDATE SET paused = excluded.paused, concurrency = excluded.concurrency,
+         default_max_attempts, created_at, updated_at, tenant_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(tenant_id, name) DO UPDATE SET paused = excluded.paused, concurrency = excluded.concurrency,
          rate_limit_max = excluded.rate_limit_max,
          rate_limit_interval_ms = excluded.rate_limit_interval_ms,
          default_max_attempts = excluded.default_max_attempts, updated_at = excluded.updated_at`,
@@ -1027,26 +1443,57 @@ export class SqliteStore implements Store {
       q.defaultMaxAttempts,
       q.createdAt,
       q.updatedAt,
+      this.tenantId,
     );
   }
 
   async listQueues(): Promise<QueueSettings[]> {
     // include queues that only exist implicitly via jobs
     const rows = this.all(
-      `SELECT q.* FROM queues q
+      `SELECT q.name, q.paused, q.concurrency, q.rate_limit_max, q.rate_limit_interval_ms, q.default_max_attempts,
+              q.created_at, q.updated_at
+         FROM queues q WHERE q.tenant_id = ?
        UNION ALL
-       SELECT DISTINCT j.queue AS name, 0, 0, 0, 0, 3, MIN(j.created_at), MIN(j.created_at)
-         FROM jobs j WHERE j.queue NOT IN (SELECT name FROM queues) GROUP BY j.queue
+       SELECT j.queue AS name, 0, 0, 0, 0, 3, MIN(j.created_at), MIN(j.created_at)
+         FROM jobs j
+        WHERE j.tenant_id = ? AND NOT EXISTS (SELECT 1 FROM queues q WHERE q.tenant_id = j.tenant_id AND q.name = j.queue)
+        GROUP BY j.queue
        ORDER BY name`,
+      this.tenantId,
+      this.tenantId,
     );
     return rows.map(toQueue);
   }
 
-  async insertSchedule(s: Schedule): Promise<void> {
+  async insertSchedule(s: Unscoped<Schedule>, audit?: AuditInput): Promise<void> {
+    this.tx(() => {
+      this.scheduleNameFree(s.name, () => this.insertScheduleRow(s));
+      this.enforce(["maxSchedules"], s.createdAt);
+      if (audit) this.writeAudit(audit);
+    });
+  }
+
+  /**
+   * Run a write that may give a schedule a name another one has, turning the unique constraint's
+   * refusal into a ConflictError. The constraint decides, not an earlier read: two requests
+   * creating (or renaming to) the same name at once both pass any check made before writing.
+   */
+  private scheduleNameFree<T>(name: string, write: () => T): T {
+    try {
+      return write();
+    } catch (err) {
+      const e = err as { errcode?: number; message?: string };
+      if (e.errcode === SQLITE_CONSTRAINT_UNIQUE && e.message?.includes("schedules.name")) throw new ConflictError(`schedule ${name} already exists`);
+      throw err;
+    }
+  }
+
+  private insertScheduleRow(s: Unscoped<Schedule>): void {
+    checkOwnTenant(s, this.tenantId, `schedule ${s.id}`);
     this.run(
       `INSERT INTO schedules (id, name, queue, job_name, payload, cron, timezone, enabled, overlap,
-         next_run_at, last_run_at, last_job_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         next_run_at, last_run_at, last_job_id, created_at, updated_at, tenant_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       s.id,
       s.name,
       s.queue,
@@ -1061,10 +1508,11 @@ export class SqliteStore implements Store {
       s.lastJobId,
       s.createdAt,
       s.updatedAt,
+      this.tenantId,
     );
   }
 
-  async updateSchedule(id: string, patch: SchedulePatch): Promise<boolean> {
+  async updateSchedule(id: string, patch: SchedulePatch, audit?: AuditInput): Promise<boolean> {
     const sets: string[] = [];
     const params: SQLInputValue[] = [];
     for (const [key, value] of Object.entries(patch) as [keyof SchedulePatch, unknown][]) {
@@ -1075,7 +1523,12 @@ export class SqliteStore implements Store {
       params.push(scheduleValue(key, value));
     }
     if (sets.length === 0) return (await this.getSchedule(id)) !== undefined;
-    return this.changed(`UPDATE schedules SET ${sets.join(", ")} WHERE id = ?`, ...params, id);
+    return this.tx(() =>
+      this.audited(
+        this.scheduleNameFree(String(patch.name), () => this.changed(`UPDATE schedules SET ${sets.join(", ")} WHERE id = ? AND tenant_id = ?`, ...params, id, this.tenantId)),
+        audit,
+      ),
+    );
   }
 
   async fireSchedule(p: FireScheduleParams): Promise<FireOutcome> {
@@ -1083,13 +1536,16 @@ export class SqliteStore implements Store {
     return this.tx(() => {
       // Still this slot? Another scheduler may have fired it, or the schedule was disabled,
       // retimed or deleted since it was read. Either way, not ours to fire.
-      const slot = "WHERE id = ? AND enabled = 1 AND next_run_at = ? AND cron = ? AND timezone = ?";
-      const row = this.get(`SELECT overlap FROM schedules ${slot}`, p.scheduleId, p.slot, p.cron, p.timezone);
+      const slot = "WHERE id = ? AND enabled = 1 AND next_run_at = ? AND cron = ? AND timezone = ? AND tenant_id = ?";
+      const row = this.get(`SELECT overlap FROM schedules ${slot}`, p.scheduleId, p.slot, p.cron, p.timezone, this.tenantId);
       if (!row) return "stale";
       const skip =
         String(row.overlap) === "skip" &&
-        this.get(`SELECT 1 AS x FROM jobs WHERE schedule_id = ? AND state IN (${UNFINISHED_SQL}) LIMIT 1`, p.scheduleId) !== undefined;
-      if (!skip) {
+        this.get(`SELECT 1 AS x FROM jobs WHERE schedule_id = ? AND tenant_id = ? AND state IN (${UNFINISHED_SQL}) LIMIT 1`, p.scheduleId, this.tenantId) !== undefined;
+      // At a job quota the slot is passed over (and the schedule moves on), rather than failing
+      // every tick until there is room.
+      const atQuota = !skip && this.atQuota(JOB_QUOTAS, p.now);
+      if (!skip && !atQuota) {
         this.insertJobRow(p.job);
         this.insertEventRow(p.job.id, "enqueued", { state: p.job.state }, p.now);
       }
@@ -1101,46 +1557,49 @@ export class SqliteStore implements Store {
         p.slot,
         p.nextRunAt,
         p.now,
-        skip ? 1 : 0,
+        skip || atQuota ? 1 : 0,
         p.job.id,
         p.scheduleId,
         p.slot,
         p.cron,
         p.timezone,
+        this.tenantId,
       );
-      return skip ? "skipped" : "fired";
+      return skip ? "skipped" : atQuota ? "quota" : "fired";
     });
   }
 
   async getSchedule(id: string): Promise<Schedule | undefined> {
-    const row = this.get("SELECT * FROM schedules WHERE id = ?", id);
+    const row = this.get("SELECT * FROM schedules WHERE id = ? AND tenant_id = ?", id, this.tenantId);
     return row ? toSchedule(row) : undefined;
   }
 
   async getScheduleByName(name: string): Promise<Schedule | undefined> {
-    const row = this.get("SELECT * FROM schedules WHERE name = ?", name);
+    const row = this.get("SELECT * FROM schedules WHERE tenant_id = ? AND name = ?", this.tenantId, name);
     return row ? toSchedule(row) : undefined;
   }
 
   async listSchedules(): Promise<Schedule[]> {
-    return this.all("SELECT * FROM schedules ORDER BY name").map(toSchedule);
+    return this.all("SELECT * FROM schedules WHERE tenant_id = ? ORDER BY name", this.tenantId).map(toSchedule);
   }
 
-  async deleteSchedule(id: string): Promise<boolean> {
-    return Number(this.run("DELETE FROM schedules WHERE id = ?", id).changes) > 0;
+  async deleteSchedule(id: string, audit?: AuditInput): Promise<boolean> {
+    return this.tx(() => this.audited(Number(this.run("DELETE FROM schedules WHERE id = ? AND tenant_id = ?", id, this.tenantId).changes) > 0, audit));
   }
 
-  async findDueSchedules(now: number, limit: number): Promise<Schedule[]> {
-    return this.all(
-      "SELECT * FROM schedules WHERE enabled = 1 AND next_run_at <= ? ORDER BY next_run_at, id LIMIT ?",
-      now,
-      limit,
-    ).map(toSchedule);
+  async insertWebhook(w: Unscoped<Webhook>, audit?: AuditInput): Promise<void> {
+    checkOwnTenant(w, this.tenantId, `webhook ${w.id}`);
+    this.tx(() => {
+      this.insertWebhookRow(w);
+      this.enforce(["maxWebhooks"], w.createdAt);
+      if (audit) this.writeAudit(audit);
+    });
   }
 
-  async insertWebhook(w: Webhook): Promise<void> {
+  private insertWebhookRow(w: Unscoped<Webhook>): void {
     this.run(
-      "INSERT INTO webhooks (id, url, secret, events, queues, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      `INSERT INTO webhooks (id, url, secret, events, queues, enabled, created_at, previous_secret, previous_secret_expires_at, tenant_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       w.id,
       w.url,
       w.secret,
@@ -1148,33 +1607,62 @@ export class SqliteStore implements Store {
       JSON.stringify(w.queues),
       w.enabled ? 1 : 0,
       w.createdAt,
+      w.previousSecret ?? null,
+      w.previousSecretExpiresAt ?? null,
+      this.tenantId,
     );
   }
 
-  async listWebhooks(): Promise<Webhook[]> {
-    return this.all("SELECT * FROM webhooks ORDER BY created_at, id").map(toWebhook);
+  async rotateWebhookSecret(id: string, secret: string, previousExpiresAt: number | null, audit?: AuditInput): Promise<Webhook | undefined> {
+    return this.tx(() => {
+      const hook = this.rotateWebhookSecretRow(id, secret, previousExpiresAt);
+      if (hook && audit) this.writeAudit(audit);
+      return hook;
+    });
   }
 
-  async getWebhook(id: string): Promise<Webhook | undefined> {
-    const row = this.get("SELECT * FROM webhooks WHERE id = ?", id);
+  private rotateWebhookSecretRow(id: string, secret: string, previousExpiresAt: number | null): Webhook | undefined {
+    // One statement: the secret read as "previous" is the one being replaced, whatever else runs.
+    const row = this.get(
+      `UPDATE webhooks SET previous_secret = CASE WHEN ? IS NULL THEN NULL ELSE secret END,
+         previous_secret_expires_at = ?, secret = ?
+       WHERE id = ? AND tenant_id = ? RETURNING *`,
+      previousExpiresAt,
+      previousExpiresAt,
+      secret,
+      id,
+      this.tenantId,
+    );
     return row ? toWebhook(row) : undefined;
   }
 
-  async deleteWebhook(id: string): Promise<boolean> {
-    return Number(this.run("DELETE FROM webhooks WHERE id = ?", id).changes) > 0;
+  async listWebhooks(): Promise<Webhook[]> {
+    return this.all("SELECT * FROM webhooks WHERE tenant_id = ? ORDER BY created_at, id", this.tenantId).map(toWebhook);
+  }
+
+  async getWebhook(id: string): Promise<Webhook | undefined> {
+    const row = this.get("SELECT * FROM webhooks WHERE id = ? AND tenant_id = ?", id, this.tenantId);
+    return row ? toWebhook(row) : undefined;
+  }
+
+  async deleteWebhook(id: string, audit?: AuditInput): Promise<boolean> {
+    return this.tx(() => this.audited(Number(this.run("DELETE FROM webhooks WHERE id = ? AND tenant_id = ?", id, this.tenantId).changes) > 0, audit));
   }
 
   async insertDelivery(d: WebhookDelivery): Promise<void> {
     this.insertDeliveryRow(d);
   }
 
+  /**
+   * webhook_deliveries has no tenant column: a delivery is written only for one of this tenant's
+   * webhooks (INSERT ... SELECT from the webhook's row). Throws if the webhook isn't found.
+   */
   private insertDeliveryRow(d: WebhookDelivery): void {
-    this.run(
+    const res = this.run(
       `INSERT INTO webhook_deliveries (id, webhook_id, event, body, status, attempts, last_status_code,
          last_error, next_attempt_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       SELECT ?, id, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM webhooks WHERE id = ? AND tenant_id = ?`,
       d.id,
-      d.webhookId,
       d.event,
       d.body,
       d.status,
@@ -1184,13 +1672,17 @@ export class SqliteStore implements Store {
       d.nextAttemptAt,
       d.createdAt,
       d.updatedAt,
+      d.webhookId,
+      this.tenantId,
     );
+    if (Number(res.changes) !== 1) throw new Error(`webhook ${d.webhookId} not found`);
   }
 
   async updateDelivery(d: WebhookDelivery): Promise<void> {
     this.run(
       `UPDATE webhook_deliveries SET status = ?, attempts = ?, last_status_code = ?, last_error = ?,
-         next_attempt_at = ?, updated_at = ? WHERE id = ?`,
+         next_attempt_at = ?, updated_at = ?
+       WHERE id = ? AND webhook_id IN (SELECT id FROM webhooks WHERE tenant_id = ?)`,
       d.status,
       d.attempts,
       d.lastStatusCode,
@@ -1198,28 +1690,33 @@ export class SqliteStore implements Store {
       d.nextAttemptAt,
       d.updatedAt,
       d.id,
+      this.tenantId,
     );
   }
 
   async listDeliveries(webhookId: string, limit: number): Promise<WebhookDelivery[]> {
     return this.all(
-      "SELECT * FROM webhook_deliveries WHERE webhook_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+      `SELECT d.* FROM webhook_deliveries d JOIN webhooks w ON w.id = d.webhook_id
+        WHERE d.webhook_id = ? AND w.tenant_id = ? ORDER BY d.created_at DESC, d.id DESC LIMIT ?`,
       webhookId,
+      this.tenantId,
       limit,
     ).map(toDelivery);
   }
 
-  async findPendingDeliveries(limit: number): Promise<WebhookDelivery[]> {
-    return this.all(
-      `SELECT * FROM webhook_deliveries WHERE status = 'pending'
-        ORDER BY next_attempt_at, created_at, id LIMIT ?`,
-      limit,
-    ).map(toDelivery);
+  async insertToken(t: Unscoped<ApiToken>, audit?: AuditInput): Promise<void> {
+    this.tx(() => {
+      this.insertTokenRow(t);
+      this.enforce(["maxTokens"], t.createdAt);
+      if (audit) this.writeAudit(audit);
+    });
   }
 
-  async insertToken(t: ApiToken): Promise<void> {
+  private insertTokenRow(t: Unscoped<ApiToken>): void {
+    checkOwnTenant(t, this.tenantId, `token ${t.id}`);
     this.run(
-      "INSERT INTO api_tokens (id, name, hash, scopes, created_at, last_used_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      `INSERT INTO api_tokens (id, name, hash, scopes, created_at, last_used_at, revoked_at, expires_at, replaced_by, tenant_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       t.id,
       t.name,
       t.hash,
@@ -1227,30 +1724,152 @@ export class SqliteStore implements Store {
       t.createdAt,
       t.lastUsedAt,
       t.revokedAt,
+      t.expiresAt ?? null,
+      t.replacedBy ?? null,
+      this.tenantId,
     );
   }
 
-  async findTokenByHash(hash: string): Promise<ApiToken | undefined> {
-    const row = this.get("SELECT * FROM api_tokens WHERE hash = ?", hash);
-    return row ? toToken(row) : undefined;
+  async rotateToken(id: string, replacement: Unscoped<ApiToken>, expiresAt: number, now: number, audit?: AuditInput): Promise<boolean> {
+    return this.tx(() => {
+      const replaced = this.changed(
+        `UPDATE api_tokens SET replaced_by = ?,
+           expires_at = CASE WHEN expires_at IS NULL OR expires_at > ? THEN ? ELSE expires_at END
+         WHERE id = ? AND tenant_id = ? AND revoked_at IS NULL AND replaced_by IS NULL AND (expires_at IS NULL OR expires_at > ?)`,
+        replacement.id,
+        expiresAt,
+        expiresAt,
+        id,
+        this.tenantId,
+        now,
+      );
+      if (!replaced) return false;
+      // A replacement, not a new token: not held to maxTokens.
+      this.insertTokenRow(replacement);
+      return this.audited(true, audit);
+    });
   }
 
   async listTokens(): Promise<ApiToken[]> {
-    return this.all("SELECT * FROM api_tokens ORDER BY created_at, id").map(toToken);
+    return this.all("SELECT * FROM api_tokens WHERE tenant_id = ? ORDER BY created_at, id", this.tenantId).map(toToken);
   }
 
-  async revokeToken(id: string, now: number): Promise<boolean> {
-    const res = this.run(
-      "UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
-      now,
-      id,
-    );
-    return Number(res.changes) > 0;
+  async revokeToken(id: string, now: number, audit?: AuditInput): Promise<boolean> {
+    return this.tx(() => {
+      const res = this.run(
+        "UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND tenant_id = ? AND revoked_at IS NULL",
+        now,
+        id,
+        this.tenantId,
+      );
+      return this.audited(Number(res.changes) > 0, audit);
+    });
   }
 
   async touchToken(id: string, now: number): Promise<void> {
-    this.run("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", now, id);
+    this.run("UPDATE api_tokens SET last_used_at = ? WHERE id = ? AND tenant_id = ?", now, id, this.tenantId);
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // Quotas, usage and the audit log
+
+  /** The tenant's quotas, read in the caller's transaction (which holds the write lock). */
+  private quotas(): TenantQuotas {
+    const row = this.get(`SELECT ${QUOTA_SELECT} FROM tenants WHERE id = ?`, this.tenantId);
+    return row ? toQuotas(row) : NO_QUOTAS;
+  }
+
+  /**
+   * Fail the transaction (QuotaExceededError) if the tenant is now over one of `names`, counting
+   * this transaction's own writes. Called after the write, in its transaction: BEGIN IMMEDIATE
+   * took the database's write lock first, so no other write lands between the count and the
+   * commit, and two writers can't both take the last slot.
+   */
+  private enforce(names: QuotaName[], now: number): void {
+    const q = this.quotas();
+    for (const name of limitedQuotas(q, names)) overQuota(name, q[name]!, this.count(name, now, q[name]! + 1));
+  }
+
+  /** Whether the tenant is at (or over) one of `names` already: one more would exceed it. */
+  private atQuota(names: QuotaName[], now: number): boolean {
+    const q = this.quotas();
+    return limitedQuotas(q, names).some((name) => this.count(name, now, q[name]!) >= q[name]!);
+  }
+
+  /** How much of a quota the tenant uses at `now`, through an index. With a cap, counting stops there. */
+  private count(name: QuotaName, now: number, cap = -1): number {
+    const n = (row: Row | undefined) => Number(row!.n);
+    switch (name) {
+      case "maxUnfinishedJobs":
+        // INDEXED BY: without statistics SQLite may pick the claim index, which also walks finished jobs.
+        return n(this.get(`SELECT count(*) AS n FROM (SELECT 1 FROM jobs INDEXED BY idx_jobs_unfinished WHERE tenant_id = ? AND state IN (${UNFINISHED_SQL}) LIMIT ?)`, this.tenantId, cap));
+      case "maxEnqueuePerMinute":
+        return n(this.get("SELECT count(*) AS n FROM (SELECT 1 FROM jobs WHERE tenant_id = ? AND created_at > ? LIMIT ?)", this.tenantId, now - ENQUEUE_RATE_WINDOW_MS, cap));
+      case "maxSchedules":
+        return n(this.get("SELECT count(*) AS n FROM (SELECT 1 FROM schedules WHERE tenant_id = ? LIMIT ?)", this.tenantId, cap));
+      case "maxWebhooks":
+        return n(this.get("SELECT count(*) AS n FROM (SELECT 1 FROM webhooks WHERE tenant_id = ? LIMIT ?)", this.tenantId, cap));
+      case "maxTokens":
+        return n(
+          this.get(
+            "SELECT count(*) AS n FROM (SELECT 1 FROM api_tokens WHERE tenant_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) LIMIT ?)",
+            this.tenantId,
+            now,
+            cap,
+          ),
+        );
+    }
+  }
+
+  async usage(now: number): Promise<TenantUsage> {
+    return {
+      unfinishedJobs: this.count("maxUnfinishedJobs", now),
+      schedules: this.count("maxSchedules", now),
+      webhooks: this.count("maxWebhooks", now),
+      tokens: this.count("maxTokens", now),
+      enqueuesLastMinute: this.count("maxEnqueuePerMinute", now),
+    };
+  }
+
+  /** The audit entry of a change made in the caller's transaction. */
+  private writeAudit(a: AuditInput): void {
+    this.run(
+      "INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      this.tenantId,
+      a.actor.kind,
+      a.actor.tokenId,
+      a.action,
+      a.targetId,
+      a.at,
+      a.actor.requestId,
+    );
+  }
+
+  /** `changed`, after writing the audit entry if there is one and something changed. */
+  private audited(changed: boolean, audit: AuditInput | undefined): boolean {
+    if (changed && audit) this.writeAudit(audit);
+    return changed;
+  }
+
+  async listAudit(page: { cursor?: string; limit?: number }): Promise<Page<AuditEntry>> {
+    const limit = Math.min(Math.max(page.limit ?? 50, 1), MAX_PAGE);
+    const rows = this.all(
+      "SELECT * FROM audit_log WHERE tenant_id = ? AND id < ? ORDER BY id DESC LIMIT ?",
+      this.tenantId,
+      auditCursor(page.cursor) ?? Number.MAX_SAFE_INTEGER,
+      limit + 1,
+    );
+    const items = rows.slice(0, limit).map(toAuditEntry);
+    return { items, nextCursor: rows.length > limit ? items[items.length - 1]!.id : null };
+  }
+}
+
+/** Quotas every job insert is held to. */
+const JOB_QUOTAS: QuotaName[] = ["maxUnfinishedJobs", "maxEnqueuePerMinute"];
+
+/** The latest creation time among jobs being written (the enqueue rate's "now"). */
+function latest(jobs: { createdAt: number }[]): number {
+  return jobs.reduce((t, j) => Math.max(t, j.createdAt), 0);
 }
 
 function scheduleValue(key: keyof SchedulePatch, value: unknown): SQLInputValue {

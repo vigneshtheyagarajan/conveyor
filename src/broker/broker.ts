@@ -6,7 +6,8 @@ import { LocalRateLimiter, type RateLimiter } from "../ratelimit/limiter.js";
 import { backoffDelay, DEFAULT_BACKOFF } from "../util/backoff.js";
 import { leaseToken } from "../util/ids.js";
 import type { Json } from "../util/json.js";
-import { withoutNul } from "../util/text.js";
+import { storedErrorText } from "../util/text.js";
+import { checkJsonSize, claimQueues } from "../util/validate.js";
 
 export interface Lease {
   job: Job;
@@ -64,8 +65,8 @@ export class Broker {
    */
   async claim(queues: string[], workerId: string): Promise<Lease | undefined> {
     checkWorkerId(workerId);
+    const names = claimQueues(queues);
     const now = this.clock.now();
-    const names = [...new Set(queues)];
     const token = leaseToken();
     const expiresAt = now + this.leaseMs;
     const reserved: string[] = [];
@@ -75,13 +76,13 @@ export class Broker {
       for (const name of names) {
         // Take the token as soon as the settings are read, so parallel claims in this process
         // can't both count on the last one.
-        if (await this.rateLimiter.acquire(await this.conveyor.queueSettings(name))) reserved.push(name);
+        if (await this.rateLimiter.acquire(this.conveyor.tenant, await this.conveyor.queueSettings(name))) reserved.push(name);
         else exclude.push(name);
       }
       if (exclude.length === names.length) return undefined;
       job = await this.store.claimNext({ queues: names, workerId, leaseToken: token, leaseExpiresAt: expiresAt, now, exclude });
     } finally {
-      for (const name of reserved) if (name !== job?.queue) await this.rateLimiter.release(name);
+      for (const name of reserved) if (name !== job?.queue) await this.rateLimiter.release(this.conveyor.tenant, name);
     }
     if (!job) return undefined;
     this.conveyor.events.emit("job.claimed", job, workerId);
@@ -124,7 +125,9 @@ export class Broker {
     this.conveyor.events.emit("job.progress", { ...job, progress: clamped }, clamped);
   }
 
+  /** A result larger than config.maxResultBytes is refused (ValidationError): the caller can fail the job instead. */
   async complete(jobId: string, token: string, result: Json | null = null): Promise<Job> {
+    checkJsonSize(result, "result", this.conveyor.config.maxResultBytes);
     await this.owned(jobId, token);
     const res = await this.store.completeJob(jobId, token, result, this.clock.now());
     if (!res) throw await this.leaseError(jobId);
@@ -184,10 +187,11 @@ export function checkWorkerId(workerId: string): void {
 
 /**
  * A string describing any thrown value, so every failure can be recorded. NUL characters are
- * replaced with U+FFFD (see withoutNul), so the message recorded is the message reported.
+ * replaced with U+FFFD and the text is cut to MAX_ERROR_BYTES (see storedErrorText), so the message
+ * recorded is the message reported.
  */
 export function errorMessage(error: unknown): string {
-  return withoutNul(describe(error));
+  return storedErrorText(describe(error));
 }
 
 function describe(error: unknown): string {

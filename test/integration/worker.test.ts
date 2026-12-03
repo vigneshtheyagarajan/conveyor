@@ -705,6 +705,7 @@ describe("shutdown", () => {
   it("hands back, without running, a job claimed after stop() was called", async () => {
     const ran = vi.fn();
     const { conveyor, broker, worker, job } = await start({ x: ran }, { shutdownTimeoutMs: 1000 });
+    await advance(5); // the worker's first claim (made by start(), before the spy) finds nothing
     const gate = deferred();
     const claim = broker.claim.bind(broker);
     vi.spyOn(broker, "claim").mockImplementation(async (...args) => {

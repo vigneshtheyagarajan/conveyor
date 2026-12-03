@@ -1,19 +1,19 @@
-import type { Broker } from "../../broker/broker.js";
 import { dependencySummary, isVisibleToDependent } from "../../core/dependencies.js";
 import { ValidationError } from "../../core/errors.js";
 import type { Json } from "../../util/json.js";
-import { asObject, bool, int, str, strArray } from "../../util/validate.js";
-import type { Router } from "../router.js";
+import { asObject, bool, claimQueues, int, str } from "../../util/validate.js";
+import { tenantOf, type Router } from "../router.js";
 import { jobView } from "../serialize.js";
 
 // Lease protocol over HTTP so workers written in any language can process jobs
-export function registerWorkerRoutes(router: Router, broker: Broker): void {
+export function registerWorkerRoutes(router: Router): void {
   router.post(
     "/v1/leases",
-    async ({ body }) => {
-      const o = asObject(body);
-      const queues = strArray(o, "queues");
-      if (!queues || queues.length === 0) throw new ValidationError("queues is required");
+    async (ctx) => {
+      const { broker } = tenantOf(ctx);
+      const o = asObject(ctx.body);
+      if (o.queues === undefined || o.queues === null) throw new ValidationError("queues is required");
+      const queues = claimQueues(o.queues);
       const workerId = str(o, "workerId", { required: true, max: 200 })!;
       const lease = await broker.claim(queues, workerId);
       if (!lease) return { status: 204 };
@@ -35,7 +35,9 @@ export function registerWorkerRoutes(router: Router, broker: Broker): void {
 
   router.post(
     "/v1/jobs/:id/heartbeat",
-    async ({ params, body }) => {
+    async (ctx) => {
+      const { broker } = tenantOf(ctx);
+      const { params, body } = ctx;
       const o = asObject(body);
       const expiresAt = await broker.heartbeat(params.id!, str(o, "leaseToken", { required: true })!);
       return { body: { leaseExpiresAt: new Date(expiresAt).toISOString() } };
@@ -45,7 +47,9 @@ export function registerWorkerRoutes(router: Router, broker: Broker): void {
 
   router.post(
     "/v1/jobs/:id/progress",
-    async ({ params, body }) => {
+    async (ctx) => {
+      const { broker } = tenantOf(ctx);
+      const { params, body } = ctx;
       const o = asObject(body);
       const progress = o.progress;
       if (typeof progress !== "number") throw new ValidationError("progress must be a number");
@@ -57,7 +61,9 @@ export function registerWorkerRoutes(router: Router, broker: Broker): void {
 
   router.post(
     "/v1/jobs/:id/complete",
-    async ({ params, body }) => {
+    async (ctx) => {
+      const { broker } = tenantOf(ctx);
+      const { params, body } = ctx;
       const o = asObject(body);
       const job = await broker.complete(params.id!, str(o, "leaseToken", { required: true })!, (o.result ?? null) as Json);
       return { body: jobView(job) };
@@ -67,7 +73,9 @@ export function registerWorkerRoutes(router: Router, broker: Broker): void {
 
   router.post(
     "/v1/jobs/:id/fail",
-    async ({ params, body }) => {
+    async (ctx) => {
+      const { broker } = tenantOf(ctx);
+      const { params, body } = ctx;
       const o = asObject(body);
       const job = await broker.fail(params.id!, str(o, "leaseToken", { required: true })!, str(o, "error") ?? "failed", {
         unrecoverable: bool(o, "unrecoverable"),
@@ -80,7 +88,9 @@ export function registerWorkerRoutes(router: Router, broker: Broker): void {
 
   router.post(
     "/v1/jobs/:id/release",
-    async ({ params, body }) => {
+    async (ctx) => {
+      const { broker } = tenantOf(ctx);
+      const { params, body } = ctx;
       const o = asObject(body);
       await broker.release(params.id!, str(o, "leaseToken", { required: true })!);
       return { status: 204 };

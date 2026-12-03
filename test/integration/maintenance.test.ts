@@ -362,7 +362,7 @@ describe("Maintenance.start / stop", () => {
     const { logger, records } = memoryLogger();
     const { conveyor } = await setup({ clock: manualClock(), logger, config: { reaperIntervalMs: 100 } });
     const m = new Maintenance(conveyor, { promoteIntervalMs: 10_000 });
-    const find = vi.spyOn(conveyor.store, "findExpiredLeases").mockRejectedValueOnce(new Error("db busy"));
+    const find = vi.spyOn(conveyor.system, "findExpiredLeases").mockRejectedValueOnce(new Error("db busy"));
     m.start();
     await vi.advanceTimersByTimeAsync(200);
     m.stop();

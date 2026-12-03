@@ -16,6 +16,7 @@ import { HandlerRegistry } from "../../src/worker/handlers.js";
 import { Worker } from "../../src/worker/worker.js";
 import type { ProcessOp, ProcessReply } from "../fixtures/conveyor-process.js";
 import { tempDir } from "../helpers.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
 const CHILDREN = 1000;
 const PROCESS = fileURLToPath(new URL("../fixtures/conveyor-process.ts", import.meta.url));
@@ -69,7 +70,7 @@ async function until(done: () => Promise<boolean> | boolean, ms: number, what: s
  */
 async function expectFanOutFanIn(store: SqliteStore, ids: { root: Job; children: Job[]; fanin: Job }, opts: { strict: boolean }) {
   const all = [ids.root, ...ids.children, ids.fanin];
-  for (const j of all) expect((await store.getJob(j.id))!.state, j.id).toBe("completed");
+  for (const j of all) expect((await store.forTenant(DEFAULT_TENANT).getJob(j.id))!.state, j.id).toBe("completed");
   const rows = store.db
     .prepare(
       `SELECT job_id, SUM(type = 'claimed') AS claimed, SUM(type = 'completed') AS completed,
@@ -88,7 +89,7 @@ async function expectFanOutFanIn(store: SqliteStore, ids: { root: Job; children:
   for (const c of ids.children) expect(by.get(c.id)!.released).toBeGreaterThanOrEqual(rootDone);
   const lastChildDone = Math.max(...ids.children.map((c) => by.get(c.id)!.firstCompleted));
   expect(by.get(ids.fanin.id)!.released).toBeGreaterThanOrEqual(lastChildDone);
-  const fanin = (await store.getJob(ids.fanin.id))!;
+  const fanin = (await store.forTenant(DEFAULT_TENANT).getJob(ids.fanin.id))!;
   expect(fanin.result).toEqual({ sum: (CHILDREN * (CHILDREN - 1)) / 2 });
   return {
     extraClaims: rows.reduce((n, r) => n + r.claimed - 1, 0),
@@ -103,8 +104,9 @@ async function runInProcess(concurrency: number) {
   await conveyor.init();
   const ids = await fanOutFanIn(conveyor);
   const tx: { id: string; ms: number; released: number }[] = [];
-  const completeJob = store.completeJob.bind(store);
-  store.completeJob = async (...args) => {
+  const view = conveyor.store;
+  const completeJob = view.completeJob.bind(view);
+  view.completeJob = async (...args) => {
     const t = performance.now();
     const res = await completeJob(...args);
     if (res) tx.push({ id: args[0], ms: performance.now() - t, released: res.dependents.length });
@@ -193,7 +195,7 @@ describe("fan-out / fan-in with 1000 children", () => {
     const workers = await Promise.all([0, 1, 2, 3].map(() => startProcess(file)));
     const started = Date.now();
     await Promise.all(workers.map((w) => w.send({ op: "work", queues: ["q"], concurrency: 1, log })));
-    await until(async () => (await store.getJob(ids.fanin.id))!.state === "completed", 120_000, "the fan-in to complete");
+    await until(async () => (await store.forTenant(DEFAULT_TENANT).getJob(ids.fanin.id))!.state === "completed", 120_000, "the fan-in to complete");
     const total = Date.now() - started;
     await Promise.all(workers.map((w) => w.send({ op: "stop" })));
 
@@ -271,12 +273,12 @@ describe("a diamond whose middle jobs complete at the same moment in two process
       if (rb.start! < rc.end! && rc.start! < rb.end!) overlapped++;
 
       const d = flow.jobs.find((j) => j.flowKey === "D")!;
-      expect((await store.getJob(d.id))!.state, `round ${round}`).toBe("waiting");
+      expect((await store.forTenant(DEFAULT_TENANT).getJob(d.id))!.state, `round ${round}`).toBe("waiting");
       const lease = (await broker.claim(["d"], "main"))!;
       expect(lease.job.id).toBe(d.id);
       await broker.complete(d.id, lease.token);
       expect(await broker.claim(["d"], "main"), `round ${round}: D claimable again`).toBeUndefined();
-      const types = (await store.listJobEvents(d.id)).map((e) => e.type);
+      const types = (await conveyor.store.listJobEvents(d.id)).map((e) => e.type);
       expect(types, `round ${round}`).toEqual(["enqueued", "unblocked", "claimed", "completed"]);
       expect((await conveyor.getFlow(flow.id)).outcome?.event).toBe("flow.completed");
     }

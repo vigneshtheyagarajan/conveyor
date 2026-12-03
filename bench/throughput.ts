@@ -18,6 +18,7 @@ import { parseArgs } from "node:util";
 import { Conveyor } from "../src/core/conveyor.js";
 import { SqliteStore } from "../src/storage/sqlite-store.js";
 import type { BenchWorkerOptions } from "./worker.js";
+import { DEFAULT_TENANT } from "../src/core/tenant.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const CHILD = fileURLToPath(new URL("./worker.ts", import.meta.url));
@@ -95,7 +96,7 @@ async function once(): Promise<Result> {
     await Promise.all(children.map((c) => c.ready));
     const started = performance.now();
     for (const c of children) c.child.stdin!.write("go\n");
-    while ((await store.countJobs(QUEUE)).completed < jobs) await new Promise((r) => setTimeout(r, 5));
+    while ((await store.forTenant(DEFAULT_TENANT).countJobs(QUEUE)).completed < jobs) await new Promise((r) => setTimeout(r, 5));
     const seconds = (performance.now() - started) / 1000;
     const handlerRuns = (await Promise.all(children.map((c) => c.exited))).reduce((a, b) => a + b, 0);
     if (backend === "postgres") await (store as unknown as { db: { exec(s: string): Promise<void> } }).db.exec(`DROP SCHEMA "${schema}" CASCADE`);

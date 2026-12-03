@@ -29,6 +29,7 @@ import type { Store } from "../../src/storage/store.js";
 import { HandlerRegistry } from "../../src/worker/handlers.js";
 import { Worker } from "../../src/worker/worker.js";
 import { readyThenGo } from "../process-harness.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
 export interface ClaimRaceOptions {
   role: "worker" | "reaper";
@@ -62,11 +63,13 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const sawExpired: string[] = [];
 
-function slowed(store: Store, ms: number): Store {
+function slowed<T extends object>(store: T, ms: number): T {
   return new Proxy(store, {
     get(target, prop, receiver) {
       const value = Reflect.get(target, prop, receiver);
       if (typeof value !== "function") return value;
+      // A tenant view (forTenant is synchronous) is slowed too: a Conveyor calls through it.
+      if (prop === "forTenant") return (...args: unknown[]) => slowed(value.apply(target, args), ms);
       return async (...args: unknown[]) => {
         const result = await value.apply(target, args);
         if (prop === "findExpiredLeases") sawExpired.push(...(result as Job[]).map((j) => j.id));
@@ -84,7 +87,7 @@ const conveyor = new Conveyor({ store, config: { leaseMs: opts.leaseMs, heartbea
 await readyThenGo();
 
 const deadline = Date.now() + opts.deadlineMs;
-const allCompleted = async () => (await sqlite.countJobs(opts.queue)).completed >= opts.total;
+const allCompleted = async () => (await sqlite.forTenant(DEFAULT_TENANT).countJobs(opts.queue)).completed >= opts.total;
 let exitCode = 0;
 
 if (opts.role === "worker") {

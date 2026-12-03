@@ -13,6 +13,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { SqliteStore } from "../../src/storage/sqlite-store.js";
+import type { TenantStore } from "../../src/storage/store.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 import { tempDir } from "../helpers.js";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
@@ -94,11 +96,12 @@ async function run(args: string[], entry = bin) {
   return { code, ...p.output() };
 }
 
-async function withStore<T>(fn: (store: SqliteStore) => Promise<T>): Promise<T> {
+/** Look at the default tenant's data (every CLI command works in it). */
+async function withStore<T>(fn: (store: TenantStore) => Promise<T>): Promise<T> {
   const store = new SqliteStore(db);
   try {
     await store.migrate();
-    return await fn(store);
+    return await fn(store.forTenant(DEFAULT_TENANT));
   } finally {
     await store.close();
   }
@@ -158,15 +161,22 @@ describe("conveyor (built binary)", () => {
     expect(res).toMatchObject({ code: 0, stdout: `database ready at ${db}\n` });
   });
 
-  it("serve answers HTTP requests and exits 0 on SIGTERM", async () => {
+  it("serve answers HTTP requests with the first token made by token-create, and exits 0 on SIGTERM", async () => {
     const server = start(["serve", "--port", "0"]);
     const { url } = (await server.logLine("conveyor listening")) as { url: string };
     expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
-
+    // No token yet: serve says how to make one, and refuses every request but /health.
+    await server.logLine("no usable API token");
     expect((await fetch(`${url}/health`)).status).toBe(200);
+    expect((await fetch(`${url}/v1/jobs`)).status).toBe(401);
+
+    // The bootstrap: the first token comes from the CLI, while serve runs.
+    const made = await run(["token-create", "ops", "--scopes", "admin", "--json"]);
+    expect(made.code).toBe(0);
+    const { secret } = JSON.parse(made.stdout) as { secret: string };
     const created = await fetch(`${url}/v1/jobs`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", authorization: `Bearer ${secret}` },
       body: JSON.stringify({ queue: "q", name: "x" }),
     });
     expect(created.status).toBe(201);
@@ -210,7 +220,7 @@ describe("conveyor (built binary)", () => {
     try {
       const port = (receiver.address() as { port: number }).port;
       await withStore((s) =>
-        s.insertWebhook({ id: "h", url: `http://127.0.0.1:${port}/`, secret: "s", events: ["job.completed"], queues: [], enabled: true, createdAt: 0 }),
+        s.insertWebhook({ id: "h", url: `http://127.0.0.1:${port}/`, secret: "s", events: ["job.completed"], queues: [], enabled: true, createdAt: 0, previousSecret: null, previousSecretExpiresAt: null }),
       );
       await run(["enqueue", "q", "echo"]);
       const worker = start(["worker", "--handlers", HANDLERS, "--queues", "q"]);

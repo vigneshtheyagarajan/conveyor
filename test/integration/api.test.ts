@@ -9,7 +9,8 @@ describe("HTTP API", () => {
   let base: string;
 
   beforeEach(async () => {
-    const { conveyor, broker } = await setup();
+    // The development opt-in: these tests are about the routes, not authentication (api-auth.test.ts).
+    const { conveyor, broker } = await setup({ config: { insecureDisableAuth: true } });
     api = new ApiServer({
       conveyor,
       broker,

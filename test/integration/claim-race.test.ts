@@ -22,6 +22,7 @@ import type { BackoffStrategy } from "../../src/util/backoff.js";
 import type { ClaimRaceOptions, LogLine } from "../fixtures/claim-race-worker.js";
 import { tempDir } from "../helpers.js";
 import { killAll, readJsonLines, runTogether, spawnTs } from "../process-harness.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
 const CHILD = fileURLToPath(new URL("../fixtures/claim-race-worker.ts", import.meta.url));
 const QUEUE = "race";
@@ -124,7 +125,7 @@ async function runScenario(s: Scenario): Promise<Outcome> {
   const claimEvents = new Map<string, number>();
   const leaseExpiredEvents = new Map<string, number>();
   for (const j of enqueued) {
-    const events = await store.listJobEvents(j.id);
+    const events = await store.forTenant(DEFAULT_TENANT).listJobEvents(j.id);
     claimEvents.set(j.id, events.filter((e) => e.type === "claimed").length);
     leaseExpiredEvents.set(j.id, events.filter((e) => e.type === "lease_expired").length);
   }

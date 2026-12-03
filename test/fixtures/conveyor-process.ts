@@ -67,8 +67,10 @@ process.on("message", async (msg: ProcessOp) => {
     }
   } else if (msg.op === "work") {
     // Time every completion transaction, with how many dependents it changed.
-    const completeJob = store.completeJob.bind(store);
-    store.completeJob = async (...args) => {
+    // The default tenant's view, which the broker uses (one object per tenant).
+    const view = conveyor.store;
+    const completeJob = view.completeJob.bind(view);
+    view.completeJob = async (...args) => {
       const t = now();
       const res = await completeJob(...args);
       appendFileSync(msg.log, `tx ${args[0]} ${(now() - t).toFixed(3)} ${res?.dependents.length ?? -1}\n`);

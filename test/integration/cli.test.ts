@@ -4,10 +4,14 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { main } from "../../src/cli/index.js";
 import { MIGRATIONS } from "../../src/storage/migrations.js";
+import { SCHEMA_VERSION } from "../../src/storage/store.js";
 import type { Job } from "../../src/core/types.js";
 import { SqliteStore } from "../../src/storage/sqlite-store.js";
+import type { TenantStore } from "../../src/storage/store.js";
+import { DEFAULT_TENANT, tenantId } from "../../src/core/tenant.js";
+import { hashToken } from "../../src/api/auth.js";
 import { checksumOf } from "../../src/storage/migrate.js";
-import { existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tempDir } from "../helpers.js";
 
@@ -55,11 +59,12 @@ async function withStoreUnmigrated<T>(fn: (store: SqliteStore) => T): Promise<T>
 }
 
 /** Look at the database the CLI wrote. */
-async function withStore<T>(fn: (store: SqliteStore) => Promise<T>): Promise<T> {
+/** Look at the default tenant's data (every CLI command works in it). */
+async function withStore<T>(fn: (store: TenantStore, root: SqliteStore) => Promise<T>): Promise<T> {
   const store = new SqliteStore(db);
   try {
     await store.migrate();
-    return await fn(store);
+    return await fn(store.forTenant(DEFAULT_TENANT), store);
   } finally {
     await store.close();
   }
@@ -176,7 +181,7 @@ describe("migrate", () => {
   it("creates the database", async () => {
     const res = await cli("migrate");
     expect(res).toEqual({ code: 0, stdout: `database ready at ${db}\n`, stderr: "" });
-    expect(await withStore(async (s) => s.db.prepare("PRAGMA user_version").get())).toEqual({ user_version: MIGRATIONS.length });
+    expect(await withStore(async (_s, root) => root.db.prepare("PRAGMA user_version").get())).toEqual({ user_version: MIGRATIONS.length });
   });
 
   it("uses CONVEYOR_DB when --db is not given", async () => {
@@ -191,7 +196,7 @@ describe("migrate", () => {
   });
 
   it("refuses a database from a newer version", async () => {
-    await withStore(async (s) => s.db.exec("PRAGMA user_version = 99"));
+    await withStore(async (_s, root) => root.db.exec("PRAGMA user_version = 99"));
     const res = await cli("migrate");
     expect(res.code).toBe(1);
     expect(res.stderr).toMatch(new RegExp(`^error: database schema version 99 is newer than this version of Conveyor supports \\(${MIGRATIONS.length}\\)`));
@@ -250,13 +255,32 @@ describe("migrate", () => {
     vi.stubEnv("CONVEYOR_AUTO_MIGRATE", "false");
     const refused = await cli("jobs");
     expect(refused.code).toBe(1);
-    expect(refused.stderr).toContain("database schema version 0 is behind this version of Conveyor (9), and automatic migration is off");
+    expect(refused.stderr).toContain(`database schema version 0 is behind this version of Conveyor (${SCHEMA_VERSION}), and automatic migration is off`);
     expect((await cli("migrate")).code).toBe(0);
     expect((await cli("jobs")).code).toBe(0);
   });
 });
 
 describe("export", () => {
+  // An export holds webhook secrets and token hashes: only its owner may read it.
+  it("creates the file with mode 0600, and makes an existing file 0600 too", async () => {
+    await cli("enqueue", "q", "x");
+    const fresh = tmp.file("fresh.jsonl");
+    const umask = process.umask(0o022); // the usual umask, which leaves new files world-readable (0644)
+    try {
+      expect((await cli("export", "--out", fresh)).code).toBe(0);
+      expect(statSync(fresh).mode & 0o777).toBe(0o600);
+      const existing = tmp.file("existing.jsonl");
+      writeFileSync(existing, "old contents", { mode: 0o644 });
+      chmodSync(existing, 0o644);
+      expect((await cli("export", "--out", existing)).code).toBe(0);
+      expect(statSync(existing).mode & 0o777).toBe(0o600);
+      expect(readFileSync(existing, "utf8")).not.toContain("old contents");
+    } finally {
+      process.umask(umask);
+    }
+  });
+
   it("writes the SQLite database to a file, one JSON line per row between a header and a footer", async () => {
     await cli("enqueue", "q", "x");
     await cli("enqueue", "q", "y");
@@ -265,7 +289,7 @@ describe("export", () => {
     const out = tmp.file("dump.jsonl");
     const res = await cli("export", "--out", out);
     expect(res.code).toBe(0);
-    expect(res.stderr).toMatch(/^exported \d+ rows from .*: queues 0, webhooks 0, api_tokens 0, schedules 0, jobs 2, job_dependencies 0, job_events 3,/);
+    expect(res.stderr).toMatch(/^exported \d+ rows from .*: tenants 1, queues 0, webhooks 0, api_tokens 0, system_tokens 0, schedules 0, jobs 2, job_dependencies 0, job_events 3,/);
     expect(res.stderr).toContain("warning: 1 job was active (leased to a worker of the old database) when exported");
     const lines = readFileSync(out, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     expect(lines[0]).toMatchObject({ format: "conveyor-export", formatVersion: 1, schemaVersion: MIGRATIONS.length, source: "sqlite" });
@@ -490,7 +514,7 @@ describe("tokens", () => {
     expect(created.code).toBe(0);
     const [, id, secret] = created.stdout.match(/^token (\S+)\nsecret (cvy_\S+)\n\(store the secret now; it is not shown again\)\n$/)!;
     const json = JSON.parse((await cli("token-create", "ci", "--scopes", "workers", "--json")).stdout);
-    expect(json).toEqual({ id: expect.any(String), secret: expect.stringMatching(/^cvy_/) });
+    expect(json).toEqual({ id: expect.any(String), secret: expect.stringMatching(/^cvy_/), expiresAt: null });
 
     const list = await cli("tokens");
     expect(list.code).toBe(0);
@@ -515,12 +539,178 @@ describe("tokens", () => {
   it("rejects an unknown scope", async () => {
     expect(await cli("token-create", "ops", "--scopes", "root")).toMatchObject({ code: 1, stderr: "error: unknown scope root\n" });
   });
+
+  it("creates a token that expires with --expires-in, and refuses a malformed duration", async () => {
+    const before = Date.now();
+    const made = await cli("token-create", "ci", "--scopes", "jobs:read", "--expires-in", "30d");
+    expect(made.stdout).toMatch(/^token \S+\nsecret cvy_\S+\nexpires \d{4}-\d\d-\d\dT.*Z\n/);
+    const [token] = await withStore((s) => s.listTokens());
+    expect(token!.expiresAt).toBeGreaterThanOrEqual(before + 30 * 86_400_000);
+    expect(token!.expiresAt).toBeLessThanOrEqual(Date.now() + 30 * 86_400_000);
+    for (const bad of ["30", "1w", "1.5h", "d"]) {
+      expect((await cli("token-create", "x", "--scopes", "admin", "--expires-in", bad)).stderr).toContain(`--expires-in must be a number followed by s, m, h or d (e.g. 30d), got "${bad}"`);
+    }
+  });
+
+  it("rotates a token: a new secret with the same name and scopes; the old one works for --grace, then not", async () => {
+    const { id } = JSON.parse((await cli("token-create", "ops", "--scopes", "jobs:read,workers", "--json")).stdout);
+    const before = Date.now();
+    const rotated = JSON.parse((await cli("token-rotate", id, "--grace", "1h", "--json")).stdout);
+    expect(rotated).toMatchObject({ secret: expect.stringMatching(/^cvy_/), expiresAt: null, previous: { id } });
+    expect(rotated.previous.expiresAt).toBeGreaterThanOrEqual(before + 3_600_000);
+    const tokens = await withStore((s) => s.listTokens());
+    expect(tokens.find((t) => t.id === rotated.id)).toMatchObject({ name: "ops", scopes: ["jobs:read", "workers"] });
+    expect(tokens.find((t) => t.id === id)).toMatchObject({ replacedBy: rotated.id });
+    // Rotated once only.
+    expect(await cli("token-rotate", id)).toMatchObject({ code: 1, stderr: `error: token ${id} can't be rotated: it is revoked, expired or already rotated\n` });
+    // Without --grace the old token stops at once.
+    const plain = await cli("token-rotate", rotated.id);
+    expect(plain.code).toBe(0);
+    expect(plain.stdout).toMatch(new RegExp(`old token ${rotated.id} stops working at \\d{4}-`));
+  });
+});
+
+describe("tenants and --tenant", () => {
+  it("tenants create, list, suspend and resume", async () => {
+    expect(await cli("tenants", "create", "acme", "--name", "Acme Inc.")).toMatchObject({ code: 0, stdout: "created tenant acme\n" });
+    expect(await cli("tenants", "create", "acme")).toMatchObject({ code: 1, stderr: "error: tenant acme already exists\n" });
+    expect((await cli("tenants", "create", "Not-Valid")).stderr).toContain('error: invalid tenant id "Not-Valid"');
+    const listed = JSON.parse((await cli("tenants", "list", "--json")).stdout);
+    expect(listed.map((t: { id: string; name: string; status: string }) => [t.id, t.name, t.status])).toEqual([
+      ["acme", "Acme Inc.", "active"],
+      ["default", "Default", "active"],
+    ]);
+    expect((await cli("tenants")).stdout).toMatch(/acme\s+Acme Inc\.\s+active/);
+    expect(await cli("tenants", "suspend", "acme")).toMatchObject({ code: 0, stdout: "suspended tenant acme\n" });
+    expect((await withStore(async (_s, root) => root.getTenant(tenantId("acme"))))!.status).toBe("suspended");
+    expect(await cli("tenants", "resume", "acme")).toMatchObject({ code: 0, stdout: "resumed tenant acme\n" });
+    expect(await cli("tenants", "suspend", "nobody")).toMatchObject({ code: 1, stderr: "error: tenant nobody not found\n" });
+    expect(await cli("tenants", "rename", "acme")).toMatchObject({ code: 1 });
+  });
+
+  it("tenants quota sets limits (unlimited clears one), enqueue past one is refused, and tenants usage shows the counts", async () => {
+    await cli("tenants", "create", "acme", "--max-jobs", "1");
+    expect(await cli("tenants", "quota", "acme", "--max-schedules", "3", "--max-enqueue-rate", "100")).toMatchObject({
+      code: 0,
+      stdout: "tenant acme quotas: max jobs 1, max schedules 3, max webhooks unlimited, max tokens unlimited, max enqueue rate 100/min\n",
+    });
+    expect((await cli("enqueue", "q", "x", "--tenant", "acme")).code).toBe(0);
+    expect(await cli("enqueue", "q", "x", "--tenant", "acme")).toMatchObject({ code: 1, stderr: "error: quota maxUnfinishedJobs (1) reached\n" });
+    expect((await cli("tenants", "quota", "acme", "--max-jobs", "unlimited", "--json")).stdout).toContain('"maxUnfinishedJobs": null');
+    expect((await cli("enqueue", "q", "x", "--tenant", "acme")).code).toBe(0);
+    const usage = JSON.parse((await cli("tenants", "usage", "acme", "--json")).stdout);
+    expect(usage).toMatchObject({ tenant: "acme", quotas: { maxUnfinishedJobs: null, maxSchedules: 3 }, usage: { unfinishedJobs: 2, enqueuesLastMinute: 2 } });
+    expect((await cli("tenants", "usage", "acme")).stdout).toMatch(/unfinished jobs\s+2\s+unlimited/);
+    expect(await cli("tenants", "quota", "acme")).toMatchObject({ code: 1 });
+    expect((await cli("tenants", "quota", "acme", "--max-jobs", "-1")).code).toBe(1);
+    expect(await cli("tenants", "quota", "nobody", "--max-jobs", "1")).toMatchObject({ code: 1, stderr: "error: tenant nobody not found\n" });
+  });
+
+  it("changes made from the CLI are audited as the CLI", async () => {
+    await cli("tenants", "create", "acme");
+    await cli("tenants", "quota", "acme", "--max-jobs", "5");
+    await cli("pause", "q", "--tenant", "acme");
+    const made = JSON.parse((await cli("tokens", "create", "ci", "--scopes", "workers", "--tenant", "acme", "--json")).stdout);
+    const entries = await withStore(async (_s, root) => (await root.listAudit({ tenantId: tenantId("acme") })).items);
+    expect(entries.map((e) => [e.actor, e.action, e.targetId]).reverse()).toEqual([
+      [{ kind: "cli", tokenId: null }, "tenant.create", "acme"],
+      [{ kind: "cli", tokenId: null }, "tenant.quota", "acme"],
+      [{ kind: "cli", tokenId: null }, "queue.pause", "q"],
+      [{ kind: "cli", tokenId: null }, "token.create", made.id],
+    ]);
+  });
+
+  it("audit prints a tenant's log newest first (default: the default tenant), with --limit and --action, and no secrets", async () => {
+    await cli("tenants", "create", "acme");
+    const made = JSON.parse((await cli("tokens", "create", "ci", "--scopes", "workers", "--tenant", "acme", "--json")).stdout);
+    await cli("pause", "q", "--tenant", "acme");
+    await cli("resume", "q", "--tenant", "acme");
+    await cli("pause", "mine"); // the default tenant's
+    const all = JSON.parse((await cli("audit", "--tenant", "acme", "--json")).stdout);
+    expect(all.map((e: { action: string; target: string; actor: string }) => [e.actor, e.action, e.target])).toEqual([
+      ["cli", "queue.resume", "q"],
+      ["cli", "queue.pause", "q"],
+      ["cli", "token.create", made.id],
+      ["cli", "tenant.create", "acme"],
+    ]);
+    expect(JSON.parse((await cli("audit", "--tenant", "acme", "--limit", "1", "--json")).stdout).map((e: { action: string }) => e.action)).toEqual(["queue.resume"]);
+    expect(JSON.parse((await cli("audit", "--tenant", "acme", "--action", "queue.pause", "--json")).stdout).map((e: { target: string }) => e.target)).toEqual(["q"]);
+    expect(JSON.parse((await cli("audit", "--json")).stdout).map((e: { target: string }) => e.target)).toEqual(["mine"]);
+    const text = await cli("audit", "--tenant", "acme");
+    expect(text.code).toBe(0);
+    expect(text.stdout).toMatch(/id\s+at\s+actor\s+tokenId\s+action\s+target\s+requestId/i);
+    expect(text.stdout).toContain("token.create");
+    expect(text.stdout).not.toContain(made.secret);
+    // A suspended tenant's log is still readable; an unknown tenant or action is an error.
+    await cli("tenants", "suspend", "acme");
+    expect((await cli("audit", "--tenant", "acme")).code).toBe(0);
+    expect(await cli("audit", "--tenant", "nobody")).toMatchObject({ code: 1, stderr: "error: tenant nobody not found\n" });
+    expect((await cli("audit", "--action", "job.delete")).stderr).toContain('--action must be one of token.create');
+  });
+
+  it("--tenant picks the tenant a command works in; without it, the default tenant, as before", async () => {
+    await cli("tenants", "create", "acme");
+    const mine = JSON.parse((await cli("enqueue", "q", "x", "--tenant", "acme", "--json")).stdout);
+    const theirs = JSON.parse((await cli("enqueue", "q", "x", "--json")).stdout);
+    // (The CLI's JSON leaves tenantId out, as before tenants existed: the database says where they went.)
+    expect(await withStore(async (_s, root) => [(await root.forTenant(tenantId("acme")).getJob(mine.id))?.tenantId, await root.forTenant(tenantId("acme")).getJob(theirs.id)])).toEqual(["acme", undefined]);
+    expect(JSON.parse((await cli("jobs", "--tenant", "acme", "--json")).stdout).items.map((j: Job) => j.id)).toEqual([mine.id]);
+    expect(JSON.parse((await cli("jobs", "--json")).stdout).items.map((j: Job) => j.id)).toEqual([theirs.id]);
+    // Another tenant's job is not found, exactly like a missing one.
+    expect(await cli("job", theirs.id, "--tenant", "acme")).toMatchObject({ code: 1, stderr: `error: job ${theirs.id} not found\n` });
+    expect(await cli("cancel", theirs.id, "--tenant", "acme")).toMatchObject({ code: 1, stderr: `error: job ${theirs.id} not found\n` });
+    expect(await cli("pause", "q", "--tenant", "acme")).toMatchObject({ code: 0 });
+    expect(JSON.parse((await cli("queues", "--json")).stdout)[0]).toMatchObject({ name: "q", paused: false });
+  });
+
+  it("refuses --tenant for a tenant that doesn't exist, is suspended or is malformed, and where it doesn't apply", async () => {
+    expect(await cli("jobs", "--tenant", "nobody")).toMatchObject({ code: 1, stderr: "error: tenant nobody does not exist\n" });
+    await cli("tenants", "create", "acme");
+    await cli("tenants", "suspend", "acme");
+    expect(await cli("enqueue", "q", "x", "--tenant", "acme")).toMatchObject({ code: 1, stderr: "error: tenant acme is suspended\n" });
+    expect((await cli("jobs", "--tenant", "Bad Id")).stderr).toContain('error: --tenant: invalid tenant id "Bad Id"');
+    for (const args of [["migrate"], ["tenants", "list"], ["export"], ["serve"], ["tokens", "create", "x", "--system"]]) {
+      const res = await cli(...args, "--tenant", "acme");
+      expect(res.code).toBe(1);
+      expect(res.stderr).toContain("--tenant doesn't apply to");
+    }
+    expect(await withStore((s) => s.listJobs({}))).toMatchObject({ items: [] });
+  });
+
+  it("tokens create --tenant makes a token of that tenant; tokens list and revoke work per tenant", async () => {
+    await cli("tenants", "create", "acme");
+    const made = await cli("tokens", "create", "ci", "--scopes", "workers", "--tenant", "acme");
+    expect(made).toMatchObject({ code: 0, stdout: expect.stringMatching(/^token (\S+) \(tenant acme\)\nsecret cvy_\S+\n/) });
+    const id = made.stdout.split(" ")[1]!;
+    expect(JSON.parse((await cli("tokens", "list", "--tenant", "acme", "--json")).stdout).map((t: { id: string }) => t.id)).toEqual([id]);
+    expect(JSON.parse((await cli("tokens", "--json")).stdout)).toEqual([]);
+    // Not found from the default tenant, like a missing one.
+    expect(await cli("tokens", "revoke", id)).toMatchObject({ code: 1, stderr: `error: token ${id} not found\n` });
+    expect(await cli("tokens", "revoke", id, "--tenant", "acme")).toMatchObject({ code: 0, stdout: "revoked\n" });
+    expect(await cli("tokens", "frobnicate")).toMatchObject({ code: 1 });
+  });
+
+  it("tokens create --system makes a system token (no scopes, no tenant), which tokens list --system shows", async () => {
+    const made = await cli("tokens", "create", "ops", "--system", "--json");
+    expect(made.code).toBe(0);
+    const out = JSON.parse(made.stdout);
+    expect(out).toEqual({ id: expect.any(String), kind: "system", secret: expect.stringMatching(/^cvys_/), expiresAt: null });
+    const found = await withStore(async (_s, root) => root.findCredential(hashToken(out.secret)));
+    expect(found).toMatchObject({ kind: "system", token: { id: out.id, name: "ops" } });
+    expect(await cli("tokens", "create", "ops", "--system", "--scopes", "admin")).toMatchObject({ code: 1 });
+    const listed = JSON.parse((await cli("tokens", "list", "--system", "--json")).stdout);
+    expect(listed.map((t: { id: string }) => t.id)).toEqual([out.id]);
+    for (const t of listed) expect(t).not.toHaveProperty("hash");
+    expect(JSON.parse((await cli("tokens", "--json")).stdout)).toEqual([]);
+    expect(await cli("tokens", "revoke", out.id, "--system")).toMatchObject({ code: 0, stdout: "revoked\n" });
+    expect(await cli("enqueue", "q", "x", "--system")).toMatchObject({ code: 1, stderr: expect.stringContaining("--system only applies to tokens") });
+  });
 });
 
 /** A complete job row for the CLI tests to insert directly. */
 function makeCliJob(id: string, state: "completed" | "dead"): Job {
   return {
-    id, queue: "q", name: "x", payload: null, state, priority: 0, attempts: 1, maxAttempts: 1, backoff: null,
+    tenantId: DEFAULT_TENANT, id, queue: "q", name: "x", payload: null, state, priority: 0, attempts: 1, maxAttempts: 1, backoff: null,
     timeoutMs: 0, runAt: 0, createdAt: 0, updatedAt: 0, startedAt: 0, finishedAt: 1, workerId: null, leaseToken: null,
     leaseExpiresAt: null, progress: 0, result: null, lastError: null, uniqueKey: null, scheduleId: null,
     flowId: null, flowKey: null, terminatedBy: null,
@@ -602,12 +792,12 @@ describe("dependencies and flows", () => {
   });
 
   it("retry and dlq --retry refuse a dead job whose dependency was deleted", async () => {
-    const ids = await withStore(async (s) => {
+    const ids = await withStore(async (s, root) => {
       const parent = makeCliJob("parent", "completed");
       const child = makeCliJob("child", "dead");
       await s.insertJob(parent);
       await s.insertJobs([child], [], [{ childId: child.id, parentId: parent.id, onFailure: "fail" }]);
-      s.db.prepare("DELETE FROM jobs WHERE id = ?").run(parent.id);
+      root.db.prepare("DELETE FROM jobs WHERE id = ?").run(parent.id);
       return { parent: parent.id, child: child.id };
     });
     const message = `job ${ids.child} can't be retried: its dependency ${ids.parent} no longer exists`;

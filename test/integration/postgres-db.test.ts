@@ -15,6 +15,7 @@ import { TEST_DATABASE_URL } from "../store-specs.js";
 import type { Job } from "../../src/core/types.js";
 import { makeJob, makeQueue, T } from "./store-contract.js";
 import { testSchema } from "../pg-schemas.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
 /** One backend: how to open a store on a given schema, and a connection for looking around. */
 interface Backend {
@@ -102,18 +103,36 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
   });
 
   describe("migrations", () => {
-    it("creates the schema, applies the baseline and records it with its checksum", async () => {
+    it("creates the schema, applies the baseline and every later migration, and records each with its checksum", async () => {
       const store = await open();
       const before = Date.now();
       expect(await store.migrate()).toBe(SCHEMA_VERSION);
-      const history = await rows(`SELECT version, name, checksum, applied_at FROM "${store.schema}".schema_migrations`);
-      expect(history).toEqual([{ version: SCHEMA_VERSION, name: "baseline", checksum: checksumOf(PG_MIGRATIONS[0]!.sql), applied_at: expect.any(Number) }]);
-      expect(history[0]!.applied_at as number).toBeGreaterThanOrEqual(before);
+      const history = await rows(`SELECT version, name, checksum, applied_at FROM "${store.schema}".schema_migrations ORDER BY version`);
+      expect(history).toEqual(PG_MIGRATIONS.map((m) => ({ version: m.version, name: m.name, checksum: checksumOf(m.sql), applied_at: expect.any(Number) })));
+      expect(history[0]).toMatchObject({ version: 9, name: "baseline" });
+      expect(history.at(-1)!.version).toBe(SCHEMA_VERSION);
+      for (const h of history) expect(h.applied_at as number).toBeGreaterThanOrEqual(before);
       // Up to date: nothing more is written.
       expect(await store.migrate()).toBe(SCHEMA_VERSION);
-      expect(await rows(`SELECT version, applied_at FROM "${store.schema}".schema_migrations`)).toEqual([
-        { version: SCHEMA_VERSION, applied_at: history[0]!.applied_at },
-      ]);
+      expect(await rows(`SELECT version, applied_at FROM "${store.schema}".schema_migrations ORDER BY version`)).toEqual(
+        history.map((h) => ({ version: h.version, applied_at: h.applied_at })),
+      );
+    });
+
+    it("upgrades a schema an older release left at the baseline (version 9), keeping its tokens and webhooks", async () => {
+      const store = await open();
+      const later = PG_MIGRATIONS.splice(1);
+      try {
+        expect(await store.migrate()).toBe(9);
+      } finally {
+        PG_MIGRATIONS.push(...later);
+      }
+      await b.admin().query(`INSERT INTO "${store.schema}".api_tokens (id, name, hash, scopes, created_at) VALUES ('t1', 'ops', 'h1', '["admin"]', 5)`);
+      await b.admin().query(`INSERT INTO "${store.schema}".webhooks (id, url, secret, events, created_at) VALUES ('w1', 'https://x.test/', 'whsec_x', '["*"]', 5)`);
+      const again = await open(store.schema);
+      expect(await again.migrate()).toBe(SCHEMA_VERSION);
+      expect(await again.findTokenByHash("h1")).toMatchObject({ id: "t1", scopes: ["admin"], expiresAt: null, replacedBy: null });
+      expect(await again.forTenant(DEFAULT_TENANT).getWebhook("w1")).toMatchObject({ secret: "whsec_x", previousSecret: null, previousSecretExpiresAt: null });
     });
 
     it("works in a schema an administrator created beforehand", async () => {
@@ -126,9 +145,9 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
     it("refuses a schema whose baseline was edited since it was applied, changing nothing", async () => {
       const store = await open();
       await store.migrate();
-      await b.admin().query(`UPDATE "${store.schema}".schema_migrations SET checksum = 'edited'`);
+      await b.admin().query(`UPDATE "${store.schema}".schema_migrations SET checksum = 'edited' WHERE version = 9`);
       const again = await open(store.schema);
-      await expect(again.migrate()).rejects.toThrow(`migration ${SCHEMA_VERSION} (baseline) was changed after it was applied`);
+      await expect(again.migrate()).rejects.toThrow("migration 9 (baseline) was changed after it was applied");
     });
 
     it("refuses a schema migrated by a newer release, changing nothing", async () => {
@@ -163,6 +182,8 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
       const mine = await rows(`SELECT table_name FROM information_schema.tables WHERE table_schema = $1 ORDER BY table_name`, [store.schema]);
       expect(mine.map((r) => r.table_name)).toEqual([
         "api_tokens",
+        "audit_log",
+        "audit_retention",
         "flow_events",
         "job_dependencies",
         "job_events",
@@ -170,6 +191,8 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
         "queues",
         "schedules",
         "schema_migrations",
+        "system_tokens",
+        "tenants",
         "webhook_deliveries",
         "webhooks",
       ]);
@@ -192,9 +215,9 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
         expect((await store.db.query("SELECT note FROM jobs")).rows).toEqual([{ note: "app data" }]);
         await store.migrate();
         const job = makeJob();
-        await store.insertJob(job);
-        expect(await store.getJob(job.id)).toEqual(job);
-        expect((await store.claimNext({ queues: ["q"], workerId: "w", leaseToken: "t", leaseExpiresAt: T + 1, now: T }))?.id).toBe(job.id);
+        await store.forTenant(DEFAULT_TENANT).insertJob(job);
+        expect(await store.forTenant(DEFAULT_TENANT).getJob(job.id)).toEqual(job);
+        expect((await store.forTenant(DEFAULT_TENANT).claimNext({ queues: ["q"], workerId: "w", leaseToken: "t", leaseExpiresAt: T + 1, now: T }))?.id).toBe(job.id);
         expect(await store.promoteDelayed(T, 10)).toBe(0);
         expect(await store.deleteFinishedBefore(T, 10)).toBe(0);
         expect((await setup.query(`SELECT id, note FROM "${decoy}".jobs`)).rows).toEqual([{ id: 1, note: "app data" }]);
@@ -238,7 +261,7 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
       await store.migrate();
       const [done, dead, gone] = [makeJob(), makeJob(), makeJob()];
       const [released, cancelled, grandchild, orphan] = [makeJob({ state: "blocked" }), makeJob({ state: "blocked" }), makeJob({ state: "blocked" }), makeJob({ state: "blocked" })];
-      await store.insertJobs([done, dead, gone, released, cancelled, grandchild, orphan], [], [edge(released, done), edge(cancelled, dead), edge(grandchild, cancelled), edge(orphan, gone)]);
+      await store.forTenant(DEFAULT_TENANT).insertJobs([done, dead, gone, released, cancelled, grandchild, orphan], [], [edge(released, done), edge(cancelled, dead), edge(grandchild, cancelled), edge(orphan, gone)]);
       await behindTheStore(store, "UPDATE {{jobs}} SET state = 'completed' WHERE id = $1", [done.id]);
       await behindTheStore(store, "UPDATE {{jobs}} SET state = 'dead', last_error = 'boom' WHERE id = $1", [dead.id]);
       await behindTheStore(store, "DELETE FROM {{jobs}} WHERE id = $1", [gone.id]);
@@ -250,7 +273,7 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
         [grandchild.id, "cancelled", cancelled.id], // settled by cancelled's cascade, in the same call
         [orphan.id, "cancelled", gone.id],
       ]);
-      expect((await store.getJob(orphan.id))!.lastError).toBe(`dependency ${gone.id} no longer exists`);
+      expect((await store.forTenant(DEFAULT_TENANT).getJob(orphan.id))!.lastError).toBe(`dependency ${gone.id} no longer exists`);
       expect(await store.reconcileBlocked(T, 100)).toEqual({ jobs: [], flowOutcomes: [] });
     });
 
@@ -258,15 +281,15 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
       const store = await open();
       await store.migrate();
       const p = makeJob();
-      await store.insertJob(p);
+      await store.forTenant(DEFAULT_TENANT).insertJob(p);
       const kids = [makeJob({ state: "blocked", flowId: "f", flowKey: "a" }), makeJob({ state: "blocked", flowId: "f", flowKey: "b" })];
-      await store.insertFlow({ id: "f", jobs: kids, dependencies: kids.map((k) => edge(k, p)), events: [] });
+      await store.forTenant(DEFAULT_TENANT).insertFlow({ id: "f", jobs: kids, dependencies: kids.map((k) => edge(k, p)), events: [] });
       await behindTheStore(store, "UPDATE {{jobs}} SET state = 'cancelled' WHERE id = $1", [p.id]);
       expect((await store.reconcileBlocked(T, 1)).jobs.map((t) => t.job.id)).toEqual([kids[0]!.id]);
       const second = await store.reconcileBlocked(T, 1);
       expect(second.jobs.map((t) => t.job.id)).toEqual([kids[1]!.id]);
       expect(second.flowOutcomes).toEqual([]); // the first call already decided it
-      expect(await store.getFlowOutcome("f")).toMatchObject({ event: "flow.failed", reason: "cancelled", jobId: kids[0]!.id });
+      expect(await store.forTenant(DEFAULT_TENANT).getFlowOutcome("f")).toMatchObject({ event: "flow.failed", reason: "cancelled", jobId: kids[0]!.id });
     });
   });
 
@@ -276,9 +299,9 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
   it("a claim that finds a concurrency limit set since its first look starts again and respects it", async () => {
     const store = await open();
     await store.migrate();
-    await store.upsertQueue(makeQueue({ name: "q", concurrency: 0 }));
-    for (let i = 0; i < 3; i++) await store.insertJob(makeJob());
-    await store.claimNext({ queues: ["q"], workerId: "w", leaseToken: "t0", leaseExpiresAt: T + 1, now: T });
+    await store.forTenant(DEFAULT_TENANT).upsertQueue(makeQueue({ name: "q", concurrency: 0 }));
+    for (let i = 0; i < 3; i++) await store.forTenant(DEFAULT_TENANT).insertJob(makeJob());
+    await store.forTenant(DEFAULT_TENANT).claimNext({ queues: ["q"], workerId: "w", leaseToken: "t0", leaseExpiresAt: T + 1, now: T });
     // Right after the claim's first look, someone sets a limit of 1, already reached.
     const db = store.db;
     let injected = 0;
@@ -293,10 +316,10 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
       },
     };
     const racing = new PostgresStore({ db: intercepted, schema: store.schema });
-    expect(await racing.claimNext({ queues: ["q"], workerId: "w", leaseToken: "t1", leaseExpiresAt: T + 1, now: T })).toBeUndefined();
+    expect(await racing.forTenant(DEFAULT_TENANT).claimNext({ queues: ["q"], workerId: "w", leaseToken: "t1", leaseExpiresAt: T + 1, now: T })).toBeUndefined();
     expect(injected).toBe(1);
     expect(transactions).toBe(2); // the first saw the unprotected limit and ended; the second claimed under the exclusive lock
-    expect(await store.countActive("q")).toBe(1);
+    expect(await store.forTenant(DEFAULT_TENANT).countActive("q")).toBe(1);
   });
 
   describe("numbers", () => {
@@ -306,7 +329,7 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
       expect(row).toEqual({ big: Number.MAX_SAFE_INTEGER, n: 2, s: 3 });
       await store.migrate();
       const job = makeJob({ runAt: 253402300799999, leaseExpiresAt: 0 });
-      await store.insertJob(job);
+      await store.forTenant(DEFAULT_TENANT).insertJob(job);
       const raw = (await store.db.query(`SELECT run_at, lease_expires_at, attempts FROM "${store.schema}".jobs`)).rows[0]!;
       expect(raw).toEqual({ run_at: 253402300799999, lease_expires_at: 0, attempts: 0 });
       expect(typeof raw.run_at).toBe("number");
@@ -335,11 +358,11 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
       const job = makeJob();
       await expect(
         store.db.transaction(async (tx) => {
-          await tx.query(`INSERT INTO "${store.schema}".jobs (id, queue, name, state, run_at, created_at, updated_at) VALUES ($1, 'q', 'n', 'waiting', 0, 0, 0)`, [job.id]);
+          await tx.query(`INSERT INTO "${store.schema}".jobs (id, queue, name, state, run_at, created_at, updated_at, tenant_id) VALUES ($1, 'q', 'n', 'waiting', 0, 0, 0, 'default')`, [job.id]);
           throw new Error("changed my mind");
         }),
       ).rejects.toThrow("changed my mind");
-      expect(await store.getJob(job.id)).toBeUndefined();
+      expect(await store.forTenant(DEFAULT_TENANT).getJob(job.id)).toBeUndefined();
     });
   });
 });
@@ -454,7 +477,8 @@ describe.runIf(TEST_DATABASE_URL)("PostgreSQL server only: connections", () => {
     const schema = fresh();
     const racers = await Promise.all(Array.from({ length: 6 }, () => open(schema, 1)));
     expect(await Promise.all(racers.map((s) => s.migrate()))).toEqual(racers.map(() => SCHEMA_VERSION));
-    expect((await admin.query(`SELECT count(*) AS n FROM "${schema}".schema_migrations`)).rows).toEqual([{ n: 1 }]);
+    // Each migration applied (and recorded) once, whoever applied it.
+    expect((await admin.query(`SELECT count(*) AS n FROM "${schema}".schema_migrations`)).rows).toEqual([{ n: PG_MIGRATIONS.length }]);
   });
 
   // With a pool of one connection, a connection that wasn't given back would make the next call
@@ -486,7 +510,7 @@ describe.runIf(TEST_DATABASE_URL)("PostgreSQL server only: connections", () => {
     ).rejects.toThrow();
     expect((await store.db.query("SELECT 1 AS ok")).rows).toEqual([{ ok: 1 }]);
     const job = makeJob();
-    await store.insertJob(job);
-    expect(await store.getJob(job.id)).toEqual(job);
+    await store.forTenant(DEFAULT_TENANT).insertJob(job);
+    expect(await store.forTenant(DEFAULT_TENANT).getJob(job.id)).toEqual(job);
   });
 });

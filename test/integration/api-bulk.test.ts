@@ -14,7 +14,8 @@ describe("POST /v1/jobs/bulk", () => {
   let base: string;
 
   beforeEach(async () => {
-    const s = await setup({ clock: manualClock() });
+    // The development opt-in: these tests are about bulk enqueue, not authentication (api-auth.test.ts).
+    const s = await setup({ clock: manualClock(), config: { insecureDisableAuth: true } });
     conveyor = s.conveyor;
     api = new ApiServer({ conveyor, broker: s.broker, scheduler: new Scheduler(conveyor), webhooks: new WebhookDispatcher(conveyor) });
     base = `http://127.0.0.1:${(await api.listen(0)).port}`;
@@ -55,7 +56,7 @@ describe("POST /v1/jobs/bulk", () => {
   });
 
   it("returns an error and creates nothing when the database fails part-way", async () => {
-    (conveyor.store as SqliteStore).db.exec(
+    (conveyor.system as SqliteStore).db.exec(
       "CREATE TRIGGER fail_insert BEFORE INSERT ON jobs WHEN NEW.name = 'explode' BEGIN SELECT RAISE(ABORT, 'simulated insert failure'); END;",
     );
     const res = await bulk([

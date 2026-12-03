@@ -48,6 +48,38 @@ export interface ConveyorConfig {
    * they find new work by polling, as with SQLite (needed behind a pooler in transaction mode).
    */
   databaseListen: boolean;
+  /** The largest result a job may complete with (bytes of JSON). */
+  maxResultBytes: number;
+  /**
+   * DEVELOPMENT ONLY: serve the API without authentication. Refused unless `host` is a loopback
+   * address, and Host and Origin checks still apply. Authentication is otherwise always on, even
+   * before the first token exists (create one with `conveyor token-create`).
+   */
+  insecureDisableAuth: boolean;
+  /**
+   * Host names the API answers to (the Host header, without the port). Empty: localhost,
+   * 127.0.0.1, ::1 and `host` itself (unless it is a wildcard address). "*" allows any host.
+   * Requests for other hosts get 421, which is what defeats DNS rebinding against a local server.
+   */
+  allowedHosts: string[];
+  /** Deliver webhooks to loopback, private, link-local and other internal addresses (development and tests only). */
+  webhookAllowPrivate: boolean;
+  /** Refuse webhook URLs that are not https. */
+  webhookRequireHttps: boolean;
+  /** The HTTP server: time to receive a request's headers, and the whole request. */
+  httpHeadersTimeoutMs: number;
+  httpRequestTimeoutMs: number;
+  /** How long an idle keep-alive connection stays open. */
+  httpKeepAliveTimeoutMs: number;
+  /** Connections the HTTP server holds at once; more are closed as they arrive. */
+  httpMaxConnections: number;
+  /**
+   * The key list cursors are signed with (at least 32 characters). Null: each server process
+   * makes its own, and a cursor only works on the process that issued it.
+   */
+  cursorSecret: string | null;
+  /** How long audit log entries are kept (ms); 0 keeps them forever. Default 90 days. */
+  auditRetentionMs: number;
 }
 
 export const DEFAULT_CONFIG: ConveyorConfig = {
@@ -71,6 +103,17 @@ export const DEFAULT_CONFIG: ConveyorConfig = {
   databaseIdleInTransactionTimeoutMs: 60_000,
   autoMigrate: true,
   databaseListen: true,
+  maxResultBytes: 256 * 1024,
+  insecureDisableAuth: false,
+  allowedHosts: [],
+  webhookAllowPrivate: false,
+  webhookRequireHttps: false,
+  httpHeadersTimeoutMs: 10_000,
+  httpRequestTimeoutMs: 30_000,
+  httpKeepAliveTimeoutMs: 5_000,
+  httpMaxConnections: 1000,
+  cursorSecret: null,
+  auditRetentionMs: 90 * 24 * 60 * 60 * 1000,
 };
 
 const LEVELS: LogLevel[] = ["debug", "info", "warn", "error", "silent"];
@@ -88,13 +131,42 @@ const NUMBER_SETTINGS: { key: NumericKey; env: string; min: number; max: number 
   { key: "webhookMaxAttempts", env: "CONVEYOR_WEBHOOK_MAX_ATTEMPTS", min: 1, max: Number.MAX_SAFE_INTEGER },
   // 0 disables retention.
   { key: "retentionMs", env: "CONVEYOR_RETENTION_MS", min: 0, max: Number.MAX_SAFE_INTEGER },
+  // 0 keeps the audit log forever.
+  { key: "auditRetentionMs", env: "CONVEYOR_AUDIT_RETENTION_MS", min: 0, max: Number.MAX_SAFE_INTEGER },
   { key: "maxPayloadBytes", env: "CONVEYOR_MAX_PAYLOAD_BYTES", min: 1, max: Number.MAX_SAFE_INTEGER },
   { key: "databasePoolSize", env: "CONVEYOR_DATABASE_POOL_SIZE", min: 1, max: 1000 },
   { key: "databaseConnectTimeoutMs", env: "CONVEYOR_DATABASE_CONNECT_TIMEOUT_MS", min: 1, max: MAX_TIMER_MS },
   // 0: no limit.
   { key: "databaseStatementTimeoutMs", env: "CONVEYOR_DATABASE_STATEMENT_TIMEOUT_MS", min: 0, max: MAX_TIMER_MS },
   { key: "databaseIdleInTransactionTimeoutMs", env: "CONVEYOR_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS", min: 0, max: MAX_TIMER_MS },
+  { key: "maxResultBytes", env: "CONVEYOR_MAX_RESULT_BYTES", min: 1, max: Number.MAX_SAFE_INTEGER },
+  { key: "httpHeadersTimeoutMs", env: "CONVEYOR_HTTP_HEADERS_TIMEOUT_MS", min: 1, max: MAX_TIMER_MS },
+  { key: "httpRequestTimeoutMs", env: "CONVEYOR_HTTP_REQUEST_TIMEOUT_MS", min: 1, max: MAX_TIMER_MS },
+  { key: "httpKeepAliveTimeoutMs", env: "CONVEYOR_HTTP_KEEP_ALIVE_TIMEOUT_MS", min: 1, max: MAX_TIMER_MS },
+  { key: "httpMaxConnections", env: "CONVEYOR_HTTP_MAX_CONNECTIONS", min: 1, max: 1_000_000 },
 ];
+
+/** The boolean settings and their environment variables. */
+const BOOLEAN_SETTINGS: { key: BooleanKey; env: string }[] = [
+  { key: "autoMigrate", env: "CONVEYOR_AUTO_MIGRATE" },
+  { key: "databaseListen", env: "CONVEYOR_DATABASE_LISTEN" },
+  { key: "insecureDisableAuth", env: "CONVEYOR_INSECURE_DISABLE_AUTH" },
+  { key: "webhookAllowPrivate", env: "CONVEYOR_WEBHOOK_ALLOW_PRIVATE" },
+  { key: "webhookRequireHttps", env: "CONVEYOR_WEBHOOK_REQUIRE_HTTPS" },
+];
+
+type BooleanKey = { [K in keyof ConveyorConfig]: ConveyorConfig[K] extends boolean ? K : never }[keyof ConveyorConfig];
+
+/** Whether `host` (an address or name to listen on) is loopback only: localhost, 127.0.0.0/8 or ::1. */
+export function isLoopbackHost(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+}
+
+/** A host name as the allowlist compares it: lowercase, no brackets, no trailing dot. */
+export function normalizeHostName(host: string): string {
+  return host.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+}
 
 type NumericKey = { [K in keyof ConveyorConfig]: ConveyorConfig[K] extends number ? K : never }[keyof ConveyorConfig];
 
@@ -129,8 +201,24 @@ export function validateConfig(config: ConveyorConfig): void {
   }
   checkSchemaName(config.databaseSchema);
   if (config.databaseUrl !== null) checkDatabaseUrl(config.databaseUrl);
-  if (typeof config.autoMigrate !== "boolean") throw new Error(`autoMigrate must be true or false, got ${String(config.autoMigrate)}`);
-  if (typeof config.databaseListen !== "boolean") throw new Error(`databaseListen must be true or false, got ${String(config.databaseListen)}`);
+  for (const { key } of BOOLEAN_SETTINGS) {
+    if (typeof config[key] !== "boolean") throw new Error(`${key} must be true or false, got ${String(config[key])}`);
+  }
+  if (config.insecureDisableAuth && !isLoopbackHost(config.host)) {
+    throw new Error(
+      `CONVEYOR_INSECURE_DISABLE_AUTH is only allowed when listening on a loopback address (localhost, 127.0.0.1, ::1), not ${config.host}; ` +
+        "create an API token with `conveyor token-create` instead",
+    );
+  }
+  if (config.httpHeadersTimeoutMs > config.httpRequestTimeoutMs) {
+    throw new Error(`httpHeadersTimeoutMs (${config.httpHeadersTimeoutMs}) must not be longer than httpRequestTimeoutMs (${config.httpRequestTimeoutMs})`);
+  }
+  if (!Array.isArray(config.allowedHosts) || config.allowedHosts.some((h) => typeof h !== "string" || h.trim() === "")) {
+    throw new Error("allowedHosts must be a list of host names");
+  }
+  if (config.cursorSecret !== null && (typeof config.cursorSecret !== "string" || config.cursorSecret.length < 32)) {
+    throw new Error("CONVEYOR_CURSOR_SECRET must be at least 32 characters");
+  }
 }
 
 /**
@@ -161,6 +249,13 @@ function booleanEnv(name: string, raw: string): boolean {
   throw new Error(`${name} must be true or false, got ${raw}`);
 }
 
+/** CONVEYOR_ALLOWED_HOSTS: comma-separated host names (no ports), or "*". */
+function hostsEnv(raw: string): string[] {
+  const hosts = raw.split(",").map((h) => h.trim()).filter((h) => h !== "");
+  if (hosts.length === 0) throw new Error(`CONVEYOR_ALLOWED_HOSTS must list host names, got ${JSON.stringify(raw)}`);
+  return hosts;
+}
+
 function schemaEnv(raw: string): string {
   try {
     return checkSchemaName(raw);
@@ -180,6 +275,10 @@ export function loadConfig(
     const value = numEnv(env, setting);
     if (value !== undefined) fromEnv[setting.key] = value;
   }
+  for (const { key, env: name } of BOOLEAN_SETTINGS) {
+    const raw = env[name];
+    if (raw) fromEnv[key] = booleanEnv(name, raw);
+  }
   const config: ConveyorConfig = {
     ...DEFAULT_CONFIG,
     // || not ??: an empty value means "unset". "" would open a temporary database or
@@ -189,8 +288,8 @@ export function loadConfig(
     logLevel: level,
     ...(env.CONVEYOR_DATABASE_SCHEMA ? { databaseSchema: schemaEnv(env.CONVEYOR_DATABASE_SCHEMA) } : {}),
     ...(env.CONVEYOR_DATABASE_URL ? { databaseUrl: env.CONVEYOR_DATABASE_URL } : {}),
-    ...(env.CONVEYOR_AUTO_MIGRATE ? { autoMigrate: booleanEnv("CONVEYOR_AUTO_MIGRATE", env.CONVEYOR_AUTO_MIGRATE) } : {}),
-    ...(env.CONVEYOR_DATABASE_LISTEN ? { databaseListen: booleanEnv("CONVEYOR_DATABASE_LISTEN", env.CONVEYOR_DATABASE_LISTEN) } : {}),
+    ...(env.CONVEYOR_ALLOWED_HOSTS ? { allowedHosts: hostsEnv(env.CONVEYOR_ALLOWED_HOSTS) } : {}),
+    ...(env.CONVEYOR_CURSOR_SECRET ? { cursorSecret: env.CONVEYOR_CURSOR_SECRET } : {}),
     ...fromEnv,
     ...overrides,
   };

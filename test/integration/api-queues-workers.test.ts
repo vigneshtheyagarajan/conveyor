@@ -118,8 +118,8 @@ describe("worker protocol", () => {
 
   it.each<[string, unknown, string]>([
     ["no queues", { workerId: "w" }, "queues is required"],
-    ["an empty queue list", { queues: [], workerId: "w" }, "queues is required"],
-    ["non-string queues", { queues: [1], workerId: "w" }, "queues must be an array of strings"],
+    ["an empty queue list", { queues: [], workerId: "w" }, "queues must be a non-empty array of queue names"],
+    ["non-string queues", { queues: [1], workerId: "w" }, "invalid queue name 1"],
     ["no worker id", { queues: ["q"] }, "workerId is required"],
     ["a long worker id", { queues: ["q"], workerId: "w".repeat(201) }, "workerId must be at most 200 characters"],
     ["a worker id with NUL", { queues: ["q"], workerId: "w\u0000" }, "workerId must not contain NUL characters"],

@@ -16,6 +16,7 @@ import { Worker } from "../../src/worker/worker.js";
 import { memoryLogger } from "../helpers.js";
 import { TEST_DATABASE_URL } from "../store-specs.js";
 import { testSchema } from "../pg-schemas.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
 describe("reconnectDelayMs", () => {
   it("backs off from about 100 ms, doubling, up to 5 s, with jitter", () => {
@@ -124,7 +125,7 @@ describe.runIf(TEST_DATABASE_URL)("LISTEN/NOTIFY wake-ups on a PostgreSQL server
         const job = await o.conveyor.enqueue({ queue: "other", name: "x", maxAttempts: 1 });
         const lease = (await o.broker.claim(["other"], "w"))!;
         await o.broker.fail(job.id, lease.token, "boom");
-        await o.store.upsertQueue({ ...(await o.conveyor.queueSettings("other")), name: "other" }); // (no effect on q)
+        await o.store.forTenant(DEFAULT_TENANT).upsertQueue({ ...(await o.conveyor.queueSettings("other")), name: "other" }); // (no effect on q)
         return { run: () => o.conveyor.retry(job.id), jobId: job.id, queue: "other" };
       },
     ],
@@ -181,7 +182,7 @@ describe.runIf(TEST_DATABASE_URL)("LISTEN/NOTIFY wake-ups on a PostgreSQL server
     const [first] = await other.conveyor.enqueueBulk([ok]);
     await until("the first hint", () => hints.length === 1);
     const dup = { ...first!, id: first!.id };
-    await expect(other.store.insertJobs([{ ...dup, id: `${first!.id}-new` }, dup], [])).rejects.toThrow();
+    await expect(other.store.forTenant(DEFAULT_TENANT).insertJobs([{ ...dup, id: `${first!.id}-new` }, dup], [])).rejects.toThrow();
     await new Promise((r) => setTimeout(r, 500));
     expect(hints).toEqual(["q"]); // nothing from the rolled-back batch
     await watch.close();
@@ -207,7 +208,7 @@ describe.runIf(TEST_DATABASE_URL)("LISTEN/NOTIFY wake-ups on a PostgreSQL server
     // A job written behind the store's back (no notification of its own), then a hint that says
     // nothing about it: the woken loops claim it. What a notification carries is never trusted.
     await admin.query(
-      `INSERT INTO "${schema}".jobs (id, queue, name, state, run_at, created_at, updated_at) VALUES ('silent', 'q', 'x', 'waiting', 0, 0, 0)`,
+      `INSERT INTO "${schema}".jobs (id, queue, name, state, run_at, created_at, updated_at, tenant_id) VALUES ('silent', 'q', 'x', 'waiting', 0, 0, 0, 'default')`,
     );
     const t0 = Date.now();
     await admin.query("SELECT pg_notify($1, $2)", [channelOf(schema), "q"]);

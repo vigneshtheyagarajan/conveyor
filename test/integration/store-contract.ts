@@ -11,7 +11,8 @@ import { ConflictError, ValidationError } from "../../src/core/errors.js";
 import type { ApiToken, EnqueueRequest, FailurePolicy, Job, JobState, QueueSettings, Schedule, Webhook, WebhookDelivery } from "../../src/core/types.js";
 import { isVisibleToDependent } from "../../src/core/dependencies.js";
 import { FAILURE_POLICIES, JOB_STATES } from "../../src/core/types.js";
-import { SCHEMA_VERSION, type ClaimParams, type Store } from "../../src/storage/store.js";
+import { SCHEMA_VERSION, type ClaimParams, type Store, type TenantStore } from "../../src/storage/store.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 import { ManualClock } from "../../src/util/clock.js";
 import type { StoreHarness, StoreSpec } from "../store-specs.js";
 
@@ -24,6 +25,7 @@ let seq = 0;
 export function makeJob(over: Partial<Job> = {}): Job {
   seq++;
   return {
+    tenantId: DEFAULT_TENANT,
     id: `job-${String(seq).padStart(8, "0")}`,
     queue: "q",
     name: "n",
@@ -71,6 +73,7 @@ export function makeQueue(over: Partial<QueueSettings> = {}): QueueSettings {
 export function makeSchedule(over: Partial<Schedule> = {}): Schedule {
   seq++;
   return {
+    tenantId: DEFAULT_TENANT,
     id: `sched-${seq}`,
     name: `schedule-${seq}`,
     queue: "q",
@@ -92,6 +95,7 @@ export function makeSchedule(over: Partial<Schedule> = {}): Schedule {
 export function makeWebhook(over: Partial<Webhook> = {}): Webhook {
   seq++;
   return {
+    tenantId: DEFAULT_TENANT,
     id: `hook-${seq}`,
     url: "https://example.test/hook",
     secret: "whsec_x",
@@ -99,6 +103,8 @@ export function makeWebhook(over: Partial<Webhook> = {}): Webhook {
     queues: [],
     enabled: true,
     createdAt: T,
+    previousSecret: null,
+    previousSecretExpiresAt: null,
     ...over,
   };
 }
@@ -124,6 +130,7 @@ export function makeDelivery(webhookId: string, over: Partial<WebhookDelivery> =
 export function makeToken(over: Partial<ApiToken> = {}): ApiToken {
   seq++;
   return {
+    tenantId: DEFAULT_TENANT,
     id: `token-${seq}`,
     name: `t${seq}`,
     hash: `hash-${seq}`,
@@ -131,6 +138,8 @@ export function makeToken(over: Partial<ApiToken> = {}): ApiToken {
     createdAt: T,
     lastUsedAt: null,
     revokedAt: null,
+    expiresAt: null,
+    replacedBy: null,
     ...over,
   };
 }
@@ -138,7 +147,10 @@ export function makeToken(over: Partial<ApiToken> = {}): ApiToken {
 export function describeStoreContract(spec: StoreSpec): void {
   describe(`Store contract: ${spec.name}`, () => {
     let h: StoreHarness;
-    let store: Store;
+    /** The store itself: migrations and the sweeps across tenants. */
+    let system: Store;
+    /** The default tenant's view: every other call, as before tenants. */
+    let store: TenantStore;
 
     beforeAll(async () => {
       await spec.prepare?.();
@@ -150,8 +162,9 @@ export function describeStoreContract(spec: StoreSpec): void {
 
     beforeEach(async () => {
       h = await spec.create();
-      store = h.store;
-      await store.migrate();
+      system = h.store;
+      store = system.forTenant(DEFAULT_TENANT);
+      await system.migrate();
     });
 
     afterEach(async () => {
@@ -173,8 +186,8 @@ export function describeStoreContract(spec: StoreSpec): void {
     describe("migrate", () => {
       it("returns the schema version and is idempotent", async () => {
         const [job] = await insert(makeJob());
-        expect(await store.migrate()).toBe(SCHEMA_VERSION);
-        expect(await store.migrate()).toBe(SCHEMA_VERSION);
+        expect(await system.migrate()).toBe(SCHEMA_VERSION);
+        expect(await system.migrate()).toBe(SCHEMA_VERSION);
         expect(await store.getJob(job!.id)).toEqual(job);
       });
     });
@@ -441,6 +454,14 @@ export function describeStoreContract(spec: StoreSpec): void {
       let tokens = 0;
       const claim = (over: Partial<ClaimParams> = {}) =>
         store.claimNext({ queues: ["q"], workerId: "w1", leaseToken: `tok-${++tokens}`, leaseExpiresAt: T + 1000, now: T, ...over });
+
+      it("refuses a claim naming more than 100 queues before taking any lock, leaving the jobs waiting", async () => {
+        const [j] = await insert(makeJob({ queue: "q0" }));
+        const many = Array.from({ length: 101 }, (_, i) => `q${i}`);
+        await expect(claim({ queues: many })).rejects.toThrow(new ValidationError("a claim can name at most 100 queues"));
+        expect((await get(j!.id)).state).toBe("waiting");
+        expect(await claim({ queues: many.slice(0, 100) })).toMatchObject({ id: j!.id });
+      });
 
       it("leases the job, counts the attempt and records the claim", async () => {
         const [j] = await insert(makeJob({ attempts: 1, progress: 0.7 }));
@@ -796,8 +817,8 @@ export function describeStoreContract(spec: StoreSpec): void {
           makeJob({ state: "active", leaseExpiresAt: T + 10 }),
           makeJob({ state: "waiting", leaseExpiresAt: T - 50 }),
         );
-        expect((await store.findExpiredLeases(T, 10)).map((j) => j.id)).toEqual([early!.id, late!.id]);
-        expect((await store.findExpiredLeases(T, 1)).map((j) => j.id)).toEqual([early!.id]);
+        expect((await system.findExpiredLeases(T, 10)).map((j) => j.id)).toEqual([early!.id, late!.id]);
+        expect((await system.findExpiredLeases(T, 1)).map((j) => j.id)).toEqual([early!.id]);
       });
 
       // Releasing is a clean hand-back, not a failure, so the attempt it used is given back.
@@ -1107,9 +1128,9 @@ export function describeStoreContract(spec: StoreSpec): void {
         await child([q!.id]);
         await child([[p!.id, "continue"], q!.id]);
         await store.completeJob(p!.id, "p", null, T);
-        expect(await store.reconcileBlocked(T, 100)).toEqual({ jobs: [], flowOutcomes: [] });
+        expect(await system.reconcileBlocked(T, 100)).toEqual({ jobs: [], flowOutcomes: [] });
         await store.markDead(q!.id, "q", "e", T);
-        expect(await store.reconcileBlocked(T, 100)).toEqual({ jobs: [], flowOutcomes: [] });
+        expect(await system.reconcileBlocked(T, 100)).toEqual({ jobs: [], flowOutcomes: [] });
       });
 
       it.each(["blocked", "delayed", "waiting", "active"] as JobState[])(
@@ -1121,11 +1142,11 @@ export function describeStoreContract(spec: StoreSpec): void {
           const kid = makeJob({ state, runAt: T + 1000, leaseToken: state === "active" ? "k" : null });
           await store.insertJobs([kid], [], [parent!, other!].map((p) => ({ childId: kid.id, parentId: p.id, onFailure: "fail" as const })));
           expect((await get(kid.id)).state).toBe(state);
-          expect(await store.deleteFinishedBefore(T, 10)).toBe(0);
+          expect(await system.deleteFinishedBefore(T, 10)).toBe(0);
           expect(await get(parent!.id)).toEqual(parent);
 
           await store.cancelJob(kid.id, T + 5);
-          expect(await store.deleteFinishedBefore(T, 10)).toBe(1); // the parent; the kid finished after the cutoff
+          expect(await system.deleteFinishedBefore(T, 10)).toBe(1); // the parent; the kid finished after the cutoff
           expect(await store.getJob(parent!.id)).toBeUndefined();
           // The edge outlives the parent, so the kid can never be retried without it.
           expect((await store.listDependencies(kid.id)).map((d) => d.jobId).sort()).toEqual([parent!.id, other!.id].sort());
@@ -1139,7 +1160,7 @@ export function describeStoreContract(spec: StoreSpec): void {
         const [parent] = await insert(makeJob({ state: "completed", finishedAt: T - 10 }));
         const kid = makeJob({ state: "dead", finishedAt: T - 10 });
         await store.insertJobs([kid], [], [{ childId: kid.id, parentId: parent!.id, onFailure: "fail" }]);
-        expect(await store.deleteFinishedBefore(T, 10)).toBe(1);
+        expect(await system.deleteFinishedBefore(T, 10)).toBe(1);
         expect(await get(kid.id)).toEqual(kid);
       });
     });
@@ -1230,7 +1251,7 @@ export function describeStoreContract(spec: StoreSpec): void {
           [outsideFail.id, "cancelled"],
           [outsideContinue.id, "waiting"],
         ]);
-        expect(res!.flowOutcomes).toEqual([{ flowId: "f", event: "flow.failed", reason: "cancelled", jobId: null, at: T + 9, dispatchedAt: null }]);
+        expect(res!.flowOutcomes).toEqual([{ tenantId: DEFAULT_TENANT, flowId: "f", event: "flow.failed", reason: "cancelled", jobId: null, at: T + 9, dispatchedAt: null }]);
         expect(await store.cancelFlow("f", T + 10)).toEqual({ jobs: [], dependents: [], flowOutcomes: [] });
         expect(await store.cancelFlow("nope", T)).toBeUndefined();
       });
@@ -1286,7 +1307,7 @@ export function describeStoreContract(spec: StoreSpec): void {
           const [a, b] = await flowOf({}, {});
           expect((await store.completeJob(a!.id, "t", null, T + 1))!.flowOutcomes).toEqual([]);
           const res = await store.completeJob(b!.id, "t", null, T + 2);
-          const outcome = { flowId: "fv", event: "flow.completed", reason: null, jobId: null, at: T + 2, dispatchedAt: null };
+          const outcome = { tenantId: DEFAULT_TENANT, flowId: "fv", event: "flow.completed", reason: null, jobId: null, at: T + 2, dispatchedAt: null };
           expect(res!.flowOutcomes).toEqual([outcome]);
           expect(await store.getFlowOutcome("fv")).toEqual(outcome);
           expect(await store.getFlowOutcome("other")).toBeUndefined();
@@ -1295,7 +1316,7 @@ export function describeStoreContract(spec: StoreSpec): void {
         it("records flow.failed when a job dies, and nothing more after that", async () => {
           const [a, b, c] = await flowOf({}, {}, {});
           expect((await store.markDead(a!.id, "t", "boom", T + 1))!.flowOutcomes).toEqual([
-            { flowId: "fv", event: "flow.failed", reason: "dead", jobId: a!.id, at: T + 1, dispatchedAt: null },
+            { tenantId: DEFAULT_TENANT, flowId: "fv", event: "flow.failed", reason: "dead", jobId: a!.id, at: T + 1, dispatchedAt: null },
           ]);
           expect((await store.cancelJob(b!.id, T + 2))!.flowOutcomes).toEqual([]);
           expect((await store.completeJob(c!.id, "t", null, T + 3))!.flowOutcomes).toEqual([]);
@@ -1307,11 +1328,11 @@ export function describeStoreContract(spec: StoreSpec): void {
           await store.completeJob(a!.id, "t", null, T);
           const hook = makeWebhook();
           await store.insertWebhook(hook);
-          expect(await store.listPendingFlowOutcomes(10)).toEqual([expect.objectContaining({ flowId: "fv" })]);
+          expect(await system.listPendingFlowOutcomes(10)).toEqual([expect.objectContaining({ flowId: "fv" })]);
           expect(await store.claimFlowOutcome("fv", T + 5, [makeDelivery(hook.id)])).toBe(true);
           expect(await store.claimFlowOutcome("fv", T + 6, [makeDelivery(hook.id)])).toBe(false);
           expect(await store.listDeliveries(hook.id, 10)).toHaveLength(1);
-          expect(await store.listPendingFlowOutcomes(10)).toEqual([]);
+          expect(await system.listPendingFlowOutcomes(10)).toEqual([]);
           expect((await store.getFlowOutcome("fv"))!.dispatchedAt).toBe(T + 5);
           expect(await store.claimFlowOutcome("nope", T, [])).toBe(false);
         });
@@ -1329,7 +1350,7 @@ export function describeStoreContract(spec: StoreSpec): void {
             await store.insertFlow({ id, jobs: [j], dependencies: [], events: [] });
             await store.completeJob(j.id, "t", null, T + 10 - i);
           }
-          expect((await store.listPendingFlowOutcomes(2)).map((o) => o.flowId)).toEqual(["f3", "f2"]);
+          expect((await system.listPendingFlowOutcomes(2)).map((o) => o.flowId)).toEqual(["f3", "f2"]);
         });
 
         it("retention deletes a verdict once its flow has no jobs left, and not before", async () => {
@@ -1337,16 +1358,16 @@ export function describeStoreContract(spec: StoreSpec): void {
           await store.completeJob(done!.id, "t", null, T - 100);
           await store.markDead(dead!.id, "t", "boom", T - 100);
           // The verdict is old enough, but the dead job is kept, so the verdict must stay.
-          expect(await store.deleteFinishedBefore(T, 10)).toBe(1);
+          expect(await system.deleteFinishedBefore(T, 10)).toBe(1);
           expect(await store.getJob(done!.id)).toBeUndefined();
           expect(await store.getFlowOutcome("fv")).toBeDefined();
 
           const [other] = flowJobs("gone", { state: "active", leaseToken: "t" });
           await store.insertFlow({ id: "gone", jobs: [other!], dependencies: [], events: [] });
           await store.completeJob(other!.id, "t", null, T - 100);
-          expect(await store.deleteFinishedBefore(T - 200, 10)).toBe(0); // too recent
+          expect(await system.deleteFinishedBefore(T - 200, 10)).toBe(0); // too recent
           expect(await store.getFlowOutcome("gone")).toBeDefined();
-          expect(await store.deleteFinishedBefore(T, 10)).toBe(1);
+          expect(await system.deleteFinishedBefore(T, 10)).toBe(1);
           expect(await store.getFlowOutcome("gone")).toBeUndefined();
         });
       });
@@ -1384,7 +1405,7 @@ export function describeStoreContract(spec: StoreSpec): void {
           makeJob({ state: "delayed", runAt: T + 1 }),
           makeJob({ state: "waiting", runAt: T - 1 }),
         );
-        expect(await store.promoteDelayed(T, 100)).toBe(2);
+        expect(await system.promoteDelayed(T, 100)).toBe(2);
         expect(await get(due!.id)).toMatchObject({ state: "waiting", updatedAt: T, runAt: T - 1 });
         expect((await get(exactlyDue!.id)).state).toBe("waiting");
         expect((await get(future!.id)).state).toBe("delayed");
@@ -1393,9 +1414,9 @@ export function describeStoreContract(spec: StoreSpec): void {
 
       it("promotes at most `limit` jobs per call", async () => {
         await insert(...Array.from({ length: 5 }, () => makeJob({ state: "delayed", runAt: T - 1 })));
-        expect(await store.promoteDelayed(T, 3)).toBe(3);
-        expect(await store.promoteDelayed(T, 3)).toBe(2);
-        expect(await store.promoteDelayed(T, 3)).toBe(0);
+        expect(await system.promoteDelayed(T, 3)).toBe(3);
+        expect(await system.promoteDelayed(T, 3)).toBe(2);
+        expect(await system.promoteDelayed(T, 3)).toBe(0);
       });
     });
 
@@ -1408,7 +1429,7 @@ export function describeStoreContract(spec: StoreSpec): void {
           makeJob({ state: "cancelled", finishedAt: T - 10 }),
           makeJob({ state: "dead", finishedAt: T - 10 }),
         );
-        expect(await store.deleteFinishedBefore(T, 100)).toBe(2);
+        expect(await system.deleteFinishedBefore(T, 100)).toBe(2);
         expect(await store.getJob(completed!.id)).toBeUndefined();
         expect(await store.getJob(cancelled!.id)).toBeUndefined();
         expect(await store.getJob(dead!.id)).toEqual(dead);
@@ -1422,20 +1443,20 @@ export function describeStoreContract(spec: StoreSpec): void {
           makeJob({ state: "delayed" }),
           makeJob({ state: "active" }),
         );
-        expect(await store.deleteFinishedBefore(T, 100)).toBe(0);
+        expect(await system.deleteFinishedBefore(T, 100)).toBe(0);
         for (const j of kept) expect(await store.getJob(j.id)).toBeDefined();
       });
 
       it("deletes at most `limit` jobs per call", async () => {
         await insert(...Array.from({ length: 5 }, () => makeJob({ state: "completed", finishedAt: T - 1 })));
-        expect(await store.deleteFinishedBefore(T, 2)).toBe(2);
-        expect(await store.deleteFinishedBefore(T, 10)).toBe(3);
+        expect(await system.deleteFinishedBefore(T, 2)).toBe(2);
+        expect(await system.deleteFinishedBefore(T, 10)).toBe(3);
       });
 
       it("deletes the jobs' event history with them", async () => {
         const [j] = await insert(makeJob({ state: "completed", finishedAt: T - 1 }));
         await store.appendJobEvent(j!.id, "completed", null, T - 1);
-        await store.deleteFinishedBefore(T, 10);
+        await system.deleteFinishedBefore(T, 10);
         expect(await store.listJobEvents(j!.id)).toEqual([]);
       });
     });
@@ -1537,9 +1558,24 @@ export function describeStoreContract(spec: StoreSpec): void {
         expect(await store.getScheduleByName("nope")).toBeUndefined();
       });
 
-      it("rejects a duplicate name", async () => {
+      it("rejects a duplicate name with a ConflictError", async () => {
         await store.insertSchedule(makeSchedule({ name: "nightly" }));
-        await expect(store.insertSchedule(makeSchedule({ name: "nightly" }))).rejects.toThrow();
+        await expect(store.insertSchedule(makeSchedule({ name: "nightly" }))).rejects.toThrow(new ConflictError("schedule nightly already exists"));
+        expect(await store.listSchedules()).toHaveLength(1);
+      });
+
+      it("rejects a rename to a name another schedule has with a ConflictError, changing nothing", async () => {
+        const a = makeSchedule({ name: "a" });
+        await store.insertSchedule(a);
+        await store.insertSchedule(makeSchedule({ name: "b" }));
+        await expect(store.updateSchedule(a.id, { name: "b", enabled: false })).rejects.toThrow(new ConflictError("schedule b already exists"));
+        expect(await store.getSchedule(a.id)).toEqual(a);
+      });
+
+      it("of two inserts of one name at once, exactly one succeeds and the other is a ConflictError", async () => {
+        const results = await Promise.allSettled([store.insertSchedule(makeSchedule({ name: "race" })), store.insertSchedule(makeSchedule({ name: "race" }))]);
+        expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+        expect((results.find((r) => r.status === "rejected") as PromiseRejectedResult).reason).toBeInstanceOf(ConflictError);
       });
 
       it("updates every field except id and createdAt", async () => {
@@ -1576,7 +1612,7 @@ export function describeStoreContract(spec: StoreSpec): void {
 
       describe("fireSchedule", () => {
         const due = (over: Partial<Schedule> = {}) => makeSchedule({ cron: "* * * * *", timezone: "UTC", nextRunAt: T, payload: { p: 1 }, ...over });
-        const fire = (s: Schedule, job: Job, over: Partial<Parameters<Store["fireSchedule"]>[0]> = {}) =>
+        const fire = (s: Schedule, job: Job, over: Partial<Parameters<TenantStore["fireSchedule"]>[0]> = {}) =>
           store.fireSchedule({ scheduleId: s.id, slot: s.nextRunAt, cron: s.cron, timezone: s.timezone, nextRunAt: T + 60_000, now: T + 5, job, ...over });
         const jobsOf = async (s: Schedule) => (await store.listJobs({ scheduleId: s.id })).items.map((j) => j.id);
 
@@ -1672,8 +1708,8 @@ export function describeStoreContract(spec: StoreSpec): void {
         await store.insertSchedule(exactly);
         await store.insertSchedule(makeSchedule({ nextRunAt: T + 1 }));
         await store.insertSchedule(makeSchedule({ nextRunAt: T - 100, enabled: false }));
-        expect((await store.findDueSchedules(T, 10)).map((s) => s.id)).toEqual([sooner.id, later.id, exactly.id]);
-        expect((await store.findDueSchedules(T, 1)).map((s) => s.id)).toEqual([sooner.id]);
+        expect((await system.findDueSchedules(T, 10)).map((s) => s.id)).toEqual([sooner.id, later.id, exactly.id]);
+        expect((await system.findDueSchedules(T, 1)).map((s) => s.id)).toEqual([sooner.id]);
       });
     });
 
@@ -1728,14 +1764,15 @@ export function describeStoreContract(spec: StoreSpec): void {
         await store.insertDelivery(never);
         await store.insertDelivery(makeDelivery(a.id, { status: "succeeded", nextAttemptAt: null }));
         await store.insertDelivery(makeDelivery(b.id, { status: "failed", nextAttemptAt: null }));
-        expect(await store.findPendingDeliveries(10)).toEqual([sooner, never, later]);
-        expect(await store.findPendingDeliveries(1)).toEqual([sooner]);
+        const withTenant = (d: WebhookDelivery) => ({ ...d, tenantId: DEFAULT_TENANT });
+        expect(await system.findPendingDeliveries(10)).toEqual([sooner, never, later].map(withTenant));
+        expect(await system.findPendingDeliveries(1)).toEqual([sooner].map(withTenant));
         await store.updateDelivery({ ...sooner, status: "succeeded", nextAttemptAt: null });
-        expect(await store.findPendingDeliveries(10)).toEqual([never, later]);
+        expect(await system.findPendingDeliveries(10)).toEqual([never, later].map(withTenant));
       });
 
       it("finds no pending deliveries when there are none", async () => {
-        expect(await store.findPendingDeliveries(10)).toEqual([]);
+        expect(await system.findPendingDeliveries(10)).toEqual([]);
       });
 
       it("deletes a webhook's deliveries with it", async () => {
@@ -1749,6 +1786,33 @@ export function describeStoreContract(spec: StoreSpec): void {
       it("refuses deliveries for a webhook that does not exist", async () => {
         await expect(store.insertDelivery(makeDelivery("nope"))).rejects.toThrow();
       });
+
+      it("keeps a previous secret and when it stops signing", async () => {
+        const w = makeWebhook({ previousSecret: "whsec_old", previousSecretExpiresAt: T + 5 });
+        await store.insertWebhook(w);
+        expect(await store.getWebhook(w.id)).toEqual(w);
+      });
+
+      it("rotates a secret in one statement: the current one becomes the previous one until the given time", async () => {
+        const w = makeWebhook({ secret: "whsec_one" });
+        await store.insertWebhook(w);
+        expect(await store.rotateWebhookSecret(w.id, "whsec_two", T + 1000)).toEqual({ ...w, secret: "whsec_two", previousSecret: "whsec_one", previousSecretExpiresAt: T + 1000 });
+        // Rotating again keeps only the secret it replaces.
+        expect(await store.rotateWebhookSecret(w.id, "whsec_three", T + 2000)).toMatchObject({ secret: "whsec_three", previousSecret: "whsec_two", previousSecretExpiresAt: T + 2000 });
+        // Without a grace period the previous secret is dropped.
+        expect(await store.rotateWebhookSecret(w.id, "whsec_four", null)).toMatchObject({ secret: "whsec_four", previousSecret: null, previousSecretExpiresAt: null });
+        expect(await store.getWebhook(w.id)).toMatchObject({ secret: "whsec_four", previousSecret: null });
+        expect(await store.rotateWebhookSecret("nope", "whsec_x", T)).toBeUndefined();
+      });
+
+      it("of two rotations at once, each replaces the secret the other left: none is lost half-way", async () => {
+        const w = makeWebhook({ secret: "whsec_start" });
+        await store.insertWebhook(w);
+        await Promise.all([store.rotateWebhookSecret(w.id, "whsec_a", T + 1), store.rotateWebhookSecret(w.id, "whsec_b", T + 1)]);
+        const after = (await store.getWebhook(w.id))!;
+        // One ran first: the other's previous secret is the first one's new secret.
+        expect([["whsec_a", "whsec_b"], ["whsec_b", "whsec_a"]]).toContainEqual([after.previousSecret, after.secret]);
+      });
     });
 
     describe("api tokens", () => {
@@ -1757,8 +1821,8 @@ export function describeStoreContract(spec: StoreSpec): void {
         const t0 = makeToken({ createdAt: T });
         await store.insertToken(t1);
         await store.insertToken(t0);
-        expect(await store.findTokenByHash(t1.hash)).toEqual(t1);
-        expect(await store.findTokenByHash("nope")).toBeUndefined();
+        expect(await system.findTokenByHash(t1.hash)).toEqual(t1);
+        expect(await system.findTokenByHash("nope")).toBeUndefined();
         expect(await store.listTokens()).toEqual([t0, t1]);
       });
 
@@ -1773,14 +1837,60 @@ export function describeStoreContract(spec: StoreSpec): void {
         expect(await store.revokeToken(t.id, T + 1)).toBe(true);
         expect(await store.revokeToken(t.id, T + 2)).toBe(false);
         expect(await store.revokeToken("nope", T)).toBe(false);
-        expect((await store.findTokenByHash(t.hash))?.revokedAt).toBe(T + 1);
+        expect((await system.findTokenByHash(t.hash))?.revokedAt).toBe(T + 1);
       });
 
       it("records when a token was last used", async () => {
         const t = makeToken();
         await store.insertToken(t);
         await store.touchToken(t.id, T + 99);
-        expect((await store.findTokenByHash(t.hash))?.lastUsedAt).toBe(T + 99);
+        expect((await system.findTokenByHash(t.hash))?.lastUsedAt).toBe(T + 99);
+      });
+
+      it("keeps an expiry and the token that replaced it", async () => {
+        const t = makeToken({ expiresAt: T + 60_000, replacedBy: "token-x" });
+        await store.insertToken(t);
+        expect(await system.findTokenByHash(t.hash)).toEqual(t);
+      });
+
+      it("rotates: marks the old token replaced, brings its expiry forward (never later), and inserts the new one", async () => {
+        const old = makeToken({ expiresAt: null });
+        const capped = makeToken({ expiresAt: T + 10 });
+        await store.insertToken(old);
+        await store.insertToken(capped);
+        const next = makeToken();
+        expect(await store.rotateToken(old.id, next, T + 500, T)).toBe(true);
+        expect(await system.findTokenByHash(old.hash)).toEqual({ ...old, replacedBy: next.id, expiresAt: T + 500 });
+        expect(await system.findTokenByHash(next.hash)).toEqual(next);
+        const next2 = makeToken();
+        expect(await store.rotateToken(capped.id, next2, T + 500, T)).toBe(true);
+        expect((await system.findTokenByHash(capped.hash))?.expiresAt).toBe(T + 10);
+      });
+
+      it("does not rotate a token that is revoked, expired, already rotated or missing, and then inserts nothing", async () => {
+        const revoked = makeToken({ revokedAt: T - 1 });
+        const expired = makeToken({ expiresAt: T });
+        const rotated = makeToken({ replacedBy: "token-y" });
+        for (const t of [revoked, expired, rotated]) await store.insertToken(t);
+        for (const id of [revoked.id, expired.id, rotated.id, "nope"]) {
+          const replacement = makeToken();
+          expect(await store.rotateToken(id, replacement, T + 1, T)).toBe(false);
+          expect(await system.findTokenByHash(replacement.hash)).toBeUndefined();
+        }
+      });
+
+      it("of two rotations of one token at once, exactly one succeeds: one new token, not two", async () => {
+        const t = makeToken();
+        await store.insertToken(t);
+        const a = makeToken();
+        const b = makeToken();
+        const results = await Promise.all([store.rotateToken(t.id, a, T + 1, T), store.rotateToken(t.id, b, T + 1, T)]);
+        expect(results.filter(Boolean)).toHaveLength(1);
+        const winner = results[0] ? a : b;
+        const loser = results[0] ? b : a;
+        expect((await system.findTokenByHash(t.hash))?.replacedBy).toBe(winner.id);
+        expect(await system.findTokenByHash(loser.hash)).toBeUndefined();
+        expect(await store.listTokens()).toHaveLength(2);
       });
     });
 
@@ -1927,7 +2037,7 @@ export function describeStoreContract(spec: StoreSpec): void {
         await staleCallChangesNothing(async (old) => {
           const reaped = await store.expireLease({ id: old.id, leaseToken: old.leaseToken, leaseExpiresAt: old.leaseExpiresAt!, now: T + 1001, error: "lease expired", retryAt: T + 1001, event: null });
           expect(reaped?.job.state).toBe("delayed");
-          expect(await store.promoteDelayed(T + 1001, 10)).toBe(1);
+          expect(await system.promoteDelayed(T + 1001, 10)).toBe(1);
           expect((await claimFrom(["q"], { now: T + 1001 }))?.id).toBe(old.id);
         });
       });
@@ -1971,7 +2081,7 @@ export function describeStoreContract(spec: StoreSpec): void {
         const unfinished = (await store.listJobs({})).items.filter((j) => j.uniqueKey === "k" && j.state === "waiting");
         expect(unfinished).toHaveLength(1);
         expect(inserted.status).toBe("fulfilled");
-        const holder = (inserted as PromiseFulfilledResult<Awaited<ReturnType<Store["insertJobs"]>>>).value.jobs[0]!;
+        const holder = (inserted as PromiseFulfilledResult<Awaited<ReturnType<TenantStore["insertJobs"]>>>).value.jobs[0]!;
         expect(holder.id).toBe(unfinished[0]!.id);
         if (retried.status === "fulfilled") {
           // The retry landed first: the insert got the revived job back.
@@ -2060,7 +2170,7 @@ export function describeStoreContract(spec: StoreSpec): void {
         await store.insertFlow({ id: "fc", jobs, dependencies: [], events: [] });
         const results = await Promise.all(jobs.map((j, i) => store.completeJob(j.id, `t${i}`, null, T + 1)));
         const verdicts = results.flatMap((r) => r!.flowOutcomes);
-        expect(verdicts).toEqual([{ flowId: "fc", event: "flow.completed", reason: null, jobId: null, at: T + 1, dispatchedAt: null }]);
+        expect(verdicts).toEqual([{ tenantId: DEFAULT_TENANT, flowId: "fc", event: "flow.completed", reason: null, jobId: null, at: T + 1, dispatchedAt: null }]);
         expect(await store.getFlowOutcome("fc")).toEqual(verdicts[0]);
       });
     });
@@ -2078,25 +2188,25 @@ export function describeStoreContract(spec: StoreSpec): void {
         expect((await store.listTokens()).map((t) => t.id)).toEqual(sorted);
         for (const id of ids) await store.insertDelivery(makeDelivery("a-1", { id: `d-${id}`, createdAt: T, nextAttemptAt: T }));
         expect((await store.listDeliveries("a-1", 10)).map((d) => d.id)).toEqual(sorted.map((id) => `d-${id}`).reverse());
-        expect((await store.findPendingDeliveries(10)).map((d) => d.id)).toEqual(sorted.map((id) => `d-${id}`));
-        expect((await store.findPendingDeliveries(1)).map((d) => d.id)).toEqual(["d-a-1"]);
+        expect((await system.findPendingDeliveries(10)).map((d) => d.id)).toEqual(sorted.map((id) => `d-${id}`));
+        expect((await system.findPendingDeliveries(1)).map((d) => d.id)).toEqual(["d-a-1"]);
       });
 
       it("expired leases and due schedules", async () => {
         for (const id of ids) await store.insertJob(makeJob({ id, state: "active", leaseToken: id, leaseExpiresAt: T - 1 }));
-        expect((await store.findExpiredLeases(T, 10)).map((j) => j.id)).toEqual(sorted);
-        expect((await store.findExpiredLeases(T, 2)).map((j) => j.id)).toEqual(sorted.slice(0, 2));
+        expect((await system.findExpiredLeases(T, 10)).map((j) => j.id)).toEqual(sorted);
+        expect((await system.findExpiredLeases(T, 2)).map((j) => j.id)).toEqual(sorted.slice(0, 2));
         for (const id of ids) await store.insertSchedule(makeSchedule({ id, name: `s-${id}`, nextRunAt: T }));
-        expect((await store.findDueSchedules(T, 10)).map((x) => x.id)).toEqual(sorted);
-        expect((await store.findDueSchedules(T, 1)).map((x) => x.id)).toEqual(["a-1"]);
+        expect((await system.findDueSchedules(T, 10)).map((x) => x.id)).toEqual(sorted);
+        expect((await system.findDueSchedules(T, 1)).map((x) => x.id)).toEqual(["a-1"]);
       });
 
       it("the promoter's and retention's batches", async () => {
         for (const id of ids) await store.insertJob(makeJob({ id: `p-${id}`, state: "delayed", runAt: T - 1 }));
-        expect(await store.promoteDelayed(T, 1)).toBe(1);
+        expect(await system.promoteDelayed(T, 1)).toBe(1);
         expect((await get("p-a-1")).state).toBe("waiting");
         for (const id of ids) await store.insertJob(makeJob({ id: `r-${id}`, state: "completed", finishedAt: T - 1 }));
-        expect(await store.deleteFinishedBefore(T, 1)).toBe(1);
+        expect(await system.deleteFinishedBefore(T, 1)).toBe(1);
         expect(await store.getJob("r-a-1")).toBeUndefined();
         expect(await store.getJob("r-a-2")).toBeDefined();
       });
@@ -2204,7 +2314,7 @@ export function describeStoreContract(spec: StoreSpec): void {
         expect(await claimFrom(["q"], { now: MAX_RUN_AT - 1 })).toBeUndefined();
         const leased = (await claimFrom(["q"], { now: MAX_RUN_AT, leaseExpiresAt: MAX_RUN_AT }))!;
         expect(leased.id).toBe(latest!.id);
-        expect(await store.findExpiredLeases(MAX_RUN_AT, 10)).toEqual([]);
+        expect(await system.findExpiredLeases(MAX_RUN_AT, 10)).toEqual([]);
         const lost = { id: latest!.id, leaseToken: leased.leaseToken, now: MAX_RUN_AT, error: "x", retryAt: MAX_RUN_AT, event: null };
         expect(await store.expireLease({ ...lost, leaseExpiresAt: MAX_RUN_AT - 1 })).toBeUndefined();
         expect((await store.expireLease({ ...lost, leaseExpiresAt: MAX_RUN_AT }))?.job.state).toBe("delayed");
@@ -2219,7 +2329,7 @@ export function describeStoreContract(spec: StoreSpec): void {
       const enqueue = (over: Partial<EnqueueRequest> = {}) => conveyor.enqueue({ queue: "q", name: "x", ...over });
 
       beforeEach(() => {
-        conveyor = new Conveyor({ store, clock: new ManualClock(T) });
+        conveyor = new Conveyor({ store: system, clock: new ManualClock(T) });
         broker = new Broker(conveyor, { random: () => 0.5 });
       });
 

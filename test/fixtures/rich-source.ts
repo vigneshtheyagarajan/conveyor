@@ -44,12 +44,12 @@ export async function richSource(file: string) {
   const running = await conveyor.enqueue({ queue: "run", name: "x" });
   const lease = (await broker.claim(["run"], "old-worker"))!;
   const schedule = await new Scheduler(conveyor).create({ name: "nightly", queue: "sched", jobName: "report", cron: "* * * * *", payload: { p: 1 } });
-  await store.insertWebhook({ id: "hook-1", url: "https://example.test/h", secret: "s3cret", events: ["*"], queues: [], enabled: true, createdAt: T });
-  await store.insertWebhook({ id: "hook-2", url: "https://example.test/off", secret: "x", events: ["job.dead"], queues: ["q"], enabled: false, createdAt: T });
-  await store.insertDelivery({ id: "del-1", webhookId: "hook-1", event: "job.completed", body: "{}", status: "pending", attempts: 1, lastStatusCode: 503, lastError: "HTTP 503", nextAttemptAt: T + 5, createdAt: T, updatedAt: T });
-  await store.insertDelivery({ id: "del-2", webhookId: "hook-1", event: "job.dead", body: "{}", status: "failed", attempts: 5, lastStatusCode: null, lastError: "timeout", nextAttemptAt: null, createdAt: T, updatedAt: T });
-  await store.insertToken({ id: "tok-1", name: "ci", hash: "h1", scopes: ["jobs:read", "admin"], createdAt: T, lastUsedAt: T + 1, revokedAt: null });
-  await store.insertToken({ id: "tok-2", name: "old", hash: "h2", scopes: ["workers"], createdAt: T, lastUsedAt: null, revokedAt: T + 2 });
+  await conveyor.store.insertWebhook({ id: "hook-1", url: "https://example.test/h", secret: "s3cret", events: ["*"], queues: [], enabled: true, createdAt: T, previousSecret: "old-s3cret", previousSecretExpiresAt: T + 86_400_000 });
+  await conveyor.store.insertWebhook({ id: "hook-2", url: "https://example.test/off", secret: "x", events: ["job.dead"], queues: ["q"], enabled: false, createdAt: T, previousSecret: null, previousSecretExpiresAt: null });
+  await conveyor.store.insertDelivery({ id: "del-1", webhookId: "hook-1", event: "job.completed", body: "{}", status: "pending", attempts: 1, lastStatusCode: 503, lastError: "HTTP 503", nextAttemptAt: T + 5, createdAt: T, updatedAt: T });
+  await conveyor.store.insertDelivery({ id: "del-2", webhookId: "hook-1", event: "job.dead", body: "{}", status: "failed", attempts: 5, lastStatusCode: null, lastError: "timeout", nextAttemptAt: null, createdAt: T, updatedAt: T });
+  await conveyor.store.insertToken({ id: "tok-1", name: "ci", hash: "h1", scopes: ["jobs:read", "admin"], createdAt: T, lastUsedAt: T + 1, revokedAt: null, expiresAt: T + 3_600_000, replacedBy: "tok-2" });
+  await conveyor.store.insertToken({ id: "tok-2", name: "old", hash: "h2", scopes: ["workers"], createdAt: T, lastUsedAt: null, revokedAt: T + 2, expiresAt: null, replacedBy: null });
   await store.close();
   return { waiting, delayed, flow, done, doomed, dependent, running, lease, schedule };
 }

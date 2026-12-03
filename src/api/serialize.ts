@@ -1,4 +1,5 @@
-import type { ApiToken, Flow, Job, LinkedJob, Schedule, Webhook } from "../core/types.js";
+import type { ApiToken, AuditEntry, Flow, Job, LinkedJob, Schedule, Webhook } from "../core/types.js";
+import type { Tenant } from "../core/tenant.js";
 
 const iso = (ms: number | null) => (ms == null ? null : new Date(ms).toISOString());
 
@@ -46,7 +47,11 @@ export function flowView(f: Flow) {
   return { id: f.id, status: f.status, outcome, counts: f.counts, jobs: f.jobs.map(jobView), edges: f.edges };
 }
 
-export function scheduleView(s: Schedule) {
+// Rows carry their tenantId. A tenant route only ever shows the token's own tenant's rows, so the
+// views that copy a whole row leave it out.
+
+export function scheduleView(schedule: Schedule) {
+  const { tenantId: _tenant, ...s } = schedule;
   return {
     ...s,
     nextRunAt: iso(s.nextRunAt),
@@ -56,18 +61,35 @@ export function scheduleView(s: Schedule) {
   };
 }
 
-/** The secret is only returned when the webhook is created. */
+/** The secret is only returned when the webhook is created or its secret rotated; the previous secret never. */
 export function webhookView(w: Webhook, includeSecret = false) {
-  const { secret, ...rest } = w;
-  return { ...rest, createdAt: iso(w.createdAt), ...(includeSecret ? { secret } : {}) };
+  const { secret, previousSecret: _previous, previousSecretExpiresAt, tenantId: _tenant, ...rest } = w;
+  return {
+    ...rest,
+    createdAt: iso(w.createdAt),
+    // When the previous secret stops signing (null: there is none).
+    previousSecretExpiresAt: iso(previousSecretExpiresAt ?? null),
+    ...(includeSecret ? { secret } : {}),
+  };
 }
 
 export function tokenView(t: ApiToken) {
-  const { hash: _hash, ...rest } = t;
+  const { hash: _hash, tenantId: _tenant, ...rest } = t;
   return {
     ...rest,
     createdAt: iso(t.createdAt),
     lastUsedAt: iso(t.lastUsedAt),
     revokedAt: iso(t.revokedAt),
+    expiresAt: iso(t.expiresAt ?? null),
+    replacedBy: t.replacedBy ?? null,
   };
+}
+
+export function tenantView(t: Tenant) {
+  return { id: t.id, name: t.name, status: t.status, quotas: t.quotas, createdAt: iso(t.createdAt), updatedAt: iso(t.updatedAt) };
+}
+
+/** An audit entry: ids only (token id, never a secret; no bodies). */
+export function auditView(e: AuditEntry) {
+  return { id: e.id, tenantId: e.tenantId, actor: e.actor, action: e.action, targetId: e.targetId, at: iso(e.at), requestId: e.requestId };
 }

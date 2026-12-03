@@ -2,10 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { Conveyor } from "../core/conveyor.js";
 import { ConflictError, NotFoundError, ValidationError } from "../core/errors.js";
 import type { Logger } from "../core/logger.js";
-import type { OverlapPolicy, Schedule } from "../core/types.js";
+import { LIBRARY_ACTOR, type AuditActor, type OverlapPolicy, type Schedule } from "../core/types.js";
 import type { SchedulePatch } from "../storage/store.js";
 import type { Json } from "../util/json.js";
-import { NAME_PATTERN } from "../util/validate.js";
+import { checkJsonSize, NAME_PATTERN } from "../util/validate.js";
 import { isValidTimezone, nextRun, parseCron, upcomingRuns } from "./cron.js";
 
 export interface ScheduleInput {
@@ -57,7 +57,8 @@ export class Scheduler {
   /** Fire all due schedules once. Returns the ids of jobs enqueued. */
   async tick(): Promise<string[]> {
     const now = this.conveyor.clock.now();
-    const due = await this.store.findDueSchedules(now, 100);
+    // Across tenants: each schedule fires as its own tenant (see fire).
+    const due = await this.conveyor.system.findDueSchedules(now, 100);
     const fired: string[] = [];
     for (const schedule of due) {
       // One broken schedule must not stop the others. It stays due and is retried next tick.
@@ -78,14 +79,16 @@ export class Scheduler {
    * edit made while the tick runs is kept.
    */
   private async fire(schedule: Schedule): Promise<string | null> {
-    const now = this.conveyor.clock.now();
-    const job = await this.conveyor.buildJob({
+    // The schedule's tenant: its queue settings, its store, its job.
+    const owner = this.conveyor.sibling(schedule.tenantId);
+    const now = owner.clock.now();
+    const job = await owner.buildJob({
       queue: schedule.queue,
       name: schedule.jobName,
       payload: schedule.payload,
       scheduleId: schedule.id,
     });
-    const outcome = await this.store.fireSchedule({
+    const outcome = await owner.store.fireSchedule({
       scheduleId: schedule.id,
       slot: schedule.nextRunAt,
       cron: schedule.cron,
@@ -105,12 +108,17 @@ export class Scheduler {
       this.logger.info("skipping run; previous run still in progress", { schedule: schedule.name });
       return null;
     }
-    this.conveyor.announceEnqueued(job);
-    this.conveyor.events.emit("schedule.fired", schedule.id, job.id);
+    if (outcome === "quota") {
+      this.logger.warn("skipping run; the tenant is at its job quota", { schedule: schedule.name, tenant: schedule.tenantId });
+      return null;
+    }
+    owner.announceEnqueued(job);
+    owner.events.emit("schedule.fired", schedule.id, job.id, owner.tenant);
     return job.id;
   }
 
-  async create(input: ScheduleInput): Promise<Schedule> {
+  /** `actor`: who is making the change, for the audit log (default: code using the library). */
+  async create(input: ScheduleInput, actor: AuditActor = LIBRARY_ACTOR): Promise<Schedule> {
     this.validate(input);
     if (await this.store.getScheduleByName(input.name)) {
       throw new ConflictError(`schedule ${input.name} already exists`);
@@ -118,6 +126,7 @@ export class Scheduler {
     const now = this.conveyor.clock.now();
     const timezone = input.timezone ?? "UTC";
     const schedule: Schedule = {
+      tenantId: this.conveyor.tenant,
       id: randomUUID(),
       name: input.name,
       queue: input.queue,
@@ -133,7 +142,7 @@ export class Scheduler {
       createdAt: now,
       updatedAt: now,
     };
-    await this.store.insertSchedule(schedule);
+    await this.store.insertSchedule(schedule, { actor, action: "schedule.create", targetId: schedule.id, at: now });
     return schedule;
   }
 
@@ -142,7 +151,7 @@ export class Scheduler {
    * timing changes), so an edit never puts back values a concurrent tick or edit has changed,
    * such as the next slot after one that just fired.
    */
-  async update(id: string, patch: Partial<ScheduleInput>): Promise<Schedule> {
+  async update(id: string, patch: Partial<ScheduleInput>, actor: AuditActor = LIBRARY_ACTOR): Promise<Schedule> {
     const current = await this.get(id);
     const merged = {
       name: patch.name ?? current.name,
@@ -166,7 +175,7 @@ export class Scheduler {
       if (patch[key] !== undefined) Object.assign(changes, { [key]: merged[key] });
     }
     if (timingChanged) changes.nextRunAt = nextRun(merged.cron, now, merged.timezone);
-    if (!(await this.store.updateSchedule(id, changes))) throw new NotFoundError(`schedule ${id} not found`);
+    if (!(await this.store.updateSchedule(id, changes, { actor, action: "schedule.update", targetId: id, at: now }))) throw new NotFoundError(`schedule ${id} not found`);
     return this.get(id);
   }
 
@@ -185,8 +194,8 @@ export class Scheduler {
     return this.store.listSchedules();
   }
 
-  async remove(id: string): Promise<void> {
-    if (!(await this.store.deleteSchedule(id))) throw new NotFoundError(`schedule ${id} not found`);
+  async remove(id: string, actor: AuditActor = LIBRARY_ACTOR): Promise<void> {
+    if (!(await this.store.deleteSchedule(id, { actor, action: "schedule.delete", targetId: id, at: this.conveyor.clock.now() }))) throw new NotFoundError(`schedule ${id} not found`);
   }
 
   /** Enqueue a run now without changing the schedule's timing. */
@@ -198,7 +207,7 @@ export class Scheduler {
       payload: s.payload,
       scheduleId: s.id,
     });
-    this.conveyor.events.emit("schedule.fired", s.id, job.id);
+    this.conveyor.events.emit("schedule.fired", s.id, job.id, this.conveyor.tenant);
     return job.id;
   }
 
@@ -223,5 +232,7 @@ export class Scheduler {
     if (input.overlap && input.overlap !== "allow" && input.overlap !== "skip") {
       throw new ValidationError("overlap must be 'allow' or 'skip'");
     }
+    // Every run enqueues this payload, so it is held to the same limit as an enqueued job's.
+    checkJsonSize(input.payload, "payload", this.conveyor.config.maxPayloadBytes);
   }
 }

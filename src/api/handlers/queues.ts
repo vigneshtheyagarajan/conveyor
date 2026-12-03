@@ -1,16 +1,15 @@
-import type { Conveyor } from "../../core/conveyor.js";
 import { asObject, bool, int } from "../../util/validate.js";
-import type { Router } from "../router.js";
+import { actorOf, tenantOf, type Router } from "../router.js";
 
-export function registerQueueRoutes(router: Router, conveyor: Conveyor): void {
-  router.get("/v1/queues", async () => ({ body: { items: await conveyor.listQueues() } }), "jobs:read");
+export function registerQueueRoutes(router: Router): void {
+  router.get("/v1/queues", async (ctx) => ({ body: { items: await tenantOf(ctx).conveyor.listQueues() } }), "jobs:read");
 
-  router.get("/v1/queues/:name", async ({ params }) => ({ body: await conveyor.queueStats(params.name!) }), "jobs:read");
+  router.get("/v1/queues/:name", async (ctx) => ({ body: await tenantOf(ctx).conveyor.queueStats(ctx.params.name!) }), "jobs:read");
 
   router.put(
     "/v1/queues/:name",
-    async ({ params, body }) => {
-      const o = asObject(body);
+    async (ctx) => {
+      const o = asObject(ctx.body);
       const patch = {
         concurrency: int(o, "concurrency", { min: 0 }),
         rateLimitMax: int(o, "rateLimitMax", { min: 0 }),
@@ -19,17 +18,17 @@ export function registerQueueRoutes(router: Router, conveyor: Conveyor): void {
         paused: bool(o, "paused"),
       };
       const clean = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
-      return { body: await conveyor.updateQueue(params.name!, clean) };
+      return { body: await tenantOf(ctx).conveyor.updateQueue(ctx.params.name!, clean, actorOf(ctx)) };
     },
     "admin",
   );
 
-  router.post("/v1/queues/:name/pause", async ({ params }) => ({ body: await conveyor.pause(params.name!) }), "admin");
-  router.post("/v1/queues/:name/resume", async ({ params }) => ({ body: await conveyor.resume(params.name!) }), "admin");
+  router.post("/v1/queues/:name/pause", async (ctx) => ({ body: await tenantOf(ctx).conveyor.pause(ctx.params.name!, actorOf(ctx)) }), "admin");
+  router.post("/v1/queues/:name/resume", async (ctx) => ({ body: await tenantOf(ctx).conveyor.resume(ctx.params.name!, actorOf(ctx)) }), "admin");
 
   router.post(
     "/v1/queues/:name/retry-dead",
-    async ({ params }) => ({ body: await conveyor.retryDead(params.name!) }),
+    async (ctx) => ({ body: await tenantOf(ctx).conveyor.retryDead(ctx.params.name!) }),
     "jobs:write",
   );
 }

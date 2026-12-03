@@ -11,6 +11,7 @@ import { Conveyor } from "../src/core/conveyor.js";
 import { SqliteStore } from "../src/storage/sqlite-store.js";
 import { HandlerRegistry } from "../src/worker/handlers.js";
 import { Worker } from "../src/worker/worker.js";
+import { DEFAULT_TENANT } from "../src/core/tenant.js";
 
 export interface BenchWorkerOptions {
   queue: string;
@@ -44,7 +45,7 @@ await go;
 stdin.close();
 
 worker.start();
-while ((await store.countJobs(opts.queue)).completed < opts.total) await new Promise((r) => setTimeout(r, 20));
+while ((await store.forTenant(DEFAULT_TENANT).countJobs(opts.queue)).completed < opts.total) await new Promise((r) => setTimeout(r, 20));
 await worker.stop();
 await store.close();
 process.stdout.write(`runs ${runs}\n`);

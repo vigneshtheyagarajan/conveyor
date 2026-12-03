@@ -53,6 +53,7 @@
     "test:coverage": "vitest run --coverage",
     "bench": "tsx bench/throughput.ts",
     "stress": "tsx stress/run.ts",
+    "audit:sql": "tsx scripts/sql-audit.ts",
     "clean": "rm -rf dist coverage"
   },
   "devDependencies": {

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ALL_EVENTS, EventBus } from "../../src/core/events.js";
 import type { Job } from "../../src/core/types.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
 const job = { id: "j1", queue: "q" } as Job;
 
@@ -28,9 +29,9 @@ describe("EventBus", () => {
     const bus = new EventBus();
     const fn = vi.fn();
     const off = bus.on("queue.paused", fn);
-    bus.emit("queue.paused", "q");
+    bus.emit("queue.paused", "q", DEFAULT_TENANT);
     off();
-    bus.emit("queue.paused", "q");
+    bus.emit("queue.paused", "q", DEFAULT_TENANT);
     expect(fn).toHaveBeenCalledOnce();
   });
 
@@ -61,12 +62,12 @@ describe("EventBus", () => {
     const seen: unknown[][] = [];
     const off = bus.onAny((event, ...args) => seen.push([event, ...args]));
     bus.emit("job.enqueued", job);
-    bus.emit("schedule.fired", "s1", "j1");
+    bus.emit("schedule.fired", "s1", "j1", DEFAULT_TENANT);
     off();
     bus.emit("job.enqueued", job);
     expect(seen).toEqual([
       ["job.enqueued", job],
-      ["schedule.fired", "s1", "j1"],
+      ["schedule.fired", "s1", "j1", DEFAULT_TENANT],
     ]);
   });
 
@@ -132,7 +133,7 @@ describe("EventBus with async listeners", () => {
     bus.onAny(async () => {
       throw new Error("any broke");
     });
-    bus.emit("queue.paused", "q");
+    bus.emit("queue.paused", "q", DEFAULT_TENANT);
     await settle();
     expect(unhandled).not.toHaveBeenCalled();
     expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: "any broke" }), "queue.paused");

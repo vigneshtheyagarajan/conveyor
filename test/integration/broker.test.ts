@@ -5,6 +5,7 @@ import { LeaseLostError, NotFoundError, UnrecoverableError, ValidationError } fr
 import type { EventName } from "../../src/core/events.js";
 import type { SqliteStore } from "../../src/storage/sqlite-store.js";
 import { legacyJobId, manualClock, setup } from "../helpers.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
 /** Record every event as [name, jobId-or-arg, ...rest]. */
 function recordEvents(conveyor: Conveyor) {
@@ -62,7 +63,7 @@ describe("claim order", () => {
     const delayed = await conveyor.enqueue({ queue: "q", name: "x", delayMs: 100 });
     clock.advance(200);
     const later = await conveyor.enqueue({ queue: "q", name: "x" });
-    await conveyor.store.promoteDelayed(clock.now(), 10);
+    await conveyor.system.promoteDelayed(clock.now(), 10);
     expect(await claimAll(broker, ["q"])).toEqual([delayed.id, later.id]);
   });
 
@@ -90,8 +91,8 @@ describe("a database with job ids from before the FIFO change", () => {
     for (const id of oldIds) {
       const job = await conveyor.enqueue({ queue: "q", name: "x" });
       const row = { ...job, id, runAt: oldAt, createdAt: oldAt, updatedAt: oldAt };
-      (conveyor.store as SqliteStore).db.prepare("DELETE FROM job_events WHERE job_id = ?").run(job.id);
-      (conveyor.store as SqliteStore).db.prepare("DELETE FROM jobs WHERE id = ?").run(job.id);
+      (conveyor.system as SqliteStore).db.prepare("DELETE FROM job_events WHERE job_id = ?").run(job.id);
+      (conveyor.system as SqliteStore).db.prepare("DELETE FROM jobs WHERE id = ?").run(job.id);
       await conveyor.store.insertJob(row);
     }
     const newIds: string[] = [];
@@ -154,11 +155,11 @@ describe("delayed jobs", () => {
     expect(job).toMatchObject({ state: "delayed", runAt: clock.now() + 5000 });
 
     clock.advance(4999);
-    expect(await conveyor.store.promoteDelayed(clock.now(), 10)).toBe(0);
+    expect(await conveyor.system.promoteDelayed(clock.now(), 10)).toBe(0);
     expect(await broker.claim(["q"], "w")).toBeUndefined();
 
     clock.advance(1);
-    expect(await conveyor.store.promoteDelayed(clock.now(), 10)).toBe(1);
+    expect(await conveyor.system.promoteDelayed(clock.now(), 10)).toBe(1);
     expect((await broker.claim(["q"], "w"))?.job.id).toBe(job.id);
   });
 
@@ -195,10 +196,10 @@ describe("retries with backoff", () => {
       expect(events).toContainEqual(["job.retrying", job.id, `fail ${attempt}`, delay]);
 
       clock.advance(delay - 1);
-      await conveyor.store.promoteDelayed(clock.now(), 10);
+      await conveyor.system.promoteDelayed(clock.now(), 10);
       expect(await broker.claim(["q"], "w")).toBeUndefined();
       clock.advance(1);
-      await conveyor.store.promoteDelayed(clock.now(), 10);
+      await conveyor.system.promoteDelayed(clock.now(), 10);
     }
 
     const last = await broker.claim(["q"], "w");
@@ -230,7 +231,7 @@ describe("retries with backoff", () => {
       const lease = await broker.claim(["q"], "w");
       expect((await broker.fail(job.id, lease!.token, "e")).runAt).toBe(clock.now() + delay);
       clock.advance(delay);
-      await conveyor.store.promoteDelayed(clock.now(), 10);
+      await conveyor.system.promoteDelayed(clock.now(), 10);
     }
   });
 
@@ -248,7 +249,7 @@ describe("retries with backoff", () => {
     const clock = manualClock();
     const { conveyor, broker } = await setup({ clock });
     const job = await conveyor.enqueue({ queue: "q", name: "x" });
-    (conveyor.store as SqliteStore).db.prepare("UPDATE jobs SET backoff = NULL WHERE id = ?").run(job.id);
+    (conveyor.system as SqliteStore).db.prepare("UPDATE jobs SET backoff = NULL WHERE id = ?").run(job.id);
     const lease = await broker.claim(["q"], "w");
     expect(lease!.job.backoff).toBeNull();
     expect((await broker.fail(job.id, lease!.token, "e")).runAt).toBe(clock.now() + 750);
@@ -335,7 +336,7 @@ describe("progress", () => {
     let lease = await broker.claim(["q"], "w");
     await broker.progress(job.id, lease!.token, 0.9);
     await broker.fail(job.id, lease!.token, "e");
-    await conveyor.store.promoteDelayed(conveyor.clock.now(), 10);
+    await conveyor.system.promoteDelayed(conveyor.clock.now(), 10);
     lease = await broker.claim(["q"], "w");
     expect(lease!.job.progress).toBe(0);
   });
@@ -447,8 +448,8 @@ describe("queue controls", () => {
     await conveyor.resume("a");
     expect((await broker.claim(["a"], "w"))?.job.id).toBe(a.id);
     expect(events.filter(([e]) => e.startsWith("queue."))).toEqual([
-      ["queue.paused", "a"],
-      ["queue.resumed", "a"],
+      ["queue.paused", "a", DEFAULT_TENANT],
+      ["queue.resumed", "a", DEFAULT_TENANT],
     ]);
   });
 

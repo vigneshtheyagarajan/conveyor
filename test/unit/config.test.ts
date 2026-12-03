@@ -30,6 +30,17 @@ describe("loadConfig", () => {
       databaseIdleInTransactionTimeoutMs: 60_000,
       autoMigrate: true,
       databaseListen: true,
+      maxResultBytes: 262_144,
+      insecureDisableAuth: false,
+      allowedHosts: [],
+      webhookAllowPrivate: false,
+      webhookRequireHttps: false,
+      httpHeadersTimeoutMs: 10_000,
+      httpRequestTimeoutMs: 30_000,
+      httpKeepAliveTimeoutMs: 5_000,
+      httpMaxConnections: 1000,
+      cursorSecret: null,
+      auditRetentionMs: 90 * 24 * 60 * 60 * 1000,
     });
   });
 
@@ -55,6 +66,16 @@ describe("loadConfig", () => {
       CONVEYOR_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS: "5000",
       CONVEYOR_AUTO_MIGRATE: "false",
       CONVEYOR_DATABASE_LISTEN: "false",
+      CONVEYOR_MAX_RESULT_BYTES: "2048",
+      CONVEYOR_ALLOWED_HOSTS: "queue.internal, Conveyor.Example.com",
+      CONVEYOR_WEBHOOK_ALLOW_PRIVATE: "true",
+      CONVEYOR_WEBHOOK_REQUIRE_HTTPS: "1",
+      CONVEYOR_HTTP_HEADERS_TIMEOUT_MS: "2000",
+      CONVEYOR_HTTP_REQUEST_TIMEOUT_MS: "4000",
+      CONVEYOR_HTTP_KEEP_ALIVE_TIMEOUT_MS: "1000",
+      CONVEYOR_HTTP_MAX_CONNECTIONS: "50",
+      CONVEYOR_CURSOR_SECRET: "0123456789abcdef0123456789abcdef",
+      CONVEYOR_AUDIT_RETENTION_MS: "0",
     });
     expect(config).toEqual({
       dbPath: "/data/q.db",
@@ -77,7 +98,50 @@ describe("loadConfig", () => {
       databaseIdleInTransactionTimeoutMs: 5000,
       autoMigrate: false,
       databaseListen: false,
+      maxResultBytes: 2048,
+      insecureDisableAuth: false,
+      allowedHosts: ["queue.internal", "Conveyor.Example.com"],
+      webhookAllowPrivate: true,
+      webhookRequireHttps: true,
+      httpHeadersTimeoutMs: 2000,
+      httpRequestTimeoutMs: 4000,
+      httpKeepAliveTimeoutMs: 1000,
+      httpMaxConnections: 50,
+      cursorSecret: "0123456789abcdef0123456789abcdef",
+      auditRetentionMs: 0,
     });
+  });
+
+  it("refuses a cursor secret shorter than 32 characters", () => {
+    expect(() => loadConfig({ CONVEYOR_CURSOR_SECRET: "short" })).toThrow("CONVEYOR_CURSOR_SECRET must be at least 32 characters");
+  });
+
+  describe("CONVEYOR_INSECURE_DISABLE_AUTH (the development opt-in)", () => {
+    it.each(["127.0.0.1", "127.1.2.3", "localhost", "::1", "[::1]"])("is accepted when listening on %s", (host) => {
+      expect(loadConfig({ CONVEYOR_INSECURE_DISABLE_AUTH: "true", CONVEYOR_HOST: host }).insecureDisableAuth).toBe(true);
+    });
+
+    it.each(["0.0.0.0", "::", "10.0.0.5", "192.168.1.2", "conveyor.example.com"])("is refused when listening on %s", (host) => {
+      expect(() => loadConfig({ CONVEYOR_INSECURE_DISABLE_AUTH: "true", CONVEYOR_HOST: host })).toThrow(
+        `CONVEYOR_INSECURE_DISABLE_AUTH is only allowed when listening on a loopback address (localhost, 127.0.0.1, ::1), not ${host}`,
+      );
+    });
+
+    it("is refused when --host (an override) moves the server off loopback", () => {
+      expect(() => loadConfig({ CONVEYOR_INSECURE_DISABLE_AUTH: "true" }, { host: "0.0.0.0" })).toThrow("only allowed when listening on a loopback address");
+    });
+
+    it("is off unless set, and only takes true or false", () => {
+      expect(loadConfig({}).insecureDisableAuth).toBe(false);
+      expect(() => loadConfig({ CONVEYOR_INSECURE_DISABLE_AUTH: "yes" })).toThrow("CONVEYOR_INSECURE_DISABLE_AUTH must be true or false, got yes");
+    });
+  });
+
+  it("refuses a headers timeout longer than the request timeout, and an empty host list", () => {
+    expect(() => loadConfig({ CONVEYOR_HTTP_HEADERS_TIMEOUT_MS: "5000", CONVEYOR_HTTP_REQUEST_TIMEOUT_MS: "1000" })).toThrow(
+      "httpHeadersTimeoutMs (5000) must not be longer than httpRequestTimeoutMs (1000)",
+    );
+    expect(() => loadConfig({ CONVEYOR_ALLOWED_HOSTS: " , " })).toThrow("CONVEYOR_ALLOWED_HOSTS must list host names");
   });
 
   it("lets explicit overrides win over the environment", () => {

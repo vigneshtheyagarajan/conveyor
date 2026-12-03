@@ -12,6 +12,7 @@ import { connectPg } from "../../src/storage/postgres/pg-db.js";
 import { tempDir, withoutNodeWarnings } from "../helpers.js";
 import { TEST_DATABASE_URL } from "../store-specs.js";
 import { testSchema } from "../pg-schemas.js";
+import { TABLES } from "../../src/storage/transfer.js";
 
 const CLI = fileURLToPath(new URL("../../src/cli/index.ts", import.meta.url));
 const MAKE = fileURLToPath(new URL("../fixtures/make-rich-source.ts", import.meta.url));
@@ -65,7 +66,8 @@ describe.runIf(TEST_DATABASE_URL)("moving from SQLite to PostgreSQL with the CLI
     const imp = await run(CLI, ["import", dump], pg);
     expect({ code: imp.code, stderr: imp.stderr.split("\n")[0] }).toEqual({ code: 0, stderr: expect.stringContaining("note: 1 job was active") });
     expect(imp.stdout).toContain("imported and verified");
-    for (const table of ["queues", "webhooks", "api_tokens", "schedules", "jobs", "job_dependencies", "job_events", "flow_events", "webhook_deliveries"]) {
+    // Every table the export carries, tenants, system tokens and the audit log included.
+    for (const table of TABLES.map((t) => t.name)) {
       expect(imp.stdout).toMatch(new RegExp(`${table}\\s+\\d+\\s+\\d+\\s+[0-9a-f]{16}… same\\s+ok`));
     }
     console.log(`[transfer] conveyor import ${dump}\n${imp.stdout}`);

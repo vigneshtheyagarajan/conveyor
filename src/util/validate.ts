@@ -53,3 +53,35 @@ export function strArray(o: Obj, key: string): string[] | undefined {
 }
 
 export const NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
+
+/** The most queues one claim (POST /v1/leases, Broker.claim, a Worker) may name. */
+export const MAX_CLAIM_QUEUES = 100;
+
+/**
+ * The queues of a claim, checked: 1 to MAX_CLAIM_QUEUES valid queue names, duplicates dropped.
+ * Each named queue costs a settings read and a lock, so an unbounded list is a denial of service.
+ */
+export function claimQueues(queues: unknown): string[] {
+  if (!Array.isArray(queues) || queues.length === 0) throw new ValidationError("queues must be a non-empty array of queue names");
+  if (queues.length > MAX_CLAIM_QUEUES) throw new ValidationError(`queues can list at most ${MAX_CLAIM_QUEUES} queues, got ${queues.length}`);
+  for (const q of queues) {
+    if (typeof q !== "string" || !NAME_PATTERN.test(q)) throw new ValidationError(`invalid queue name ${JSON.stringify(q)}`);
+  }
+  return [...new Set(queues as string[])];
+}
+
+/**
+ * The size of a value as stored (bytes of its JSON), checked against `limit`. A value that can't
+ * be written as JSON (nested too deeply, a BigInt, a cycle) is a ValidationError too, not a crash.
+ */
+export function checkJsonSize(value: unknown, what: string, limit: number): number {
+  let json: string | undefined;
+  try {
+    json = JSON.stringify(value ?? null);
+  } catch (err) {
+    throw new ValidationError(`${what} can't be stored as JSON: ${err instanceof RangeError ? "nested too deeply" : (err as Error).message}`);
+  }
+  const size = Buffer.byteLength(json ?? "null");
+  if (size > limit) throw new ValidationError(`${what} is ${size} bytes; limit is ${limit}`);
+  return size;
+}

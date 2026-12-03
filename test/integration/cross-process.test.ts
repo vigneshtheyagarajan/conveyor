@@ -16,6 +16,7 @@ import { SqliteStore } from "../../src/storage/sqlite-store.js";
 import type { RaceLogLine, RaceRole } from "../fixtures/race-roles.js";
 import { tempDir } from "../helpers.js";
 import { killAll, readJsonLines, runTogether, spawnTs } from "../process-harness.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
 const CHILD = fileURLToPath(new URL("../fixtures/race-roles.ts", import.meta.url));
 
@@ -54,7 +55,7 @@ describe("unique keys across processes", () => {
         { ...base, bulk: true },
       ]);
 
-      const jobs = (await store.listJobs({ queue: "q", limit: 500 })).items;
+      const jobs = (await store.forTenant(DEFAULT_TENANT).listJobs({ queue: "q", limit: 500 })).items;
       const byKey = new Map<string, string[]>();
       for (const j of jobs) byKey.set(j.uniqueKey!, [...(byKey.get(j.uniqueKey!) ?? []), j.id]);
       // One job per key in the database...
@@ -65,7 +66,7 @@ describe("unique keys across processes", () => {
       expect(got).toHaveLength(3 * keys.length);
       expect(got.filter((l) => byKey.get(l.key)?.[0] !== l.jobId)).toEqual([]);
       // One "enqueued" event per job: the callers that got an existing job back created nothing.
-      for (const j of jobs) expect((await store.listJobEvents(j.id)).filter((e) => e.type === "enqueued")).toHaveLength(1);
+      for (const j of jobs) expect((await store.forTenant(DEFAULT_TENANT).listJobEvents(j.id)).filter((e) => e.type === "enqueued")).toHaveLength(1);
       await store.close();
     },
     60_000,

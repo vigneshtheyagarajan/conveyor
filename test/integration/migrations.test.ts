@@ -9,6 +9,7 @@ import { SqliteStore } from "../../src/storage/sqlite-store.js";
 import { SCHEMA_VERSION } from "../../src/storage/store.js";
 import { ManualClock } from "../../src/util/clock.js";
 import { tempDir } from "../helpers.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
 const T = Date.UTC(2026, 0, 5, 12, 0, 0);
 const LATEST = MIGRATIONS.length;
@@ -55,6 +56,8 @@ const OLD_JOB = {
 };
 
 const EXPECTED_OLD_JOB: Job = {
+  // Every row written before tenants existed is the default tenant's (migration 11).
+  tenantId: DEFAULT_TENANT,
   id: "job-old",
   queue: "emails",
   name: "send",
@@ -83,13 +86,19 @@ const EXPECTED_OLD_JOB: Job = {
   terminatedBy: null,
 };
 
-function insertRow(db: DatabaseSync, table: string, row: Record<string, string | number | null>) {
+function insertRawRow(db: DatabaseSync, table: string, row: Record<string, string | number | null>) {
   const cols = Object.keys(row);
   db.prepare(`INSERT INTO ${table} (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`).run(...Object.values(row));
 }
 
+/** The tables migration 11 gave a tenant_id. */
+const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens"];
+
 /** Seed one of everything that exists at `version`. */
 function seed(db: DatabaseSync, version: number) {
+  // From version 11 on, a row must name its tenant (the triggers refuse it otherwise).
+  const insertRow = (d: DatabaseSync, table: string, row: Record<string, string | number | null>) =>
+    insertRawRow(d, table, version >= 11 && TENANT_TABLES.includes(table) ? { ...row, tenant_id: "default" } : row);
   if (version >= 1) {
     insertRow(db, "jobs", OLD_JOB);
     insertRow(db, "jobs", { ...OLD_JOB, id: "job-done", state: "completed", result: '{"ok":true}', finished_at: T, last_error: null });
@@ -169,16 +178,30 @@ function seed(db: DatabaseSync, version: number) {
     insertRow(db, "jobs", { ...OLD_JOB, id: "job-child", state: "blocked", flow_id: "flow-1", flow_key: "child" });
     insertRow(db, "job_dependencies", { child_id: "job-child", parent_id: "job-old", on_failure: "continue" });
   }
+  if (version >= 10) {
+    insertRow(db, "api_tokens", {
+      id: "tok-2",
+      name: "ci",
+      hash: "def456",
+      scopes: '["jobs:read"]',
+      created_at: T - 8000,
+      last_used_at: null,
+      revoked_at: null,
+      expires_at: T + 60_000,
+      replaced_by: "tok-1",
+    });
+    db.prepare("UPDATE webhooks SET previous_secret = 'whsec_old', previous_secret_expires_at = ? WHERE id = 'hook-1'").run(T + 1000);
+  }
 }
 
 /** Check that everything seed(version) wrote reads back correctly through the Store. */
 async function expectSeededData(store: SqliteStore, version: number) {
   if (version >= 1) {
-    expect(await store.getJob("job-old")).toEqual(EXPECTED_OLD_JOB);
-    expect(await store.getJob("job-done")).toMatchObject({ state: "completed", result: { ok: true }, finishedAt: T });
+    expect(await store.forTenant(DEFAULT_TENANT).getJob("job-old")).toEqual(EXPECTED_OLD_JOB);
+    expect(await store.forTenant(DEFAULT_TENANT).getJob("job-done")).toMatchObject({ state: "completed", result: { ok: true }, finishedAt: T });
   }
   if (version >= 2) {
-    expect(await store.getQueue("emails")).toEqual({
+    expect(await store.forTenant(DEFAULT_TENANT).getQueue("emails")).toEqual({
       name: "emails",
       paused: true,
       concurrency: 4,
@@ -192,14 +215,15 @@ async function expectSeededData(store: SqliteStore, version: number) {
   if (version >= 3) {
     // The migrated job still holds its unique key: enqueueing the key again gives it back.
     const probe: Job = { ...EXPECTED_OLD_JOB, id: "probe", state: "waiting", uniqueKey: "user:1" };
-    expect((await store.insertJobs([probe], [])).jobs[0]?.id).toBe("job-unique");
-    expect((await store.listJobEvents("job-old")).map(({ type, data, at }) => ({ type, data, at }))).toEqual([
+    expect((await store.forTenant(DEFAULT_TENANT).insertJobs([probe], [])).jobs[0]?.id).toBe("job-unique");
+    expect((await store.forTenant(DEFAULT_TENANT).listJobEvents("job-old")).map(({ type, data, at }) => ({ type, data, at }))).toEqual([
       { type: "enqueued", data: { state: "delayed" }, at: T - 5000 },
       { type: "claimed", data: null, at: T - 100 },
     ]);
   }
   if (version >= 4) {
-    expect(await store.getSchedule("sched-1")).toEqual({
+    expect(await store.forTenant(DEFAULT_TENANT).getSchedule("sched-1")).toEqual({
+      tenantId: DEFAULT_TENANT,
       id: "sched-1",
       name: "nightly",
       queue: "emails",
@@ -215,10 +239,11 @@ async function expectSeededData(store: SqliteStore, version: number) {
       createdAt: T - 9000,
       updatedAt: T - 1,
     });
-    expect((await store.listJobs({ scheduleId: "sched-1" })).items.some((j) => ["delayed", "waiting", "active"].includes(j.state))).toBe(true);
+    expect((await store.forTenant(DEFAULT_TENANT).listJobs({ scheduleId: "sched-1" })).items.some((j) => ["delayed", "waiting", "active"].includes(j.state))).toBe(true);
   }
   if (version >= 5) {
-    expect(await store.getWebhook("hook-1")).toEqual({
+    expect(await store.forTenant(DEFAULT_TENANT).getWebhook("hook-1")).toEqual({
+      tenantId: DEFAULT_TENANT,
       id: "hook-1",
       url: "https://example.test/hook",
       secret: "whsec_x",
@@ -226,8 +251,11 @@ async function expectSeededData(store: SqliteStore, version: number) {
       queues: ["emails"],
       enabled: true,
       createdAt: T - 9000,
+      // Migration 10: no rotation yet for a webhook made before it.
+      previousSecret: version >= 10 ? "whsec_old" : null,
+      previousSecretExpiresAt: version >= 10 ? T + 1000 : null,
     });
-    expect(await store.listDeliveries("hook-1", 10)).toEqual([
+    expect(await store.forTenant(DEFAULT_TENANT).listDeliveries("hook-1", 10)).toEqual([
       {
         id: "del-1",
         webhookId: "hook-1",
@@ -245,6 +273,7 @@ async function expectSeededData(store: SqliteStore, version: number) {
   }
   if (version >= 6) {
     expect(await store.findTokenByHash("abc123")).toEqual({
+      tenantId: DEFAULT_TENANT,
       id: "tok-1",
       name: "ops",
       hash: "abc123",
@@ -252,11 +281,17 @@ async function expectSeededData(store: SqliteStore, version: number) {
       createdAt: T - 9000,
       lastUsedAt: T - 10,
       revokedAt: null,
+      // Migration 10: tokens made before it never expire and were never rotated.
+      expiresAt: null,
+      replacedBy: null,
     });
   }
+  if (version >= 10) {
+    expect(await store.findTokenByHash("def456")).toMatchObject({ id: "tok-2", expiresAt: T + 60_000, replacedBy: "tok-1" });
+  }
   if (version >= 9) {
-    expect(await store.getJob("job-child")).toMatchObject({ state: "blocked", flowId: "flow-1", flowKey: "child", terminatedBy: null });
-    expect(await store.listDependencies("job-child")).toEqual([{ jobId: "job-old", onFailure: "continue" }]);
+    expect(await store.forTenant(DEFAULT_TENANT).getJob("job-child")).toMatchObject({ state: "blocked", flowId: "flow-1", flowKey: "child", terminatedBy: null });
+    expect(await store.forTenant(DEFAULT_TENANT).listDependencies("job-child")).toEqual([{ jobId: "job-old", onFailure: "continue" }]);
   }
 }
 
@@ -275,7 +310,7 @@ describe("migrations", () => {
   });
 
   it("has one entry per schema version, ending at the version every backend shares", () => {
-    expect(LATEST).toBe(9);
+    expect(LATEST).toBe(11);
     expect(LATEST).toBe(SCHEMA_VERSION);
     for (const m of MIGRATIONS) expect(m.trim().length).toBeGreaterThan(0);
   });
@@ -320,10 +355,10 @@ describe("migrations", () => {
         await store.migrate();
 
         const job: Job = { ...EXPECTED_OLD_JOB, id: "job-new", uniqueKey: "k", scheduleId: "s" };
-        await store.insertJob(job);
-        await store.appendJobEvent("job-new", "enqueued", null, T);
+        await store.forTenant(DEFAULT_TENANT).insertJob(job);
+        await store.forTenant(DEFAULT_TENANT).appendJobEvent("job-new", "enqueued", null, T);
         expect(await store.migrate()).toBe(LATEST);
-        expect(await store.getJob("job-new")).toEqual(job);
+        expect(await store.forTenant(DEFAULT_TENANT).getJob("job-new")).toEqual(job);
         await expectSeededData(store, version);
       });
     });
@@ -336,7 +371,7 @@ describe("migrations", () => {
     old.close();
     store = new SqliteStore(file);
     await store.migrate();
-    expect(await store.getJob("job-old")).toMatchObject({ uniqueKey: null, scheduleId: null });
+    expect(await store.forTenant(DEFAULT_TENANT).getJob("job-old")).toMatchObject({ uniqueKey: null, scheduleId: null });
   });
 
   describe("8 -> 9 (job dependencies)", () => {
@@ -345,11 +380,11 @@ describe("migrations", () => {
       const old = createAtVersion(file, 8);
       seed(old, 8);
       // A job mid-run and a dead one, as a live v8 database would have.
-      insertRow(old, "jobs", { ...OLD_JOB, id: "job-running", state: "active", worker_id: "w1", lease_token: "tok", lease_expires_at: T + 60_000, attempts: 1 });
-      insertRow(old, "jobs", { ...OLD_JOB, id: "job-dead", state: "dead", finished_at: T - 1, last_error: "gave up" });
+      insertRawRow(old, "jobs", { ...OLD_JOB, id: "job-running", state: "active", worker_id: "w1", lease_token: "tok", lease_expires_at: T + 60_000, attempts: 1 });
+      insertRawRow(old, "jobs", { ...OLD_JOB, id: "job-dead", state: "dead", finished_at: T - 1, last_error: "gave up" });
       old.close();
       store = new SqliteStore(file);
-      expect(await store.migrate()).toBe(9);
+      expect(await store.migrate()).toBe(LATEST);
       return store;
     }
 
@@ -376,7 +411,7 @@ describe("migrations", () => {
       expect(sql).toContain("'blocked'");
       const [a, b] = ["job-unique", "job-unique-2"];
       const base = { ...EXPECTED_OLD_JOB, state: "blocked" as const, uniqueKey: "user:1" };
-      expect((await s.insertJobs([{ ...base, id: b }], [])).jobs[0]!.id).toBe(a);
+      expect((await s.forTenant(DEFAULT_TENANT).insertJobs([{ ...base, id: b }], [])).jobs[0]!.id).toBe(a);
     });
 
     it("lets new jobs depend on jobs written by the old version, and settles them as those finish", async () => {
@@ -402,7 +437,7 @@ describe("migrations", () => {
     const file = tmp.file();
     store = new SqliteStore(file);
     await store.migrate();
-    await store.insertJob({ ...EXPECTED_OLD_JOB, id: "survivor" });
+    await store.forTenant(DEFAULT_TENANT).insertJob({ ...EXPECTED_OLD_JOB, id: "survivor" });
 
     MIGRATIONS.push("CREATE TABLE half_done (x INTEGER); ALTER TABLE jobs ADD COLUMN extra TEXT; SELECT * FROM no_such_table;");
     try {
@@ -415,14 +450,14 @@ describe("migrations", () => {
     expect(tables).toEqual([]);
     const columns = (store.db.prepare("PRAGMA table_info(jobs)").all() as { name: string }[]).map((c) => c.name);
     expect(columns).not.toContain("extra");
-    expect((await store.getJob("survivor"))?.id).toBe("survivor");
+    expect((await store.forTenant(DEFAULT_TENANT).getJob("survivor"))?.id).toBe("survivor");
   });
 
   it("applies a new migration on top of existing data", async () => {
     const file = tmp.file();
     store = new SqliteStore(file);
     await store.migrate();
-    await store.insertJob({ ...EXPECTED_OLD_JOB, id: "before" });
+    await store.forTenant(DEFAULT_TENANT).insertJob({ ...EXPECTED_OLD_JOB, id: "before" });
     MIGRATIONS.push("ALTER TABLE jobs ADD COLUMN note TEXT NOT NULL DEFAULT 'n/a';");
     try {
       expect(await store.migrate()).toBe(LATEST + 1);
@@ -444,7 +479,7 @@ describe("migrations", () => {
     const file = tmp.file();
     const old = createAtVersion(file, 7);
     const job = (id: string, over: Record<string, string | number | null>) =>
-      insertRow(old, "jobs", { ...OLD_JOB, id, queue: "q", state: "waiting", last_error: null, ...over });
+      insertRawRow(old, "jobs", { ...OLD_JOB, id, queue: "q", state: "waiting", last_error: null, ...over });
     // queue q, key k1: three unfinished, none active -> keep the oldest
     job("j1a", { unique_key: "k1" });
     job("j1b", { unique_key: "k1" });
@@ -465,7 +500,7 @@ describe("migrations", () => {
     expect(await store.migrate()).toBe(LATEST);
     const after = Date.now();
 
-    const get = async (id: string) => (await store!.getJob(id))!;
+    const get = async (id: string) => (await store!.forTenant(DEFAULT_TENANT).getJob(id))!;
     for (const id of ["j1a", "j2b", "j3", "j4", "j5", "j6"]) {
       const j = await get(id);
       expect({ id, changed: j.updatedAt !== OLD_JOB.updated_at }).toEqual({ id, changed: false });
@@ -479,15 +514,15 @@ describe("migrations", () => {
       expect(j).toMatchObject({ state: "cancelled", leaseToken: null, leaseExpiresAt: null });
       expect(j.finishedAt).toBeGreaterThanOrEqual(before);
       expect(j.finishedAt).toBeLessThanOrEqual(after);
-      const [event] = await store.listJobEvents(id);
+      const [event] = await store.forTenant(DEFAULT_TENANT).listJobEvents(id);
       expect(event).toMatchObject({ type: "cancelled", data: { previousState: previous, reason: "duplicate unique key", keptJobId: kept } });
     }
     expect(await get("j2c")).toMatchObject({ state: "active", uniqueKey: null, leaseToken: "t2" });
-    expect((await store.listJobEvents("j2c"))[0]).toMatchObject({ type: "unique_key_released", data: { uniqueKey: "k2", keptJobId: "j2b" } });
+    expect((await store.forTenant(DEFAULT_TENANT).listJobEvents("j2c"))[0]).toMatchObject({ type: "unique_key_released", data: { uniqueKey: "k2", keptJobId: "j2b" } });
 
     // From now on the database itself refuses a second unfinished job with a key.
-    await expect(store.insertJob({ ...EXPECTED_OLD_JOB, id: "j7", state: "waiting", uniqueKey: "k1", queue: "q" })).rejects.toThrow(/UNIQUE/);
-    await store.insertJob({ ...EXPECTED_OLD_JOB, id: "j8", state: "completed", uniqueKey: "k1", queue: "q" });
+    await expect(store.forTenant(DEFAULT_TENANT).insertJob({ ...EXPECTED_OLD_JOB, id: "j7", state: "waiting", uniqueKey: "k1", queue: "q" })).rejects.toThrow(/UNIQUE/);
+    await store.forTenant(DEFAULT_TENANT).insertJob({ ...EXPECTED_OLD_JOB, id: "j8", state: "completed", uniqueKey: "k1", queue: "q" });
   });
 
   describe("history (schema_migrations)", () => {
@@ -529,7 +564,7 @@ describe("migrations", () => {
     // SQLite users see nothing change but the new table: a database an older release left at
     // version 9 (MIGRATIONS are byte-identical to that release's) has exactly the same schema
     // objects afterwards, plus schema_migrations, and the same user_version and data.
-    it("changes nothing in a version-9 database but adding schema_migrations", async () => {
+    it("changes nothing in a database an older release left at the latest version but adding schema_migrations", async () => {
       const file = tmp.file();
       const old = createAtVersion(file, LATEST);
       seed(old, LATEST);

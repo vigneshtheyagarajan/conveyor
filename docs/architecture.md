@@ -359,6 +359,197 @@ Both backends are at the same `SCHEMA_VERSION`. SQLite has its full history (mig
 PostgreSQL starts at a baseline that creates the version-9 schema in one step, and from then on
 every migration is added to both (`schema-parity.test.ts` compares the two schemas).
 
+### Tenants
+
+(The security view of all this, what it protects against and what it doesn't, is in
+[security.md](security.md); the upgrade from schema version 9 in [upgrading.md](upgrading.md).)
+
+Every job, dependency edge, queue setting, schedule, webhook, flow verdict and API token belongs to
+one tenant (`tenant_id`, schema version 11; rows from before are the `default` tenant's). The API
+works in each request's token's tenant, and the CLI in `--tenant` (default `default`); see "The
+API and the CLI" below.
+
+The store is split in two (`src/storage/store.ts`):
+
+- `TenantStore`, from `store.forTenant(id)`: everything that reads or writes a tenant's rows. Every
+  statement binds `tenant_id`, so an id that belongs to another tenant (a job, a flow, a schedule, a
+  webhook, a token) behaves exactly like one that doesn't exist: not found, nothing changed, and
+  the same error (a dependency on another tenant's job is "not found", not "forbidden"). The id is
+  a branded `TenantId`, so a plain string can't be passed for one. Rows handed to it carry no
+  tenant (it sets its own) or must carry its own.
+- `SystemStore` (the store itself): migrations, `forTenant`, the lookup of a token by its hash
+  (the hash is the credential; the caller then checks the token's tenant), and the sweeps that
+  maintenance, the scheduler and the webhook dispatcher run across tenants (expired leases,
+  promotion, retention, the reconcile sweep, due schedules, pending verdicts and deliveries). Every
+  row a sweep returns carries its `tenantId`, and the write that follows goes through that tenant's
+  view (`Conveyor.forTenant(row.tenantId)`), so a sweep can't act on a row as the wrong tenant.
+
+`job_events` and `webhook_deliveries` have no `tenant_id`. Each row belongs to its job or webhook
+(a foreign key, `ON DELETE CASCADE`); ids are global and a row's tenant never changes (a trigger
+refuses it), so the parent's tenant is the row's, and it can't go stale the way a copied column
+could. They are written with `INSERT ... SELECT` from the parent's row under the tenant condition
+(no parent in this tenant: nothing is written, and the call fails), read by joining the parent on
+`tenant_id`, and updated only where the parent is the tenant's. This also keeps the migration from
+rewriting `job_events`, the largest table.
+
+A dependency edge can't cross tenants: besides the store's check, a trigger on both backends
+refuses an edge whose child or parent (if it still exists) belongs to another tenant than the
+edge's.
+
+No write can land without a tenant. PostgreSQL's `tenant_id` columns are `NOT NULL` with no default
+and a `CHECK (tenant_id <> '')` (`<table>_tenant_id_not_empty`); the migration adds them with
+`DEFAULT 'default'`, which fills existing rows without rewriting the table, then drops the default. SQLite can't add a `NOT NULL` column without a default, nor drop
+one, and can't rebuild `jobs` or `webhooks` inside the migration (dropping them would fire the
+`ON DELETE CASCADE` of their history and deliveries: `PRAGMA foreign_keys` can't be turned off in a
+transaction), so there the column has the default `''` and a trigger refuses an insert that leaves
+it so. Both backends have a trigger per table that refuses any change of a row's tenant. `queues`
+and `schedules` are rebuilt in SQLite (nothing references them) for their new keys. There are no
+foreign keys on `tenant_id` (SQLite can't add them to existing tables), so both schemas stay alike.
+
+Keys and indexes lead with the tenant: `queues` is keyed by `(tenant_id, name)`, schedule names are
+unique per tenant, an unfinished job's unique key is `(tenant_id, queue, unique_key)`, and the claim,
+listing and queue indexes start with `tenant_id`, and so do the two that promotion and retention
+use to take each tenant's share (`idx_jobs_delayed`, `idx_jobs_finished`); the other sweeps'
+indexes stay across tenants. On
+PostgreSQL, advisory lock keys are `hashtext(schema, tenant, ...)` with the parts joined by `chr(1)`
+(which no schema name, tenant id, queue name or flow id can contain), and a wake-up's payload is
+`<tenant>:<queue>` (tenant ids have no `:`): a worker wakes only for its own tenant's queues.
+
+Cursors are the last job id seen, as before; a cursor from another tenant's list is only a position
+in id order, and every query it is used in binds the tenant.
+
+**Tenants that aren't there.** Tenants are rows in `tenants` (`id`, `name`, `status`: `active` or
+`suspended`), managed through the `SystemStore` (`insertTenant`, `getTenant`, `listTenants`,
+`setTenantStatus`). `forTenant(id)` stays synchronous and cheap, but the view it returns is gated
+(`src/storage/tenant-gate.ts`): every call first checks that the tenant exists and is active, and
+fails with `TenantUnavailableError` (`not_found` or `suspended`) if not. The check is cached per
+tenant for `tenantCheckMs` (default 2 s; only an `active` answer is cached, and concurrent checks
+share one lookup), so a busy tenant costs one `SELECT` per interval, not one per call. A status
+change through the same store is seen at once (`setTenantStatus` drops the cached answer); one made
+by another process is seen within `tenantCheckMs`. `Conveyor.forTenant(id)` is `async` and checks up
+front, so a caller learns at once that the tenant is missing. The sweeps skip suspended tenants'
+rows (they join `tenants` on `status = 'active'`): a suspended tenant's leases aren't reaped, its
+schedules don't fire, its retention doesn't run and its webhooks aren't sent until it is active
+again; nothing of it is deleted or changed.
+
+**Fair sweeps.** Promotion of delayed jobs and retention are bounded per run (`limit`), and a single
+tenant with a large backlog used to take the whole batch, run after run, while another tenant's due
+jobs waited. Both now take, per run, at most `tenantShare(limit, n) = max(1, ceil(limit / n))` rows
+from each of the `n` active tenants that have any due, oldest first within the tenant (SQLite: a
+loop over the tenants in one transaction; PostgreSQL: one statement, a `LATERAL` subquery per tenant,
+`FOR UPDATE SKIP LOCKED`). A run can so exceed `limit` by at most `n - 1` rows, and a tenant's due
+jobs are promoted within `ceil(backlog / share)` runs whatever the others have. The reaper, the
+reconcile sweep, due schedules, verdicts and deliveries are still taken oldest first across tenants
+(their batches are small and rarely full).
+
+**Above the store.** `Conveyor` belongs to one tenant (`conveyor.tenant`, `default` if not given);
+`forTenant(id)` returns the one `Conveyor` for that tenant, sharing the system store, clock, events
+and config. A `Worker` belongs to its broker's tenant (`worker.tenantId`, also in its status and
+log lines): it claims only that tenant's jobs, and wakes only for that tenant's queues (in process
+through the events; across processes through the `<tenant>:<queue>` payload). The rate limiter is
+keyed by tenant and queue (`acquire(tenantId, queue)`), so two tenants' queues of the same name
+have separate buckets. Every event names its tenant (jobs, flows, schedules and webhooks carry
+`tenantId`; `queue.paused`/`queue.resumed` and `schedule.fired` have it as an argument;
+`eventTenant(event, args)` reads it), and `events.forTenant(id)` is a view that delivers only that
+tenant's events: the metrics count their own tenant's, and the webhook dispatcher, which runs
+across tenants, matches an event only to webhooks of the event's tenant (a webhook with
+`queues: []`, "every queue", means every queue of its own tenant).
+
+**The API and the CLI.** A request's tenant is its token's, and nothing else's: no header,
+parameter or body field is read for it. `Authenticator.authenticate` makes one lookup per request,
+`SystemStore.findCredential(hash)`: one statement that finds a tenant's token together with its
+tenant's status (a `LEFT JOIN` on `tenants`), or a system token (`system_tokens`, a table of its
+own: system tokens belong to no tenant). Unknown, revoked or expired tokens, and a token whose
+tenant no longer exists, are `401`. A suspended tenant is `TenantUnavailableError`, which the
+server maps to `403` (`tenant_unavailable`), as it does when a suspension lands while a request is
+under way (the store's gate). Routes declare a tenant scope or `"system"`: a system token is
+`403` on every tenant route, and a tenant token (even `admin`) is `403` on a system route. The
+server then gives the handler the token's tenant's services (`TenantServices`: its `Conveyor`, a
+`Broker` sharing the server's rate limiter, a `Scheduler`, and `WebhookDispatcher.forTenant`), made
+once per tenant. The handlers use nothing else, so another tenant's id is missing the way an id
+that doesn't exist is: the same status and body, from the same code path (the store answers "not
+found" for both). System tokens are created only by the CLI (`tokens create --system`); no route
+creates one. `POST /v1/tenants/:id/tokens` mints a tenant's token.
+
+List cursors (`src/api/cursor.ts`) are `c1.<position>.<hmac>`: the position is the store's own
+cursor (a job id), and the HMAC covers the tenant, the list (route and path id) and its filters.
+A cursor from another tenant, list or filter set, an edited one, or a bare job id fails the check
+(`400`); `limit` isn't covered. The key is `CONVEYOR_CURSOR_SECRET`, or a random key per process.
+
+The CLI works in `--tenant` (default `default`) for every command that reads or changes a
+tenant's rows, and checks the tenant first (missing or suspended: an error, nothing done).
+`tenants create|list|suspend|resume|quota|usage` manage tenants, and `audit` reads a tenant's audit log; `tokens create --tenant <id>` makes a
+tenant's token and `tokens create --system` a system token. The CLI's output, JSON included, is
+unchanged (rows still don't show `tenantId`).
+
+`/metrics` is the serving process's own Conveyor's, which belongs to `default`. Only that
+tenant's tokens may read it (another tenant's `metrics` token gets `403`). Per-tenant metrics
+would need a registry per tenant.
+
+**Quotas.** A tenant's limits are columns of its `tenants` row (`max_unfinished_jobs`,
+`max_schedules`, `max_webhooks`, `max_tokens`, `max_enqueue_per_minute`; NULL is unlimited), changed
+only through the `SystemStore` (`updateTenant`), that is by system tokens and the CLI. Every write a
+quota limits checks it in its own transaction, after the write, counting its own rows; over the
+limit, it throws `QuotaExceededError` (`quota_exceeded`, 429 with the quota's name and limit) and the
+whole transaction rolls back. What keeps two writers from both taking the last slot:
+
+- SQLite: the write transaction starts with `BEGIN IMMEDIATE`, which holds the database's write
+  lock from the start. No other write lands between the count and the commit.
+- PostgreSQL: the transaction's first statement reads the tenant's quotas. If one that limits
+  this write is set, a second statement locks the tenant's row (`SELECT ... FOR UPDATE`) until the
+  transaction ends. Two such writes of one tenant take turns, and the second's count (a new
+  statement) sees the first's committed rows. The lock is taken first, before any other row or
+  advisory lock, so it can't deadlock against them. A tenant without a quota takes no lock. A
+  tenant with job quotas has its enqueues serialized on its own row (other tenants aren't
+  affected). A quota change (an `UPDATE` of the row) waits for the writes in flight.
+
+Counts are bounded: `SELECT count(*) FROM (SELECT 1 ... LIMIT limit + 1)`, through indexes that
+start with the tenant. Unfinished jobs use a partial index on `(tenant_id)` for the unfinished
+states (SQLite is told `INDEXED BY`, since without statistics it may prefer the claim index). Jobs
+created in the last minute use `(tenant_id, created_at)`. Webhooks and tokens use `(tenant_id)`, and
+schedules their `(tenant_id, name)` key. `usage()` makes the same counts without the bound.
+Unfinished jobs are counted whatever made them: enqueue (single, bulk, flow), a schedule firing,
+a retry (and the dependents it revives). A schedule at its tenant's job quota skips that run
+(`fireSchedule` returns `"quota"`) and moves on to its next slot. Claims, completions and the other
+lease calls make no quota checks.
+
+**Audit log.** `audit_log` (tenant, actor kind and token id, action, target id, time, request id)
+is written by the store in the same transaction as the change it records: the `TenantStore` and
+`SystemStore` methods that make audited changes take an optional `AuditInput`. The entry is only
+written if something changed (revoking an unknown token writes none), and it rolls back with the
+change (a write refused by a quota leaves none). Callers name the actor: the API a tenant's or the
+system's token (`actorOf`), the CLI `cli`, and code calling the library without one `library`.
+Secrets, signatures and payloads never reach it; it has no column for them. A trigger refuses
+every `UPDATE` on both backends, a CHECK refuses an empty tenant, and a trigger refuses the
+`DELETE` of an entry at or after the retention cutoff: `audit_retention` holds one row whose cutoff
+the sweep moves forward (a trigger keeps it from moving back, or the row from being deleted) in the
+transaction that deletes the older entries. Maintenance deletes entries
+older than `auditRetentionMs` in batches of 500, at most 20 batches a run, each its own statement.
+`GET /v1/audit` reads a tenant's own entries through its `TenantStore`, and a system token's
+through the `SystemStore` (every tenant's, or one's), with cursors bound to the caller and the
+filter.
+
+**Export and import.** `conveyor export` and `import` carry every table, tenants (status and
+quotas), system tokens and the audit log included. The import refuses a file with a row whose
+`tenant_id` isn't among the file's tenants (nothing in the schema ties the two together), and sets
+the identity sequences of `job_events` and `audit_log` past the highest id it imported. The
+audit log's retention cutoff (`audit_retention`) isn't exported: a restored database starts with
+the migration's cutoff (0, which refuses every delete) until its first retention sweep.
+`transfer-tenants.test.ts` round-trips a database with several tenants into PGlite and a server.
+
+**Checked by.** `test/integration/tenant-contract.ts` runs on SQLite, PGlite and a PostgreSQL
+server: every `TenantStore` method (a guard fails when one is added without a case) is called by
+tenant B with A's ids and must behave exactly as with ids that don't exist, leaving A unchanged;
+plus same names in two tenants, claims, pauses and limits, cross-tenant dependencies, schedules,
+flow verdicts and deliveries, missing and suspended tenants, and the fair sweeps.
+`postgres-races.test.ts` races two tenants on a server (claims on one queue name, a pause in one
+tenant against claims in the other, one unique key in both). `scripts/sql-audit.ts` lists every SQL
+statement in both stores with its tables and tenant condition (`docs/sql-audit.md`), and
+`test/unit/sql-audit.test.ts` fails on a statement without one (and without an explicit reason),
+on a stale exemption, and on an outdated report. `api-tenants.test.ts` covers the API: tokens
+bound to their tenant, system tokens, `/v1/tenants`, another tenant's ids on every id route against
+missing ids, cursors, and a suspended tenant's `403` on every route.
+
 ### PostgreSQL
 
 `PostgresStore` (`src/storage/postgres/`) keeps every table in its own schema (`conveyor` by
@@ -373,7 +564,7 @@ lock, and every decision that reads and then writes happens under it:
 | Guarantee | SQLite | PostgreSQL |
 | --- | --- | --- |
 | A job is leased to one worker at a time | The claim's read and update run in one `BEGIN IMMEDIATE` transaction; no other writer can run in between. | The claim picks the job with `FOR NO KEY UPDATE SKIP LOCKED` (a job another claim is taking is skipped, not waited for) and activates it with an `UPDATE` that repeats `state = 'waiting'`, which PostgreSQL re-checks against the latest row. |
-| Queue concurrency limits | Counting a queue's active jobs and activating one happen under the write lock. | Claims take a per-queue advisory lock: exclusive for a queue with a limit, so counting its active jobs and activating one can't interleave with another claim; shared for a queue without one. |
+| Queue concurrency limits | Counting a queue's active jobs and activating one happen under the write lock. | Claims take a per-queue (per tenant) advisory lock: exclusive for a queue with a limit, so counting its active jobs and activating one can't interleave with another claim; shared for a queue without one. |
 | Pause is strict (once `pauseQueue` returns, no claim from that queue commits) | Pausing waits for the write lock, so a claim that read the queue as running has already committed. | Changing a queue's settings takes the queue's advisory lock exclusively, so it waits for every claim holding it (even shared); a later claim reads the queue paused. |
 | Stale leases change nothing | Every lease call's `UPDATE` carries `state = 'active' AND lease_token = $token`, under the write lock. | The same `UPDATE`; after waiting for a concurrent change PostgreSQL re-checks the condition on the new row (the reaper's also repeats the expiry it read), so of a holder and a reaper exactly one changes the job. |
 | One unfinished job per unique key | The partial unique index, and the holder check in the same transaction as the insert or retry. | The same index, plus a transaction-scoped advisory lock per `(queue, key)` taken by everything that makes a keyed job unfinished (insert, retry, revived dependent) before it touches the index; inserts take theirs sorted, up front. Without it an `INSERT ... ON CONFLICT` and a retry's `UPDATE` could wait on each other's uncommitted index entry (a deadlock). A unique violation on retry still runs the transaction again, and the check then refuses. |
@@ -479,7 +670,7 @@ finishes.
   in-process events. With SQLite, a worker notices work that appears through another process (for
   example `conveyor enqueue`, or the API of a separate `serve`) only by polling, within `pollMs` to
   `maxPollMs` (5s by default). With PostgreSQL, every change that can make a job claimable sends a
-  NOTIFY on the schema's channel (payload: the queue) in its own transaction, so it is delivered
+  NOTIFY on the schema's channel (payload: `<tenant>:<queue>`) in its own transaction, so it is delivered
   only on commit; each process LISTENs on one connection outside the pool, and a worker wakes all
   its idle loops for one of its queues. A notification is only a hint (workers still poll, and
   after the listening connection comes back they look once, since notifications sent meanwhile

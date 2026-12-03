@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { createReadStream, createWriteStream, existsSync, readFileSync, realpathSync, type WriteStream } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, fchmodSync, openSync, readFileSync, realpathSync, type WriteStream } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Broker } from "../broker/broker.js";
@@ -14,11 +14,13 @@ import { chooseStore, createStore } from "../storage/create-store.js";
 import type { PostgresStore } from "../storage/postgres/postgres-store.js";
 import { exportSqlite, ImportMismatch, importPostgres, type ImportReport } from "../storage/transfer.js";
 import { SqliteStore } from "../storage/sqlite-store.js";
-import { createToken } from "../api/auth.js";
-import { NotFoundError } from "../core/errors.js";
+import { createSystemToken, createToken, revokeToken, rotateToken } from "../api/auth.js";
+import { NotFoundError, ValidationError } from "../core/errors.js";
+import { DEFAULT_TENANT, tenantId, type TenantId, type TenantQuotas } from "../core/tenant.js";
+import { AUDIT_ACTIONS, type AuditAction, type AuditActor, type AuditInput } from "../core/types.js";
 import { HandlerRegistry } from "../worker/handlers.js";
 import { Worker } from "../worker/worker.js";
-import { print, table } from "./output.js";
+import { cliJson, print, table } from "./output.js";
 
 const HELP = `conveyor - background job queue
 
@@ -61,13 +63,40 @@ Schedules
   schedule-add <name> --queue q --job name --cron "expr" [--tz zone] [--payload json] [--skip-overlap]
   schedule-rm <id>
 
-Tokens
-  token-create <name> --scopes jobs:read,jobs:write,workers,admin
-  tokens
+Tenants (every job, queue, schedule, webhook and token belongs to one; existing data is "default")
+  tenants [list]
+  tenants create <id> [--name "Display name"] [--max-jobs n ...]
+                                        ids: a-z, 0-9, "_" and "-", at most 63; quota options
+                                        as for tenants quota
+  tenants suspend <id> | tenants resume <id>    a suspended tenant's tokens get 403
+  tenants quota <id> [--max-jobs n] [--max-schedules n] [--max-webhooks n] [--max-tokens n]
+                     [--max-enqueue-rate n]    limits (a number, or unlimited); unset: unlimited
+  tenants usage <id>                          counts against the quotas
+
+Audit log
+  audit [--tenant id] [--limit n] [--action name]
+                                        a tenant's audit log (default: the default tenant),
+                                        newest first (default 50); actions: token.create, ...
+
+Tokens (the API refuses every request until a token exists: create the first one here)
+  tokens create <name> --scopes jobs:read,jobs:write,workers,metrics,admin [--tenant id] [--expires-in 30d]
+  tokens create <name> --system [--expires-in 30d]
+                                        a system token: manages tenants and mints their tokens
+                                        through /v1/tenants, and can't touch any tenant's jobs
+  tokens [list] [--tenant id | --system]
+  tokens revoke <id> [--tenant id | --system]
+  token-create <name> --scopes ... [--expires-in 30d]   (as tokens create)
+  token-rotate <id> [--grace 1h] [--expires-in 30d]
+                                        a new secret for the token (same name and scopes); the
+                                        old one keeps working for --grace (default: stops now)
   token-revoke <id>
+  (durations: a number with s, m, h or d)
 
 Global options
   --db <path>     SQLite database file (default $CONVEYOR_DB or ./conveyor.db)
+  --tenant <id>   the tenant a command works in (default: default), for every command that
+                  reads or changes a tenant's jobs, queues, schedules or tokens; refused by
+                  serve, migrate, export, import and tenants
 
 PostgreSQL: set CONVEYOR_DATABASE_URL=postgres://... (needs the "pg" package; --db is then an
 error). CONVEYOR_DATABASE_SCHEMA picks the schema (default conveyor).
@@ -118,8 +147,19 @@ async function run(argv: string[]): Promise<number> {
       tz: { type: "string" },
       "skip-overlap": { type: "boolean", default: false },
       scopes: { type: "string" },
+      "expires-in": { type: "string" },
+      grace: { type: "string" },
       port: { type: "string" },
       host: { type: "string" },
+      tenant: { type: "string" },
+      system: { type: "boolean", default: false },
+      name: { type: "string" },
+      "max-jobs": { type: "string" },
+      "max-schedules": { type: "string" },
+      "max-webhooks": { type: "string" },
+      "max-tokens": { type: "string" },
+      "max-enqueue-rate": { type: "string" },
+      action: { type: "string" },
     },
   });
 
@@ -142,12 +182,28 @@ async function run(argv: string[]): Promise<number> {
   };
 
   if (command === "serve") {
+    if (values.tenant !== undefined) throw new UsageError("--tenant doesn't apply to serve: the API serves every tenant, each request in its token's");
     const runtime = await createRuntime(overrides);
     await runtime.start();
     await waitForSignal();
     runtime.logger.info("shutting down");
     await runtime.stop();
     return 0;
+  }
+
+  // --tenant: the tenant a command that works on a tenant's rows uses (default: the default
+  // tenant). The commands that work on the whole database, or on tenants, don't take it.
+  const tokensSub = command === "tokens" ? (args[0] ?? "list") : undefined;
+  const systemWide = ["migrate", "export", "import", "tenants"].includes(command) || (command === "tokens" && values.system);
+  if (values.tenant !== undefined && systemWide) {
+    throw new UsageError(`--tenant doesn't apply to ${command}${values.system ? " --system" : ""}: it works on ${command === "tenants" || values.system ? "tenants, not in one" : "the whole database"}`);
+  }
+  if (values.system && !(command === "tokens")) throw new UsageError("--system only applies to tokens");
+  let tenant: TenantId = DEFAULT_TENANT;
+  try {
+    if (values.tenant !== undefined) tenant = tenantId(values.tenant);
+  } catch (err) {
+    throw new UsageError(`--tenant: ${(err as ValidationError).message}`);
   }
 
   const config = loadConfig(process.env, overrides);
@@ -157,11 +213,14 @@ async function run(argv: string[]): Promise<number> {
   if (command === "export") return exportCommand(config, { dbPathGiven, out: values.out });
   if (command === "import") return importCommand(config, { file: args[0], verifyOnly: values["verify-only"]!, json, logger });
   const { store, choice } = await createStore(config, { dbPathGiven, env: process.env, logger });
-  const conveyor = new Conveyor({ store, config, logger });
+  const conveyor = new Conveyor({ store, config, logger, tenant });
   try {
     // `conveyor migrate` migrates whatever CONVEYOR_AUTO_MIGRATE says: that is what it is for.
     if (command === "migrate") await store.migrate();
     else await conveyor.init();
+    // A tenant that doesn't exist (or is suspended) is refused before anything is done.
+    // audit reads a tenant's log as the system does: a suspended tenant's too.
+    if (!systemWide && command !== "audit") await store.assertTenant(tenant);
   } catch (err) {
     await store.close();
     throw err;
@@ -232,7 +291,7 @@ async function run(argv: string[]): Promise<number> {
         const events = await conveyor.jobEvents(id);
         if (json) print({ job, events }, true);
         else {
-          print(JSON.stringify(job, null, 2), false);
+          print(cliJson(job), false);
           print(table(events as never, ["at", "type", "data"]), false);
         }
         return 0;
@@ -286,12 +345,12 @@ async function run(argv: string[]): Promise<number> {
       }
 
       case "pause":
-        await conveyor.pause(need(args[0], "queue"));
+        await conveyor.pause(need(args[0], "queue"), CLI_ACTOR);
         print("paused", json);
         return 0;
 
       case "resume":
-        await conveyor.resume(need(args[0], "queue"));
+        await conveyor.resume(need(args[0], "queue"), CLI_ACTOR);
         print("resumed", json);
         return 0;
 
@@ -304,7 +363,7 @@ async function run(argv: string[]): Promise<number> {
             defaultMaxAttempts: num("max-attempts", { min: 1 }),
           }).filter(([, v]) => v !== undefined),
         );
-        print(await conveyor.updateQueue(need(args[0], "queue"), patch), json);
+        print(await conveyor.updateQueue(need(args[0], "queue"), patch, CLI_ACTOR), json);
         return 0;
       }
 
@@ -336,32 +395,172 @@ async function run(argv: string[]): Promise<number> {
           timezone: values.tz,
           payload: values.payload ? JSON.parse(values.payload) : null,
           overlap: values["skip-overlap"] ? "skip" : "allow",
-        });
+        }, CLI_ACTOR);
         print(json ? s : `created ${s.id}; next run ${new Date(s.nextRunAt).toISOString()}`, json);
         return 0;
       }
 
       case "schedule-rm":
-        await new Scheduler(conveyor).remove(need(args[0], "schedule id"));
+        await new Scheduler(conveyor).remove(need(args[0], "schedule id"), CLI_ACTOR);
         print("removed", json);
         return 0;
 
       case "token-create": {
         const scopes = need(values.scopes, "--scopes").split(",") as Scope[];
-        const { token, secret } = await createToken(store, need(args[0], "token name"), scopes);
-        print(json ? { id: token.id, secret } : `token ${token.id}\nsecret ${secret}\n(store the secret now; it is not shown again)`, json);
+        const now = Date.now();
+        const expiresIn = duration(values["expires-in"], "--expires-in");
+        const { token, secret } = await createToken(conveyor.store, need(args[0], "token name"), scopes, now, {
+          actor: CLI_ACTOR,
+          expiresAt: expiresIn === undefined ? null : now + expiresIn,
+        });
+        const expiry = token.expiresAt === null ? "" : `\nexpires ${new Date(token.expiresAt).toISOString()}`;
+        print(json ? { id: token.id, secret, expiresAt: token.expiresAt } : `token ${token.id}\nsecret ${secret}${expiry}\n(store the secret now; it is not shown again)`, json);
         return 0;
       }
 
       case "tokens": {
-        const tokens = (await store.listTokens()).map(({ hash: _h, ...t }) => t);
-        print(json ? tokens : table(tokens, ["id", "name", "scopes", "createdAt", "lastUsedAt", "revokedAt"]), json);
+        // tokens [list] | tokens create <name> ... | tokens revoke <id>; --system for system tokens.
+        const sub = tokensSub!;
+        const rest = sub === args[0] ? args.slice(1) : args;
+        const now = Date.now();
+        const expiresIn = duration(values["expires-in"], "--expires-in");
+        const expiresAt = expiresIn === undefined ? null : now + expiresIn;
+        if (sub === "list") {
+          if (values.system) {
+            const tokens = (await store.listSystemTokens()).map(({ hash: _h, ...t }) => t);
+            print(json ? tokens : table(tokens, ["id", "name", "createdAt", "lastUsedAt", "expiresAt", "revokedAt"]), json);
+          } else {
+            const tokens = (await conveyor.store.listTokens()).map(({ hash: _h, ...t }) => t);
+            print(json ? tokens : table(tokens, ["id", "name", "scopes", "createdAt", "lastUsedAt", "expiresAt", "revokedAt", "replacedBy"]), json);
+          }
+          return 0;
+        }
+        if (sub === "create") {
+          const name = need(rest[0], "token name");
+          if (values.system) {
+            if (values.scopes !== undefined) throw new UsageError("a system token has no scopes: it manages tenants and mints their tokens, nothing else");
+            const { token, secret } = await createSystemToken(store, name, now, { expiresAt });
+            const expiry = token.expiresAt === null ? "" : `\nexpires ${new Date(token.expiresAt).toISOString()}`;
+            print(json ? { id: token.id, kind: "system", secret, expiresAt: token.expiresAt } : `system token ${token.id}\nsecret ${secret}${expiry}\n(store the secret now; it is not shown again)`, json);
+            return 0;
+          }
+          const scopes = need(values.scopes, "--scopes").split(",") as Scope[];
+          const { token, secret } = await createToken(conveyor.store, name, scopes, now, { expiresAt, actor: CLI_ACTOR });
+          const expiry = token.expiresAt === null ? "" : `\nexpires ${new Date(token.expiresAt).toISOString()}`;
+          print(
+            json ? { id: token.id, tenantId: token.tenantId, secret, expiresAt: token.expiresAt } : `token ${token.id} (tenant ${token.tenantId})\nsecret ${secret}${expiry}\n(store the secret now; it is not shown again)`,
+            json,
+          );
+          return 0;
+        }
+        if (sub === "revoke") {
+          const id = need(rest[0], "token id");
+          if (values.system) {
+            if (!(await store.revokeSystemToken(id, now))) throw new NotFoundError(`system token ${id} not found`);
+          } else await revokeToken(conveyor.store, id, now, CLI_ACTOR);
+          print("revoked", json);
+          return 0;
+        }
+        throw new UsageError(`unknown tokens command ${sub}: use list, create or revoke`);
+      }
+
+      case "audit": {
+        // The audit log of one tenant (--tenant, default: the default tenant), newest first, read as
+        // the system does (a suspended tenant's too). Ids only: the log holds no secrets.
+        if (!(await store.getTenant(tenant))) throw new NotFoundError(`tenant ${tenant} not found`);
+        const action = values.action as AuditAction | undefined;
+        if (action !== undefined && !AUDIT_ACTIONS.includes(action)) throw new UsageError(`--action must be one of ${AUDIT_ACTIONS.join(", ")}; got "${action}"`);
+        const page = await store.listAudit({ tenantId: tenant, action, limit: num("limit", { min: 1 }) ?? 50 });
+        const rows = page.items.map((e) => ({
+          id: e.id,
+          at: new Date(e.at).toISOString(),
+          actor: e.actor.kind,
+          tokenId: e.actor.tokenId,
+          action: e.action,
+          target: e.targetId,
+          requestId: e.requestId,
+        }));
+        print(json ? rows : table(rows, ["id", "at", "actor", "tokenId", "action", "target", "requestId"]), json);
+        return 0;
+      }
+
+      case "tenants": {
+        // tenants [list] | create <id> [--name n] [quotas] | suspend <id> | resume <id> | quota <id> ... | usage <id>
+        const sub = args[0] ?? "list";
+        const now = Date.now();
+        if (sub === "list") {
+          const tenants = await store.listTenants();
+          print(json ? tenants : table(tenants.map((t) => ({ ...t, createdAt: new Date(t.createdAt).toISOString(), updatedAt: new Date(t.updatedAt).toISOString() })), ["id", "name", "status", "createdAt", "updatedAt"]), json);
+          return 0;
+        }
+        const raw = need(args[1], "tenant id");
+        let id: TenantId;
+        try {
+          id = tenantId(raw);
+        } catch (err) {
+          throw new UsageError((err as ValidationError).message);
+        }
+        const entry = (action: AuditInput["action"]): AuditInput => ({ actor: CLI_ACTOR, action, targetId: id, at: now });
+        if (sub === "create") {
+          await store.insertTenant({ id, name: values.name ?? id, status: "active", createdAt: now, updatedAt: now, quotas: quotaOptions(values) }, entry("tenant.create"));
+          print(json ? await store.getTenant(id) : `created tenant ${id}`, json);
+          return 0;
+        }
+        if (sub === "suspend" || sub === "resume") {
+          if (!(await store.setTenantStatus(id, sub === "suspend" ? "suspended" : "active", now, entry(sub === "suspend" ? "tenant.suspend" : "tenant.resume")))) {
+            throw new NotFoundError(`tenant ${id} not found`);
+          }
+          print(json ? await store.getTenant(id) : sub === "suspend" ? `suspended tenant ${id}` : `resumed tenant ${id}`, json);
+          return 0;
+        }
+        if (sub === "quota") {
+          const quotas = quotaOptions(values);
+          if (Object.keys(quotas).length === 0) {
+            throw new UsageError("tenants quota needs at least one of --max-jobs, --max-schedules, --max-webhooks, --max-tokens, --max-enqueue-rate (a number, or unlimited)");
+          }
+          const updated = await store.updateTenant(id, { quotas }, now, [entry("tenant.quota")]);
+          if (!updated) throw new NotFoundError(`tenant ${id} not found`);
+          const show = (v: number | null) => (v === null ? "unlimited" : String(v));
+          print(
+            json
+              ? updated
+              : `tenant ${id} quotas: max jobs ${show(updated.quotas.maxUnfinishedJobs)}, max schedules ${show(updated.quotas.maxSchedules)}, max webhooks ${show(updated.quotas.maxWebhooks)}, max tokens ${show(updated.quotas.maxTokens)}, max enqueue rate ${show(updated.quotas.maxEnqueuePerMinute)}/min`,
+            json,
+          );
+          return 0;
+        }
+        if (sub === "usage") {
+          const tenant = await store.getTenant(id);
+          if (!tenant) throw new NotFoundError(`tenant ${id} not found`);
+          const usage = await store.tenantUsage(id, now);
+          print(json ? { tenant: id, quotas: tenant.quotas, usage } : table(usageRows(tenant.quotas, usage), ["quota", "used", "limit"]), json);
+          return 0;
+        }
+        throw new UsageError(`unknown tenants command ${sub}: use list, create, suspend, resume, quota or usage`);
+      }
+
+      case "token-rotate": {
+        const now = Date.now();
+        const grace = duration(values.grace, "--grace");
+        const expiresIn = duration(values["expires-in"], "--expires-in");
+        const { token, secret, previous } = await rotateToken(conveyor.store, need(args[0], "token id"), now, {
+          actor: CLI_ACTOR,
+          graceSeconds: grace === undefined ? 0 : Math.ceil(grace / 1000),
+          ...(expiresIn === undefined ? {} : { expiresAt: now + expiresIn }),
+        });
+        const until = previous.expiresAt === null ? "" : new Date(previous.expiresAt).toISOString();
+        print(
+          json
+            ? { id: token.id, secret, expiresAt: token.expiresAt, previous: { id: previous.id, expiresAt: previous.expiresAt } }
+            : `token ${token.id}\nsecret ${secret}\n(store the secret now; it is not shown again)\nold token ${previous.id} stops working at ${until}`,
+          json,
+        );
         return 0;
       }
 
       case "token-revoke": {
         const id = need(args[0], "token id");
-        if (!(await store.revokeToken(id, Date.now()))) throw new NotFoundError(`token ${id} not found`);
+        await revokeToken(conveyor.store, id, Date.now(), CLI_ACTOR);
         print("revoked", json);
         return 0;
       }
@@ -375,6 +574,39 @@ async function run(argv: string[]): Promise<number> {
 }
 
 class UsageError extends Error {}
+
+/** Changes made from the CLI: an operator with database access, no token. */
+const CLI_ACTOR: AuditActor = { kind: "cli", tokenId: null, requestId: null };
+
+/** The quota options given (a number, or "unlimited" for none). */
+function quotaOptions(values: Record<string, unknown>): Partial<TenantQuotas> {
+  const flags: [string, keyof TenantQuotas][] = [
+    ["max-jobs", "maxUnfinishedJobs"],
+    ["max-schedules", "maxSchedules"],
+    ["max-webhooks", "maxWebhooks"],
+    ["max-tokens", "maxTokens"],
+    ["max-enqueue-rate", "maxEnqueuePerMinute"],
+  ];
+  const out: Partial<TenantQuotas> = {};
+  for (const [flag, key] of flags) {
+    const raw = values[flag] as string | undefined;
+    if (raw === undefined) continue;
+    out[key] = raw.trim() === "unlimited" ? null : int(raw, `--${flag}`, { min: 0 })!;
+  }
+  return out;
+}
+
+/** A tenant's usage against its quotas, as table rows. */
+function usageRows(q: TenantQuotas, u: { unfinishedJobs: number; schedules: number; webhooks: number; tokens: number; enqueuesLastMinute: number }) {
+  const limit = (v: number | null) => (v === null ? "unlimited" : v);
+  return [
+    { quota: "unfinished jobs", used: u.unfinishedJobs, limit: limit(q.maxUnfinishedJobs) },
+    { quota: "schedules", used: u.schedules, limit: limit(q.maxSchedules) },
+    { quota: "webhooks", used: u.webhooks, limit: limit(q.maxWebhooks) },
+    { quota: "tokens", used: u.tokens, limit: limit(q.maxTokens) },
+    { quota: "enqueues in the last minute", used: u.enqueuesLastMinute, limit: limit(q.maxEnqueuePerMinute) },
+  ];
+}
 
 /**
  * `conveyor migrate --status` and `--dry-run`: where the schema stands, and what `conveyor
@@ -438,7 +670,7 @@ async function exportCommand(config: ReturnType<typeof loadConfig>, opts: { dbPa
   if (!existsSync(config.dbPath)) throw new UsageError(`no SQLite database at ${config.dbPath}`);
   const { DatabaseSync } = await import("node:sqlite");
   const db = new DatabaseSync(config.dbPath, { readOnly: true });
-  const out = opts.out && opts.out !== "-" ? createWriteStream(opts.out) : process.stdout;
+  const out = opts.out && opts.out !== "-" ? privateFile(opts.out) : process.stdout;
   try {
     const footer = await exportSqlite(db, out);
     if (out !== process.stdout) await new Promise<void>((resolve, reject) => (out as WriteStream).end((err?: Error | null) => (err ? reject(err) : resolve())));
@@ -515,6 +747,32 @@ function flowTable(flow: Flow): string {
         .join(",") || null,
   }));
   return table(rows, ["key", "id", "queue", "name", "state", "dependsOn"]);
+}
+
+/**
+ * A file for writing that only its owner can read (mode 0600): an export holds webhook secrets and
+ * token hashes. The mode is set on the open descriptor too, because open() only applies it to a
+ * file it creates, and an existing file keeps its permissions.
+ */
+function privateFile(path: string): WriteStream {
+  const fd = openSync(path, "w", 0o600);
+  try {
+    fchmodSync(fd, 0o600);
+  } catch (err) {
+    createWriteStream(path, { fd }).destroy();
+    throw err;
+  }
+  return createWriteStream(path, { fd });
+}
+
+const DURATION_UNITS: Record<string, number> = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
+
+/** A duration option ("90s", "15m", "12h", "30d") in ms. */
+function duration(value: string | undefined, flag: string): number | undefined {
+  if (value === undefined) return undefined;
+  const m = /^(\d{1,9})([smhd])$/.exec(value.trim());
+  if (!m) throw new UsageError(`${flag} must be a number followed by s, m, h or d (e.g. 30d), got "${value}"`);
+  return Number(m[1]) * DURATION_UNITS[m[2]!]!;
 }
 
 /** Parse an integer option strictly: "abc", "", "1.5" and "1e3" are errors, not NaN or 0. */

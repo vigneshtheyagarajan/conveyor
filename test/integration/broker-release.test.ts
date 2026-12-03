@@ -28,7 +28,7 @@ describe("Broker.release", () => {
     }
     let lease = await broker.claim(["q"], "w");
     expect((await broker.fail(job.id, lease!.token, "first")).state).toBe("delayed");
-    await conveyor.store.promoteDelayed(conveyor.clock.now(), 10);
+    await conveyor.system.promoteDelayed(conveyor.clock.now(), 10);
     lease = await broker.claim(["q"], "w");
     expect(await broker.fail(job.id, lease!.token, "second")).toMatchObject({ state: "dead", attempts: 2 });
   });

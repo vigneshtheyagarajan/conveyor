@@ -235,19 +235,119 @@ Known limitations are listed in [docs/architecture.md](docs/architecture.md#know
 
 ## HTTP API
 
-Authentication is off until the first API token exists. After that every
-endpoint except `/health` and `/metrics` needs `Authorization: Bearer <secret>`.
+Security, in one place (threat model, tokens, tenant isolation, webhooks, limits, quotas, the
+audit log, production settings and a deployment checklist): [docs/security.md](docs/security.md).
+
+Authentication is always on: every endpoint except `/health` needs
+`Authorization: Bearer <secret>`, whether or not any token exists yet. Create the first token
+from the CLI (against the same database as `serve`; it works while `serve` runs):
 
 ```bash
-node dist/cli/index.js token-create ops --scopes admin
+node dist/cli/index.js token-create ops --scopes admin [--expires-in 90d]
 ```
 
-Scopes: `jobs:read`, `jobs:write`, `workers`, `admin` (admin covers all scopes).
+(That is a token of the `default` tenant; see [Tenants](#tenants) for others, and for system tokens.)
+
+Until a token exists, `serve` logs `no usable API token` and refuses every request. Revoking or
+expiring every token never turns authentication off.
+
+Scopes: `jobs:read`, `jobs:write`, `workers`, `metrics` (only `GET /metrics`, for a scraper),
+`admin` (covers all scopes).
+
+### Tenants
+
+Every job, queue, schedule, webhook, flow and API token belongs to one tenant. Data from before
+tenants existed, and everything made without naming one, is the `default` tenant's.
+
+- **A request's tenant is its token's**, and nothing else: no header, query parameter or body
+  field can change it. Each endpoint works within that tenant only. Another tenant's job,
+  schedule, webhook, flow or token id gets exactly the response an id that doesn't exist gets
+  (the same 404, or the same 400 for a dependency).
+- **A suspended tenant's** tokens get `403` (`tenant_unavailable`) on every route. A token whose
+  tenant no longer exists gets `401`. The token and its tenant's status are read in one lookup
+  per request, so a suspension applies from the next request.
+- **System tokens** manage tenants (`/v1/tenants`) and mint their tokens, and nothing else:
+  they get `403` on every other route, and tenant tokens (even `admin`) get `403` on
+  `/v1/tenants`. They are created only from the CLI:
+
+```bash
+conveyor tokens create ops --system
+curl -s localhost:7420/v1/tenants -H "authorization: Bearer $OPS" -H 'content-type: application/json' -d '{"id":"acme","name":"Acme"}'
+curl -s localhost:7420/v1/tenants/acme/tokens -H "authorization: Bearer $OPS" -H 'content-type: application/json' -d '{"name":"acme-admin","scopes":["admin"]}'
+curl -s -X PATCH localhost:7420/v1/tenants/acme -H "authorization: Bearer $OPS" -H 'content-type: application/json' -d '{"status":"suspended"}'
+```
+
+Tenant ids are 1-63 of `a-z`, `0-9`, `_` and `-`, starting with a letter or digit.
+
+**Quotas.** Each tenant can have limits, set only by system tokens
+(`PATCH /v1/tenants/:id` with `{"quotas": {...}}`) or the CLI (`conveyor tenants quota`). A quota
+not set (or set to `null`) is unlimited, and so is every tenant, `default` included, until one is
+set:
+
+| Quota | Counts | Checked when |
+| --- | --- | --- |
+| `maxUnfinishedJobs` | jobs blocked, delayed, waiting or active | a job is enqueued (singly, in bulk, in a flow), fired by a schedule, or retried |
+| `maxEnqueuePerMinute` | jobs created in the last 60 seconds | a job is enqueued or fired by a schedule |
+| `maxSchedules` | schedules | a schedule is created |
+| `maxWebhooks` | webhooks | a webhook is created |
+| `maxTokens` | tokens not revoked and not expired | a token is created (a rotation replaces one and isn't counted) |
+
+A write that would go past a quota is refused with `429`, nothing of it stored:
+`{"error": {"code": "quota_exceeded", "message": "...", "quota": "maxUnfinishedJobs", "limit": 100}}`.
+The check is made in the same transaction as the write, after it, so two writes at once can't
+both take the last slot. A schedule whose run would go past a job quota skips that run (and logs
+it) and fires again at its next slot. `GET /v1/usage` returns the caller's tenant's quotas and its
+counts against them (`unfinishedJobs`, `schedules`, `webhooks`, `tokens`, `enqueuesLastMinute`),
+and `GET /v1/tenants/:id/usage` the same for any tenant, for system tokens.
+
+**Audit log.** Token create, rotate and revoke; tenant create, suspend, resume and quota changes;
+webhook create, secret rotation and delete; schedule create, update and delete; queue pause,
+resume and settings changes are recorded with who made them (the token's id, never its secret,
+or `cli`), the tenant, the action, the target's id, the time and the request's `x-request-id`. Each
+entry is written in the same transaction as its change, so a change that fails or doesn't happen
+leaves none. No secrets, signatures or payloads are logged. `GET /v1/audit` lists the log newest
+first with the same opaque cursors: a tenant's admin token sees its own tenant's, a system token
+every tenant's (or one's, with `?tenant=`). Entries are kept for `CONVEYOR_AUDIT_RETENTION_MS`
+(90 days by default; `0` keeps them).
+`/metrics` covers the server's own tenant (`default`), and only that tenant's tokens may read it.
+
+**Cursors** (`nextCursor` of `GET /v1/jobs`, `/v1/jobs/:id/dependencies` and
+`/v1/jobs/:id/dependents`) are opaque and signed. They are bound to the tenant, the list and its
+filters. One used by another tenant, on another list, with other filters, edited, or a raw job id,
+gets `400`; `limit` may change between pages. Without `CONVEYOR_CURSOR_SECRET` (32+ characters)
+each server process signs with its own key, so a cursor only works on the server that issued it
+and until it restarts. Set it when several servers share a database.
+
+Tokens can expire (`expiresAt` on `POST /v1/tokens`, `--expires-in` on the CLI); an expired token
+is refused from its next request. Rotating a token (`POST /v1/tokens/:id/rotate` with an optional
+`graceSeconds`, up to 7 days, or `conveyor token-rotate <id> --grace 1h`) creates a new secret
+with the same name and scopes; the old one keeps working for the grace period (by default it stops
+at once) and is then refused. A token is rotated once; revoke it to stop it at once. `lastUsedAt`
+is updated at most once a minute.
+
+**Development only:** `CONVEYOR_INSECURE_DISABLE_AUTH=true` serves the API without tokens. It is
+refused unless the server listens on a loopback address (`127.0.0.1`, `::1`, `localhost`).
+
+The server also refuses, whatever the token:
+
+- a `Host` that isn't one of its names (421): `localhost`, `127.0.0.1`, `::1` and `CONVEYOR_HOST`
+  by default, or the names in `CONVEYOR_ALLOWED_HOSTS` (`*` allows any). This stops DNS rebinding.
+  `/health` answers any `Host`, for load balancers and probes that use the IP;
+- a request from a browser on another origin (an `Origin` header naming another host: 403);
+- a `POST`, `PUT` or `PATCH` with a `Content-Type` other than `application/json` (415), even
+  with no body. A request with neither a body nor a `Content-Type` (`curl -X POST`) is accepted;
+- a request target that isn't a plain path (400): `//x/v1/tokens`, `.` or `..` segments (also
+  percent-encoded), backslashes, absolute-form targets;
+- slow and surplus connections: `CONVEYOR_HTTP_HEADERS_TIMEOUT_MS`, `CONVEYOR_HTTP_REQUEST_TIMEOUT_MS`,
+  `CONVEYOR_HTTP_KEEP_ALIVE_TIMEOUT_MS` and `CONVEYOR_HTTP_MAX_CONNECTIONS`.
+
+An `x-request-id` of up to 128 characters (`A-Z a-z 0-9 . _ : -`) is echoed back and logged;
+anything else is replaced by a generated id.
 
 | Method | Path | Scope |
 | --- | --- | --- |
 | GET | `/health` | – |
-| GET | `/metrics` | – |
+| GET | `/metrics` | metrics |
 | POST | `/v1/jobs` | jobs:write |
 | POST | `/v1/jobs/bulk` | jobs:write |
 | GET | `/v1/jobs?queue=&state=&name=&cursor=&limit=` | jobs:read |
@@ -270,12 +370,26 @@ Scopes: `jobs:read`, `jobs:write`, `workers`, `admin` (admin covers all scopes).
 | GET/PATCH/DELETE | `/v1/schedules/:id` | jobs:read / admin |
 | POST | `/v1/schedules/:id/trigger` | jobs:write |
 | GET/POST | `/v1/webhooks` | admin |
+| POST | `/v1/webhooks/:id/rotate-secret` | admin |
 | DELETE | `/v1/webhooks/:id` | admin |
 | GET | `/v1/webhooks/:id/deliveries` | admin |
 | GET/POST | `/v1/tokens` | admin |
+| POST | `/v1/tokens/:id/rotate` | admin |
 | DELETE | `/v1/tokens/:id` | admin |
+| GET/POST | `/v1/tenants` (`{"id", "name"}`) | system token |
+| GET/PATCH | `/v1/tenants/:id` (`{"status": "suspended" \| "active", "quotas": {...}}`) | system token |
+| POST | `/v1/tenants/:id/tokens` (`{"name", "scopes", "expiresAt"}`) | system token |
+| GET | `/v1/tenants/:id/usage` | system token |
+| GET | `/v1/usage` | jobs:read |
+| GET | `/v1/audit?tenant=&cursor=&limit=` | admin, or a system token (`tenant` for system tokens only) |
 
 Errors use one shape: `{"error": {"code": "validation_error", "message": "..."}}`.
+
+Limits: a claim (`POST /v1/leases`) names 1 to 100 valid queue names; a result is at most
+`CONVEYOR_MAX_RESULT_BYTES` of JSON (400 otherwise: the job stays leased, so the worker can fail
+it); error text is cut to 8 KiB (marked `[truncated]`); a schedule's payload is held to
+`CONVEYOR_MAX_PAYLOAD_BYTES` like a job's; JSON nested too deeply to store is a 400. Two requests
+creating a schedule with the same name at once get one 201 and one 409.
 
 `examples/http-worker.mjs` is a complete worker that uses only the HTTP protocol.
 
@@ -285,9 +399,34 @@ Webhooks can subscribe to `job.enqueued`, `job.completed`, `job.failed`,
 `job.retrying`, `job.dead`, `job.cancelled`, `flow.completed` and `flow.failed`, or `*` for
 all of them.
 
-Each delivery carries `conveyor-signature: t=<unix>,v1=<hex>`, where `v1` is
+Each delivery carries `conveyor-signature: t=<unix>,v1=<hex>`, where `v1` is the lowercase hex
 HMAC-SHA256 of `"<t>.<raw body>"` using the webhook secret. Verify it with
-`verifyWebhook(secret, rawBody, header)` from this package.
+`verifyWebhook(secret, rawBody, header)` from this package: it parses the header strictly
+(`t` a whole number of seconds in plain decimal, each `v1` 64 lowercase hex digits), compares in
+constant time, and refuses a timestamp more than 300 seconds from now (`{ toleranceSec }` to
+change that). A captured delivery can be replayed within that window, so deduplicate on the
+body's `id` (signed, and the same for every attempt of a delivery).
+
+Secrets you supply are 32 to 256 bytes. `POST /v1/webhooks/:id/rotate-secret` (optionally
+`{"secret": "...", "graceSeconds": 86400}`) replaces the secret; for the grace period (24 hours by
+default, up to 30 days, `0` for none) deliveries carry two `v1` signatures, one per secret, so a
+receiver can switch whenever it likes: `verifyWebhook([newSecret, oldSecret], body, header)`
+accepts either.
+
+Headers with whitespace around their parts (`t=1, v1=...`), which the old parser tolerated, are
+still accepted in this release with a `DeprecationWarning` (`CONVEYOR_DEP_WEBHOOK_SIGNATURE_FORMAT`).
+The next minor release refuses them by default, and the one after removes the fallback; pass
+`{ legacyHeaders: "reject" }` to refuse them now. Conveyor has never sent that format.
+
+**Where webhooks may point.** A URL must be `http` or `https` (`https` only with
+`CONVEYOR_WEBHOOK_REQUIRE_HTTPS=true`), without a user name or password, and at most 2048
+characters. Loopback, private, link-local, cloud metadata, CGNAT, unique-local, multicast and
+unspecified addresses are refused, in every notation (decimal, hex and octal IPv4, IPv6,
+IPv4-mapped and NAT64 IPv6). The check is made when a webhook is registered (its host name is
+resolved) and again at every delivery, on the address the connection is made to, so a name that
+later resolves to an internal address (DNS rebinding) is refused. Redirects are not followed (a
+3xx is a failed attempt), and response bodies are not read. For development against local
+receivers, set `CONVEYOR_WEBHOOK_ALLOW_PRIVATE=true`.
 
 ## CLI
 
@@ -299,8 +438,19 @@ conveyor flow-submit <file.json | -> | flow <id> | flow-cancel <id>
 conveyor jobs [--queue q] [--state s] | job <id> | cancel <id> | retry <id>
 conveyor queues | pause <q> | resume <q> | queue-set <q> [...] | dlq <q> [--retry]
 conveyor schedules | schedule-add <name> --queue q --job j --cron "expr" [--tz zone] | schedule-rm <id>
-conveyor token-create <name> --scopes a,b | tokens | token-revoke <id>
+conveyor token-create <name> --scopes a,b [--expires-in 30d] | tokens | token-revoke <id>
+conveyor token-rotate <id> [--grace 1h] [--expires-in 30d]
+conveyor tenants [list] | tenants create <id> [--name n] [quota options] | tenants suspend <id> | tenants resume <id>
+conveyor tenants quota <id> [--max-jobs n] [--max-schedules n] [--max-webhooks n] [--max-tokens n]
+                 [--max-enqueue-rate n]     (a number, or unlimited) | tenants usage <id>
+conveyor audit [--tenant id] [--limit n] [--action name]
+conveyor tokens create <name> --scopes a,b [--tenant id] | tokens create <name> --system
+conveyor tokens [list] [--tenant id | --system] | tokens revoke <id> [--tenant id | --system]
 ```
+
+`--tenant <id>` picks the tenant of any command that reads or changes a tenant's jobs, queues,
+schedules or tokens (default: `default`, so existing scripts keep working). A tenant that doesn't
+exist or is suspended is refused. `serve`, `migrate`, `export`, `import` and `tenants` don't take it.
 
 Run `conveyor --help` for details.
 
@@ -321,6 +471,16 @@ Environment variables (see `.env.example`):
 | `CONVEYOR_WEBHOOK_MAX_ATTEMPTS` | `5` |
 | `CONVEYOR_RETENTION_MS` | 7 days. Completed and cancelled jobs older than this are deleted, unless a job that depends on them is unfinished; dead jobs are kept. `0` keeps everything |
 | `CONVEYOR_MAX_PAYLOAD_BYTES` | `262144` |
+| `CONVEYOR_MAX_RESULT_BYTES` | `262144`: the largest result a job may complete with |
+| `CONVEYOR_INSECURE_DISABLE_AUTH` | `false`. Development only: no API authentication. Refused unless `CONVEYOR_HOST` is a loopback address |
+| `CONVEYOR_AUDIT_RETENTION_MS` | `7776000000` (90 days). How long audit log entries are kept; `0` keeps them forever |
+| `CONVEYOR_CURSOR_SECRET` | unset: a key per server process. Key (32+ characters) that list cursors are signed with; set it when several servers share a database |
+| `CONVEYOR_ALLOWED_HOSTS` | unset: `localhost`, `127.0.0.1`, `::1` and `CONVEYOR_HOST`. Comma-separated host names the API answers to (the `Host` header); `*` for any |
+| `CONVEYOR_WEBHOOK_ALLOW_PRIVATE` | `false`. Development and tests only: deliver webhooks to loopback, private and other internal addresses |
+| `CONVEYOR_WEBHOOK_REQUIRE_HTTPS` | `false`. Refuse webhook URLs that aren't `https` |
+| `CONVEYOR_HTTP_HEADERS_TIMEOUT_MS` / `CONVEYOR_HTTP_REQUEST_TIMEOUT_MS` | `10000` / `30000`: time to receive a request's headers, and the whole request |
+| `CONVEYOR_HTTP_KEEP_ALIVE_TIMEOUT_MS` | `5000` |
+| `CONVEYOR_HTTP_MAX_CONNECTIONS` | `1000`: connections beyond this are closed as they arrive |
 | `CONVEYOR_DATABASE_URL` | unset: SQLite. A `postgres://` or `postgresql://` URL uses PostgreSQL instead (see [PostgreSQL](#postgresql)); anything else is refused |
 | `CONVEYOR_AUTO_MIGRATE` | `true`: every process brings the schema up to date on start. `false`: a process whose database is behind refuses to start; run `conveyor migrate` |
 | `CONVEYOR_DATABASE_SCHEMA` | `conveyor`. PostgreSQL only: the schema that holds Conveyor's tables, created on first start. A lowercase identifier (`a-z`, `0-9`, `_`; not starting with a digit or `pg_`). Every table name is qualified with it, so an application's own tables (say, its own `jobs`) never clash, whatever `search_path` is |
@@ -367,6 +527,11 @@ Applied migrations are recorded with a checksum in `schema_migrations`. A databa
 migration was edited since, or that a newer release wrote, is refused at startup with an error
 naming it, and nothing is run again. For SQLite users, the new `schema_migrations` table is the
 only change to an existing database.
+
+**Upgrading from the last release (schema version 9)** adds tenants (every existing row goes to
+the `default` tenant, and existing tokens keep working as its tokens). See
+[docs/upgrading.md](docs/upgrading.md) for the procedure, and for which development databases must
+be recreated because migration 11 changed before release.
 
 ### Stopping
 

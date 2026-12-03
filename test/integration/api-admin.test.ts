@@ -135,6 +135,7 @@ describe("webhooks", () => {
       queues: ["q"],
       enabled: true,
       createdAt: T,
+      previousSecretExpiresAt: null,
       secret: expect.stringMatching(/^whsec_/),
     });
     const list = await api.req("GET", "/v1/webhooks");
@@ -193,7 +194,7 @@ describe("tokens", () => {
     expect(res.body).toMatchObject({ id: expect.any(String), name: "ci", scopes: ["jobs:read", "jobs:write"], lastUsedAt: null, revokedAt: null });
     expect(res.body.secret).toMatch(/^cvy_/);
     expect(res.body).not.toHaveProperty("hash");
-    expect((await authed.store.findTokenByHash(hashToken(res.body.secret)))?.id).toBe(res.body.id);
+    expect((await authed.system.findTokenByHash(hashToken(res.body.secret)))?.id).toBe(res.body.id);
 
     expect((await authed.req("GET", "/v1/tokens", { token: res.body.secret })).status).toBe(403); // not admin
     const all = await authed.req("GET", "/v1/tokens", asRoot);

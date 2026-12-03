@@ -32,10 +32,13 @@ describe.runIf(TEST_DATABASE_URL)("conveyor serve and workers on PostgreSQL (bui
     const child = spawn(process.execPath, [bin, ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
     children.push(child);
     let stderr = "";
+    let stdout = "";
     child.stderr!.on("data", (c) => (stderr += c));
+    child.stdout!.on("data", (c) => (stdout += c));
     return {
       child,
       stderr: () => stderr,
+      stdout: () => stdout,
       exited: new Promise<number | null>((resolve) => child.on("exit", resolve)),
       async logLine(msg: string, timeoutMs = 20_000): Promise<Record<string, unknown>> {
         const deadline = Date.now() + timeoutMs;
@@ -48,8 +51,11 @@ describe.runIf(TEST_DATABASE_URL)("conveyor serve and workers on PostgreSQL (bui
     };
   }
 
+  /** The API token, made with `conveyor token-create` (the API refuses every request without one). */
+  let authorization = "";
   const http = async (method: string, path: string, body?: unknown) => {
-    const res = await fetch(`${api}${path}`, { method, headers: body ? { "content-type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
+    const headers: Record<string, string> = { authorization, ...(body ? { "content-type": "application/json" } : {}) };
+    const res = await fetch(`${api}${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined });
     return { status: res.status, body: (await res.json().catch(() => null)) as Record<string, unknown> & { jobs?: Record<string, unknown>[] } };
   };
 
@@ -72,6 +78,10 @@ describe.runIf(TEST_DATABASE_URL)("conveyor serve and workers on PostgreSQL (bui
     const ready = await serve.logLine("database ready");
     expect(ready).toMatchObject({ backend: "postgres", location: expect.stringContaining(`(schema ${schema})`) });
     api = String((await serve.logLine("conveyor listening")).url);
+    // The first token, from the CLI, while serve runs: the bootstrap every deployment does.
+    const made = start(["token-create", "e2e", "--scopes", "admin", "--json"]);
+    expect(await made.exited).toBe(0);
+    authorization = `Bearer ${(JSON.parse(made.stdout()) as { secret: string }).secret}`;
     // One job at a time each: the two middle steps run in different processes, and whichever
     // finishes second releases the last one.
     workers = [0, 1].map(() => start(["worker", "--handlers", HANDLERS, "--queues", "e2e", "--concurrency", "1"]));

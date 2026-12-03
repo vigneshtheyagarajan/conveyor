@@ -141,7 +141,9 @@ describe("GET /v1/jobs", () => {
     const first = await api.req("GET", "/v1/jobs?limit=3");
     expect(first.status).toBe(200);
     expect(first.body.items.map((j: { id: string }) => j.id)).toEqual([ids[6], ids[5], ids[4]]);
-    expect(first.body.nextCursor).toBe(ids[4]);
+    // Opaque (see cursor.ts): not the last job's id, and that id is refused as a cursor.
+    expect(first.body.nextCursor).toEqual(expect.stringMatching(/^c1\./));
+    expect((await api.req("GET", `/v1/jobs?limit=3&cursor=${ids[4]}`)).status).toBe(400);
     const seen = [...first.body.items];
     let cursor = first.body.nextCursor;
     while (cursor) {
