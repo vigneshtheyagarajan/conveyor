@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { jobView, scheduleView, tokenView, webhookView } from "../../src/api/serialize.js";
 import type { ApiToken, Job, Schedule, Webhook } from "../../src/core/types.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
 const T = Date.UTC(2026, 0, 5, 12, 0, 0);
 const ISO = "2026-01-05T12:00:00.000Z";
 
 const job: Job = {
+  tenantId: DEFAULT_TENANT,
   id: "j1",
   queue: "q",
   name: "n",
@@ -64,28 +66,32 @@ describe("jobView", () => {
 describe("scheduleView", () => {
   it("renders times as ISO strings", () => {
     const s: Schedule = {
+      tenantId: DEFAULT_TENANT,
       id: "s1", name: "nightly", queue: "q", jobName: "j", payload: null, cron: "0 0 * * *", timezone: "UTC",
       enabled: true, overlap: "allow", nextRunAt: T, lastRunAt: null, lastJobId: null, createdAt: T, updatedAt: T,
     };
-    expect(scheduleView(s)).toEqual({ ...s, nextRunAt: ISO, lastRunAt: null, createdAt: ISO, updatedAt: ISO });
+    const { tenantId: _tenant, ...columns } = s; // the API doesn't show tenants yet
+    expect(scheduleView(s)).toEqual({ ...columns, nextRunAt: ISO, lastRunAt: null, createdAt: ISO, updatedAt: ISO });
   });
 });
 
 describe("webhookView", () => {
-  const w: Webhook = { id: "w1", url: "https://x.test/h", secret: "whsec_x", events: ["*"], queues: [], enabled: true, createdAt: T };
+  const w: Webhook = { tenantId: DEFAULT_TENANT, id: "w1", url: "https://x.test/h", secret: "whsec_x", events: ["*"], queues: [], enabled: true, createdAt: T, previousSecret: "whsec_old", previousSecretExpiresAt: null };
 
-  it("hides the secret by default", () => {
-    expect(webhookView(w)).toEqual({ id: "w1", url: "https://x.test/h", events: ["*"], queues: [], enabled: true, createdAt: ISO });
+  it("hides the secret by default, and the previous secret always", () => {
+    expect(webhookView(w)).toEqual({ id: "w1", url: "https://x.test/h", events: ["*"], queues: [], enabled: true, createdAt: ISO, previousSecretExpiresAt: null });
+    expect(JSON.stringify(webhookView(w, true))).not.toContain("whsec_old");
   });
 
-  it("includes the secret when asked (at creation)", () => {
+  it("includes the secret when asked (at creation and rotation), and when the previous one stops signing", () => {
     expect(webhookView(w, true).secret).toBe("whsec_x");
+    expect(webhookView({ ...w, previousSecretExpiresAt: T }).previousSecretExpiresAt).toBe(ISO);
   });
 });
 
 describe("tokenView", () => {
   it("never exposes the hash and renders times as ISO strings", () => {
-    const t: ApiToken = { id: "t1", name: "ops", hash: "deadbeef", scopes: ["admin"], createdAt: T, lastUsedAt: null, revokedAt: T };
-    expect(tokenView(t)).toEqual({ id: "t1", name: "ops", scopes: ["admin"], createdAt: ISO, lastUsedAt: null, revokedAt: ISO });
+    const t: ApiToken = { tenantId: DEFAULT_TENANT, id: "t1", name: "ops", hash: "deadbeef", scopes: ["admin"], createdAt: T, lastUsedAt: null, revokedAt: T, expiresAt: T, replacedBy: "t2" };
+    expect(tokenView(t)).toEqual({ id: "t1", name: "ops", scopes: ["admin"], createdAt: ISO, lastUsedAt: null, revokedAt: ISO, expiresAt: ISO, replacedBy: "t2" });
   });
 });

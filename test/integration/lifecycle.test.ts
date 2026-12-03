@@ -31,7 +31,7 @@ describe("job lifecycle", () => {
 
     let lease = await broker.claim(["q"], "w1");
     await broker.fail(job.id, lease!.token, new Error("nope"), { retryInMs: 0 });
-    await conveyor.store.promoteDelayed(Date.now() + 1, 10);
+    await conveyor.system.promoteDelayed(Date.now() + 1, 10);
 
     lease = await broker.claim(["q"], "w1");
     const dead = await broker.fail(job.id, lease!.token, new Error("nope again"));

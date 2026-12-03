@@ -2,6 +2,145 @@
 
 ## Unreleased
 
+Tenants (schema version 11, both backends): every job, dependency edge, queue setting, schedule,
+webhook, flow verdict and API token belongs to a tenant; existing rows are the `default` tenant's.
+The HTTP API and the CLI work per tenant (see below); a deployment that never creates a second
+tenant sees no change (see docs/upgrading.md). `Store` is split: the
+store is a `SystemStore` (migrations, sweeps across tenants, token lookup by hash, `forTenant(id)`),
+and every other call goes through a `TenantStore` from `store.forTenant(id)`, whose statements all
+bind the tenant (breaking for `Store` implementations and for code calling the store directly:
+`store.getJob(id)` is now `store.forTenant(DEFAULT_TENANT).getJob(id)`). `Conveyor` takes an
+optional `tenant` and has `system`, `store` (its tenant's view) and `forTenant()`. Jobs, schedules,
+webhooks, tokens and flow verdicts carry `tenantId`; `QueueWatchHandlers.onWake` gets the tenant
+too. New exports: `TenantId`, `tenantId()`,
+`DEFAULT_TENANT`, `SystemStore`, `TenantStore`. Upgrading: stop every process, migrate, start
+(processes of the previous release can't write to a migrated PostgreSQL schema, and their
+advisory-lock keys differ). The migration rebuilds indexes on `jobs` and, on SQLite, writes every
+row of the tables that get the column (not `job_events`): expect it to take a while on large
+databases. Exports of version 10 must be migrated and exported again.
+
+Tenants, continued (still schema version 11, which is unreleased: a database migrated with an
+earlier build of it is refused by checksum; recreate it or restore it from before). A tenant is a
+row in the new `tenants` table (`active` or `suspended`; `SystemStore.insertTenant`, `getTenant`,
+`listTenants`, `setTenantStatus`). A tenant's store view refuses every call
+(`TenantUnavailableError`, code `tenant_unavailable`) when the tenant doesn't exist or is
+suspended, checked at most every `tenantCheckMs` (new store option, default 2000 ms) and at once
+after a status change through the same store; `Conveyor.forTenant()` is now `async` and checks up
+front. Sweeps skip suspended tenants. PostgreSQL refuses an empty `tenant_id` (check constraints).
+Promotion and retention take a fair share per tenant per run, with new tenant-first indexes. The
+layers above the store are per tenant: a `Worker` belongs to its broker's tenant (`tenantId`, in its
+status and logs) and only claims and wakes for it; `RateLimiter.acquire/release/retryAfterMs` take
+the tenant (breaking for custom limiters), and buckets are per tenant and queue; every event carries
+its tenant (`queue.paused`/`queue.resumed` and `schedule.fired` gain a `tenantId` argument; new
+`eventTenant()` and `events.forTenant(id)`); metrics count only their Conveyor's tenant; webhooks
+only see their own tenant's events. New: `scripts/sql-audit.ts` (`npm run audit:sql`) and its report
+`docs/sql-audit.md`, checked by the tests.
+
+Tenants in the HTTP API and the CLI (breaking for API clients that page through lists, see
+cursors). Every API token belongs to one tenant, and a request works in its token's tenant only:
+no header or parameter can change it. Another tenant's job, schedule, webhook, flow or token id gets
+exactly the response of an id that doesn't exist. A suspended tenant's tokens get `403`
+(`tenant_unavailable`, now mapped in the server's error table) on every route, and a token whose
+tenant no longer exists gets `401`; the token and its tenant's status are read in one lookup
+(`SystemStore.findCredential`). New system tokens (table `system_tokens`, added to the unreleased
+migration 11), created only from the CLI (`conveyor tokens create <name> --system`): they manage
+tenants (`GET/POST /v1/tenants`, `GET/PATCH /v1/tenants/:id` to suspend or resume) and mint
+tenant tokens (`POST /v1/tenants/:id/tokens`), and get `403` everywhere else; tenant tokens get
+`403` on those routes. Cursors (`nextCursor` of `GET /v1/jobs`, `/dependencies` and `/dependents`)
+are now opaque and signed, bound to the tenant, the list and its filters. Another tenant's cursor,
+changed filters, an edited cursor or a raw job id get `400`, so clients must pass `nextCursor`
+back unchanged. New setting `CONVEYOR_CURSOR_SECRET`: without it, a cursor only works on the server
+process that issued it. `/metrics` is only served to tokens of the server's tenant (`default`).
+CLI: `--tenant <id>` for every command that works on a tenant's rows (default `default`; refused by
+`serve`, `migrate`, `export`, `import` and `tenants`), `conveyor tenants create|list|suspend|resume`,
+and `conveyor tokens create|list|revoke [--tenant <id>] [--system]`; the existing commands and
+their output are unchanged. `Authenticator.authenticate` returns a `Principal` (tenant or system)
+instead of the token. `WebhookDispatcher.forTenant()` is new. Exports include `system_tokens`.
+
+Quotas, usage and an audit log (still in the unreleased migration 11: a database migrated with an
+earlier build of it is refused by checksum). Tenants have quotas: max unfinished jobs, schedules,
+webhooks, API tokens, and jobs created per minute. They are set by system tokens (`PATCH
+/v1/tenants/:id` with `quotas`) or `conveyor tenants quota`; unset means unlimited, for `default`
+too. A write past a quota gets `429` `quota_exceeded`, with `quota` and `limit` in the body. It is
+checked in the write's own transaction, so concurrent writes can't both take the last slot.
+Scheduled and retried jobs count; a schedule at its tenant's job quota skips that run. New
+`GET /v1/usage`, `GET /v1/tenants/:id/usage` and `conveyor tenants usage <id>`. New audit log
+(`audit_log`, append-only): token, tenant, webhook, schedule and queue changes, with the token's
+id, tenant, action, target, time and request id, written in the change's transaction. No secrets
+or bodies are stored. Read it with `GET /v1/audit` (a tenant's admin token: its own; a system
+token: any, `?tenant=`). Entries are kept for `CONVEYOR_AUDIT_RETENTION_MS` (default 90 days).
+Store methods that make audited changes take an optional audit entry, and `Conveyor.pause/resume/
+updateQueue`, `Scheduler.create/update/remove`, the webhook methods and `createToken/rotateToken`
+take an optional actor; changes made without one are recorded as `library`. `TenantStore` gains
+`usage()` and `listAudit()`; `SystemStore` gains `updateTenant()`, `tenantUsage()`, `listAudit()`
+and `deleteAuditBefore()`. `Tenant` has `quotas`. `FireOutcome` has `"quota"`.
+
+Upgrade path, export/import and security documentation. `conveyor export`/`import` carry
+tenants (status and quotas), system tokens, API tokens with their tenant and the audit log. The
+import sets the job history's and the audit log's identity sequences past the highest imported id,
+and refuses (importing nothing) a file with a row whose tenant isn't among the file's tenants. New
+`conveyor audit [--tenant <id>] [--limit n] [--action <name>]` prints a tenant's audit log (the
+default tenant's without `--tenant`; a suspended tenant's too), with no secrets;
+`SystemStore.listAudit` takes an `action` filter. New docs: `docs/security.md` (threat model,
+how a request's tenant is decided, tokens, webhooks and SSRF, input limits, cursors, quotas, the
+audit log, known limits, production settings, a deployment checklist) and `docs/upgrading.md`
+(upgrading from schema version 9: what changes, the procedure). Development databases migrated by
+a build with an earlier draft of migration 11 must be recreated; upgrading.md lists the release's
+checksums to check them against.
+
+Database guards (still in the unreleased migration 11). A trigger on both backends refuses a
+dependency edge whose jobs belong to another tenant than the edge. The audit log refuses updates,
+and deletes of entries at or after a retention cutoff (new one-row table `audit_retention`). The
+retention sweep moves the cutoff forward, never back, in the transaction that deletes the older
+entries.
+
+Security (breaking): authentication is always on. With no token, every endpoint except `/health`
+is refused (401); it used to be open until the first token existed, and open again after the last
+one was revoked (was KB-2), or for up to 2 s after the first was created through the API (was
+KB-24). Create the first token with `conveyor token-create`. `/metrics` needs a token too, with
+the new `metrics` scope (or `admin`). `CONVEYOR_INSECURE_DISABLE_AUTH=true` turns authentication
+off for local development, and is refused unless the server listens on a loopback address.
+`tokensExist()` is removed and `Authenticator` takes `{ disabled }` instead of a callback.
+
+Security (breaking): the HTTP server refuses a `Host` that isn't its own (421; see
+`CONVEYOR_ALLOWED_HOSTS`, default `localhost`, `127.0.0.1`, `::1` and `CONVEYOR_HOST`; `/health`
+is exempt), a browser request from another origin (403), a `POST`/`PUT`/`PATCH` whose
+`Content-Type` isn't JSON even with an empty body (415), and request targets that aren't plain
+paths, such as `//x/v1/tokens` (400). `x-request-id` is echoed only if it is at most 128 simple
+characters. New settings: `CONVEYOR_HTTP_HEADERS_TIMEOUT_MS`, `CONVEYOR_HTTP_REQUEST_TIMEOUT_MS`,
+`CONVEYOR_HTTP_KEEP_ALIVE_TIMEOUT_MS`, `CONVEYOR_HTTP_MAX_CONNECTIONS`.
+
+Security (breaking): webhook URLs may not point at loopback, private, link-local, metadata, CGNAT,
+unique-local, multicast or unspecified addresses (any notation), nor contain credentials. Checked
+at registration and at every delivery on the address connected to (DNS rebinding fails). Redirects
+are no longer followed (a 3xx is a failed attempt) and response bodies are no longer read.
+`CONVEYOR_WEBHOOK_ALLOW_PRIVATE=true` allows internal addresses (development);
+`CONVEYOR_WEBHOOK_REQUIRE_HTTPS=true` refuses `http://`. Webhooks already stored with a forbidden
+address stop being delivered (each attempt fails with the reason). Failed attempts record a short
+reason (`timed out after 5000ms`, `request failed (ECONNREFUSED)`, `refused: ...`).
+
+Security: `verifyWebhook()` compares in constant time (`crypto.timingSafeEqual`; was KB-9), parses
+the header strictly, accepts several `v1` signatures and several secrets, and refuses an empty
+secret. Whitespace around the header's parts is still accepted in this release with a
+`DeprecationWarning`; `{ legacyHeaders: "reject" }` refuses it now, and the next minor release will
+by default. Secrets given on registration must be 32-256 bytes. New:
+`POST /v1/webhooks/:id/rotate-secret`, which signs with the old and new secret (two `v1`) for a
+grace period.
+
+New: token expiry (`expiresAt`, `--expires-in`) and rotation (`POST /v1/tokens/:id/rotate`,
+`conveyor token-rotate`, with an optional grace period). Schema version 10 on both backends adds
+`api_tokens.expires_at`, `api_tokens.replaced_by`, `webhooks.previous_secret` and
+`webhooks.previous_secret_expires_at`. `Store` gains `rotateToken()` and `rotateWebhookSecret()`
+(breaking for `Store` implementations). Exports from version 9 must be migrated and exported again.
+
+Limits: a claim names at most 100 queues, each a valid queue name (a long list held a PostgreSQL
+connection and a lock per queue for seconds); results are limited to `CONVEYOR_MAX_RESULT_BYTES`
+(default 256 KiB); error text is cut to 8 KiB; schedule payloads are held to
+`CONVEYOR_MAX_PAYLOAD_BYTES`; webhook URLs (2048 characters), events and queues (100) are limited;
+JSON nested too deeply is a 400 instead of a 500; two schedules created with one name at once give
+a 409 instead of a 500. `conveyor export` writes its file with mode 0600 (it holds webhook secrets
+and token hashes).
+
 New: PostgreSQL. `CONVEYOR_DATABASE_URL=postgres://...` makes every process (`serve`, `worker`,
 the CLI) use `PostgresStore`, a PostgreSQL backend behind the same `Store` interface that passes
 the same store contract as `SqliteStore`; without it, SQLite works exactly as before. Tables live

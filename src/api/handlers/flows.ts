@@ -1,8 +1,7 @@
-import type { Conveyor } from "../../core/conveyor.js";
 import { ValidationError } from "../../core/errors.js";
 import type { FailurePolicy, FlowDependencyInput, FlowJobInput } from "../../core/types.js";
 import { asObject, str } from "../../util/validate.js";
-import type { Router } from "../router.js";
+import { tenantOf, type Router } from "../router.js";
 import { flowView } from "../serialize.js";
 import { parseEnqueue } from "./jobs.js";
 
@@ -24,13 +23,13 @@ function parseFlowJob(raw: unknown, i: number): FlowJobInput {
   }
 }
 
-export function registerFlowRoutes(router: Router, conveyor: Conveyor): void {
+export function registerFlowRoutes(router: Router): void {
   router.post(
     "/v1/flows",
-    async ({ body }) => {
-      const o = asObject(body);
+    async (ctx) => {
+      const o = asObject(ctx.body);
       if (!Array.isArray(o.jobs)) throw new ValidationError("jobs must be an array");
-      const flow = await conveyor.enqueueFlow({
+      const flow = await tenantOf(ctx).conveyor.enqueueFlow({
         jobs: o.jobs.map(parseFlowJob),
         onFailure: str(o, "onFailure") as FailurePolicy | undefined,
       });
@@ -39,11 +38,11 @@ export function registerFlowRoutes(router: Router, conveyor: Conveyor): void {
     "jobs:write",
   );
 
-  router.get("/v1/flows/:id", async ({ params }) => ({ body: flowView(await conveyor.getFlow(params.id!)) }), "jobs:read");
+  router.get("/v1/flows/:id", async (ctx) => ({ body: flowView(await tenantOf(ctx).conveyor.getFlow(ctx.params.id!)) }), "jobs:read");
 
   router.post(
     "/v1/flows/:id/cancel",
-    async ({ params }) => ({ body: flowView(await conveyor.cancelFlow(params.id!)) }),
+    async (ctx) => ({ body: flowView(await tenantOf(ctx).conveyor.cancelFlow(ctx.params.id!)) }),
     "jobs:write",
   );
 }

@@ -77,10 +77,11 @@ describe("health and metrics", () => {
     expect(res.body).toEqual({ status: "ok", time: expect.stringMatching(/^\d{4}-\d\d-\d\dT/) });
   });
 
-  it("GET /metrics is public Prometheus text when metrics are enabled", async () => {
-    api = await startApi({ tokens: { admin: ["admin"] }, metrics: true });
+  it("GET /metrics is Prometheus text when metrics are enabled, for a token with the metrics scope", async () => {
+    api = await startApi({ tokens: { scraper: ["metrics"] }, metrics: true });
     await api.conveyor.enqueue({ queue: "q", name: "x" });
-    const res = await api.req("GET", "/metrics");
+    expect((await api.req("GET", "/metrics")).status).toBe(401);
+    const res = await api.req("GET", "/metrics", { as: "scraper" });
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toBe("text/plain; version=0.0.4");
     expect(res.text).toContain('conveyor_jobs_enqueued_total{queue="q"} 1');

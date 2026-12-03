@@ -2,6 +2,10 @@ import { describe, expect, it } from "vitest";
 import type { QueueSettings } from "../../src/core/types.js";
 import { LocalRateLimiter } from "../../src/ratelimit/limiter.js";
 import { ManualClock } from "../../src/util/clock.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
+
+/** The tenant every bucket here belongs to. */
+const T = DEFAULT_TENANT;
 
 function queue(name: string, rateLimitMax: number, rateLimitIntervalMs: number): QueueSettings {
   return { name, paused: false, concurrency: 0, rateLimitMax, rateLimitIntervalMs, defaultMaxAttempts: 3, createdAt: 0, updatedAt: 0 };
@@ -9,7 +13,7 @@ function queue(name: string, rateLimitMax: number, rateLimitIntervalMs: number):
 
 async function drain(limiter: LocalRateLimiter, q: QueueSettings, max = 100) {
   let n = 0;
-  while (n < max && (await limiter.acquire(q))) n++;
+  while (n < max && (await limiter.acquire(T, q))) n++;
   return n;
 }
 
@@ -19,7 +23,7 @@ describe("LocalRateLimiter", () => {
     expect(await drain(limiter, queue("q", 0, 0))).toBe(100);
     expect(await drain(limiter, queue("q", 5, 0))).toBe(100);
     expect(await drain(limiter, queue("q", 0, 1000))).toBe(100);
-    expect(limiter.retryAfterMs("q")).toBe(0);
+    expect(limiter.retryAfterMs(T, "q")).toBe(0);
   });
 
   it("allows rateLimitMax claims per interval", async () => {
@@ -40,14 +44,14 @@ describe("LocalRateLimiter", () => {
   it("release gives a token back", async () => {
     const limiter = new LocalRateLimiter(new ManualClock());
     const q = queue("q", 1, 1000);
-    expect(await limiter.acquire(q)).toBe(true);
-    expect(await limiter.acquire(q)).toBe(false);
-    await limiter.release("q");
-    expect(await limiter.acquire(q)).toBe(true);
+    expect(await limiter.acquire(T, q)).toBe(true);
+    expect(await limiter.acquire(T, q)).toBe(false);
+    await limiter.release(T, "q");
+    expect(await limiter.acquire(T, q)).toBe(true);
   });
 
   it("release for an unknown queue is a no-op", async () => {
-    await expect(new LocalRateLimiter(new ManualClock()).release("nope")).resolves.toBeUndefined();
+    await expect(new LocalRateLimiter(new ManualClock()).release(T, "nope")).resolves.toBeUndefined();
   });
 
   it("retryAfterMs reports the wait for the next token", async () => {
@@ -55,25 +59,25 @@ describe("LocalRateLimiter", () => {
     const limiter = new LocalRateLimiter(clock);
     const q = queue("q", 2, 1000);
     await drain(limiter, q);
-    expect(limiter.retryAfterMs("q")).toBe(500);
-    expect(limiter.retryAfterMs("other")).toBe(0);
+    expect(limiter.retryAfterMs(T, "q")).toBe(500);
+    expect(limiter.retryAfterMs(T, "other")).toBe(0);
   });
 
   it("keeps the same bucket while the settings are unchanged", async () => {
     const limiter = new LocalRateLimiter(new ManualClock());
     await drain(limiter, queue("q", 2, 1000));
-    expect(await limiter.acquire({ ...queue("q", 2, 1000), concurrency: 5, paused: true })).toBe(false);
+    expect(await limiter.acquire(T, { ...queue("q", 2, 1000), concurrency: 5, paused: true })).toBe(false);
   });
 
   it("stops limiting once the limit is removed", async () => {
     const limiter = new LocalRateLimiter(new ManualClock());
     await drain(limiter, queue("q", 1, 1000));
     expect(await drain(limiter, queue("q", 0, 0))).toBe(100);
-    expect(limiter.retryAfterMs("q")).toBe(0);
+    expect(limiter.retryAfterMs(T, "q")).toBe(0);
   });
 
   it("defaults to the system clock", async () => {
-    expect(await new LocalRateLimiter().acquire(queue("q", 1, 60_000))).toBe(true);
+    expect(await new LocalRateLimiter().acquire(T, queue("q", 1, 60_000))).toBe(true);
   });
 
   // Regression (was KB-8): any change to the settings built a new, full bucket.

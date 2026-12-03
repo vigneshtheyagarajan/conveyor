@@ -320,7 +320,7 @@ describe("Scheduler.start / stop", () => {
     vi.useFakeTimers();
     const { logger, records } = memoryLogger();
     const { scheduler: s, conveyor } = await scheduler({ logger, config: { schedulerIntervalMs: 250 } });
-    vi.spyOn(conveyor.store, "findDueSchedules").mockRejectedValue(new Error("db unavailable"));
+    vi.spyOn(conveyor.system, "findDueSchedules").mockRejectedValue(new Error("db unavailable"));
     s.start();
     await vi.advanceTimersByTimeAsync(250);
     expect(records).toContainEqual(expect.objectContaining({ level: "error", msg: "scheduler tick failed" }));
@@ -334,7 +334,7 @@ describe("Scheduler.start / stop", () => {
     let maxInFlight = 0;
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
-    vi.spyOn(conveyor.store, "findDueSchedules").mockImplementation(async () => {
+    vi.spyOn(conveyor.system, "findDueSchedules").mockImplementation(async () => {
       maxInFlight = Math.max(maxInFlight, ++inFlight);
       await gate;
       inFlight--;

@@ -21,7 +21,7 @@ const JOB_FIELDS = [
 
 /** Everything stored: to check a rejected request stored nothing. */
 async function stored() {
-  const db = (api.store as import("../../src/storage/sqlite-store.js").SqliteStore).db;
+  const db = (api.system as import("../../src/storage/sqlite-store.js").SqliteStore).db;
   const rows = (sql: string) => JSON.stringify(db.prepare(sql).all());
   return { jobs: rows("SELECT * FROM jobs ORDER BY id"), events: rows("SELECT * FROM job_events ORDER BY id"), edges: rows("SELECT * FROM job_dependencies") };
 }
@@ -258,7 +258,8 @@ describe("GET /v1/jobs/:id/dependents", () => {
       [kids[1]!.id, "continue"],
     ]);
     expect(Object.keys(first.body.items[0].job).sort()).toEqual(JOB_FIELDS);
-    expect(first.body.nextCursor).toBe(kids[1]!.id);
+    expect(first.body.nextCursor).toEqual(expect.stringMatching(/^c1\./)); // opaque, not a job id
+    expect((await api.req("GET", `/v1/jobs/${p.id}/dependents?cursor=${kids[1]!.id}`)).status).toBe(400);
     const rest = await api.req("GET", `/v1/jobs/${p.id}/dependents?limit=2&cursor=${first.body.nextCursor}`);
     expect(rest.body).toEqual({ items: [expect.objectContaining({ job: expect.objectContaining({ id: kids[0]!.id }) })], nextCursor: null });
   });

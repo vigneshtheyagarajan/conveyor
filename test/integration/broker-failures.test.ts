@@ -31,7 +31,7 @@ describe("recording failures for any thrown value", () => {
     expect(retrying).toMatchObject({ state: "delayed", attempts: 1, lastError: message, runAt: clock.now() + 1000, leaseToken: null });
 
     clock.advance(1000);
-    await conveyor.store.promoteDelayed(clock.now(), 10);
+    await conveyor.system.promoteDelayed(clock.now(), 10);
     lease = await broker.claim(["q"], "w1");
     const dead = await broker.fail(job.id, lease!.token, thrown);
     expect(dead).toMatchObject({ state: "dead", attempts: 2, lastError: message });

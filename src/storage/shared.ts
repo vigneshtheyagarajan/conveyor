@@ -2,7 +2,7 @@
 // texts of the errors it stores or throws, and the mapping of database rows to Conveyor's types.
 // Nothing here touches a database, so two backends can't drift apart on what they decide; they
 // differ only in how they read, lock and write.
-import { ValidationError } from "../core/errors.js";
+import { QuotaExceededError, ValidationError } from "../core/errors.js";
 import type {
   ApiToken,
   FailurePolicy,
@@ -13,14 +13,20 @@ import type {
   QueueSettings,
   Schedule,
   Scope,
+  SystemToken,
   Webhook,
   WebhookDelivery,
+  AuditAction,
+  AuditActorKind,
+  AuditEntry,
 } from "../core/types.js";
 import { UNFINISHED_STATES } from "../core/types.js";
 import type { BackoffStrategy } from "../util/backoff.js";
 import { safeParse, type Json } from "../util/json.js";
-import { withoutNul } from "../util/text.js";
-import type { ClaimParams, NewFlow, SchedulePatch } from "./store.js";
+import { storedErrorText, withoutNul } from "../util/text.js";
+import { QUOTA_NAMES, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus } from "../core/tenant.js";
+import { MAX_CLAIM_QUEUES } from "../util/validate.js";
+import type { ClaimParams, Credential, NewFlow, SchedulePatch } from "./store.js";
 
 /** Largest page listJobs and listDependentJobs return. */
 export const MAX_PAGE = 500;
@@ -101,12 +107,14 @@ export function checkStorable(job: Pick<Job, "id" | "uniqueKey">): void {
 }
 
 /** Throws a ValidationError for a claim no backend can store (a worker id with NUL). */
-export function checkClaim(params: Pick<ClaimParams, "workerId">): void {
+export function checkClaim(params: Pick<ClaimParams, "workerId"> & Partial<Pick<ClaimParams, "queues">>): void {
   if (params.workerId.includes("\0")) throw new ValidationError("workerId must not contain NUL characters");
+  // Each queue costs a lock (PostgreSQL) and a settings read inside the claim's transaction.
+  if (params.queues && params.queues.length > MAX_CLAIM_QUEUES) throw new ValidationError(`a claim can name at most ${MAX_CLAIM_QUEUES} queues`);
 }
 
-/** Error text as it is stored: NUL replaced with U+FFFD. */
-export const errorText = withoutNul;
+/** Error text as it is stored: NUL replaced with U+FFFD, and at most MAX_ERROR_BYTES long. */
+export const errorText = storedErrorText;
 
 // ---------------------------------------------------------------------------------------------
 // Flows
@@ -193,6 +201,7 @@ export const strOrNull = sn;
 
 export function toJob(r: Row): Job {
   return {
+    tenantId: tenantOf(r),
     id: s(r.id),
     queue: s(r.queue),
     name: s(r.name),
@@ -243,6 +252,7 @@ export function toJobEvent(r: Row): JobEvent {
 
 export function toFlowOutcome(r: Row): FlowOutcome {
   return {
+    tenantId: tenantOf(r),
     flowId: s(r.flow_id),
     event: s(r.event) as FlowOutcome["event"],
     reason: sn(r.reason) as FlowOutcome["reason"],
@@ -283,6 +293,7 @@ export const SCHEDULE_COLUMNS: Record<keyof SchedulePatch, string> = {
 
 export function toSchedule(r: Row): Schedule {
   return {
+    tenantId: tenantOf(r),
     id: s(r.id),
     name: s(r.name),
     queue: s(r.queue),
@@ -302,6 +313,7 @@ export function toSchedule(r: Row): Schedule {
 
 export function toWebhook(r: Row): Webhook {
   return {
+    tenantId: tenantOf(r),
     id: s(r.id),
     url: s(r.url),
     secret: s(r.secret),
@@ -309,6 +321,8 @@ export function toWebhook(r: Row): Webhook {
     queues: safeParse<string[]>(r.queues as string, []),
     enabled: flag(r.enabled),
     createdAt: n(r.created_at),
+    previousSecret: sn(r.previous_secret),
+    previousSecretExpiresAt: nn(r.previous_secret_expires_at),
   };
 }
 
@@ -330,6 +344,7 @@ export function toDelivery(r: Row): WebhookDelivery {
 
 export function toToken(r: Row): ApiToken {
   return {
+    tenantId: tenantOf(r),
     id: s(r.id),
     name: s(r.name),
     hash: s(r.hash),
@@ -337,5 +352,106 @@ export function toToken(r: Row): ApiToken {
     createdAt: n(r.created_at),
     lastUsedAt: nn(r.last_used_at),
     revokedAt: nn(r.revoked_at),
+    expiresAt: nn(r.expires_at),
+    replacedBy: sn(r.replaced_by),
   };
+}
+
+/** A row of findCredential's statement. */
+export function toCredential(r: Row): Credential {
+  if (r.kind === "system") return { kind: "system", token: toSystemToken(r) };
+  return { kind: "tenant", token: toToken(r), tenantStatus: r.tenant_status == null ? null : (s(r.tenant_status) as TenantStatus) };
+}
+
+export function toSystemToken(r: Row): SystemToken {
+  return {
+    id: s(r.id),
+    name: s(r.name),
+    hash: s(r.hash),
+    createdAt: n(r.created_at),
+    lastUsedAt: nn(r.last_used_at),
+    revokedAt: nn(r.revoked_at),
+    expiresAt: nn(r.expires_at),
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tenants
+
+/** A row's tenant. Every tenant-scoped row has one; a row without it is a bug, refused loudly. */
+export function tenantOf(r: Row): TenantId {
+  if (typeof r.tenant_id !== "string" || r.tenant_id === "") throw new Error("row has no tenant_id");
+  return r.tenant_id as TenantId;
+}
+
+/**
+ * Throws unless a row handed to a tenant's store is that tenant's (or has no tenant, and so gets
+ * the store's). A row of another tenant reaching a store is a bug in the caller: refused, loudly.
+ */
+export function checkOwnTenant(row: { tenantId?: TenantId }, tenant: TenantId, what: string): void {
+  if (row.tenantId !== undefined && row.tenantId !== tenant) {
+    throw new Error(`${what} belongs to tenant ${row.tenantId}, not ${tenant}`);
+  }
+}
+
+
+export function toTenant(r: Row): Tenant {
+  return { id: s(r.id) as TenantId, name: s(r.name), status: s(r.status) as TenantStatus, createdAt: n(r.created_at), updatedAt: n(r.updated_at), quotas: toQuotas(r) };
+}
+
+/** Each quota's column in tenants. */
+export const QUOTA_COLUMNS: Record<QuotaName, string> = {
+  maxUnfinishedJobs: "max_unfinished_jobs",
+  maxSchedules: "max_schedules",
+  maxWebhooks: "max_webhooks",
+  maxTokens: "max_tokens",
+  maxEnqueuePerMinute: "max_enqueue_per_minute",
+};
+/** The quota columns, for a SELECT list. */
+export const QUOTA_SELECT = QUOTA_NAMES.map((q) => QUOTA_COLUMNS[q]).join(", ");
+
+export function toQuotas(r: Row): TenantQuotas {
+  return Object.fromEntries(QUOTA_NAMES.map((q) => [q, nn(r[QUOTA_COLUMNS[q]])])) as unknown as TenantQuotas;
+}
+
+/** Checked quota values: each a whole number from 0, or null (unlimited). */
+export function checkQuotas(quotas: Partial<TenantQuotas>): void {
+  for (const [k, v] of Object.entries(quotas)) {
+    if (!QUOTA_NAMES.includes(k as QuotaName)) throw new ValidationError(`unknown quota ${k}; use ${QUOTA_NAMES.join(", ")}`);
+    if (v !== null && !(Number.isSafeInteger(v) && (v as number) >= 0)) throw new ValidationError(`${k} must be a whole number from 0, or null (unlimited)`);
+  }
+}
+
+/**
+ * The quotas a write is held to: `limited` are those set among `names`. A count above a limit
+ * (after the write, in its transaction) fails it with QuotaExceededError.
+ */
+export function limitedQuotas(q: TenantQuotas, names: QuotaName[]): QuotaName[] {
+  return names.filter((name) => q[name] !== null);
+}
+
+export function overQuota(name: QuotaName, limit: number, count: number): void {
+  if (count > limit) throw new QuotaExceededError(name, limit);
+}
+
+/** How far back the enqueue rate looks. */
+export const ENQUEUE_RATE_WINDOW_MS = 60_000;
+
+export function toAuditEntry(r: Row): AuditEntry {
+  return {
+    id: String(r.id),
+    tenantId: s(r.tenant_id) as TenantId,
+    actor: { kind: s(r.actor_kind) as AuditActorKind, tokenId: sn(r.token_id) },
+    action: s(r.action) as AuditAction,
+    targetId: s(r.target_id),
+    at: n(r.at),
+    requestId: sn(r.request_id),
+  };
+}
+
+/** An audit cursor (an entry's id) as a number; ValidationError if it isn't one. */
+export function auditCursor(cursor: string | undefined): number | undefined {
+  if (cursor === undefined) return undefined;
+  if (!/^\d{1,15}$/.test(cursor)) throw new ValidationError("invalid cursor");
+  return Number(cursor);
 }

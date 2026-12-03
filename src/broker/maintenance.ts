@@ -10,6 +10,8 @@ export interface MaintenanceOptions {
   /** How often the dependency safety net runs. */
   reconcileIntervalMs?: number;
   batchSize?: number;
+  /** Audit entries deleted per statement (default 500). */
+  auditBatchSize?: number;
   /** Jitter source for retry backoff (tests pass a fixed one). */
   random?: () => number;
 }
@@ -17,6 +19,9 @@ export interface MaintenanceOptions {
 // reaper: expired leases -> delayed (retry with backoff) or dead, promoter: delayed -> waiting,
 // janitor: retention for completed and cancelled jobs (dead jobs are kept),
 // reconciler: safety net for blocked jobs whose dependencies have settled
+/** Batches of audit entries deleted per run, at most. */
+const AUDIT_BATCHES = 20;
+
 export class Maintenance {
   private timers: NodeJS.Timeout[] = [];
   private running = false;
@@ -40,6 +45,9 @@ export class Maintenance {
     this.every(this.opts.reconcileIntervalMs ?? 5_000, () => this.reconcile());
     if (cfg.retentionMs > 0) {
       this.every(this.opts.janitorIntervalMs ?? 60_000, () => this.cleanup());
+    }
+    if (cfg.auditRetentionMs > 0) {
+      this.every(this.opts.janitorIntervalMs ?? 60_000, () => this.cleanupAudit());
     }
   }
 
@@ -74,16 +82,18 @@ export class Maintenance {
    * number of leases this call ended; only those are logged and announced.
    */
   async reap(): Promise<number> {
-    const { store, clock } = this.conveyor;
+    const { system, clock } = this.conveyor;
     const now = clock.now();
-    const expired = await store.findExpiredLeases(now, this.opts.batchSize ?? 100);
+    const expired = await system.findExpiredLeases(now, this.opts.batchSize ?? 100);
     let ended = 0;
     for (const job of expired) if (await this.expire(job, now)) ended++;
     return ended;
   }
 
+  /** End one expired lease, as the job's own tenant (the sweep found it across tenants). */
   private async expire(job: Job, now: number): Promise<boolean> {
-    const { store, events } = this.conveyor;
+    const owner = this.conveyor.sibling(job.tenantId);
+    const { store, events } = owner;
     const dead = job.attempts >= job.maxAttempts;
     let error: string;
     let retryAt: number | null = null;
@@ -119,14 +129,14 @@ export class Maintenance {
       this.logger.warn("lease expired, retry scheduled", { jobId: job.id, workerId: job.workerId, retryInMs: delay });
       events.emit("job.retrying", updated, error, delay);
     }
-    this.conveyor.announce(res.dependents);
-    this.conveyor.announceFlows(res.flowOutcomes);
+    owner.announce(res.dependents);
+    owner.announceFlows(res.flowOutcomes);
     return true;
   }
 
   async promote(): Promise<number> {
-    const { store, clock } = this.conveyor;
-    return store.promoteDelayed(clock.now(), this.opts.batchSize ?? 500);
+    const { system, clock } = this.conveyor;
+    return system.promoteDelayed(clock.now(), this.opts.batchSize ?? 500);
   }
 
   /**
@@ -135,8 +145,8 @@ export class Maintenance {
    * it: it is logged as a warning. Returns the number of jobs changed.
    */
   async reconcile(): Promise<number> {
-    const { store, clock } = this.conveyor;
-    const { jobs, flowOutcomes } = await store.reconcileBlocked(clock.now(), this.opts.batchSize ?? 500);
+    const { system, clock } = this.conveyor;
+    const { jobs, flowOutcomes } = await system.reconcileBlocked(clock.now(), this.opts.batchSize ?? 500);
     if (jobs.length) {
       this.logger.warn("settled blocked jobs that were missed", { jobIds: jobs.map((t) => t.job.id) });
       this.conveyor.announce(jobs);
@@ -146,10 +156,29 @@ export class Maintenance {
   }
 
   async cleanup(): Promise<number> {
-    const { store, clock, config } = this.conveyor;
+    const { system, clock, config } = this.conveyor;
     const cutoff = clock.now() - config.retentionMs;
-    const deleted = await store.deleteFinishedBefore(cutoff, this.opts.batchSize ?? 1000);
+    const deleted = await system.deleteFinishedBefore(cutoff, this.opts.batchSize ?? 1000);
     if (deleted) this.logger.info("deleted finished jobs", { deleted });
+    return deleted;
+  }
+
+  /**
+   * Audit log retention: entries older than auditRetentionMs go, in small batches (each its own
+   * statement, so no long lock on the table), at most AUDIT_BATCHES batches a run; the rest wait
+   * for the next run.
+   */
+  async cleanupAudit(): Promise<number> {
+    const { system, clock, config } = this.conveyor;
+    const cutoff = clock.now() - config.auditRetentionMs;
+    const batch = this.opts.auditBatchSize ?? 500;
+    let deleted = 0;
+    for (let i = 0; i < AUDIT_BATCHES; i++) {
+      const n = await system.deleteAuditBefore(cutoff, batch);
+      deleted += n;
+      if (n < batch) break;
+    }
+    if (deleted) this.logger.info("deleted old audit entries", { deleted });
     return deleted;
   }
 }

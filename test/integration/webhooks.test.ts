@@ -9,6 +9,7 @@ import type { ManualClock } from "../../src/util/clock.js";
 import { WebhookDispatcher, type FetchLike, type WebhookInput } from "../../src/webhooks/dispatcher.js";
 import { SIGNATURE_HEADER, verify } from "../../src/webhooks/signing.js";
 import { manualClock, memoryLogger, setup } from "../helpers.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
 interface Call {
   url: string;
@@ -54,8 +55,11 @@ async function dispatcher(config = {}) {
   };
 }
 
+/** A secret long enough to be accepted (MIN_SECRET_BYTES). */
+const SECRET = "whsec_test_secret_0123456789abcdef";
+
 const job = (over: Partial<Job> = {}) =>
-  ({ id: "j1", queue: "q", name: "send", state: "completed", attempts: 1, result: { ok: true }, lastError: null, ...over }) as Job;
+  ({ tenantId: DEFAULT_TENANT, id: "j1", queue: "q", name: "send", state: "completed", attempts: 1, result: { ok: true }, lastError: null, ...over }) as Job;
 
 describe("managing webhooks", () => {
   it("creates a webhook with a generated secret", async () => {
@@ -68,7 +72,7 @@ describe("managing webhooks", () => {
 
   it("uses the secret it is given and defaults to all queues", async () => {
     const { d } = await dispatcher();
-    expect(await d.create({ url: "http://localhost:9000/h", events: ["*"], secret: "mine" })).toMatchObject({ secret: "mine", queues: [] });
+    expect(await d.create({ url: "http://localhost:9000/h", events: ["*"], secret: SECRET })).toMatchObject({ secret: SECRET, queues: [] });
   });
 
   it.each<[string, Partial<WebhookInput>, RegExp]>([
@@ -107,7 +111,7 @@ describe("managing webhooks", () => {
 describe("delivery", () => {
   it("POSTs a signed JSON body describing the job and records the delivery", async () => {
     const { d, calls, hook } = await dispatcher();
-    const h = await hook({ secret: "s3cret" });
+    const h = await hook({ secret: SECRET });
     await d.dispatch("job.completed", job());
 
     expect(calls).toHaveLength(1);
@@ -127,7 +131,7 @@ describe("delivery", () => {
     });
     const nowSec = Math.floor(clock.now() / 1000);
     expect(call.headers[SIGNATURE_HEADER]).toMatch(new RegExp(`^t=${nowSec},v1=[0-9a-f]{64}$`));
-    expect(verify("s3cret", call.body, call.headers[SIGNATURE_HEADER]!, nowSec)).toBe(true);
+    expect(verify(SECRET, call.body, call.headers[SIGNATURE_HEADER]!, nowSec)).toBe(true);
     expect(verify("wrong", call.body, call.headers[SIGNATURE_HEADER]!, nowSec)).toBe(false);
 
     const [delivery] = await d.deliveries(h.id);
@@ -189,7 +193,7 @@ describe("delivery", () => {
     const j = await conveyor.enqueue({ queue: "q", name: "x", maxAttempts: 2, backoff: { type: "fixed", delayMs: 0 } });
     let lease = await broker.claim(["q"], "w");
     await broker.fail(j.id, lease!.token, "first");
-    await conveyor.store.promoteDelayed(clock.now(), 10);
+    await conveyor.system.promoteDelayed(clock.now(), 10);
     lease = await broker.claim(["q"], "w");
     await broker.fail(j.id, lease!.token, "second");
     const other = await conveyor.enqueue({ queue: "q", name: "y" });
@@ -217,7 +221,7 @@ describe("delivery", () => {
   it("picks up webhooks created by another process within 5 seconds", async () => {
     const { d, calls, conveyor } = await dispatcher();
     await d.dispatch("job.completed", job()); // caches "no webhooks"
-    await conveyor.store.insertWebhook({ id: "elsewhere", url: "https://x.test/", secret: "s", events: ["*"], queues: [], enabled: true, createdAt: 0 });
+    await conveyor.store.insertWebhook({ id: "elsewhere", url: "https://x.test/", secret: "s", events: ["*"], queues: [], enabled: true, createdAt: 0, previousSecret: null, previousSecretExpiresAt: null });
     await d.dispatch("job.completed", job());
     expect(calls).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(5001);
@@ -239,7 +243,7 @@ describe("retries across a restart", () => {
 
   it("resumes a pending retry at its stored next attempt time", async () => {
     const { d, conveyor, calls, hook, respond } = await dispatcher({ webhookMaxAttempts: 5 });
-    const h = await hook({ secret: "s" });
+    const h = await hook({ secret: SECRET });
     respond(() => new Response("down", { status: 503 }));
     await d.dispatch("job.completed", job());
     const [pending] = await d.deliveries(h.id);
@@ -256,7 +260,7 @@ describe("retries across a restart", () => {
     expect(calls).toHaveLength(2);
     expect(calls[1]!.body).toBe(calls[0]!.body);
     expect(calls[1]!.headers["conveyor-delivery"]).toBe(pending!.id);
-    expect(verify("s", calls[1]!.body, calls[1]!.headers[SIGNATURE_HEADER]!, Math.floor(clock.now() / 1000))).toBe(true);
+    expect(verify(SECRET, calls[1]!.body, calls[1]!.headers[SIGNATURE_HEADER]!, Math.floor(clock.now() / 1000))).toBe(true);
     expect((await d2.deliveries(h.id))[0]).toMatchObject({ id: pending!.id, status: "succeeded", attempts: 2, nextAttemptAt: null });
     await d2.stop();
   });
@@ -353,7 +357,7 @@ describe("retries across a restart", () => {
 describe("retries", () => {
   it("retries a failed delivery with backoff until it succeeds", async () => {
     const { d, calls, hook, respond } = await dispatcher();
-    const h = await hook({ secret: "s" });
+    const h = await hook({ secret: SECRET });
     respond(() => new Response("nope", { status: 500 }));
     await d.dispatch("job.completed", job());
 
@@ -371,7 +375,7 @@ describe("retries", () => {
     expect(delivery).toMatchObject({ status: "succeeded", attempts: 2, lastStatusCode: 204, lastError: null, nextAttemptAt: null, updatedAt: clock.now() });
     // The retry is signed at the time it is sent, with the same body.
     expect(calls[1]!.body).toBe(calls[0]!.body);
-    expect(verify("s", calls[1]!.body, calls[1]!.headers[SIGNATURE_HEADER]!, Math.floor(clock.now() / 1000))).toBe(true);
+    expect(verify(SECRET, calls[1]!.body, calls[1]!.headers[SIGNATURE_HEADER]!, Math.floor(clock.now() / 1000))).toBe(true);
   });
 
   it("records network errors and retries them", async () => {
@@ -381,7 +385,7 @@ describe("retries", () => {
       throw new TypeError("fetch failed");
     });
     await d.dispatch("job.completed", job());
-    expect((await d.deliveries(h.id))[0]).toMatchObject({ status: "pending", attempts: 1, lastStatusCode: null, lastError: "fetch failed" });
+    expect((await d.deliveries(h.id))[0]).toMatchObject({ status: "pending", attempts: 1, lastStatusCode: null, lastError: "request failed: fetch failed" });
   });
 
   it("aborts a request that takes longer than the webhook timeout, and retries it", async () => {
@@ -403,7 +407,7 @@ describe("retries", () => {
     await vi.advanceTimersByTimeAsync(1);
     await dispatching;
     expect(aborted).toBe(true);
-    expect((await d.deliveries(h.id))[0]).toMatchObject({ status: "pending", attempts: 1, lastError: "This operation was aborted" });
+    expect((await d.deliveries(h.id))[0]).toMatchObject({ status: "pending", attempts: 1, lastError: "timed out after 1000ms" });
   });
 
   it("gives up after webhookMaxAttempts and marks the delivery failed", async () => {

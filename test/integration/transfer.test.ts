@@ -3,6 +3,7 @@
 import type { PGlite } from "@electric-sql/pglite";
 import { DatabaseSync } from "node:sqlite";
 import { PassThrough, Readable } from "node:stream";
+import { SCHEMA_VERSION } from "../../src/storage/store.js";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { Broker } from "../../src/broker/broker.js";
 import { Conveyor } from "../../src/core/conveyor.js";
@@ -12,6 +13,7 @@ import { connectPg } from "../../src/storage/postgres/pg-db.js";
 import { connectPostgresStore, PostgresStore } from "../../src/storage/postgres/postgres-store.js";
 import { SqliteStore } from "../../src/storage/sqlite-store.js";
 import type { Store } from "../../src/storage/store.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 import { exportSqlite, ImportMismatch, importPostgres, TABLES } from "../../src/storage/transfer.js";
 import { Scheduler } from "../../src/scheduler/scheduler.js";
 import { ManualClock } from "../../src/util/clock.js";
@@ -22,7 +24,8 @@ import { TEST_DATABASE_URL } from "../store-specs.js";
 import { testSchema } from "../pg-schemas.js";
 
 /** Everything a store holds, through the Store interface, for comparing two stores. */
-async function everything(store: Store) {
+async function everything(root: Store) {
+  const store = root.forTenant(DEFAULT_TENANT);
   const jobs = (await store.listJobs({ limit: 500 })).items;
   const perJob = await Promise.all(jobs.map(async (j) => ({ events: await store.listJobEvents(j.id), deps: await store.listDependencies(j.id) })));
   const flows = [...new Set(jobs.map((j) => j.flowId).filter(Boolean))] as string[];
@@ -34,7 +37,7 @@ async function everything(store: Store) {
     schedules: await store.listSchedules(),
     webhooks: await store.listWebhooks(),
     deliveries: await store.listDeliveries("hook-1", 100),
-    pending: await store.findPendingDeliveries(100),
+    pending: await root.findPendingDeliveries(100),
     tokens: await store.listTokens(),
   };
 }
@@ -87,6 +90,8 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
     opened.push(s);
     return s;
   };
+  /** Empty but for what the migrations insert (the default tenant). */
+  const onlySeeded = (counts: Record<string, number>) => Object.entries(counts).every(([table, n]) => n === (table === "tenants" ? 1 : 0));
   const tableCounts = async (s: PostgresStore) =>
     Object.fromEntries(await Promise.all(TABLES.map(async (tb) => [tb.name, (await t.admin.query<{ n: number }>(`SELECT count(*) AS n FROM "${s.schema}".${tb.name}`)).rows[0]!.n])));
 
@@ -122,18 +127,18 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
     } finally {
       await src.close();
     }
-    expect(await target.getJob(made.flow.jobs.find((j) => j.flowKey === "c")!.id)).toMatchObject({ state: "blocked" });
-    expect(await target.getJob(made.waiting.id)).toMatchObject({ uniqueKey: "user:1", priority: 7, payload: { ünïcode: "✓", n: [1, 2.5] } });
-    expect(await target.getJob(made.running.id)).toMatchObject({ state: "active", leaseToken: made.lease.token, attempts: 1 });
-    expect(await target.getSchedule(made.schedule.id)).toEqual(made.schedule);
+    expect(await target.forTenant(DEFAULT_TENANT).getJob(made.flow.jobs.find((j) => j.flowKey === "c")!.id)).toMatchObject({ state: "blocked" });
+    expect(await target.forTenant(DEFAULT_TENANT).getJob(made.waiting.id)).toMatchObject({ uniqueKey: "user:1", priority: 7, payload: { ünïcode: "✓", n: [1, 2.5] } });
+    expect(await target.forTenant(DEFAULT_TENANT).getJob(made.running.id)).toMatchObject({ state: "active", leaseToken: made.lease.token, attempts: 1 });
+    expect(await target.forTenant(DEFAULT_TENANT).getSchedule(made.schedule.id)).toEqual(made.schedule);
   });
 
   it("goes on numbering history after the highest id imported", async () => {
     const target = await open();
     await importPostgres(target, fromString(exported));
     const maxId = Math.max(...(await everything(target)).perJob.flatMap((p) => p.events.map((e) => e.id)));
-    await target.appendJobEvent(made.waiting.id, "note", null, T);
-    const events = await target.listJobEvents(made.waiting.id);
+    await target.forTenant(DEFAULT_TENANT).appendJobEvent(made.waiting.id, "note", null, T);
+    const events = await target.forTenant(DEFAULT_TENANT).listJobEvents(made.waiting.id);
     expect(events.at(-1)!.id).toBe(maxId + 1);
   });
 
@@ -155,7 +160,7 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
     const fired = await scheduler.tick();
     expect(fired).toHaveLength(1);
     expect(await scheduler.tick()).toEqual([]);
-    expect((await target.getSchedule(made.schedule.id))!.nextRunAt).toBeGreaterThan(made.schedule.nextRunAt);
+    expect((await target.forTenant(DEFAULT_TENANT).getSchedule(made.schedule.id))!.nextRunAt).toBeGreaterThan(made.schedule.nextRunAt);
   });
 
   it("imports only into an empty target", async () => {
@@ -169,7 +174,7 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
   it("refuses an export whose schema version differs, before writing anything", async () => {
     const target = await open();
     const older = exported.replace(/"schemaVersion":\d+/, '"schemaVersion":8');
-    await expect(importPostgres(target, fromString(older))).rejects.toThrow("the export is of schema version 8, and this release imports version 9: migrate the SQLite database first");
+    await expect(importPostgres(target, fromString(older))).rejects.toThrow(`the export is of schema version 8, and this release imports version ${SCHEMA_VERSION}: migrate the SQLite database first`);
     expect((await target.migrationStatus()).version).toBe(0); // not even migrated
   });
 
@@ -177,7 +182,7 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
     const target = await open();
     const truncated = exported.split("\n").slice(0, -3).join("\n");
     await expect(importPostgres(target, fromString(truncated))).rejects.toThrow("the export ends without its footer: the file is truncated");
-    expect(Object.values(await tableCounts(target)).every((n) => n === 0)).toBe(true);
+    expect(onlySeeded(await tableCounts(target))).toBe(true);
     // A legacy fractional time (SQLite stores 1.5 in an INTEGER column; PostgreSQL's bigint won't).
     const lines = exported.split("\n");
     const i = lines.findIndex((l) => l.startsWith('{"t":"jobs"'));
@@ -185,7 +190,7 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
     row.r[10] = 1.5; // run_at
     lines[i] = JSON.stringify(row);
     await expect(importPostgres(target, fromString(lines.join("\n")))).rejects.toThrow(/could not import jobs rows .*: invalid input syntax for type bigint: "1.5"/);
-    expect(Object.values(await tableCounts(target)).every((n) => n === 0)).toBe(true);
+    expect(onlySeeded(await tableCounts(target))).toBe(true);
   });
 
   it("refuses a damaged file, a table whose columns differ from the target's, and a target at another version, importing nothing", async () => {
@@ -194,17 +199,17 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
     const i = lines.findIndex((l) => l.startsWith('{"t":"jobs"'));
     const damaged = [...lines.slice(0, i), '{"t":"jobs","r":[', ...lines.slice(i + 1)].join("\n");
     await expect(importPostgres(target, fromString(damaged))).rejects.toThrow(`line ${i + 1} of the export is not JSON: the file is damaged`);
-    expect(Object.values(await tableCounts(target)).every((n) => n === 0)).toBe(true);
+    expect(onlySeeded(await tableCounts(target))).toBe(true);
     // The header's column list is what the rows are read by: a different one can't be imported.
     const header = JSON.parse(lines[0]!);
     const jobs = header.tables.find((tb: { name: string }) => tb.name === "jobs");
     jobs.columns = [...jobs.columns].reverse();
     const reordered = [JSON.stringify(header), ...lines.slice(1)].join("\n");
-    await expect(importPostgres(target, fromString(reordered))).rejects.toThrow(/^table jobs has columns id, queue, .* in the target but terminated_by, .* in the export$/);
-    expect(Object.values(await tableCounts(target)).every((n) => n === 0)).toBe(true);
+    await expect(importPostgres(target, fromString(reordered))).rejects.toThrow(/^table jobs has columns id, queue, .* in the target but tenant_id, terminated_by, .* in the export$/);
+    expect(onlySeeded(await tableCounts(target))).toBe(true);
     // --verify-only doesn't migrate: against a schema that doesn't exist, the versions differ.
     const empty = await open();
-    await expect(importPostgres(empty, fromString(exported), { verifyOnly: true })).rejects.toThrow("the target schema is at version 0 and the export at 9: they must be the same");
+    await expect(importPostgres(empty, fromString(exported), { verifyOnly: true })).rejects.toThrow(`the target schema is at version 0 and the export at ${SCHEMA_VERSION}: they must be the same`);
   });
 
   it("rolls back, reporting the table, when the imported content doesn't match the export's checksum", async () => {
@@ -217,7 +222,7 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
     expect(bad.map((b) => b.table)).toEqual(["webhooks"]);
     expect(bad[0]!.source.rows).toBe(bad[0]!.target.rows);
     expect(bad[0]!.source.checksum).not.toBe(bad[0]!.target.checksum);
-    expect(Object.values(await tableCounts(target)).every((n) => n === 0)).toBe(true);
+    expect(onlySeeded(await tableCounts(target))).toBe(true);
   });
 
   it("--verify-only compares an import with its export, changing nothing", async () => {

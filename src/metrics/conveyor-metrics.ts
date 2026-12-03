@@ -2,7 +2,10 @@ import type { Conveyor } from "../core/conveyor.js";
 import { JOB_STATES } from "../core/types.js";
 import { MetricsRegistry } from "./registry.js";
 
-/** Wire standard metrics to a Conveyor instance's events and store. */
+/**
+ * Wire standard metrics to a Conveyor instance's events and store: its tenant's only (the event
+ * bus is shared by every tenant of the process, and queue names repeat across tenants).
+ */
 export function conveyorMetrics(conveyor: Conveyor): MetricsRegistry {
   const reg = new MetricsRegistry();
   const enqueued = reg.counter("conveyor_jobs_enqueued_total", "Jobs enqueued");
@@ -24,7 +27,7 @@ export function conveyorMetrics(conveyor: Conveyor): MetricsRegistry {
   );
   const flows = reg.counter("conveyor_flows_finished_total", "Flow verdicts recorded, by event");
 
-  const ev = conveyor.events;
+  const ev = conveyor.events.forTenant(conveyor.tenant);
   ev.on("job.enqueued", (j) => enqueued.inc({ queue: j.queue }));
   ev.on("job.claimed", (j) => {
     if (j.startedAt) waitTime.observe({ queue: j.queue }, Math.max(0, j.startedAt - j.runAt) / 1000);

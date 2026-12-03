@@ -7,7 +7,8 @@ export { createLogger, silentLogger, type Logger, type LogLevel } from "./core/l
 export * from "./core/types.js";
 export { Broker, type Lease, type FailOptions } from "./broker/broker.js";
 export { Maintenance } from "./broker/maintenance.js";
-export type { FlowCancellation, JobTransition, NewFlow, Store, TransitionResult } from "./storage/store.js";
+export type { FlowCancellation, JobTransition, NewFlow, Store, SystemStore, TenantDelivery, TenantStore, TransitionResult } from "./storage/store.js";
+export { DEFAULT_TENANT, isTenantId, TENANT_ID_PATTERN, tenantId, type Tenant, type TenantId, type TenantStatus } from "./core/tenant.js";
 export { SCHEMA_VERSION } from "./storage/store.js";
 export { SqliteStore, type SqliteStoreOptions } from "./storage/sqlite-store.js";
 // PostgreSQL. Importing these doesn't load "pg" (an optional peer dependency): only connecting does.

@@ -1,5 +1,6 @@
 // A worker in plain JavaScript that talks to `conveyor serve` over HTTP.
 //   CONVEYOR_URL=http://127.0.0.1:7420 CONVEYOR_TOKEN=... node examples/http-worker.mjs
+// The API always needs a token: `conveyor token-create worker --scopes workers,jobs:read`.
 const base = process.env.CONVEYOR_URL ?? "http://127.0.0.1:7420";
 const headers = { "content-type": "application/json" };
 if (process.env.CONVEYOR_TOKEN) headers.authorization = `Bearer ${process.env.CONVEYOR_TOKEN}`;

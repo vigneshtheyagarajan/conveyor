@@ -22,16 +22,22 @@ interface Schema {
   unique: string[];
   /** "table.column -> table.column on delete action" */
   foreignKeys: string[];
+  /** "table: trigger name" */
+  triggers: string[];
+  /** The default of each table's tenant_id, as the database reports it (null: none). */
+  tenantDefaults: Record<string, string | null>;
 }
 
 type SqliteRow = Record<string, unknown>;
 
 function sqliteSchema(store: SqliteStore): Schema {
   const all = (sql: string) => store.db.prepare(sql).all() as SqliteRow[];
-  const schema: Schema = { tables: {}, primaryKeys: {}, unique: [], foreignKeys: [] };
+  const schema: Schema = { tables: {}, primaryKeys: {}, unique: [], foreignKeys: [], triggers: [], tenantDefaults: {} };
   for (const { name } of all("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")) {
     const table = String(name);
     const cols = all(`PRAGMA table_info(${table})`);
+    const tenant = cols.find((c) => c.name === "tenant_id");
+    if (tenant) schema.tenantDefaults[table] = tenant.dflt_value === null ? null : String(tenant.dflt_value);
     schema.tables[table] = Object.fromEntries(
       // A PRIMARY KEY column is NOT NULL in PostgreSQL; SQLite only enforces it for INTEGER keys.
       cols.map((c) => [String(c.name), { type: String(c.type).toUpperCase(), notNull: Number(c.notnull) === 1 || Number(c.pk) > 0 }]),
@@ -46,17 +52,20 @@ function sqliteSchema(store: SqliteStore): Schema {
       schema.foreignKeys.push(`${table}.${String(fk.from)} -> ${String(fk.table)}.${String(fk.to)} on delete ${String(fk.on_delete).toLowerCase()}`);
     }
   }
+  for (const t of all("SELECT tbl_name, name FROM sqlite_master WHERE type = 'trigger'")) schema.triggers.push(`${String(t.tbl_name)}: ${String(t.name)}`);
   schema.unique.sort();
   schema.foreignKeys.sort();
+  schema.triggers.sort();
   return schema;
 }
 
 async function postgresSchema(store: PostgresStore): Promise<Schema> {
   const q = async (sql: string) => (await store.db.query(sql, [store.schema])).rows as Record<string, unknown>[];
-  const schema: Schema = { tables: {}, primaryKeys: {}, unique: [], foreignKeys: [] };
+  const schema: Schema = { tables: {}, primaryKeys: {}, unique: [], foreignKeys: [], triggers: [], tenantDefaults: {} };
   for (const c of await q(
-    `SELECT table_name, column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema = $1 ORDER BY table_name, ordinal_position`,
+    `SELECT table_name, column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = $1 ORDER BY table_name, ordinal_position`,
   )) {
+    if (c.column_name === "tenant_id") schema.tenantDefaults[String(c.table_name)] = c.column_default === null ? null : String(c.column_default);
     (schema.tables[String(c.table_name)] ??= {})[String(c.column_name)] = { type: String(c.data_type), notNull: c.is_nullable === "NO" };
   }
   const indexes = await q(
@@ -83,8 +92,15 @@ async function postgresSchema(store: PostgresStore): Promise<Schema> {
   )) {
     schema.foreignKeys.push(`${String(fk.table_name)}.${String(fk.column_name)} -> ${String(fk.ref_table)}.${String(fk.ref_column)} on delete ${actions[String(fk.on_delete)]}`);
   }
+  for (const t of await q(
+    `SELECT c.relname AS table_name, tg.tgname AS name FROM pg_trigger tg JOIN pg_class c ON c.oid = tg.tgrelid JOIN pg_namespace ns ON ns.oid = c.relnamespace
+      WHERE ns.nspname = $1 AND NOT tg.tgisinternal`,
+  )) {
+    schema.triggers.push(`${String(t.table_name)}: ${String(t.name)}`);
+  }
   schema.unique.sort();
   schema.foreignKeys.sort();
+  schema.triggers.sort();
   return schema;
 }
 
@@ -106,6 +122,7 @@ function expectedPgType(table: string, column: string, sqliteType: string): stri
 
 describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
   let pg: PGlite;
+  let pgStore: PostgresStore;
   let sqlite: Schema;
   let postgres: Schema;
 
@@ -115,7 +132,7 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
     sqlite = sqliteSchema(s);
     await s.close();
     pg = await createPGlite();
-    const p = new PostgresStore({ db: pgliteDb(pg, { shared: true }), schema: "parity" });
+    const p = (pgStore = new PostgresStore({ db: pgliteDb(pg, { shared: true }), schema: "parity" }));
     expect(await p.migrate()).toBe(SCHEMA_VERSION);
     postgres = await postgresSchema(p);
   }, 120_000);
@@ -124,9 +141,10 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
     await pg?.close();
   });
 
-  it("both migration lists end at SCHEMA_VERSION; PostgreSQL starts at a baseline of it", () => {
+  it("both migration lists end at SCHEMA_VERSION; PostgreSQL starts at its version 9 baseline, then has every later version", () => {
     expect(MIGRATIONS.length).toBe(SCHEMA_VERSION);
-    expect(PG_MIGRATIONS.map((m) => [m.version, m.baseline])).toEqual([[SCHEMA_VERSION, true]]);
+    const later = Array.from({ length: SCHEMA_VERSION - 9 }, (_, i) => [10 + i, undefined]);
+    expect(PG_MIGRATIONS.map((m) => [m.version, m.baseline])).toEqual([[9, true], ...later]);
   });
 
   it("has the same tables and columns, with the same nullability", () => {
@@ -148,5 +166,67 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
     expect(postgres.primaryKeys).toEqual(sqlite.primaryKeys);
     expect(postgres.unique).toEqual(sqlite.unique);
     expect(postgres.foreignKeys).toEqual(sqlite.foreignKeys);
+  });
+
+  describe("tenants (schema version 11)", () => {
+    const TENANT_TABLES = ["api_tokens", "flow_events", "job_dependencies", "jobs", "queues", "schedules", "webhooks"];
+    // audit_log has a tenant too, created with it (NOT NULL, and a CHECK against '' on both), and
+    // an append-only trigger instead of the per-column ones: no row of it changes at all.
+    const WITH_TENANT = [...TENANT_TABLES, "audit_log"].sort();
+    const APPEND_ONLY = "audit_log: audit_log_append_only";
+    // The other guards, the same on both: the audit log's deletes only by retention (and its
+    // cutoff only moving forward), and dependency edges within one tenant.
+    const OTHER_GUARDS = [
+      APPEND_ONLY,
+      "audit_log: audit_log_delete_retained",
+      "audit_retention: audit_retention_forward",
+      "audit_retention: audit_retention_kept",
+      "job_dependencies: job_dependencies_same_tenant",
+      "job_dependencies: job_dependencies_same_tenant_update",
+    ];
+
+    it("gives tenant_id, NOT NULL, to the same tables on both, and keys them by tenant", () => {
+      expect(Object.keys(sqlite.tenantDefaults).sort()).toEqual(WITH_TENANT);
+      expect(Object.keys(postgres.tenantDefaults).sort()).toEqual(WITH_TENANT);
+      for (const t of WITH_TENANT) expect(sqlite.tables[t]!.tenant_id!.notNull && postgres.tables[t]!.tenant_id!.notNull, t).toBe(true);
+      expect(sqlite.primaryKeys.queues).toEqual(["tenant_id", "name"]);
+      expect(sqlite.unique).toContain("schedules(tenant_id, name)");
+      expect(sqlite.unique).toContain("jobs(tenant_id, queue, unique_key) partial");
+      // No composite (or any) foreign key involves the tenant: both backends stay alike.
+      expect([...sqlite.foreignKeys, ...postgres.foreignKeys].filter((fk) => fk.includes("tenant"))).toEqual([]);
+    });
+
+    it("guards every tenant-scoped table with the same triggers: no row changes tenant, on either", () => {
+      const immutable = (s: Schema) => s.triggers.filter((t) => t.endsWith("_tenant_immutable"));
+      expect(immutable(sqlite)).toEqual(TENANT_TABLES.map((t) => `${t}: ${t}_tenant_immutable`));
+      expect(immutable(postgres)).toEqual(immutable(sqlite));
+      // Every trigger is one of these, the audit log's (or SQLite's "required" below): none unaccounted for.
+      expect(postgres.triggers).toEqual([...immutable(postgres), ...OTHER_GUARDS].sort());
+      expect(sqlite.triggers.filter((t) => OTHER_GUARDS.includes(t))).toEqual([...OTHER_GUARDS].sort());
+    });
+
+    it("refuses an empty tenant on both: SQLite's trigger, PostgreSQL's check constraint on every tenant table", async () => {
+      const checks = (
+        await pgStore.db.query(
+          `SELECT c.conname, t.relname FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace ns ON ns.oid = t.relnamespace
+            WHERE ns.nspname = 'parity' AND c.contype = 'c' AND c.conname LIKE '%tenant_id_not_empty' ORDER BY t.relname`,
+        )
+      ).rows.map((r) => `${String(r.relname)}: ${String(r.conname)}`);
+      expect(checks).toEqual(WITH_TENANT.map((t) => `${t}: ${t}_tenant_id_not_empty`));
+      expect(sqlite.triggers.filter((t) => t.endsWith("_tenant_required"))).toEqual(TENANT_TABLES.map((t) => `${t}: ${t}_tenant_required`));
+    });
+
+    it("leaves no default a write that forgets the tenant could land in", () => {
+      // PostgreSQL: the column was added with DEFAULT 'default' to fill existing rows, which was
+      // then dropped, so a write without a tenant fails (NOT NULL).
+      for (const t of WITH_TENANT) expect(postgres.tenantDefaults[t], t).toBeNull();
+      expect(sqlite.tenantDefaults.audit_log).toBeNull();
+      // SQLite can't add a NOT NULL column without a default, nor drop one: the tables that got
+      // the column in place have the default '', which the "required" trigger refuses. The
+      // rebuilt ones (queues, schedules) have none. Every table has the trigger either way.
+      for (const t of TENANT_TABLES) expect([null, "''"], t).toContain(sqlite.tenantDefaults[t]);
+      expect(sqlite.triggers.filter((t) => t.endsWith("_tenant_required"))).toEqual(TENANT_TABLES.map((t) => `${t}: ${t}_tenant_required`));
+      expect(sqlite.triggers).toEqual([...sqlite.triggers.filter((t) => t.endsWith("_tenant_required")), ...sqlite.triggers.filter((t) => t.endsWith("_tenant_immutable")), ...OTHER_GUARDS].sort());
+    });
   });
 });

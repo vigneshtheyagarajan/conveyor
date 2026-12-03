@@ -45,7 +45,7 @@ const now = () => performance.timeOrigin + performance.now();
 parentPort!.postMessage("ready");
 parentPort!.on("message", async (msg: RaceOp | "close") => {
   if (msg === "close") {
-    await conveyor.store.close();
+    await conveyor.system.close();
     parentPort!.close();
     return;
   }

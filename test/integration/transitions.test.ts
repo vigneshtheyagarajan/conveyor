@@ -123,7 +123,7 @@ describe("racing transitions: exactly one wins", () => {
 describe("a transition and its history entry are stored together", () => {
   /** Make the database reject history entries of one type, the way a full disk would. */
   function failEventsOfType(conveyor: Conveyor, type: string) {
-    (conveyor.store as SqliteStore).db.exec(
+    (conveyor.system as SqliteStore).db.exec(
       `CREATE TRIGGER fail_event BEFORE INSERT ON job_events WHEN NEW.type = '${type}' BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;`,
     );
   }

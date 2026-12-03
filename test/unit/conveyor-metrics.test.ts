@@ -4,6 +4,7 @@ import { EventBus } from "../../src/core/events.js";
 import type { Job, QueueCounts, QueueSettings } from "../../src/core/types.js";
 import { conveyorMetrics } from "../../src/metrics/conveyor-metrics.js";
 import { emptyCounts } from "../../src/storage/store.js";
+import { DEFAULT_TENANT, tenantId } from "../../src/core/tenant.js";
 
 function fakeConveyor(queues: Record<string, Partial<QueueCounts>>) {
   const events = new EventBus();
@@ -11,13 +12,27 @@ function fakeConveyor(queues: Record<string, Partial<QueueCounts>>) {
     listQueues: async () => Object.keys(queues).map((name) => ({ name }) as QueueSettings),
     countJobs: async (q: string) => ({ ...emptyCounts(), ...queues[q] }),
   };
-  return { conveyor: { events, store } as unknown as Conveyor, events, queues };
+  return { conveyor: { events, store, tenant: DEFAULT_TENANT } as unknown as Conveyor, events, queues };
 }
 
-const job = (over: Partial<Job>) => ({ queue: "q", runAt: 0, startedAt: null, finishedAt: null, terminatedBy: null, ...over }) as Job;
+const job = (over: Partial<Job>) => ({ tenantId: DEFAULT_TENANT, queue: "q", runAt: 0, startedAt: null, finishedAt: null, terminatedBy: null, ...over }) as Job;
 const line = (text: string, prefix: string) => text.split("\n").find((l) => l.startsWith(prefix));
 
 describe("conveyorMetrics", () => {
+  it("counts only its own tenant's events: another tenant's queue of the same name is not in it", async () => {
+    const { conveyor, events } = fakeConveyor({});
+    const reg = conveyorMetrics(conveyor);
+    const other = tenantId("acme");
+    events.emit("job.enqueued", job({ tenantId: other }));
+    events.emit("job.completed", job({ tenantId: other, startedAt: 0, finishedAt: 1000 }));
+    events.emit("flow.completed", { tenantId: other, flowId: "f", event: "flow.completed", reason: null, jobId: null, at: 0, dispatchedAt: null });
+    events.emit("job.enqueued", job({}));
+    const text = await reg.render();
+    expect(line(text, 'conveyor_jobs_enqueued_total{queue="q"}')).toBe('conveyor_jobs_enqueued_total{queue="q"} 1');
+    expect(line(text, "conveyor_jobs_completed_total{")).toBeUndefined();
+    expect(line(text, "conveyor_flows_finished_total{")).toBeUndefined();
+  });
+
   it("counts lifecycle events per queue", async () => {
     const { conveyor, events } = fakeConveyor({});
     const reg = conveyorMetrics(conveyor);
@@ -77,7 +92,7 @@ describe("conveyorMetrics", () => {
   it("counts flow verdicts by event", async () => {
     const { conveyor, events } = fakeConveyor({});
     const reg = conveyorMetrics(conveyor);
-    const outcome = { flowId: "f", reason: null, jobId: null, at: 0, dispatchedAt: null };
+    const outcome = { tenantId: DEFAULT_TENANT, flowId: "f", reason: null, jobId: null, at: 0, dispatchedAt: null };
     events.emit("flow.completed", { ...outcome, event: "flow.completed" });
     events.emit("flow.failed", { ...outcome, event: "flow.failed", reason: "dead" });
     events.emit("flow.failed", { ...outcome, event: "flow.failed", reason: "cancelled" });

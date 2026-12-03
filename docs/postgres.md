@@ -115,7 +115,7 @@ naming the table and the rows of the batch, and rolls back. Fix those rows in th
 
 On SQLite, a worker notices work that appears in another process only when it next polls (every
 250 ms while busy, backing off to 5 s while idle). On PostgreSQL, every change that can make a job
-claimable sends a notification with the job's queue: an enqueue, a retry, a release, a dependent
+claimable sends a notification with the job's tenant and queue (`<tenant>:<queue>`): an enqueue, a retry, a release, a dependent
 unblocked, a delayed job becoming due, a resumed queue, a freed concurrency slot. Every idle loop of
 every worker serving that queue wakes at once (6 ms from enqueue to start across processes, against
 1.7 s by polling; see Benchmarks).

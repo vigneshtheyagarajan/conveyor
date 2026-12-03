@@ -1,3 +1,4 @@
+import type { TenantId } from "./tenant.js";
 import type { BackoffStrategy } from "../util/backoff.js";
 import type { Json } from "../util/json.js";
 
@@ -78,6 +79,7 @@ export type FlowEventName = "flow.completed" | "flow.failed";
  * once, by whichever happens first; later changes (such as retries) don't record another.
  */
 export interface FlowOutcome {
+  tenantId: TenantId;
   flowId: string;
   event: FlowEventName;
   /** For flow.failed: whether a job died or was cancelled. Dead wins if both. */
@@ -102,6 +104,8 @@ export interface Flow {
 }
 
 export interface Job {
+  /** The tenant the job belongs to; never changes. */
+  tenantId: TenantId;
   id: string;
   queue: string;
   name: string;
@@ -197,6 +201,7 @@ export interface QueueStats extends QueueSettings {
 export type OverlapPolicy = "allow" | "skip";
 
 export interface Schedule {
+  tenantId: TenantId;
   id: string;
   name: string;
   queue: string;
@@ -215,6 +220,7 @@ export interface Schedule {
 }
 
 export interface Webhook {
+  tenantId: TenantId;
   id: string;
   url: string;
   secret: string;
@@ -224,6 +230,12 @@ export interface Webhook {
   queues: string[];
   enabled: boolean;
   createdAt: number;
+  /**
+   * The secret a rotation replaced. Deliveries are signed with both secrets (a v1 signature for
+   * each) until `previousSecretExpiresAt`, so receivers can switch over without missing any.
+   */
+  previousSecret: string | null;
+  previousSecretExpiresAt: number | null;
 }
 
 export type DeliveryStatus = "pending" | "succeeded" | "failed";
@@ -242,10 +254,13 @@ export interface WebhookDelivery {
   updatedAt: number;
 }
 
-export type Scope = "jobs:read" | "jobs:write" | "workers" | "admin";
-export const ALL_SCOPES: Scope[] = ["jobs:read", "jobs:write", "workers", "admin"];
+/** `metrics` is only GET /metrics (for a scraper); `admin` includes every scope. */
+export type Scope = "jobs:read" | "jobs:write" | "workers" | "metrics" | "admin";
+export const ALL_SCOPES: Scope[] = ["jobs:read", "jobs:write", "workers", "metrics", "admin"];
 
 export interface ApiToken {
+  /** The tenant the token authenticates to. */
+  tenantId: TenantId;
   id: string;
   name: string;
   /** sha256 of the secret, hex. */
@@ -254,6 +269,26 @@ export interface ApiToken {
   createdAt: number;
   lastUsedAt: number | null;
   revokedAt: number | null;
+  /** Refused from this time on (ms since the epoch); null: never expires. */
+  expiresAt: number | null;
+  /** The token a rotation replaced this one with (this one then expires after the grace period). */
+  replacedBy: string | null;
+}
+
+/**
+ * A system-admin token: manages tenants and mints tenant tokens, and can't be used for any
+ * tenant's jobs. It belongs to no tenant and has no scopes. Created only by the CLI.
+ */
+export interface SystemToken {
+  id: string;
+  name: string;
+  /** sha256 of the secret, hex. */
+  hash: string;
+  createdAt: number;
+  lastUsedAt: number | null;
+  revokedAt: number | null;
+  /** Refused from this time on; null: never expires. */
+  expiresAt: number | null;
 }
 
 export interface JobEvent {
@@ -263,3 +298,63 @@ export interface JobEvent {
   data: Json | null;
   at: number;
 }
+
+/**
+ * A row as a caller hands it to a tenant's store: without its tenant (the store sets it), or with
+ * it, in which case it must be the store's own.
+ */
+export type Unscoped<T extends { tenantId: TenantId }> = Omit<T, "tenantId"> & { tenantId?: TenantId };
+
+/** Who made a change: a tenant's token, a system token, the CLI, or code using the library. */
+export type AuditActorKind = "tenant" | "system" | "cli" | "library";
+
+export interface AuditActor {
+  kind: AuditActorKind;
+  /** The token's id (never its secret); null for the CLI, the library, or with authentication off. */
+  tokenId: string | null;
+  /** The API request's x-request-id (given or generated); null outside the API. */
+  requestId: string | null;
+}
+
+export const AUDIT_ACTIONS = [
+  "token.create",
+  "token.revoke",
+  "token.rotate",
+  "tenant.create",
+  "tenant.suspend",
+  "tenant.resume",
+  "tenant.quota",
+  "webhook.create",
+  "webhook.rotate_secret",
+  "webhook.delete",
+  "schedule.create",
+  "schedule.update",
+  "schedule.delete",
+  "queue.pause",
+  "queue.resume",
+  "queue.update",
+] as const;
+export type AuditAction = (typeof AUDIT_ACTIONS)[number];
+
+/** What a store writes to the audit log with a change, in the same transaction. */
+export interface AuditInput {
+  actor: AuditActor;
+  action: AuditAction;
+  /** The changed thing's id (token, tenant, webhook, schedule id, or queue name). */
+  targetId: string;
+  at: number;
+}
+
+/** One audit log row. */
+export interface AuditEntry {
+  id: string;
+  tenantId: TenantId;
+  actor: { kind: AuditActorKind; tokenId: string | null };
+  action: AuditAction;
+  targetId: string;
+  at: number;
+  requestId: string | null;
+}
+
+/** Code using the library directly, with no token (the default actor). */
+export const LIBRARY_ACTOR: AuditActor = { kind: "library", tokenId: null, requestId: null };

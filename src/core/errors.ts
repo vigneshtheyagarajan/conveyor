@@ -5,6 +5,11 @@ export class ConveyorError extends Error {
     this.code = code;
     this.name = new.target.name;
   }
+
+  /** Fields the API adds to the error body next to code and message. */
+  details(): Record<string, unknown> {
+    return {};
+  }
 }
 
 export class ValidationError extends ConveyorError {
@@ -54,5 +59,35 @@ export class UnrecoverableError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "UnrecoverableError";
+  }
+}
+
+/**
+ * The tenant doesn't exist, or is suspended: nothing is read or written for it. Thrown by a
+ * tenant's view of the store before any of its SQL runs, and by Conveyor.forTenant().
+ */
+export class TenantUnavailableError extends ConveyorError {
+  constructor(
+    readonly tenantId: string,
+    readonly reason: "not_found" | "suspended",
+  ) {
+    super("tenant_unavailable", reason === "not_found" ? `tenant ${tenantId} does not exist` : `tenant ${tenantId} is suspended`);
+  }
+}
+
+/**
+ * The tenant has reached one of its quotas (see TenantQuotas): nothing was written. The API
+ * answers 429 with the quota's name and limit.
+ */
+export class QuotaExceededError extends ConveyorError {
+  constructor(
+    readonly quota: string,
+    readonly limit: number,
+  ) {
+    super("quota_exceeded", `quota ${quota} (${limit}) reached`);
+  }
+
+  override details(): Record<string, unknown> {
+    return { quota: this.quota, limit: this.limit };
   }
 }

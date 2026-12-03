@@ -1,0 +1,293 @@
+// The API with several tenants: every request works in its token's tenant and nowhere else;
+// system tokens manage tenants and nothing more; another tenant's ids are exactly as missing as
+// ids that don't exist; cursors are bound to the tenant and the query; a suspended tenant is
+// refused (403) on every route.
+import { randomUUID } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createToken } from "../../src/api/auth.js";
+import { INVALID_CURSOR } from "../../src/api/cursor.js";
+import { tenantId, type TenantId } from "../../src/core/tenant.js";
+import type { Scope } from "../../src/core/types.js";
+import { raw } from "../raw-sql.js";
+import { errorBody, startApi, type Api, type ApiResponse } from "./api-harness.js";
+
+const ACME = tenantId("acme");
+const BRAVO = tenantId("bravo");
+
+let api: Api;
+/** Token secrets by name: acme-admin, acme-worker, bravo-admin, bravo-worker, ops (system). */
+const secret: Record<string, string> = {};
+
+async function tenantWithTokens(id: TenantId, scopes: Record<string, Scope[]>) {
+  await api.system.insertTenant({ id, name: id, status: "active", createdAt: api.clock.now(), updatedAt: api.clock.now() });
+  for (const [name, s] of Object.entries(scopes)) secret[`${id}-${name}`] = (await createToken(api.system.forTenant(id), name, s, api.clock.now())).secret;
+}
+
+beforeEach(async () => {
+  api = await startApi({ metrics: true, tokens: { admin: ["admin"], scraper: ["metrics"] }, systemTokens: ["ops"] });
+  secret.ops = api.secrets.ops!;
+  secret["default-admin"] = api.secrets.admin!;
+  for (const t of [ACME, BRAVO]) await tenantWithTokens(t, { admin: ["admin"], worker: ["workers"], reader: ["jobs:read"], scraper: ["metrics"] });
+});
+afterEach(async () => {
+  await api.close();
+});
+
+const as = (name: string) => ({ token: secret[name]! });
+const ids = (res: ApiResponse) => (res.body.items as { id: string }[]).map((j) => j.id);
+
+describe("the tenant comes from the token, and from nothing else", () => {
+  it("each tenant's token sees and changes only its own tenant's jobs", async () => {
+    const a = await api.req("POST", "/v1/jobs", { ...as("acme-admin"), body: { queue: "emails", name: "send" } });
+    const b = await api.req("POST", "/v1/jobs", { ...as("bravo-admin"), body: { queue: "emails", name: "send" } });
+    expect([a.status, b.status]).toEqual([201, 201]);
+    expect(ids(await api.req("GET", "/v1/jobs", as("acme-admin")))).toEqual([a.body.id]);
+    expect(ids(await api.req("GET", "/v1/jobs", as("bravo-admin")))).toEqual([b.body.id]);
+    expect(ids(await api.req("GET", "/v1/jobs", as("default-admin")))).toEqual([]);
+    expect((await api.system.forTenant(ACME).getJob(a.body.id))?.tenantId).toBe(ACME);
+  });
+
+  it("no header, query parameter or body field moves a request to another tenant", async () => {
+    const b = await api.req("POST", "/v1/jobs", { ...as("bravo-admin"), body: { queue: "q", name: "x" } });
+    const tricks = { "x-tenant": "bravo", "x-tenant-id": "bravo", "x-conveyor-tenant": "bravo", tenant: "bravo" };
+    const list = await api.req("GET", "/v1/jobs?tenant=bravo&tenantId=bravo", { ...as("acme-admin"), headers: tricks });
+    expect(ids(list)).toEqual([]);
+    expect((await api.req("GET", `/v1/jobs/${b.body.id}?tenant=bravo`, { ...as("acme-admin"), headers: tricks })).status).toBe(404);
+    const made = await api.req("POST", "/v1/jobs?tenant=bravo", { ...as("acme-admin"), headers: tricks, body: { queue: "q", name: "x", tenantId: "bravo", tenant: "bravo" } });
+    expect(made.status).toBe(201);
+    expect((await api.system.forTenant(ACME).getJob(made.body.id))?.tenantId).toBe(ACME);
+    expect(await api.system.forTenant(BRAVO).getJob(made.body.id)).toBeUndefined();
+  });
+
+  it("a worker leases only its own tenant's jobs from a queue of the same name", async () => {
+    await api.req("POST", "/v1/jobs", { ...as("bravo-admin"), body: { queue: "emails", name: "b", priority: 100 } });
+    const mine = await api.req("POST", "/v1/jobs", { ...as("acme-admin"), body: { queue: "emails", name: "a" } });
+    const lease = await api.req("POST", "/v1/leases", { ...as("acme-worker"), body: { queues: ["emails"], workerId: "w1" } });
+    expect(lease.status).toBe(201);
+    expect(lease.body.job.id).toBe(mine.body.id);
+    expect((await api.req("POST", "/v1/leases", { ...as("acme-worker"), body: { queues: ["emails"], workerId: "w1" } })).status).toBe(204);
+  });
+
+  it("a token whose tenant no longer exists is refused with 401", async () => {
+    await tenantWithTokens(tenantId("ghost"), { admin: ["admin"] });
+    expect((await api.req("GET", "/v1/jobs", as("ghost-admin"))).status).toBe(200);
+    await raw(api.system, "DELETE FROM {tenants} WHERE id = 'ghost'");
+    const res = await api.req("GET", "/v1/jobs", as("ghost-admin"));
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual(errorBody("unauthorized", "missing or invalid API token"));
+  });
+
+  it("/metrics (this server's tenant's) is refused to another tenant's metrics token", async () => {
+    expect((await api.req("GET", "/metrics", as("acme-scraper"))).status).toBe(403);
+    expect((await api.req("GET", "/metrics", { as: "scraper" })).status).toBe(200);
+  });
+});
+
+describe("a suspended tenant", () => {
+  it("gets 403 on every route (the public /health aside), whatever its token's scopes, until it is resumed", async () => {
+    const routes = api.api.router.routes.filter((r) => r.scope !== undefined);
+    expect(routes.length).toBeGreaterThan(40);
+    const suspend = await api.req("PATCH", "/v1/tenants/acme", { ...as("ops"), body: { status: "suspended" } });
+    expect(suspend.body).toMatchObject({ id: "acme", status: "suspended" });
+    for (const route of routes) {
+      for (const token of ["acme-admin", "acme-worker", "acme-reader"]) {
+        const res = await api.req(route.method, route.pattern.replace(/:\w+/g, "x"), { ...as(token), body: {} });
+        expect({ route: `${route.method} ${route.pattern}`, token, status: res.status, body: res.body }).toEqual({
+          route: `${route.method} ${route.pattern}`,
+          token,
+          status: 403,
+          body: errorBody("tenant_unavailable", "tenant acme is suspended"),
+        });
+      }
+    }
+    expect((await api.req("GET", "/health", as("acme-admin"))).status).toBe(200);
+    // Other tenants carry on.
+    expect((await api.req("GET", "/v1/jobs", as("bravo-admin"))).status).toBe(200);
+    await api.req("PATCH", "/v1/tenants/acme", { ...as("ops"), body: { status: "active" } });
+    expect((await api.req("GET", "/v1/jobs", as("acme-admin"))).status).toBe(200);
+  });
+});
+
+describe("system tokens and /v1/tenants", () => {
+  it("create, list, get, suspend and resume tenants", async () => {
+    const created = await api.req("POST", "/v1/tenants", { ...as("ops"), body: { id: "charlie", name: "Charlie Inc." } });
+    expect(created.status).toBe(201);
+    expect(created.body).toEqual({
+      id: "charlie",
+      name: "Charlie Inc.",
+      status: "active",
+      quotas: { maxUnfinishedJobs: null, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: null },
+      createdAt: expect.any(String),
+      updatedAt: expect.any(String),
+    });
+    expect((await api.req("GET", "/v1/tenants", as("ops"))).body.items.map((t: { id: string }) => t.id)).toEqual(["acme", "bravo", "charlie", "default"]);
+    expect((await api.req("GET", "/v1/tenants/charlie", as("ops"))).body.name).toBe("Charlie Inc.");
+    expect((await api.req("PATCH", "/v1/tenants/charlie", { ...as("ops"), body: { status: "suspended" } })).body.status).toBe("suspended");
+    expect((await api.req("PATCH", "/v1/tenants/charlie", { ...as("ops"), body: { status: "active" } })).body.status).toBe("active");
+  });
+
+  it.each(["Acme", "-acme", "_acme", "a".repeat(64), "has space", "x:y", "é", ""])("refuses the tenant id %j (400)", async (id) => {
+    const res = await api.req("POST", "/v1/tenants", { ...as("ops"), body: { id } });
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe("validation_error");
+  });
+
+  it("refuses a second tenant with the same id (409), a bad status (400) and unknown tenants (404)", async () => {
+    expect((await api.req("POST", "/v1/tenants", { ...as("ops"), body: { id: "acme" } })).status).toBe(409);
+    expect((await api.req("PATCH", "/v1/tenants/acme", { ...as("ops"), body: { status: "deleted" } })).status).toBe(400);
+    expect((await api.req("PATCH", "/v1/tenants/nobody", { ...as("ops"), body: { status: "active" } })).body).toEqual(errorBody("not_found", "tenant nobody not found"));
+    expect((await api.req("GET", "/v1/tenants/Not%20An%20Id", as("ops"))).status).toBe(404);
+  });
+
+  it("mint a tenant's token, which then works in that tenant only", async () => {
+    await api.req("POST", "/v1/tenants", { ...as("ops"), body: { id: "charlie" } });
+    const minted = await api.req("POST", "/v1/tenants/charlie/tokens", { ...as("ops"), body: { name: "first-admin", scopes: ["admin"] } });
+    expect(minted.status).toBe(201);
+    expect(minted.body).toMatchObject({ tenantId: "charlie", name: "first-admin", scopes: ["admin"], secret: expect.stringMatching(/^cvy_/) });
+    const job = await api.req("POST", "/v1/jobs", { token: minted.body.secret, body: { queue: "q", name: "x" } });
+    expect(job.status).toBe(201);
+    expect((await api.system.forTenant(tenantId("charlie")).getJob(job.body.id))?.tenantId).toBe("charlie");
+    expect((await api.req("GET", "/v1/tenants", { token: minted.body.secret })).status).toBe(403);
+    expect((await api.req("POST", "/v1/tenants/nobody/tokens", { ...as("ops"), body: { name: "x", scopes: ["admin"] } })).status).toBe(404);
+  });
+
+  it("a system token can't read or write any tenant's jobs, and no API route creates a system token", async () => {
+    const job = await api.req("POST", "/v1/jobs", { ...as("acme-admin"), body: { queue: "q", name: "x" } });
+    for (const [method, path] of [
+      ["GET", "/v1/jobs"],
+      ["GET", `/v1/jobs/${job.body.id}`],
+      ["POST", "/v1/jobs"],
+      ["POST", "/v1/leases"],
+      ["GET", "/v1/tokens"],
+      ["POST", "/v1/tokens"],
+    ] as const) {
+      expect((await api.req(method, path, { ...as("ops"), body: { queue: "q", name: "x", queues: ["q"], workerId: "w", scopes: ["admin"] } })).status).toBe(403);
+    }
+    // A tenant admin asking for a "system" token gets a token of its own tenant, which can't manage tenants.
+    const made = await api.req("POST", "/v1/tokens", { ...as("acme-admin"), body: { name: "sneaky", scopes: ["admin"], system: true, kind: "system" } });
+    expect(made.status).toBe(201);
+    expect((await api.req("GET", "/v1/tenants", { token: made.body.secret })).status).toBe(403);
+    expect(await api.system.listSystemTokens()).toHaveLength(1);
+  });
+});
+
+describe("another tenant's ids are exactly as missing as ids that don't exist", () => {
+  /**
+   * An id of the same form that doesn't exist, sorting just before the real one (ids sort in
+   * creation order, and a flow refuses a dependency on an id that sorts after its own jobs': the
+   * missing id must stand in the same order as the real one for the answers to be comparable).
+   */
+  const missing = (id: string) => {
+    for (let i = id.length - 1; i >= 0; i--) if (id[i]! > "0" && /[0-9a-z]/.test(id[i]!)) return id.slice(0, i) + "0" + id.slice(i + 1);
+    throw new Error(`can't make a missing id from ${id}`);
+  };
+
+  it("on every route that takes an id: same status, same body, and the other tenant's rows unchanged", async () => {
+    // Bravo's things.
+    const B = as("bravo-admin");
+    const job = (await api.req("POST", "/v1/jobs", { ...B, body: { queue: "q", name: "x" } })).body;
+    const leased = (await api.req("POST", "/v1/jobs", { ...B, body: { queue: "lq", name: "x" } })).body;
+    const lease = (await api.req("POST", "/v1/leases", { ...as("bravo-worker"), body: { queues: ["lq"], workerId: "bw" } })).body;
+    const flow = (await api.req("POST", "/v1/flows", { ...B, body: { jobs: [{ key: "a", queue: "f", name: "x" }] } })).body;
+    const schedule = (await api.req("POST", "/v1/schedules", { ...B, body: { name: "s", queue: "q", jobName: "x", cron: "0 * * * *" } })).body;
+    const hook = (await api.req("POST", "/v1/webhooks", { ...B, body: { url: "http://127.0.0.1:9/h", events: ["*"] } })).body;
+    const token = (await api.req("POST", "/v1/tokens", { ...B, body: { name: "t", scopes: ["jobs:read"] } })).body;
+    expect([job.id, leased.id, lease.leaseToken, flow.id, schedule.id, hook.id, token.id].every(Boolean)).toBe(true);
+    const before = await snapshot(BRAVO);
+
+    const lt = lease.leaseToken as string;
+    const cases: [method: string, path: (id: string) => string, id: string, body?: unknown][] = [
+      ["GET", (id) => `/v1/jobs/${id}`, job.id],
+      ["GET", (id) => `/v1/jobs/${id}/events`, job.id],
+      ["GET", (id) => `/v1/jobs/${id}/dependencies`, job.id],
+      ["GET", (id) => `/v1/jobs/${id}/dependents`, job.id],
+      ["POST", (id) => `/v1/jobs/${id}/cancel`, job.id],
+      ["POST", (id) => `/v1/jobs/${id}/retry`, job.id],
+      ["POST", (id) => `/v1/jobs/${id}/heartbeat`, leased.id, { leaseToken: lt }],
+      ["POST", (id) => `/v1/jobs/${id}/progress`, leased.id, { leaseToken: lt, progress: 0.5 }],
+      ["POST", (id) => `/v1/jobs/${id}/complete`, leased.id, { leaseToken: lt }],
+      ["POST", (id) => `/v1/jobs/${id}/fail`, leased.id, { leaseToken: lt, error: "x" }],
+      ["POST", (id) => `/v1/jobs/${id}/release`, leased.id, { leaseToken: lt }],
+      ["POST", () => "/v1/jobs", job.id, (id: string) => ({ queue: "q", name: "x", dependsOn: [id] })],
+      ["POST", () => "/v1/flows", job.id, (id: string) => ({ jobs: [{ key: "a", queue: "q", name: "x", dependsOn: [{ jobId: id }] }] })],
+      ["GET", (id) => `/v1/flows/${id}`, flow.id],
+      ["POST", (id) => `/v1/flows/${id}/cancel`, flow.id],
+      ["GET", (id) => `/v1/schedules/${id}`, schedule.id],
+      ["PATCH", (id) => `/v1/schedules/${id}`, schedule.id, { cron: "5 * * * *" }],
+      ["POST", (id) => `/v1/schedules/${id}/trigger`, schedule.id],
+      ["DELETE", (id) => `/v1/schedules/${id}`, schedule.id],
+      ["GET", (id) => `/v1/jobs?scheduleId=${id}`, schedule.id],
+      ["POST", (id) => `/v1/webhooks/${id}/rotate-secret`, hook.id],
+      ["GET", (id) => `/v1/webhooks/${id}/deliveries`, hook.id],
+      ["DELETE", (id) => `/v1/webhooks/${id}`, hook.id],
+      ["POST", (id) => `/v1/tokens/${id}/rotate`, token.id],
+      ["DELETE", (id) => `/v1/tokens/${id}`, token.id],
+    ];
+    for (const [method, path, theirs, body] of cases) {
+      const send = async (id: string, token: string) => {
+        const b = typeof body === "function" ? (body as (id: string) => unknown)(id) : (body ?? {});
+        const res = await api.req(method, path(id), { ...as(token), body: b });
+        // The id itself may appear in the message; everything else must be the same.
+        return { status: res.status, body: JSON.parse(res.text.split(id).join("<id>")) };
+      };
+      const foreign = await send(theirs, method === "POST" && path(theirs).includes("/v1/jobs/") && body ? "acme-worker" : "acme-admin");
+      const absent = await send(missing(theirs), method === "POST" && path(theirs).includes("/v1/jobs/") && body ? "acme-worker" : "acme-admin");
+      expect({ case: `${method} ${path("<id>")}`, ...foreign }).toEqual({ case: `${method} ${path("<id>")}`, ...absent });
+      expect(foreign.status, `${method} ${path("<id>")}`).not.toBe(500);
+    }
+    expect(await snapshot(BRAVO)).toEqual(before);
+  });
+
+  /** A tenant's rows, as its admin sees them through the API. */
+  async function snapshot(t: TenantId) {
+    const A = as(`${t}-admin`);
+    const get = async (path: string) => (await api.req("GET", path, A)).body;
+    return {
+      jobs: await get("/v1/jobs"),
+      schedules: await get("/v1/schedules"),
+      webhooks: await get("/v1/webhooks"),
+      tokens: (await get("/v1/tokens")).items.map((x: { id: string; revokedAt: string | null; replacedBy: string | null }) => [x.id, x.revokedAt, x.replacedBy]),
+    };
+  }
+});
+
+describe("cursors are opaque, and bound to the tenant and the query", () => {
+  async function pages(t: TenantId) {
+    for (let i = 0; i < 3; i++) {
+      await api.req("POST", "/v1/jobs", { ...as(`${t}-admin`), body: { queue: "q", name: "x" } });
+      api.clock.advance(1);
+    }
+    const first = await api.req("GET", "/v1/jobs?limit=1&queue=q", as(`${t}-admin`));
+    return { first, cursor: first.body.nextCursor as string };
+  }
+
+  it("a cursor works for the same tenant and filters (the limit may change)", async () => {
+    const { first, cursor } = await pages(ACME);
+    const next = await api.req("GET", `/v1/jobs?limit=5&queue=q&cursor=${cursor}`, as("acme-admin"));
+    expect(next.status).toBe(200);
+    expect(ids(next)).toHaveLength(2);
+    expect(ids(next)).not.toContain(ids(first)[0]);
+  });
+
+  it("is refused (400) from another tenant, with other filters, on another list, edited, or as a raw job id", async () => {
+    const { first, cursor } = await pages(ACME);
+    await pages(BRAVO);
+    const refused = errorBody("validation_error", INVALID_CURSOR);
+    const tries: [string, string][] = [
+      ["bravo-admin", `/v1/jobs?limit=1&queue=q&cursor=${cursor}`],
+      ["acme-admin", `/v1/jobs?limit=1&queue=other&cursor=${cursor}`],
+      ["acme-admin", `/v1/jobs?limit=1&cursor=${cursor}`],
+      ["acme-admin", `/v1/jobs?limit=1&queue=q&state=waiting&cursor=${cursor}`],
+      ["acme-admin", `/v1/jobs/${ids(first)[0]}/dependents?cursor=${cursor}`],
+      ["acme-admin", `/v1/jobs?limit=1&queue=q&cursor=${ids(first)[0]}`],
+      // Another position, keeping the signature.
+      ["acme-admin", `/v1/jobs?limit=1&queue=q&cursor=${cursor.replace(/\.[^.]+\./, `.${Buffer.from("zzzzzzzzzzzzzzzzzzzz").toString("base64url")}.`)}`],
+      ["acme-admin", `/v1/jobs?limit=1&queue=q&cursor=${cursor.slice(0, -2)}`],
+      ["acme-admin", `/v1/jobs?limit=1&queue=q&cursor=${randomUUID()}`],
+    ];
+    for (const [token, path] of tries) {
+      const res = await api.req("GET", path, as(token));
+      expect({ token, path, status: res.status, body: res.body }).toEqual({ token, path, status: 400, body: refused });
+    }
+  });
+});

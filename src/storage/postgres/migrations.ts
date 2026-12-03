@@ -162,6 +162,186 @@ CREATE TABLE {{schema}}.flow_events (
 CREATE INDEX idx_flow_events_pending ON {{schema}}.flow_events (at) WHERE dispatched_at IS NULL;
 `,
   },
+  {
+    // SQLite migration 10: token expiry and rotation, webhook secret rotation (see there).
+    version: 10,
+    name: "token expiry and rotation, webhook secret rotation",
+    sql: `
+ALTER TABLE {{schema}}.api_tokens ADD COLUMN expires_at bigint;
+ALTER TABLE {{schema}}.api_tokens ADD COLUMN replaced_by text COLLATE "C";
+ALTER TABLE {{schema}}.webhooks ADD COLUMN previous_secret text;
+ALTER TABLE {{schema}}.webhooks ADD COLUMN previous_secret_expires_at bigint;
+`,
+  },
+  {
+    // SQLite migration 11: tenants (see there). Here the column is added NOT NULL with the
+    // default 'default', which fills every existing row without rewriting the table (PostgreSQL
+    // 11+ stores a constant default in the catalog), and then the default is dropped, so a write
+    // that doesn't set tenant_id fails (not-null violation) instead of landing in 'default'. A
+    // check refuses an empty tenant_id, and a trigger any change of a row's tenant, as SQLite's
+    // triggers do. (Checking the constraint reads every existing row once.) The indexes that find jobs
+    // within a tenant are rebuilt with tenant_id first; building them holds a lock that blocks
+    // writes to jobs for as long as that takes.
+    version: 11,
+    name: "tenants",
+    sql: `
+CREATE TABLE {{schema}}.tenants (
+  id text COLLATE "C" PRIMARY KEY CHECK (id ~ '^[a-z0-9][a-z0-9_-]{0,62}$'),
+  name text NOT NULL,
+  status text COLLATE "C" NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+  created_at bigint NOT NULL,
+  updated_at bigint NOT NULL,
+  max_unfinished_jobs bigint CHECK (max_unfinished_jobs >= 0),
+  max_schedules bigint CHECK (max_schedules >= 0),
+  max_webhooks bigint CHECK (max_webhooks >= 0),
+  max_tokens bigint CHECK (max_tokens >= 0),
+  max_enqueue_per_minute bigint CHECK (max_enqueue_per_minute >= 0)
+);
+INSERT INTO {{schema}}.tenants (id, name, status, created_at, updated_at)
+  VALUES ('default', 'Default', 'active', (extract(epoch FROM clock_timestamp()) * 1000)::bigint, (extract(epoch FROM clock_timestamp()) * 1000)::bigint);
+
+-- The audit log (see SQLite migration 11): append-only.
+CREATE TABLE {{schema}}.audit_log (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  tenant_id text COLLATE "C" NOT NULL CONSTRAINT audit_log_tenant_id_not_empty CHECK (tenant_id <> ''),
+  actor_kind text COLLATE "C" NOT NULL CHECK (actor_kind IN ('tenant', 'system', 'cli', 'library')),
+  token_id text COLLATE "C",
+  action text COLLATE "C" NOT NULL,
+  target_id text COLLATE "C" NOT NULL,
+  at bigint NOT NULL,
+  request_id text
+);
+CREATE INDEX idx_audit_tenant ON {{schema}}.audit_log (tenant_id, id);
+CREATE INDEX idx_audit_at ON {{schema}}.audit_log (at, id);
+CREATE FUNCTION {{schema}}.audit_log_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'audit_log is append-only' USING ERRCODE = 'check_violation';
+END
+$$;
+CREATE TRIGGER audit_log_append_only BEFORE UPDATE ON {{schema}}.audit_log
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.audit_log_append_only();
+-- Deletes only by retention (see SQLite migration 11): the cutoff only moves forward.
+CREATE TABLE {{schema}}.audit_retention (
+  id bigint PRIMARY KEY CHECK (id = 1),
+  cutoff bigint NOT NULL
+);
+INSERT INTO {{schema}}.audit_retention (id, cutoff) VALUES (1, 0);
+CREATE FUNCTION {{schema}}.audit_log_delete_retained() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.at >= (SELECT cutoff FROM {{schema}}.audit_retention WHERE id = 1) THEN
+    RAISE EXCEPTION 'audit_log entries are deleted only by retention, once older than its cutoff' USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN OLD;
+END
+$$;
+CREATE TRIGGER audit_log_delete_retained BEFORE DELETE ON {{schema}}.audit_log
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.audit_log_delete_retained();
+CREATE FUNCTION {{schema}}.audit_retention_forward() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    RAISE EXCEPTION 'the audit retention cutoff can not be deleted' USING ERRCODE = 'check_violation';
+  END IF;
+  IF NEW.cutoff < OLD.cutoff OR NEW.id IS DISTINCT FROM OLD.id THEN
+    RAISE EXCEPTION 'the audit retention cutoff only moves forward' USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER audit_retention_forward BEFORE UPDATE ON {{schema}}.audit_retention
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.audit_retention_forward();
+CREATE TRIGGER audit_retention_kept BEFORE DELETE ON {{schema}}.audit_retention
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.audit_retention_forward();
+
+-- System-admin tokens (see SQLite migration 11).
+CREATE TABLE {{schema}}.system_tokens (
+  id text COLLATE "C" PRIMARY KEY,
+  name text NOT NULL,
+  hash text COLLATE "C" NOT NULL UNIQUE,
+  created_at bigint NOT NULL,
+  last_used_at bigint,
+  revoked_at bigint,
+  expires_at bigint
+);
+
+ALTER TABLE {{schema}}.jobs ADD COLUMN tenant_id text COLLATE "C" NOT NULL DEFAULT 'default' CONSTRAINT jobs_tenant_id_not_empty CHECK (tenant_id <> '');
+ALTER TABLE {{schema}}.jobs ALTER COLUMN tenant_id DROP DEFAULT;
+ALTER TABLE {{schema}}.job_dependencies ADD COLUMN tenant_id text COLLATE "C" NOT NULL DEFAULT 'default' CONSTRAINT job_dependencies_tenant_id_not_empty CHECK (tenant_id <> '');
+ALTER TABLE {{schema}}.job_dependencies ALTER COLUMN tenant_id DROP DEFAULT;
+ALTER TABLE {{schema}}.queues ADD COLUMN tenant_id text COLLATE "C" NOT NULL DEFAULT 'default' CONSTRAINT queues_tenant_id_not_empty CHECK (tenant_id <> '');
+ALTER TABLE {{schema}}.queues ALTER COLUMN tenant_id DROP DEFAULT;
+ALTER TABLE {{schema}}.schedules ADD COLUMN tenant_id text COLLATE "C" NOT NULL DEFAULT 'default' CONSTRAINT schedules_tenant_id_not_empty CHECK (tenant_id <> '');
+ALTER TABLE {{schema}}.schedules ALTER COLUMN tenant_id DROP DEFAULT;
+ALTER TABLE {{schema}}.webhooks ADD COLUMN tenant_id text COLLATE "C" NOT NULL DEFAULT 'default' CONSTRAINT webhooks_tenant_id_not_empty CHECK (tenant_id <> '');
+ALTER TABLE {{schema}}.webhooks ALTER COLUMN tenant_id DROP DEFAULT;
+ALTER TABLE {{schema}}.flow_events ADD COLUMN tenant_id text COLLATE "C" NOT NULL DEFAULT 'default' CONSTRAINT flow_events_tenant_id_not_empty CHECK (tenant_id <> '');
+ALTER TABLE {{schema}}.flow_events ALTER COLUMN tenant_id DROP DEFAULT;
+ALTER TABLE {{schema}}.api_tokens ADD COLUMN tenant_id text COLLATE "C" NOT NULL DEFAULT 'default' CONSTRAINT api_tokens_tenant_id_not_empty CHECK (tenant_id <> '');
+ALTER TABLE {{schema}}.api_tokens ALTER COLUMN tenant_id DROP DEFAULT;
+
+CREATE FUNCTION {{schema}}.tenant_id_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id THEN
+    RAISE EXCEPTION '%.tenant_id can not change', TG_TABLE_NAME USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER jobs_tenant_immutable BEFORE UPDATE OF tenant_id ON {{schema}}.jobs
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.tenant_id_immutable();
+CREATE TRIGGER job_dependencies_tenant_immutable BEFORE UPDATE OF tenant_id ON {{schema}}.job_dependencies
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.tenant_id_immutable();
+CREATE TRIGGER queues_tenant_immutable BEFORE UPDATE OF tenant_id ON {{schema}}.queues
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.tenant_id_immutable();
+CREATE TRIGGER schedules_tenant_immutable BEFORE UPDATE OF tenant_id ON {{schema}}.schedules
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.tenant_id_immutable();
+CREATE TRIGGER webhooks_tenant_immutable BEFORE UPDATE OF tenant_id ON {{schema}}.webhooks
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.tenant_id_immutable();
+CREATE TRIGGER flow_events_tenant_immutable BEFORE UPDATE OF tenant_id ON {{schema}}.flow_events
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.tenant_id_immutable();
+CREATE TRIGGER api_tokens_tenant_immutable BEFORE UPDATE OF tenant_id ON {{schema}}.api_tokens
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.tenant_id_immutable();
+-- A dependency edge joins two jobs of its own tenant (the store checks it too; this is the
+-- database's own guard). A parent that doesn't exist passes: edges outlive their parents.
+CREATE FUNCTION {{schema}}.job_dependencies_same_tenant() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  -- A missing or empty tenant is left to NOT NULL and the check constraint, which say so.
+  IF NEW.tenant_id <> '' AND EXISTS (SELECT 1 FROM {{schema}}.jobs WHERE id IN (NEW.child_id, NEW.parent_id) AND tenant_id <> NEW.tenant_id) THEN
+    RAISE EXCEPTION 'job_dependencies: a dependency edge can not cross tenants' USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER job_dependencies_same_tenant BEFORE INSERT ON {{schema}}.job_dependencies
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.job_dependencies_same_tenant();
+CREATE TRIGGER job_dependencies_same_tenant_update BEFORE UPDATE OF child_id, parent_id ON {{schema}}.job_dependencies
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.job_dependencies_same_tenant();
+
+ALTER TABLE {{schema}}.queues DROP CONSTRAINT queues_pkey, ADD CONSTRAINT queues_pkey PRIMARY KEY (tenant_id, name);
+ALTER TABLE {{schema}}.schedules DROP CONSTRAINT schedules_name_key, ADD CONSTRAINT schedules_tenant_id_name_key UNIQUE (tenant_id, name);
+
+DROP INDEX {{schema}}.idx_jobs_claim;
+CREATE INDEX idx_jobs_claim ON {{schema}}.jobs (tenant_id, queue, priority DESC, run_at, id) WHERE state = 'waiting';
+DROP INDEX {{schema}}.idx_jobs_queue_state;
+CREATE INDEX idx_jobs_queue_state ON {{schema}}.jobs (tenant_id, queue, state, id);
+DROP INDEX {{schema}}.idx_jobs_state;
+CREATE INDEX idx_jobs_state ON {{schema}}.jobs (tenant_id, state, id);
+CREATE INDEX idx_jobs_tenant ON {{schema}}.jobs (tenant_id, id);
+-- Promotion and retention take a fair share per tenant (one tenant's backlog can't hold back
+-- another's): their indexes find one tenant's due or finished jobs.
+DROP INDEX {{schema}}.idx_jobs_delayed;
+CREATE INDEX idx_jobs_delayed ON {{schema}}.jobs (tenant_id, run_at, id) WHERE state = 'delayed';
+DROP INDEX {{schema}}.idx_jobs_finished;
+CREATE INDEX idx_jobs_finished ON {{schema}}.jobs (tenant_id, finished_at, id) WHERE state IN ('completed', 'cancelled');
+-- Quotas and usage count within a tenant through these (never a scan of the table).
+CREATE INDEX idx_jobs_unfinished ON {{schema}}.jobs (tenant_id) WHERE state IN ('blocked', 'delayed', 'waiting', 'active');
+CREATE INDEX idx_jobs_created ON {{schema}}.jobs (tenant_id, created_at);
+CREATE INDEX idx_webhooks_tenant ON {{schema}}.webhooks (tenant_id);
+CREATE INDEX idx_api_tokens_tenant ON {{schema}}.api_tokens (tenant_id);
+DROP INDEX {{schema}}.idx_jobs_unique_unfinished;
+CREATE UNIQUE INDEX idx_jobs_unique_unfinished ON {{schema}}.jobs (tenant_id, queue, unique_key)
+  WHERE unique_key IS NOT NULL AND state IN ('blocked', 'delayed', 'waiting', 'active');
+`,
+  },
 ]);
 
 /** Where the runner records applied migrations (the same columns as SQLite's). */

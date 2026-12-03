@@ -39,12 +39,14 @@ const opts = JSON.parse(rawOptions) as RaceRole;
 const log = (line: RaceLogLine) => appendFileSync(logFile, JSON.stringify(line) + "\n");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-function slowed(store: Store, ms: number): Store {
+function slowed<T extends object>(store: T, ms: number): T {
   if (ms <= 0) return store;
   return new Proxy(store, {
     get(target, prop, receiver) {
       const value = Reflect.get(target, prop, receiver);
       if (typeof value !== "function") return value;
+      // A tenant view (forTenant is synchronous) is slowed too: a Conveyor calls through it.
+      if (prop === "forTenant") return (...args: unknown[]) => slowed(value.apply(target, args), ms);
       return async (...args: unknown[]) => {
         const result = await value.apply(target, args);
         await sleep(ms);

@@ -16,6 +16,7 @@ import type { EventName } from "../../src/core/events.js";
 import type { Dependency, FailurePolicy, Job, JobEvent } from "../../src/core/types.js";
 import { TERMINAL_STATES } from "../../src/core/types.js";
 import { historyState, manualClock, rowState, setup } from "../helpers.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
 const SEEDS = process.env.CONVEYOR_DAG_SEEDS?.split(",").map(Number) ?? Array.from({ length: 20 }, (_, i) => i + 1);
 const STEPS = 150;
@@ -123,7 +124,7 @@ async function run(seed: number) {
   async function allJobs(): Promise<Job[]> {
     const jobs: Job[] = [];
     for (let cursor: string | undefined; ; ) {
-      const page = await store.listJobs({ limit: 500, cursor });
+      const page = await store.forTenant(DEFAULT_TENANT).listJobs({ limit: 500, cursor });
       jobs.push(...page.items);
       if (!page.nextCursor) return jobs;
       cursor = page.nextCursor;

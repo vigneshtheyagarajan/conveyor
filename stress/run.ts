@@ -33,6 +33,7 @@ import { parseArgs } from "node:util";
 import { SqliteStore } from "../src/storage/sqlite-store.js";
 import type { Store } from "../src/storage/store.js";
 import { prng, QUEUE, type JobSpec, type StressLog, type StressOptions } from "./shared.js";
+import { DEFAULT_TENANT } from "../src/core/tenant.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const ROLES = fileURLToPath(new URL("./roles.ts", import.meta.url));
@@ -104,7 +105,7 @@ const setup = await openStore();
 await setup.migrate();
 if (queueConcurrency > 0) {
   const now = Date.now();
-  await setup.upsertQueue({ name: QUEUE, paused: false, concurrency: queueConcurrency, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 4, createdAt: now, updatedAt: now });
+  await setup.forTenant(DEFAULT_TENANT).upsertQueue({ name: QUEUE, paused: false, concurrency: queueConcurrency, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 4, createdAt: now, updatedAt: now });
 }
 
 // --- processes ---------------------------------------------------------------------------

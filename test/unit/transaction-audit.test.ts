@@ -89,7 +89,10 @@ export function audit(file: string, source: string): Finding[] {
       })(e.arguments[0]!);
       return ok;
     }
-    const name = callee.startsWith("this.") ? callee.slice(5) : callee;
+    // A helper of this store (`this.helper(tx)`), or of one of its tenant views
+    // (`this.view(tenant).helper(tx)`: PostgresTenantStore, in the same file).
+    const viaView = /^this\.view\([^()]*\)\.(\w+)$/.exec(callee);
+    const name = viaView ? viaView[1]! : callee.startsWith("this.") ? callee.slice(5) : callee;
     const fn = functions.get(name);
     if (!fn) return false;
     // The client passed on: which of the helper's parameters receive it.

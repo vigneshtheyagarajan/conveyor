@@ -3,13 +3,14 @@
 // contract. No sleeps.
 import { expect } from "vitest";
 import { ApiServer } from "../../src/api/server.js";
-import { createToken } from "../../src/api/auth.js";
+import { createSystemToken, createToken } from "../../src/api/auth.js";
 import type { Scope } from "../../src/core/types.js";
 import type { ConveyorConfig } from "../../src/core/config.js";
 import type { Logger } from "../../src/core/logger.js";
 import { conveyorMetrics } from "../../src/metrics/conveyor-metrics.js";
 import { Scheduler } from "../../src/scheduler/scheduler.js";
 import { WebhookDispatcher, type FetchLike } from "../../src/webhooks/dispatcher.js";
+import type { Resolver } from "../../src/webhooks/transport.js";
 import { manualClock, setup } from "../helpers.js";
 
 export interface ApiResponse<T = any> {
@@ -20,24 +21,37 @@ export interface ApiResponse<T = any> {
 }
 
 export interface HarnessOptions {
-  /** Create these tokens before the first request, so auth is enforced from the start. */
+  /** Create these tokens (of the default tenant) before the first request. */
   tokens?: Record<string, Scope[]>;
+  /** Create system tokens with these names (their secrets go in `secrets` too). */
+  systemTokens?: string[];
+  /**
+   * "required" (the default when `tokens` are given) or "disabled": the development opt-in
+   * (insecureDisableAuth), the default without tokens, for tests about something other than auth.
+   */
+  auth?: "required" | "disabled";
   config?: Partial<ConveyorConfig>;
   maxBodyBytes?: number;
   metrics?: boolean;
   fetchImpl?: FetchLike;
+  /** Deliver webhooks with the real transport (address checks included) instead of a stub fetch. */
+  realTransport?: boolean;
+  /** How the dispatcher resolves host names (tests point names at chosen addresses). */
+  resolve?: Resolver;
   logger?: Logger;
 }
 
 export async function startApi(opts: HarnessOptions = {}) {
   const clock = manualClock();
-  const s = await setup({ clock, config: opts.config, logger: opts.logger });
+  const auth = opts.auth ?? (opts.tokens || opts.systemTokens ? "required" : "disabled");
+  const s = await setup({ clock, config: { insecureDisableAuth: auth === "disabled", ...opts.config }, logger: opts.logger });
   const scheduler = new Scheduler(s.conveyor);
-  const webhooks = new WebhookDispatcher(s.conveyor, opts.fetchImpl ?? (async () => new Response("ok")));
+  const webhooks = new WebhookDispatcher(s.conveyor, opts.fetchImpl ?? (opts.realTransport ? undefined : async () => new Response("ok")), { resolve: opts.resolve });
   const secrets: Record<string, string> = {};
   for (const [name, scopes] of Object.entries(opts.tokens ?? {})) {
-    secrets[name] = (await createToken(s.store, name, scopes, clock.now())).secret;
+    secrets[name] = (await createToken(s.conveyor.store, name, scopes, clock.now())).secret;
   }
+  for (const name of opts.systemTokens ?? []) secrets[name] = (await createSystemToken(s.store, name, clock.now())).secret;
   const api = new ApiServer({
     conveyor: s.conveyor,
     broker: s.broker,
@@ -74,7 +88,9 @@ export async function startApi(opts: HarnessOptions = {}) {
     return { status: res.status, headers: res.headers, body: parsed as T, text };
   }
 
-  return { ...s, clock, scheduler, webhooks, api, base, secrets, req, close: () => api.close() };
+  // `store` is the default tenant's view (what the API works in: the same object as
+  // conveyor.store); `system` is the store itself.
+  return { ...s, store: s.conveyor.store, system: s.store, clock, scheduler, webhooks, api, base, secrets, req, close: () => api.close() };
 }
 
 export type Api = Awaited<ReturnType<typeof startApi>>;

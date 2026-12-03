@@ -204,6 +204,209 @@ export const MIGRATIONS: string[] = [
   );
   CREATE INDEX idx_flow_events_pending ON flow_events (at) WHERE dispatched_at IS NULL;
   `,
+  // 10 - API token expiry and rotation, webhook secret rotation
+  // expires_at: a token is refused from this time on (NULL: never expires). replaced_by: the id
+  // of the token that a rotation replaced it with; set once, which is what makes two rotations of
+  // one token at the same moment produce one new token, not two. previous_secret: the secret a
+  // rotation replaced, still used to sign (next to the new one) until previous_secret_expires_at.
+  // Columns are appended in the same order as PostgreSQL's migration 10 (export/import relies on it).
+  `
+  ALTER TABLE api_tokens ADD COLUMN expires_at INTEGER;
+  ALTER TABLE api_tokens ADD COLUMN replaced_by TEXT;
+  ALTER TABLE webhooks ADD COLUMN previous_secret TEXT;
+  ALTER TABLE webhooks ADD COLUMN previous_secret_expires_at INTEGER;
+  `,
+  // 11 - tenants
+  // Every tenant-scoped table gets tenant_id, and every existing row goes to the 'default' tenant.
+  // job_events and webhook_deliveries don't: each row belongs to its job or webhook (a foreign key,
+  // ON DELETE CASCADE), whose tenant never changes, and they are only read and written through it.
+  //
+  // jobs, job_dependencies, webhooks, flow_events and api_tokens are NOT rebuilt: rebuilding jobs or
+  // webhooks (create, copy, drop, rename) inside this transaction would fire the ON DELETE CASCADE
+  // of job_events and webhook_deliveries (PRAGMA foreign_keys can't be turned off inside a
+  // transaction), deleting them. So the column is added in place, with the default '' (SQLite can't
+  // add a NOT NULL column without a default, nor drop a default later), backfilled, and guarded by
+  // triggers: an insert that leaves tenant_id empty is refused, as PostgreSQL's NOT NULL without a
+  // default refuses a missing one, and so is any change of a row's tenant. queues and schedules
+  // are small and nothing references them: they are rebuilt, for their new keys (tenant_id, name).
+  // tenant_id is the last column everywhere, as PostgreSQL's ADD COLUMN puts it (export/import
+  // compares column lists).
+  //
+  // (Edited before it shipped: the fair-share indexes, system_tokens, quotas, audit_log, the
+  // usage indexes, the audit log's delete guard and the dependency edges' tenant guard were added. A database migrated with an earlier draft is refused by its
+  // checksum; recreate it.)
+  `
+  CREATE TABLE tenants (
+    id TEXT NOT NULL PRIMARY KEY
+      CHECK (length(id) BETWEEN 1 AND 63 AND id GLOB '[a-z0-9]*' AND id NOT GLOB '*[^a-z0-9_-]*'),
+    name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    -- Quotas: NULL is unlimited. Only system tokens (and the CLI) change them.
+    max_unfinished_jobs INTEGER CHECK (max_unfinished_jobs >= 0),
+    max_schedules INTEGER CHECK (max_schedules >= 0),
+    max_webhooks INTEGER CHECK (max_webhooks >= 0),
+    max_tokens INTEGER CHECK (max_tokens >= 0),
+    max_enqueue_per_minute INTEGER CHECK (max_enqueue_per_minute >= 0)
+  );
+  INSERT INTO tenants (id, name, status, created_at, updated_at)
+    VALUES ('default', 'Default', 'active', CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER), CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER));
+
+  -- Who did what (token and tenant changes, webhooks, schedules, queue pauses), written in the
+  -- same transaction as the change. Ids, never secrets or bodies. Append-only: a trigger refuses
+  -- any update; rows leave only through the retention sweep.
+  CREATE TABLE audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id TEXT NOT NULL CHECK (tenant_id <> ''),
+    actor_kind TEXT NOT NULL CHECK (actor_kind IN ('tenant', 'system', 'cli', 'library')),
+    token_id TEXT,
+    action TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    request_id TEXT
+  );
+  CREATE INDEX idx_audit_tenant ON audit_log (tenant_id, id);
+  CREATE INDEX idx_audit_at ON audit_log (at, id);
+  CREATE TRIGGER audit_log_append_only BEFORE UPDATE ON audit_log
+    BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+  -- Deletes only by retention: the sweep first moves the cutoff forward (it never moves back), then
+  -- deletes entries older than it. Any other delete of an entry at or after the cutoff is refused.
+  CREATE TABLE audit_retention (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    cutoff INTEGER NOT NULL
+  );
+  INSERT INTO audit_retention (id, cutoff) VALUES (1, 0);
+  CREATE TRIGGER audit_log_delete_retained BEFORE DELETE ON audit_log
+    WHEN OLD.at >= (SELECT cutoff FROM audit_retention WHERE id = 1)
+    BEGIN SELECT RAISE(ABORT, 'audit_log entries are deleted only by retention, once older than its cutoff'); END;
+  CREATE TRIGGER audit_retention_forward BEFORE UPDATE ON audit_retention
+    WHEN NEW.cutoff < OLD.cutoff OR NEW.id IS NOT OLD.id
+    BEGIN SELECT RAISE(ABORT, 'the audit retention cutoff only moves forward'); END;
+  CREATE TRIGGER audit_retention_kept BEFORE DELETE ON audit_retention
+    BEGIN SELECT RAISE(ABORT, 'the audit retention cutoff can not be deleted'); END;
+
+  -- System-admin tokens: they manage tenants and mint tenant tokens, and belong to no tenant (so
+  -- they can't be used for any tenant's jobs). Created only by the CLI.
+  CREATE TABLE system_tokens (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    hash TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER,
+    revoked_at INTEGER,
+    expires_at INTEGER
+  );
+
+  ALTER TABLE jobs ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '';
+  UPDATE jobs SET tenant_id = 'default';
+  ALTER TABLE job_dependencies ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '';
+  UPDATE job_dependencies SET tenant_id = 'default';
+  ALTER TABLE webhooks ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '';
+  UPDATE webhooks SET tenant_id = 'default';
+  ALTER TABLE flow_events ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '';
+  UPDATE flow_events SET tenant_id = 'default';
+  ALTER TABLE api_tokens ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '';
+  UPDATE api_tokens SET tenant_id = 'default';
+
+  ALTER TABLE queues RENAME TO queues_v10;
+  CREATE TABLE queues (
+    name TEXT NOT NULL,
+    paused INTEGER NOT NULL DEFAULT 0,
+    concurrency INTEGER NOT NULL DEFAULT 0,
+    rate_limit_max INTEGER NOT NULL DEFAULT 0,
+    rate_limit_interval_ms INTEGER NOT NULL DEFAULT 0,
+    default_max_attempts INTEGER NOT NULL DEFAULT 3,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    tenant_id TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, name)
+  );
+  INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, tenant_id)
+    SELECT name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, 'default' FROM queues_v10;
+  DROP TABLE queues_v10;
+
+  ALTER TABLE schedules RENAME TO schedules_v10;
+  CREATE TABLE schedules (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    queue TEXT NOT NULL,
+    job_name TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT 'null',
+    cron TEXT NOT NULL,
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    overlap TEXT NOT NULL DEFAULT 'allow',
+    next_run_at INTEGER NOT NULL,
+    last_run_at INTEGER,
+    last_job_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    tenant_id TEXT NOT NULL,
+    UNIQUE (tenant_id, name)
+  );
+  INSERT INTO schedules (id, name, queue, job_name, payload, cron, timezone, enabled, overlap, next_run_at, last_run_at, last_job_id, created_at, updated_at, tenant_id)
+    SELECT id, name, queue, job_name, payload, cron, timezone, enabled, overlap, next_run_at, last_run_at, last_job_id, created_at, updated_at, 'default'
+      FROM schedules_v10;
+  DROP TABLE schedules_v10;
+  CREATE INDEX idx_schedules_due ON schedules (enabled, next_run_at);
+
+  CREATE TRIGGER jobs_tenant_required BEFORE INSERT ON jobs WHEN NEW.tenant_id = ''
+    BEGIN SELECT RAISE(ABORT, 'jobs.tenant_id is required'); END;
+  CREATE TRIGGER jobs_tenant_immutable BEFORE UPDATE OF tenant_id ON jobs WHEN NEW.tenant_id IS NOT OLD.tenant_id
+    BEGIN SELECT RAISE(ABORT, 'jobs.tenant_id can not change'); END;
+  CREATE TRIGGER job_dependencies_tenant_required BEFORE INSERT ON job_dependencies WHEN NEW.tenant_id = ''
+    BEGIN SELECT RAISE(ABORT, 'job_dependencies.tenant_id is required'); END;
+  CREATE TRIGGER job_dependencies_tenant_immutable BEFORE UPDATE OF tenant_id ON job_dependencies WHEN NEW.tenant_id IS NOT OLD.tenant_id
+    BEGIN SELECT RAISE(ABORT, 'job_dependencies.tenant_id can not change'); END;
+  CREATE TRIGGER queues_tenant_required BEFORE INSERT ON queues WHEN NEW.tenant_id = ''
+    BEGIN SELECT RAISE(ABORT, 'queues.tenant_id is required'); END;
+  CREATE TRIGGER queues_tenant_immutable BEFORE UPDATE OF tenant_id ON queues WHEN NEW.tenant_id IS NOT OLD.tenant_id
+    BEGIN SELECT RAISE(ABORT, 'queues.tenant_id can not change'); END;
+  CREATE TRIGGER schedules_tenant_required BEFORE INSERT ON schedules WHEN NEW.tenant_id = ''
+    BEGIN SELECT RAISE(ABORT, 'schedules.tenant_id is required'); END;
+  CREATE TRIGGER schedules_tenant_immutable BEFORE UPDATE OF tenant_id ON schedules WHEN NEW.tenant_id IS NOT OLD.tenant_id
+    BEGIN SELECT RAISE(ABORT, 'schedules.tenant_id can not change'); END;
+  CREATE TRIGGER webhooks_tenant_required BEFORE INSERT ON webhooks WHEN NEW.tenant_id = ''
+    BEGIN SELECT RAISE(ABORT, 'webhooks.tenant_id is required'); END;
+  CREATE TRIGGER webhooks_tenant_immutable BEFORE UPDATE OF tenant_id ON webhooks WHEN NEW.tenant_id IS NOT OLD.tenant_id
+    BEGIN SELECT RAISE(ABORT, 'webhooks.tenant_id can not change'); END;
+  CREATE TRIGGER flow_events_tenant_required BEFORE INSERT ON flow_events WHEN NEW.tenant_id = ''
+    BEGIN SELECT RAISE(ABORT, 'flow_events.tenant_id is required'); END;
+  CREATE TRIGGER flow_events_tenant_immutable BEFORE UPDATE OF tenant_id ON flow_events WHEN NEW.tenant_id IS NOT OLD.tenant_id
+    BEGIN SELECT RAISE(ABORT, 'flow_events.tenant_id can not change'); END;
+  CREATE TRIGGER api_tokens_tenant_required BEFORE INSERT ON api_tokens WHEN NEW.tenant_id = ''
+    BEGIN SELECT RAISE(ABORT, 'api_tokens.tenant_id is required'); END;
+  CREATE TRIGGER api_tokens_tenant_immutable BEFORE UPDATE OF tenant_id ON api_tokens WHEN NEW.tenant_id IS NOT OLD.tenant_id
+    BEGIN SELECT RAISE(ABORT, 'api_tokens.tenant_id can not change'); END;
+  -- A dependency edge joins two jobs of its own tenant (the store checks it too; this is the
+  -- database's own guard). A parent that doesn't exist passes: edges outlive their parents. A
+  -- missing tenant is left to the "required" trigger, which says so.
+  CREATE TRIGGER job_dependencies_same_tenant BEFORE INSERT ON job_dependencies
+    WHEN NEW.tenant_id <> '' AND EXISTS (SELECT 1 FROM jobs WHERE id IN (NEW.child_id, NEW.parent_id) AND tenant_id <> NEW.tenant_id)
+    BEGIN SELECT RAISE(ABORT, 'job_dependencies: a dependency edge can not cross tenants'); END;
+  CREATE TRIGGER job_dependencies_same_tenant_update BEFORE UPDATE OF child_id, parent_id ON job_dependencies
+    WHEN NEW.tenant_id <> '' AND EXISTS (SELECT 1 FROM jobs WHERE id IN (NEW.child_id, NEW.parent_id) AND tenant_id <> NEW.tenant_id)
+    BEGIN SELECT RAISE(ABORT, 'job_dependencies: a dependency edge can not cross tenants'); END;
+
+  -- Claims, unique keys and listing look within one tenant: tenant_id first.
+  DROP INDEX idx_jobs_claim;
+  CREATE INDEX idx_jobs_claim ON jobs (tenant_id, queue, state, priority DESC, run_at, id);
+  DROP INDEX idx_jobs_unique;
+  CREATE INDEX idx_jobs_unique ON jobs (tenant_id, queue, unique_key);
+  DROP INDEX idx_jobs_unique_unfinished;
+  CREATE UNIQUE INDEX idx_jobs_unique_unfinished ON jobs (tenant_id, queue, unique_key)
+    WHERE unique_key IS NOT NULL AND state IN ('blocked', 'delayed', 'waiting', 'active');
+  CREATE INDEX idx_jobs_tenant ON jobs (tenant_id, id);
+  -- Promotion and retention take a fair share per tenant: one tenant's due or finished jobs.
+  CREATE INDEX idx_jobs_delayed ON jobs (tenant_id, run_at, id) WHERE state = 'delayed';
+  CREATE INDEX idx_jobs_finished ON jobs (tenant_id, finished_at, id) WHERE state IN ('completed', 'cancelled');
+  -- Quotas and usage count within a tenant through these (never a scan of the table).
+  CREATE INDEX idx_jobs_unfinished ON jobs (tenant_id) WHERE state IN ('blocked', 'delayed', 'waiting', 'active');
+  CREATE INDEX idx_jobs_created ON jobs (tenant_id, created_at);
+  CREATE INDEX idx_webhooks_tenant ON webhooks (tenant_id);
+  CREATE INDEX idx_api_tokens_tenant ON api_tokens (tenant_id);
+  `,
 ];
 
 const NAMES = [
@@ -216,6 +419,8 @@ const NAMES = [
   "pending webhook deliveries index",
   "one unfinished job per unique key",
   "job dependencies and flows",
+  "token expiry and rotation, webhook secret rotation",
+  "tenants",
 ];
 
 /** MIGRATIONS as the runner takes them, read at call time (tests append to MIGRATIONS). */

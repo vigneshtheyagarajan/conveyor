@@ -9,6 +9,7 @@ import type { EventName } from "../../src/core/events.js";
 import type { FlowJobInput, FlowOutcome, Job } from "../../src/core/types.js";
 import { WebhookDispatcher, type FetchLike } from "../../src/webhooks/dispatcher.js";
 import { manualClock, setup } from "../helpers.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -55,7 +56,7 @@ describe("flow verdicts", () => {
     expect((await conveyor.getFlow(flow.id)).outcome).toBeNull();
     clock.advance(10);
     await finish();
-    const expected = { flowId: flow.id, event: "flow.completed", reason: null, jobId: null, at: clock.now(), dispatchedAt: null };
+    const expected = { tenantId: DEFAULT_TENANT, flowId: flow.id, event: "flow.completed", reason: null, jobId: null, at: clock.now(), dispatchedAt: null };
     expect(outcomes).toEqual([["flow.completed", expected]]);
     expect((await conveyor.getFlow(flow.id)).outcome).toEqual(expected);
   });
@@ -178,7 +179,7 @@ describe("delivering verdicts to webhooks", () => {
     await finish("die");
     expect(await d.deliverFlowOutcomes()).toBe(1);
     expect(calls).toEqual([]);
-    expect(await conveyor.store.listPendingFlowOutcomes(10)).toEqual([]);
+    expect(await conveyor.system.listPendingFlowOutcomes(10)).toEqual([]);
     expect((await conveyor.getFlow(flow.id)).outcome).toMatchObject({ event: "flow.failed", dispatchedAt: expect.any(Number) });
   });
 
@@ -218,7 +219,7 @@ describe("delivering verdicts to webhooks", () => {
     expect(calls.map((c) => c.event)).toEqual(["flow.completed"]);
 
     // Recorded by "another process": a Conveyor with its own event bus on the same store.
-    const elsewhere = new Conveyor({ store: conveyor.store, clock: conveyor.clock });
+    const elsewhere = new Conveyor({ store: conveyor.system, clock: conveyor.clock });
     const flow = await elsewhere.enqueueFlow({ jobs: [node("b")] });
     const lease = (await new Broker(elsewhere).claim(["q"], "w"))!;
     await new Broker(elsewhere).fail(lease.job.id, lease.token, "boom", { unrecoverable: true });

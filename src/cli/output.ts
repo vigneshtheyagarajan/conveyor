@@ -13,9 +13,17 @@ function fmt(v: unknown): string {
   return String(v);
 }
 
+/**
+ * JSON as the CLI prints it. Rows carry their tenantId, but the CLI doesn't show tenants yet
+ * (every command works in the default tenant), so it is left out and output is as before.
+ */
+export function cliJson(value: unknown): string {
+  return JSON.stringify(value, (key, v) => (key === "tenantId" ? undefined : v), 2);
+}
+
 export function print(value: unknown, json: boolean): void {
   if (json || typeof value !== "string") {
-    process.stdout.write(JSON.stringify(value, null, 2) + "\n");
+    process.stdout.write(cliJson(value) + "\n");
   } else {
     process.stdout.write(value + "\n");
   }

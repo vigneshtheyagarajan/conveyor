@@ -17,7 +17,9 @@ export async function setup(opts: { clock?: Clock; config?: Partial<ConveyorConf
     store,
     clock: opts.clock,
     logger: opts.logger,
-    config: { leaseMs: 1000, heartbeatMs: 200, ...opts.config },
+    // Tests deliver webhooks to servers on 127.0.0.1 (CONVEYOR_WEBHOOK_ALLOW_PRIVATE); the
+    // address checks have their own tests, which turn this off.
+    config: { leaseMs: 1000, heartbeatMs: 200, webhookAllowPrivate: true, ...opts.config },
   });
   await conveyor.init();
   const broker = new Broker(conveyor, { random: () => 0.5 });
@@ -66,25 +68,29 @@ export function interruptible(store: Store) {
   let hook: (() => Promise<void>) | undefined;
   let skip = 0;
   let fired = 0;
-  const wrapped = new Proxy(store, {
-    get(target, prop, receiver) {
-      const value = Reflect.get(target, prop, receiver);
-      if (typeof value !== "function") return value;
-      return async (...args: unknown[]) => {
-        const result = await value.apply(target, args);
-        const h = hook;
-        if (h && skip > 0) skip--;
-        else if (h) {
-          hook = undefined;
-          fired++;
-          await h();
-        }
-        return result;
-      };
-    },
-  });
+  // The store and every tenant view it hands out (forTenant, which is synchronous, returns a
+  // wrapped view): a Conveyor makes its calls through its tenant's view.
+  const wrap = <T extends object>(object: T): T =>
+    new Proxy(object, {
+      get(target, prop, receiver) {
+        const value = Reflect.get(target, prop, receiver);
+        if (typeof value !== "function") return value;
+        if (prop === "forTenant") return (...args: unknown[]) => wrap(value.apply(target, args));
+        return async (...args: unknown[]) => {
+          const result = await value.apply(target, args);
+          const h = hook;
+          if (h && skip > 0) skip--;
+          else if (h) {
+            hook = undefined;
+            fired++;
+            await h();
+          }
+          return result;
+        };
+      },
+    });
   return {
-    store: wrapped,
+    store: wrap(store),
     /** Run `fn` after the next store call, or after the (skipCalls + 1)th call from now. */
     afterNextCall(fn: () => Promise<void>, skipCalls = 0) {
       hook = fn;

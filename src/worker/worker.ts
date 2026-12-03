@@ -6,7 +6,9 @@ import { LeaseLostError, UnrecoverableError } from "../core/errors.js";
 import type { Logger } from "../core/logger.js";
 import type { Json } from "../util/json.js";
 import { MAX_TIMER_MS } from "../util/limits.js";
+import { claimQueues } from "../util/validate.js";
 import type { QueueWatch } from "../storage/store.js";
+import type { TenantId } from "../core/tenant.js";
 import type { HandlerRegistry, JobContext } from "./handlers.js";
 
 export interface WorkerOptions {
@@ -53,6 +55,8 @@ interface Running {
 // In-process worker
 export class Worker {
   readonly id: string;
+  /** The tenant this worker belongs to (its broker's): it only claims, and only wakes for, that tenant's jobs. */
+  readonly tenantId: TenantId;
   private state: WorkerState = "idle";
   private loops: Promise<void>[] = [];
   /** The store's wake-ups from other processes (PostgreSQL LISTEN), if it has them. */
@@ -80,6 +84,8 @@ export class Worker {
     options: WorkerOptions,
   ) {
     if (options.queues.length === 0) throw new Error("worker needs at least one queue");
+    // The same check every claim makes, up front, so a bad list fails here and not at each poll.
+    claimQueues(options.queues);
     const cfg = broker.conveyor.config;
     this.opts = {
       queues: options.queues,
@@ -91,12 +97,14 @@ export class Worker {
       shutdownTimeoutMs: options.shutdownTimeoutMs ?? 30_000,
     };
     this.id = options.id ?? `${hostname()}:${process.pid}:${randomBytes(3).toString("hex")}`;
-    this.logger = broker.conveyor.logger.child({ component: "worker", workerId: this.id });
+    this.tenantId = broker.conveyor.tenant;
+    this.logger = broker.conveyor.logger.child({ component: "worker", workerId: this.id, tenant: this.tenantId });
   }
 
   get status() {
     return {
       id: this.id,
+      tenantId: this.tenantId,
       state: this.state,
       queues: this.opts.queues,
       concurrency: this.opts.concurrency,
@@ -113,26 +121,29 @@ export class Worker {
     // resume of, one of our queues. Each loop tries to claim; those that find nothing go back to
     // sleep. (These are in-process events: work appearing through another process is found by
     // polling.)
-    const events = this.broker.conveyor.events;
+    // Only this worker's tenant's events: another tenant's queue of the same name is not ours.
+    const events = this.broker.conveyor.events.forTenant(this.broker.conveyor.tenant);
     const wakeFor = (queue: string) => {
       if (this.opts.queues.includes(queue)) for (const wake of [...this.idleLoops]) wake();
     };
     this.unsubscribe = [
       events.on("job.enqueued", (job) => wakeFor(job.queue)),
       events.on("job.unblocked", (job) => wakeFor(job.queue)),
-      events.on("queue.resumed", wakeFor),
+      events.on("queue.resumed", (queue) => wakeFor(queue)),
     ];
     // From other processes, where the store can tell (PostgreSQL's LISTEN/NOTIFY): a hint to
     // look, for one of our queues, or for all of them after the store's connection came back
     // (hints sent meanwhile were lost). Polling goes on regardless: if the hints stop, work is
     // still found.
+    const tenant = this.broker.conveyor.tenant;
     const storeWake = (queue?: string) => {
       if (queue !== undefined && !this.opts.queues.includes(queue)) return;
       this.storeWakes++;
       for (const wake of [...this.idleLoops]) wake();
     };
-    this.watch = this.broker.conveyor.store
-      .watchQueues?.({ onWake: (queue) => storeWake(queue), onReconnect: () => storeWake() })
+    this.watch = this.broker.conveyor.system
+      // Only our tenant's queues: another tenant's queue of the same name is not ours.
+      .watchQueues?.({ onWake: (queue, tenantId) => tenantId === tenant && storeWake(queue), onReconnect: () => storeWake() })
       .then((w) => {
         if (w) this.logger.info("worker woken by the database when work arrives (LISTEN)");
         return w;

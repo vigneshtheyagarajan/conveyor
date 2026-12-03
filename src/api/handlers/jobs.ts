@@ -1,11 +1,10 @@
-import type { Conveyor } from "../../core/conveyor.js";
 import { ValidationError } from "../../core/errors.js";
 import type { DependencyInput, EnqueueRequest, JobState } from "../../core/types.js";
 import { JOB_STATES } from "../../core/types.js";
 import { parseBackoff } from "../../util/backoff.js";
 import type { Json } from "../../util/json.js";
 import { asObject, int, str } from "../../util/validate.js";
-import type { Router } from "../router.js";
+import { tenantOf, type Router } from "../router.js";
 import { jobView, linkedJobView } from "../serialize.js";
 
 export function parseEnqueue(raw: unknown): EnqueueRequest {
@@ -46,12 +45,12 @@ export function limitParam(query: URLSearchParams): number | undefined {
   return limit;
 }
 
-export function registerJobRoutes(router: Router, conveyor: Conveyor): void {
+export function registerJobRoutes(router: Router): void {
   router.post(
     "/v1/jobs",
-    async ({ body }) => {
-      const req = parseEnqueue(body);
-      const job = await conveyor.enqueue(req);
+    async (ctx) => {
+      const req = parseEnqueue(ctx.body);
+      const job = await tenantOf(ctx).conveyor.enqueue(req);
       return { status: 201, body: jobView(job) };
     },
     "jobs:write",
@@ -59,10 +58,10 @@ export function registerJobRoutes(router: Router, conveyor: Conveyor): void {
 
   router.post(
     "/v1/jobs/bulk",
-    async ({ body }) => {
-      const o = asObject(body);
+    async (ctx) => {
+      const o = asObject(ctx.body);
       if (!Array.isArray(o.jobs)) throw new ValidationError("jobs must be an array");
-      const jobs = await conveyor.enqueueBulk(o.jobs.map(parseEnqueue));
+      const jobs = await tenantOf(ctx).conveyor.enqueueBulk(o.jobs.map(parseEnqueue));
       return { status: 201, body: { jobs: jobs.map(jobView) } };
     },
     "jobs:write",
@@ -70,28 +69,31 @@ export function registerJobRoutes(router: Router, conveyor: Conveyor): void {
 
   router.get(
     "/v1/jobs",
-    async ({ query }) => {
+    async (ctx) => {
+      const { conveyor, cursors, id: tenant } = tenantOf(ctx);
+      const { query } = ctx;
       const state = query.get("state") ?? undefined;
       if (state && !JOB_STATES.includes(state as JobState)) throw new ValidationError(`unknown state ${state}`);
       const limit = limitParam(query);
-      const page = await conveyor.listJobs({
+      const filter = {
         queue: query.get("queue") ?? undefined,
         state: state as JobState | undefined,
         name: query.get("name") ?? undefined,
         scheduleId: query.get("scheduleId") ?? undefined,
-        cursor: query.get("cursor") ?? undefined,
-        limit,
-      });
-      return { body: { items: page.items.map(jobView), nextCursor: page.nextCursor } };
+      };
+      // The cursor is bound to the tenant, this list and these filters (see cursor.ts).
+      const list = { list: "jobs", ...filter };
+      const page = await conveyor.listJobs({ ...filter, cursor: cursors.take(query.get("cursor"), tenant, list), limit });
+      return { body: { items: page.items.map(jobView), nextCursor: cursors.next(tenant, list, page.nextCursor) } };
     },
     "jobs:read",
   );
 
-  router.get("/v1/jobs/:id", async ({ params }) => ({ body: jobView(await conveyor.getJob(params.id!)) }), "jobs:read");
+  router.get("/v1/jobs/:id", async (ctx) => ({ body: jobView(await tenantOf(ctx).conveyor.getJob(ctx.params.id!)) }), "jobs:read");
 
   router.get(
     "/v1/jobs/:id/events",
-    async ({ params }) => ({ body: { items: await conveyor.jobEvents(params.id!) } }),
+    async (ctx) => ({ body: { items: await tenantOf(ctx).conveyor.jobEvents(ctx.params.id!) } }),
     "jobs:read",
   );
 
@@ -100,37 +102,43 @@ export function registerJobRoutes(router: Router, conveyor: Conveyor): void {
   // failed.
   router.get(
     "/v1/jobs/:id/dependencies",
-    async ({ params, query }) => {
+    async (ctx) => {
+      const { conveyor, cursors, id: tenant } = tenantOf(ctx);
+      const { params, query } = ctx;
       const all = query.get("all");
       if (all !== null && all !== "true" && all !== "false") throw new ValidationError("all must be true or false");
+      const list = { list: "dependencies", job: params.id!, all: all === "true" };
       const page = await conveyor.dependencyResultsPage(params.id!, {
-        cursor: query.get("cursor") ?? undefined,
+        cursor: cursors.take(query.get("cursor"), tenant, list),
         limit: limitParam(query),
         all: all === "true",
       });
-      return { body: page };
+      return { body: { ...page, nextCursor: cursors.next(tenant, list, page.nextCursor) } };
     },
     "jobs:read",
   );
 
   router.get(
     "/v1/jobs/:id/dependents",
-    async ({ params, query }) => {
-      const page = await conveyor.dependents(params.id!, { cursor: query.get("cursor") ?? undefined, limit: limitParam(query) });
-      return { body: { items: page.items.map(linkedJobView), nextCursor: page.nextCursor } };
+    async (ctx) => {
+      const { conveyor, cursors, id: tenant } = tenantOf(ctx);
+      const { params, query } = ctx;
+      const list = { list: "dependents", job: params.id! };
+      const page = await conveyor.dependents(params.id!, { cursor: cursors.take(query.get("cursor"), tenant, list), limit: limitParam(query) });
+      return { body: { items: page.items.map(linkedJobView), nextCursor: cursors.next(tenant, list, page.nextCursor) } };
     },
     "jobs:read",
   );
 
   router.post(
     "/v1/jobs/:id/cancel",
-    async ({ params }) => ({ body: jobView(await conveyor.cancel(params.id!)) }),
+    async (ctx) => ({ body: jobView(await tenantOf(ctx).conveyor.cancel(ctx.params.id!)) }),
     "jobs:write",
   );
 
   router.post(
     "/v1/jobs/:id/retry",
-    async ({ params }) => ({ body: jobView(await conveyor.retry(params.id!)) }),
+    async (ctx) => ({ body: jobView(await tenantOf(ctx).conveyor.retry(ctx.params.id!)) }),
     "jobs:write",
   );
 }

@@ -1,4 +1,4 @@
-import { ConflictError, NotFoundError, QueuePausedError, ValidationError } from "./errors.js";
+import { ConflictError, NotFoundError, QueuePausedError, QuotaExceededError, ValidationError } from "./errors.js";
 import { EventBus } from "./events.js";
 import { silentLogger, type Logger } from "./logger.js";
 import { DEFAULT_CONFIG, validateConfig, type ConveyorConfig } from "./config.js";
@@ -21,16 +21,20 @@ import type {
   QueueSettings,
   QueueStats,
 } from "./types.js";
-import { FAILURE_POLICIES } from "./types.js";
+import { FAILURE_POLICIES, LIBRARY_ACTOR, type AuditActor } from "./types.js";
 import { assertUpToDate } from "../storage/migrate.js";
-import type { JobTransition, Store } from "../storage/store.js";
+import type { JobTransition, SystemStore, TenantStore } from "../storage/store.js";
+import { DEFAULT_TENANT, type TenantId } from "./tenant.js";
 import { systemClock, type Clock } from "../util/clock.js";
 import { jobId } from "../util/ids.js";
 import { DEFAULT_BACKOFF } from "../util/backoff.js";
-import { NAME_PATTERN } from "../util/validate.js";
+import { checkJsonSize, NAME_PATTERN } from "../util/validate.js";
 
 export interface ConveyorOptions {
-  store: Store;
+  /** The store (its SystemStore); this Conveyor works in `tenant`'s view of it. */
+  store: SystemStore;
+  /** The tenant this Conveyor enqueues, reads and changes jobs for (default: DEFAULT_TENANT). */
+  tenant?: TenantId;
   config?: Partial<ConveyorConfig>;
   clock?: Clock;
   logger?: Logger;
@@ -86,19 +90,56 @@ function wholeMs(value: number): number {
 
 // Producer-side API
 export class Conveyor {
-  readonly store: Store;
+  /** The whole store: migrations and the sweeps across tenants. */
+  readonly system: SystemStore;
+  /** The tenant this Conveyor works for. */
+  readonly tenant: TenantId;
+  /** That tenant's view of the store: everything this Conveyor reads and writes goes through it. */
+  readonly store: TenantStore;
   readonly config: ConveyorConfig;
   readonly clock: Clock;
   readonly logger: Logger;
+  /** Shared by every tenant's Conveyor (see forTenant); events carry the job's tenantId. */
   readonly events: EventBus;
+  /** One Conveyor per tenant, shared by all of them. */
+  private siblings: Map<TenantId, Conveyor>;
 
   constructor(opts: ConveyorOptions) {
-    this.store = opts.store;
+    this.system = opts.store;
+    this.tenant = opts.tenant ?? DEFAULT_TENANT;
+    this.store = this.system.forTenant(this.tenant);
     this.config = { ...DEFAULT_CONFIG, ...opts.config };
     validateConfig(this.config);
     this.clock = opts.clock ?? systemClock;
     this.logger = opts.logger ?? silentLogger;
     this.events = opts.events ?? new EventBus();
+    this.siblings = new Map([[this.tenant, this]]);
+  }
+
+  /**
+   * The Conveyor of another tenant, sharing this one's store, configuration, clock, logger and
+   * event bus. Refuses (TenantUnavailableError) a tenant that doesn't exist or is suspended. Its
+   * store view checks again on every call (cached, see storage/tenant-gate.ts), so a tenant
+   * suspended later stops working too.
+   */
+  async forTenant(tenant: TenantId): Promise<Conveyor> {
+    await this.system.assertTenant(tenant);
+    return this.sibling(tenant);
+  }
+
+  /**
+   * forTenant() without the up-front check, for the work done across tenants (maintenance, the
+   * scheduler, webhooks), which acts on each row a sweep returned as the row's own tenant. (Its
+   * store view still refuses a tenant that isn't active.)
+   */
+  sibling(tenant: TenantId): Conveyor {
+    let c = this.siblings.get(tenant);
+    if (!c) {
+      c = new Conveyor({ store: this.system, tenant, config: this.config, clock: this.clock, logger: this.logger, events: this.events });
+      c.siblings = this.siblings;
+      this.siblings.set(tenant, c);
+    }
+    return c;
   }
 
   /**
@@ -107,8 +148,8 @@ export class Conveyor {
    * whose applied migrations were edited, is refused either way.
    */
   async init(): Promise<void> {
-    if (this.config.autoMigrate) await this.store.migrate();
-    else assertUpToDate(await this.store.migrationStatus());
+    if (this.config.autoMigrate) await this.system.migrate();
+    else assertUpToDate(await this.system.migrationStatus());
   }
 
   async enqueue(req: EnqueueRequest): Promise<Job> {
@@ -176,6 +217,7 @@ export class Conveyor {
   private newJob(req: EnqueueRequest, queue: QueueSettings, now: number, blocked: boolean): Job {
     const runAt = req.runAt ?? now + (req.delayMs ?? 0);
     return {
+      tenantId: this.tenant,
       id: jobId(now),
       queue: req.queue,
       name: req.name,
@@ -399,6 +441,11 @@ export class Conveyor {
       } catch (err) {
         // Retried (or removed) by someone else since the list was read: not ours to count.
         if (err instanceof NotFoundError) continue;
+        // At the tenant's job quota: every further retry would be refused too.
+        if (err instanceof QuotaExceededError) {
+          skipped.push({ jobId: job.id, error: err.message });
+          break;
+        }
         if (!(err instanceof ConflictError)) throw err;
         skipped.push({ jobId: job.id, error: err.message });
         this.logger.warn("dead job not retried", { jobId: job.id, error: err.message });
@@ -431,6 +478,8 @@ export class Conveyor {
   async updateQueue(
     name: string,
     patch: Partial<Pick<QueueSettings, "concurrency" | "rateLimitMax" | "rateLimitIntervalMs" | "defaultMaxAttempts" | "paused">>,
+    /** Who is making the change, for the audit log (default: code using the library). */
+    actor: AuditActor = LIBRARY_ACTOR,
   ): Promise<QueueSettings> {
     if (!NAME_PATTERN.test(name)) throw new ValidationError("invalid queue name");
     const current = await this.queueSettings(name);
@@ -447,19 +496,22 @@ export class Conveyor {
       throw new ValidationError("rateLimitIntervalMs is required when rateLimitMax is set");
     }
     if (typeof next.paused !== "boolean") throw new ValidationError("paused must be true or false");
-    await this.store.upsertQueue(next);
+    // A pause or a resume on its own is recorded as such; anything else as an update.
+    const keys = Object.keys(patch).filter((k) => patch[k as keyof typeof patch] !== undefined);
+    const action = keys.length === 1 && keys[0] === "paused" ? (patch.paused ? "queue.pause" : "queue.resume") : "queue.update";
+    await this.store.upsertQueue(next, { actor, action, targetId: name, at: next.updatedAt });
     if (patch.paused !== undefined && patch.paused !== current.paused) {
-      this.events.emit(patch.paused ? "queue.paused" : "queue.resumed", name);
+      this.events.emit(patch.paused ? "queue.paused" : "queue.resumed", name, this.tenant);
     }
     return next;
   }
 
-  pause(name: string) {
-    return this.updateQueue(name, { paused: true });
+  pause(name: string, actor?: AuditActor) {
+    return this.updateQueue(name, { paused: true }, actor);
   }
 
-  resume(name: string) {
-    return this.updateQueue(name, { paused: false });
+  resume(name: string, actor?: AuditActor) {
+    return this.updateQueue(name, { paused: false }, actor);
   }
 
   async queueStats(name: string): Promise<QueueStats> {
@@ -519,10 +571,7 @@ export class Conveyor {
     }
     // PostgreSQL can't store NUL in text, so no backend accepts it.
     if (req.uniqueKey?.includes("\0")) throw new ValidationError("uniqueKey must not contain NUL characters");
-    const size = Buffer.byteLength(JSON.stringify(req.payload ?? null));
-    if (size > this.config.maxPayloadBytes) {
-      throw new ValidationError(`payload is ${size} bytes; limit is ${this.config.maxPayloadBytes}`);
-    }
+    checkJsonSize(req.payload, "payload", this.config.maxPayloadBytes);
     return { req: out, deps: parseDependencies(req.dependsOn) };
   }
 }

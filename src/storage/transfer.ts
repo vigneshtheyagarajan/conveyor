@@ -8,6 +8,11 @@
 // Nothing is held in memory but the row being written or a batch being inserted, so memory stays
 // flat however big the database is.
 //
+// Tenants travel with everything else: the tenants table (status and quotas), system tokens, API
+// tokens with their tenant, the audit log. The import refuses a file with a row whose tenant isn't
+// among the file's tenants, and sets the identity sequences (job_events, audit_log) past the
+// highest id imported, so the restored database goes on without reusing an id.
+//
 // The import writes everything into an empty PostgreSQL schema in one transaction, then reads
 // every table back and compares its row count and checksum with the export's (computed from the
 // source): any difference, or any failure on the way, rolls the whole import back.
@@ -33,19 +38,27 @@ interface TableSpec {
   booleans: string[];
   /** A GENERATED ALWAYS identity column whose values are kept. */
   identity?: string;
+  /**
+   * Rows the migrations themselves insert (the 'default' tenant): a freshly migrated target
+   * counts as empty with only these, and they are replaced by the export's.
+   */
+  seeded?: { column: string; values: string[] };
 }
 
 /** Every table, in the order rows are written and inserted (so foreign keys are satisfied). */
 export const TABLES: TableSpec[] = [
-  { name: "queues", key: ["name"], booleans: ["paused"] },
+  { name: "tenants", key: ["id"], booleans: [], seeded: { column: "id", values: ["default"] } },
+  { name: "queues", key: ["tenant_id", "name"], booleans: ["paused"] },
   { name: "webhooks", key: ["id"], booleans: ["enabled"] },
   { name: "api_tokens", key: ["id"], booleans: [] },
+  { name: "system_tokens", key: ["id"], booleans: [] },
   { name: "schedules", key: ["id"], booleans: ["enabled"] },
   { name: "jobs", key: ["id"], booleans: [] },
   { name: "job_dependencies", key: ["child_id", "parent_id"], booleans: [] },
   { name: "job_events", key: ["id"], booleans: [], identity: "id" },
   { name: "flow_events", key: ["flow_id"], booleans: [] },
   { name: "webhook_deliveries", key: ["id"], booleans: [] },
+  { name: "audit_log", key: ["id"], booleans: [], identity: "id" },
 ];
 
 export interface ExportHeader {
@@ -263,9 +276,12 @@ export async function importPostgres(store: PostgresStore, input: Readable, opts
       // No other writer until this commits; and the target must be empty.
       await tx.exec(`LOCK TABLE ${TABLES.map((t) => qualified(t.name)).join(", ")} IN SHARE ROW EXCLUSIVE MODE`);
       for (const spec of TABLES) {
-        const n = (await tx.query<{ n: number }>(`SELECT count(*) AS n FROM ${qualified(spec.name)}`)).rows[0]!.n;
+        const own = spec.seeded ? ` WHERE ${quoteIdent(spec.seeded.column)} <> ALL($1::text[])` : "";
+        const n = (await tx.query<{ n: number }>(`SELECT count(*) AS n FROM ${qualified(spec.name)}${own}`, spec.seeded ? [spec.seeded.values] : [])).rows[0]!.n;
         if (n > 0) throw new Error(`the target is not empty: ${store.schema}.${spec.name} has ${n} rows. Import only into an empty schema`);
       }
+      // What the migrations inserted is replaced by the export's rows (the source has them too).
+      for (const spec of TABLES) if (spec.seeded) await tx.exec(`DELETE FROM ${qualified(spec.name)}`);
     }
     const fileHashers = new Map(TABLES.map((spec) => [spec.name, new TableHasher(booleanMask(spec, columnsOf.get(spec.name)!))]));
     let footer: ExportFooter | undefined;
@@ -281,6 +297,11 @@ export async function importPostgres(store: PostgresStore, input: Readable, opts
       batchBytes = 0;
     };
     const seen: string[] = [];
+    // The file's tenants (their rows come first): every row with a tenant must name one of them.
+    // Nothing in the schema ties tenant_id to tenants (no foreign key, for SQLite's sake), so an
+    // export of an inconsistent database, or an edited file, is refused here.
+    const tenants = new Set<string>();
+    const tenantAt = new Map(header.tables.map((t) => [t.name, t.columns.indexOf(t.name === "tenants" ? "id" : "tenant_id")]));
     for (let next = await it.next(); !next.done; next = await it.next()) {
       const line = next.value as { t?: string; r?: Value[]; end?: true };
       if (line.end) {
@@ -295,6 +316,14 @@ export async function importPostgres(store: PostgresStore, input: Readable, opts
         seen.push(spec.name);
         batchTable = spec.name;
       }
+      const at = tenantAt.get(spec.name) ?? -1;
+      if (at >= 0) {
+        const tenant = String(line.r[at]);
+        if (spec.name === "tenants") tenants.add(tenant);
+        else if (!tenants.has(tenant)) {
+          throw new Error(`the export has a ${spec.name} row of tenant ${JSON.stringify(tenant)}, which is not among its tenants: the file is inconsistent; nothing was imported`);
+        }
+      }
       fileHashers.get(spec.name)!.add(line.r);
       batch.push(line.r);
       batchBytes += JSON.stringify(line.r).length;
@@ -304,11 +333,13 @@ export async function importPostgres(store: PostgresStore, input: Readable, opts
     await flush();
     if (!footer) throw new Error("the export ends without its footer: the file is truncated");
     if (!opts.verifyOnly) {
-      // Keep the history's ids, and go on after the highest.
-      await tx.query(
-        `SELECT setval(pg_get_serial_sequence($1, 'id'), COALESCE((SELECT max(id) FROM ${qualified("job_events")}), 0) + 1, false)`,
-        [`${quoteIdent(store.schema)}.job_events`],
-      );
+      // Keep the identity columns' ids (history, audit log), and go on after the highest.
+      for (const spec of TABLES.filter((t) => t.identity)) {
+        await tx.query(
+          `SELECT setval(pg_get_serial_sequence($1, $2), COALESCE((SELECT max(${spec.identity}) FROM ${qualified(spec.name)}), 0) + 1, false)`,
+          [`${quoteIdent(store.schema)}.${spec.name}`, spec.identity],
+        );
+      }
     }
     const tables: TableCheck[] = [];
     for (const spec of TABLES) {

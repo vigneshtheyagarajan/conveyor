@@ -6,8 +6,11 @@ import { SqliteStore } from "../../src/storage/sqlite-store.js";
 import { tempDir } from "../helpers.js";
 import { sqliteFileSpec } from "../store-specs.js";
 import { describeStoreContract, makeJob, makeSchedule, T } from "./store-contract.js";
+import { describeTenantContract } from "./tenant-contract.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
 describeStoreContract(sqliteFileSpec);
+describeTenantContract(sqliteFileSpec);
 
 describe("SqliteStore on a file", () => {
   let tmp: ReturnType<typeof tempDir>;
@@ -55,11 +58,11 @@ describe("SqliteStore on a file", () => {
     const a = openStore();
     await a.migrate();
     const job = makeJob({ payload: { kept: true } });
-    await a.insertJob(job);
+    await a.forTenant(DEFAULT_TENANT).insertJob(job);
     await a.close();
     const b = openStore();
     await b.migrate();
-    expect(await b.getJob(job.id)).toEqual(job);
+    expect(await b.forTenant(DEFAULT_TENANT).getJob(job.id)).toEqual(job);
   });
 
   it("lets two connections to the same file see each other's writes", async () => {
@@ -68,27 +71,27 @@ describe("SqliteStore on a file", () => {
     await a.migrate();
     await b.migrate();
     const job = makeJob({ state: "active", leaseToken: "tok" });
-    await a.insertJob(job);
-    expect(await b.getJob(job.id)).toEqual(job);
-    await b.completeJob(job.id, "tok", { by: "b" }, T);
-    expect((await a.getJob(job.id))?.state).toBe("completed");
+    await a.forTenant(DEFAULT_TENANT).insertJob(job);
+    expect(await b.forTenant(DEFAULT_TENANT).getJob(job.id)).toEqual(job);
+    await b.forTenant(DEFAULT_TENANT).completeJob(job.id, "tok", { by: "b" }, T);
+    expect((await a.forTenant(DEFAULT_TENANT).getJob(job.id))?.state).toBe("completed");
   });
 
   it("fails every call after close", async () => {
     const s = openStore();
     await s.migrate();
     await s.close();
-    await expect(s.getJob("x")).rejects.toThrow();
-    await expect(s.insertJob(makeJob())).rejects.toThrow();
+    await expect(s.forTenant(DEFAULT_TENANT).getJob("x")).rejects.toThrow();
+    await expect(s.forTenant(DEFAULT_TENANT).insertJob(makeJob())).rejects.toThrow();
   });
 
   it("reads rows with unparseable JSON using safe fallbacks", async () => {
     const s = openStore();
     await s.migrate();
     const job = makeJob();
-    await s.insertJob(job);
+    await s.forTenant(DEFAULT_TENANT).insertJob(job);
     s.db.prepare("UPDATE jobs SET payload = '{oops', result = 'nope', backoff = '[' WHERE id = ?").run(job.id);
-    expect(await s.getJob(job.id)).toMatchObject({ payload: null, result: null, backoff: null });
+    expect(await s.forTenant(DEFAULT_TENANT).getJob(job.id)).toMatchObject({ payload: null, result: null, backoff: null });
   });
 
   it("uses an in-memory database without WAL by default", async () => {
@@ -96,8 +99,8 @@ describe("SqliteStore on a file", () => {
     open.push(s);
     expect(pragma(s, "journal_mode")).toBe("memory");
     await s.migrate();
-    await s.insertJob(makeJob());
-    expect((await s.listJobs({})).items).toHaveLength(1);
+    await s.forTenant(DEFAULT_TENANT).insertJob(makeJob());
+    expect((await s.forTenant(DEFAULT_TENANT).listJobs({})).items).toHaveLength(1);
   });
 });
 
@@ -143,33 +146,33 @@ describe("claimNext against a claim committed by another process while it waited
     return { exited };
   }
 
-  const claim = () => store.claimNext({ queues: ["q"], workerId: "me", leaseToken: "mine", leaseExpiresAt: T + 1000, now: T });
+  const claim = () => store.forTenant(DEFAULT_TENANT).claimNext({ queues: ["q"], workerId: "me", leaseToken: "mine", leaseExpiresAt: T + 1000, now: T });
 
   it("takes the next job when its first choice was claimed", async () => {
     const first = makeJob({ priority: 10 });
     const second = makeJob();
-    await store.insertJob(first);
-    await store.insertJob(second);
+    await store.forTenant(DEFAULT_TENANT).insertJob(first);
+    await store.forTenant(DEFAULT_TENANT).insertJob(second);
     const other = await claimElsewhere(first.id, 300);
     // Blocks this thread until the other process commits (well inside the 5s busy timeout).
     expect((await claim())?.id).toBe(second.id);
     expect(await other.exited).toBe(0);
-    expect(await store.getJob(first.id)).toMatchObject({ state: "active", leaseToken: "other" });
+    expect(await store.forTenant(DEFAULT_TENANT).getJob(first.id)).toMatchObject({ state: "active", leaseToken: "other" });
   });
 
   it("respects a concurrency limit that the other claim used up", async () => {
-    await store.upsertQueue({ name: "q", paused: false, concurrency: 1, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, createdAt: T, updatedAt: T });
+    await store.forTenant(DEFAULT_TENANT).upsertQueue({ name: "q", paused: false, concurrency: 1, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, createdAt: T, updatedAt: T });
     // The other process takes a job claimNext would not pick, so claimNext's first choice is
     // still waiting: only the limit, checked inside the transaction, can stop it.
     const first = makeJob({ priority: 10 });
     const second = makeJob();
-    await store.insertJob(first);
-    await store.insertJob(second);
+    await store.forTenant(DEFAULT_TENANT).insertJob(first);
+    await store.forTenant(DEFAULT_TENANT).insertJob(second);
     const other = await claimElsewhere(second.id, 300);
     expect(await claim()).toBeUndefined();
     expect(await other.exited).toBe(0);
-    expect(await store.countActive("q")).toBe(1);
-    expect((await store.getJob(first.id))?.state).toBe("waiting");
+    expect(await store.forTenant(DEFAULT_TENANT).countActive("q")).toBe(1);
+    expect((await store.forTenant(DEFAULT_TENANT).getJob(first.id))?.state).toBe("waiting");
     });
   });
 
@@ -192,13 +195,13 @@ describe("SqliteStore.reconcileBlocked", () => {
 
   async function child(parents: string[], policy: "fail" | "continue" = "fail") {
     const job = makeJob({ state: "blocked", runAt: T - 100 });
-    await s.insertJobs([job], [], parents.map((parentId) => ({ childId: job.id, parentId, onFailure: policy })));
+    await s.forTenant(DEFAULT_TENANT).insertJobs([job], [], parents.map((parentId) => ({ childId: job.id, parentId, onFailure: policy })));
     return job.id;
   }
 
   it("releases blocked jobs whose dependencies all settled, and cancels the ones a fail dependency ended, with their dependents", async () => {
     const [done, failed, open] = [makeJob(), makeJob(), makeJob()];
-    for (const j of [done, failed, open]) await s.insertJob(j);
+    for (const j of [done, failed, open]) await s.forTenant(DEFAULT_TENANT).insertJob(j);
     const release = await child([done.id]);
     const cancel = await child([failed.id]);
     const cancelsToo = await child([cancel]);
@@ -212,46 +215,46 @@ describe("SqliteStore.reconcileBlocked", () => {
       [cancel, "cancelled", failed.id],
       [cancelsToo, "cancelled", cancel],
     ]);
-    expect((await s.getJob(keep))!.state).toBe("blocked");
-    expect((await s.getJob(release))!.runAt).toBe(T + 5);
+    expect((await s.forTenant(DEFAULT_TENANT).getJob(keep))!.state).toBe("blocked");
+    expect((await s.forTenant(DEFAULT_TENANT).getJob(release))!.runAt).toBe(T + 5);
     expect(await s.reconcileBlocked(T + 6, 100)).toEqual({ jobs: [], flowOutcomes: [] });
   });
 
   // A job must never run without a dependency it was created with, whatever the policy.
   it("cancels a blocked job whose dependency was deleted, even with others still unfinished", async () => {
     const [p, q] = [makeJob(), makeJob()];
-    for (const j of [p, q]) await s.insertJob(j);
+    for (const j of [p, q]) await s.forTenant(DEFAULT_TENANT).insertJob(j);
     const c = await child([p.id, q.id], "continue");
     s.db.prepare("DELETE FROM jobs WHERE id = ?").run(p.id);
     const changed = (await s.reconcileBlocked(T, 100)).jobs;
     expect(changed.map((t) => [t.job.id, t.job.state, t.cause])).toEqual([[c, "cancelled", p.id]]);
-    expect(await s.getJob(c)).toMatchObject({ terminatedBy: p.id, lastError: `dependency ${p.id} no longer exists` });
-    expect((await s.listJobEvents(c)).at(-1)!.data).toEqual({ previousState: "blocked", dependencyId: p.id, dependencyState: "deleted" });
-    await expect(s.retryJob(c, T + 1)).rejects.toThrow(`its dependency ${p.id} no longer exists`);
+    expect(await s.forTenant(DEFAULT_TENANT).getJob(c)).toMatchObject({ terminatedBy: p.id, lastError: `dependency ${p.id} no longer exists` });
+    expect((await s.forTenant(DEFAULT_TENANT).listJobEvents(c)).at(-1)!.data).toEqual({ previousState: "blocked", dependencyId: p.id, dependencyState: "deleted" });
+    await expect(s.forTenant(DEFAULT_TENANT).retryJob(c, T + 1)).rejects.toThrow(`its dependency ${p.id} no longer exists`);
   });
 
   it("names every deleted dependency when refusing a retry", async () => {
     const [p, q] = [makeJob({ state: "completed" }), makeJob({ state: "completed" })];
-    for (const j of [p, q]) await s.insertJob(j);
+    for (const j of [p, q]) await s.forTenant(DEFAULT_TENANT).insertJob(j);
     const dead = makeJob({ state: "dead", finishedAt: T });
-    await s.insertJobs([dead], [], [p, q].map((j) => ({ childId: dead.id, parentId: j.id, onFailure: "fail" as const })));
+    await s.forTenant(DEFAULT_TENANT).insertJobs([dead], [], [p, q].map((j) => ({ childId: dead.id, parentId: j.id, onFailure: "fail" as const })));
     s.db.prepare("DELETE FROM jobs WHERE id IN (?, ?)").run(p.id, q.id);
-    await expect(s.retryJob(dead.id, T)).rejects.toThrow(`job ${dead.id} can't be retried: its dependencies ${[p.id, q.id].sort().join(", ")} no longer exist`);
+    await expect(s.forTenant(DEFAULT_TENANT).retryJob(dead.id, T)).rejects.toThrow(`job ${dead.id} can't be retried: its dependencies ${[p.id, q.id].sort().join(", ")} no longer exist`);
   });
 
   it("handles at most `limit` jobs per call, counting cascades separately", async () => {
     const p = makeJob();
-    await s.insertJob(p);
+    await s.forTenant(DEFAULT_TENANT).insertJob(p);
     const kids = [await child([p.id]), await child([p.id]), await child([p.id])];
     setState(p.id, "completed");
     expect((await s.reconcileBlocked(T, 2)).jobs).toHaveLength(2);
     expect((await s.reconcileBlocked(T, 2)).jobs).toHaveLength(1);
-    for (const id of kids) expect((await s.getJob(id))!.state).toBe("waiting");
+    for (const id of kids) expect((await s.forTenant(DEFAULT_TENANT).getJob(id))!.state).toBe("waiting");
   });
 
   it("skips a job already settled by an earlier job's cascade in the same batch", async () => {
     const p = makeJob();
-    await s.insertJob(p);
+    await s.forTenant(DEFAULT_TENANT).insertJob(p);
     const a = await child([p.id]);
     const b = await child([a, p.id]); // found by the sweep too, but a's cascade gets there first
     setState(p.id, "cancelled");
@@ -281,21 +284,21 @@ describe("SqliteStore runs calls started together in call order", () => {
 
   it("of two fires of one slot, the first fires and the second is stale", async () => {
     const schedule = makeSchedule({ nextRunAt: T });
-    await s.insertSchedule(schedule);
+    await s.forTenant(DEFAULT_TENANT).insertSchedule(schedule);
     const [first, second] = [makeJob({ scheduleId: schedule.id }), makeJob({ scheduleId: schedule.id })];
     const fire = (job: Job) =>
-      s.fireSchedule({ scheduleId: schedule.id, slot: T, cron: schedule.cron, timezone: schedule.timezone, nextRunAt: T + 60_000, now: T + 5, job });
+      s.forTenant(DEFAULT_TENANT).fireSchedule({ scheduleId: schedule.id, slot: T, cron: schedule.cron, timezone: schedule.timezone, nextRunAt: T + 60_000, now: T + 5, job });
     expect(await Promise.all([fire(first!), fire(second!)])).toEqual(["fired", "stale"]);
-    expect((await s.listJobs({ scheduleId: schedule.id })).items.map((j) => j.id)).toEqual([first!.id]);
-    expect((await s.getSchedule(schedule.id))?.lastJobId).toBe(first!.id);
+    expect((await s.forTenant(DEFAULT_TENANT).listJobs({ scheduleId: schedule.id })).items.map((j) => j.id)).toEqual([first!.id]);
+    expect((await s.forTenant(DEFAULT_TENANT).getSchedule(schedule.id))?.lastJobId).toBe(first!.id);
   });
 
   it("of two reapers ending one lease, the first ends it", async () => {
     const job = makeJob({ state: "active", attempts: 2, workerId: "w1", leaseToken: "tok", leaseExpiresAt: T - 1 });
-    await s.insertJob(job);
+    await s.forTenant(DEFAULT_TENANT).insertJob(job);
     const params = { id: job.id, leaseToken: "tok", leaseExpiresAt: T - 1, now: T, error: "x", retryAt: T + 1, event: null };
-    const results = await Promise.all([s.expireLease(params), s.expireLease(params)]);
+    const results = await Promise.all([s.forTenant(DEFAULT_TENANT).expireLease(params), s.forTenant(DEFAULT_TENANT).expireLease(params)]);
     expect(results.map(Boolean)).toEqual([true, false]);
-    expect(await s.listJobEvents(job.id)).toHaveLength(1);
+    expect(await s.forTenant(DEFAULT_TENANT).listJobEvents(job.id)).toHaveLength(1);
   });
 });

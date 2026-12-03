@@ -113,7 +113,7 @@ describe("retrying a job whose dependency retention deleted", () => {
       const c = (await local.broker.claim(["q"], "w"))!;
       await local.broker.fail(child.id, c.token, "boom");
       local.clock.advance(5000);
-      expect(await local.conveyor.store.deleteFinishedBefore(local.clock.now() - 1000, 100)).toBe(1);
+      expect(await local.conveyor.system.deleteFinishedBefore(local.clock.now() - 1000, 100)).toBe(1);
 
       const message = `job ${child.id} can't be retried: its dependency ${parent.id} no longer exists`;
       const res = await local.req("POST", `/v1/jobs/${child.id}/retry`);
@@ -174,7 +174,7 @@ describe("GET /v1/jobs/:id/dependencies", () => {
     expect(first.body.items.map((d: { id: string }) => d.id)).toEqual([parents[0]!.id, parents[1]!.id]);
     expect(Object.keys(first.body.items[0]).sort()).toEqual(RESULT_FIELDS);
     expect(first.body.items[0]).toEqual({ id: parents[0]!.id, key: null, name: "p0", queue: "pre", state: "completed", onFailure: "fail", result: { n: "p0" }, error: null });
-    expect(first.body.nextCursor).toBe(parents[1]!.id);
+    expect(first.body.nextCursor).toEqual(expect.stringMatching(/^c1\./)); // opaque, not an id
 
     const seen = [...first.body.items];
     for (let cursor = first.body.nextCursor; cursor; ) {
@@ -229,7 +229,7 @@ describe("GET /v1/jobs/:id/dependencies", () => {
     const child = await api.conveyor.enqueue({ queue: "q", name: "x", dependsOn: parents.map((p) => p.id) });
     const page = await api.req("GET", `/v1/jobs/${child.id}/dependencies?limit=100000`);
     expect(page.body.items).toHaveLength(500);
-    expect(page.body.nextCursor).toBe(parents[499]!.id);
+    expect(page.body.nextCursor).toEqual(expect.stringMatching(/^c1\./));
     expect((await api.req("GET", `/v1/jobs/${child.id}/dependencies?cursor=${page.body.nextCursor}`)).body.items.map((d: { id: string }) => d.id)).toEqual([parents[500]!.id]);
   });
 });

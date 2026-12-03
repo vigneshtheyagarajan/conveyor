@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { FlowOutcome, Job } from "./types.js";
+import type { TenantId } from "./tenant.js";
 
 export interface ConveyorEvents {
   "job.enqueued": [job: Job];
@@ -16,9 +17,9 @@ export interface ConveyorEvents {
   "job.unblocked": [job: Job, blockedMs: number];
   "job.reaped": [job: Job];
   "job.progress": [job: Job, progress: number];
-  "queue.paused": [queue: string];
-  "queue.resumed": [queue: string];
-  "schedule.fired": [scheduleId: string, jobId: string];
+  "queue.paused": [queue: string, tenantId: TenantId];
+  "queue.resumed": [queue: string, tenantId: TenantId];
+  "schedule.fired": [scheduleId: string, jobId: string, tenantId: TenantId];
   /**
    * A flow's verdict was recorded, in this process. Webhooks for these are delivered from the
    * database (see WebhookDispatcher), so they are sent whichever process recorded them.
@@ -28,6 +29,23 @@ export interface ConveyorEvents {
 }
 
 export type EventName = keyof ConveyorEvents;
+
+/**
+ * The tenant an event is about. Every event carries it: job events in their job, flow events in
+ * their verdict, queue and schedule events as their last argument.
+ */
+export function eventTenant<E extends EventName>(event: E, args: ConveyorEvents[E]): TenantId {
+  const a = args as unknown[];
+  if (event === "queue.paused" || event === "queue.resumed") return a[1] as TenantId;
+  if (event === "schedule.fired") return a[2] as TenantId;
+  return (a[0] as { tenantId: TenantId }).tenantId;
+}
+
+/** One tenant's events on a shared bus: its listeners never see another tenant's. */
+export interface TenantEvents {
+  readonly tenantId: TenantId;
+  on<E extends EventName>(event: E, listener: (...args: ConveyorEvents[E]) => void): () => void;
+}
 
 /**
  * Typed wrapper over EventEmitter. Listener errors are isolated: a listener that throws, or an
@@ -60,6 +78,21 @@ export class EventBus {
       this.on(e, (...args: unknown[]) => listener(e, ...args)),
     );
     return () => offs.forEach((off) => off());
+  }
+
+  /**
+   * Subscriptions that see only `tenantId`'s events. One bus serves every tenant of a process (the
+   * sweeps act on rows of all of them): a listener that belongs to one tenant (a worker waking on
+   * its queues, a tenant's metrics) subscribes through this.
+   */
+  forTenant(tenantId: TenantId): TenantEvents {
+    return {
+      tenantId,
+      on: (event, listener) =>
+        this.on(event, (...args) => {
+          if (eventTenant(event, args) === tenantId) listener(...args);
+        }),
+    };
   }
 
   onListenerError(listener: (err: unknown, event: string) => void): void {

@@ -18,5 +18,5 @@
     "outDir": "dist",
     "rootDir": "."
   },
-  "include": ["src", "test", "examples", "bench", "stress"]
+  "include": ["src", "test", "examples", "bench", "stress", "scripts"]
 }

@@ -4,9 +4,12 @@
 // any handle left open (a pool connection, a timer, a socket) would keep it alive.
 import { request } from "node:http";
 import { createRuntime } from "../../src/runtime.js";
+import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
 const runtime = await createRuntime({ dbPath: process.argv[2]!, port: 0, logLevel: "silent", reaperIntervalMs: 50, schedulerIntervalMs: 20 });
 await runtime.start();
+const { createToken } = await import("../../src/api/auth.js");
+const { secret } = await createToken(runtime.conveyor.store, "stop-test", ["jobs:write"]);
 const addr = await new Promise<string>((resolve) => {
   const a = (runtime.api as unknown as { server: import("node:http").Server }).server.address() as import("node:net").AddressInfo;
   resolve(`http://127.0.0.1:${a.port}`);
@@ -19,7 +22,7 @@ for (let i = 0; i < 20; i++) await runtime.conveyor.enqueue({ queue: "q", name: 
 // and show up among the handles below (fetch keeps one).
 function post(path: string, body: unknown): Promise<{ status: number; id: string | null }> {
   return new Promise((resolve) => {
-    const req = request(`${addr}${path}`, { method: "POST", agent: false, headers: { "content-type": "application/json" } }, (res) => {
+    const req = request(`${addr}${path}`, { method: "POST", agent: false, headers: { "content-type": "application/json", authorization: `Bearer ${secret}` } }, (res) => {
       let data = "";
       res.on("data", (c) => (data += c));
       res.on("end", () => resolve({ status: res.statusCode ?? 0, id: res.statusCode === 201 ? (JSON.parse(data) as { id: string }).id : null }));
@@ -45,7 +48,7 @@ const created = answered.filter((a) => a.status === 201).map((a) => a.id!);
 const { createStore } = await import("../../src/storage/create-store.js");
 const { loadConfig } = await import("../../src/core/config.js");
 const { store } = await createStore(loadConfig(process.env, { dbPath: process.argv[2]! }));
-const stored = (await store.listJobs({ queue: "http", limit: 500 })).items.map((j) => j.id);
+const stored = (await store.forTenant(DEFAULT_TENANT).listJobs({ queue: "http", limit: 500 })).items.map((j) => j.id);
 await store.close();
 
 // Sockets closed just now finish closing on the next turns of the event loop.

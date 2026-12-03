@@ -142,7 +142,7 @@ describe("ctx.dependencies() and ctx.dependency(key)", () => {
           { key: "c", queue: "q", name: "ignores", dependsOn: ["a"] },
         ],
       },
-      (s) => (load = vi.spyOn(s.store, "listDependencyJobs")),
+      (s) => (load = vi.spyOn(s.conveyor.store, "listDependencyJobs")),
     );
     expect(flow.status).toBe("completed");
     expect(after[0]! - before[0]!).toBe(1);
@@ -161,7 +161,7 @@ describe("ctx.dependencies() and ctx.dependency(key)", () => {
         },
       },
       { jobs: [{ key: "a", queue: "q", name: "a" }, { key: "b", queue: "q", name: "b", dependsOn: ["a"] }] },
-      (s) => vi.spyOn(s.store, "listDependencyJobs").mockRejectedValueOnce(new Error("database is locked")),
+      (s) => vi.spyOn(s.conveyor.store, "listDependencyJobs").mockRejectedValueOnce(new Error("database is locked")),
     );
     expect(flow.status).toBe("completed");
     expect(outcome).toEqual(["database is locked", "A"]);

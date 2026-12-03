@@ -7,7 +7,7 @@ import { manualClock, setup } from "../helpers.js";
 
 /** Make the database reject inserting any job called `name`, the way a failing disk or constraint would. */
 function failInsertsNamed(conveyor: Conveyor, name: string) {
-  (conveyor.store as SqliteStore).db.exec(
+  (conveyor.system as SqliteStore).db.exec(
     `CREATE TRIGGER fail_insert BEFORE INSERT ON jobs WHEN NEW.name = '${name}' BEGIN SELECT RAISE(ABORT, 'simulated insert failure'); END;`,
   );
 }
@@ -303,7 +303,7 @@ describe("enqueueBulk", () => {
       ]),
     ).rejects.toThrow("simulated insert failure");
     expect(await allJobs(conveyor)).toEqual([]);
-    expect((conveyor.store as SqliteStore).db.prepare("SELECT COUNT(*) AS n FROM job_events").get()).toEqual({ n: 0 });
+    expect((conveyor.system as SqliteStore).db.prepare("SELECT COUNT(*) AS n FROM job_events").get()).toEqual({ n: 0 });
     expect(seen).toEqual([]);
   });
 

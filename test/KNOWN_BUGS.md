@@ -10,22 +10,10 @@ IDs are never reused. Fixed bugs are removed from this file (their tests stay, m
 
 | ID | Area | Summary | Owner | Test |
 | --- | --- | --- | --- | --- |
-| KB-2 | API auth | Revoking every token turns authentication off | security work | `test/unit/auth.test.ts` |
-| KB-9 | Webhooks | `verify()` compares signatures with `===`, not in constant time | security work | none (see below) |
 | KB-23 | CLI worker | Jobs run by `conveyor worker` never produce webhooks | design change (cross-process events) | `test/integration/cli-e2e.test.ts` |
-| KB-24 | API auth | Right after the first token is created through the API, auth stays off for up to 2s | security work | `test/integration/api-auth.test.ts` |
 | KB-28 | Queues | `updateQueue` reads then writes every setting, so a concurrent change (e.g. a pause) can be lost | unassigned | `test/integration/lifecycle-races.test.ts` |
 
 ## Details
-
-**KB-2. Auth switches off after every token is revoked.** `tokensExist()` only enforces auth
-while an unrevoked token exists. The server process remembers a positive answer, but after a
-restart (or in a process that has not seen a token yet) revoking the last token, for example
-after a leak, leaves every endpoint open, including `POST /v1/tokens`.
-
-**KB-9. Non-constant-time signature check.** `verify()` should use `crypto.timingSafeEqual`
-on equal-length buffers. Not unit-tested: a timing difference isn't something a unit test can
-reliably observe.
 
 **KB-23. CLI workers don't trigger webhooks.** Events go over an in-process `EventBus`, and only
 `serve` starts a `WebhookDispatcher`. A job completed, retried or dead-lettered by a
@@ -59,10 +47,6 @@ processes) best. Flow verdicts (`flow.completed`, `flow.failed`) already work li
 they are recorded in `flow_events` in the transition's transaction and delivered from there by
 any dispatcher (see "Flow verdicts and webhooks" in docs/architecture.md), so they are not
 affected by this bug. Metrics have the same limitation: counters only see events in their own process.
-
-**KB-24. First token through the API.** `tokensExist()` caches "no tokens" for 2 seconds, and
-`POST /v1/tokens` doesn't clear that cache. So for up to 2 seconds after the first token is
-created, every endpoint, including token creation, still answers without authentication.
 
 **KB-28. Queue settings: read-modify-write.** `Conveyor.updateQueue()` (and so `pause()`,
 `resume()`, `PUT /v1/queues/:name`, `POST /v1/queues/:name/pause` and `/resume`, and

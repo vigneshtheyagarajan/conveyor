@@ -96,7 +96,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await Promise.all(threads.map((w) => new Promise((resolve) => (w.once("exit", resolve), w.postMessage("close")))));
-  await conveyor.store.close();
+  await conveyor.system.close();
   tmp.cleanup();
 });
 
@@ -218,7 +218,7 @@ describe("two connections, one database file", { timeout: 120_000 }, () => {
     ["both die", ["fail", "fail"], "flow.failed"],
   ])("a flow's last two jobs finishing at the same moment: %s", (_label, ops, expected) => {
     it(`records ${expected} once, and two dispatchers deliver it once`, async () => {
-      const store = conveyor.store as SqliteStore;
+      const store = conveyor.store;
       await store.insertWebhook({
         id: "hook",
         url: "https://example.test/hook",
@@ -227,6 +227,8 @@ describe("two connections, one database file", { timeout: 120_000 }, () => {
         queues: [],
         enabled: true,
         createdAt: Date.now(),
+        previousSecret: null,
+        previousSecretExpiresAt: null,
       });
       const ROUNDS_HERE = 100;
       const NEEDED_HERE = 11; // was: more than rounds / 10
@@ -252,7 +254,7 @@ describe("two connections, one database file", { timeout: 120_000 }, () => {
         if (overlapped(finished[0]!, finished[1]!)) concurrentFinish++;
         // Exactly one of the two transactions recorded the verdict (and told its own process).
         expect(finished.flatMap((r) => r.flowEvents), `round ${round}`).toEqual([`${expected} ${flow.id}`]);
-        const rows = store.db.prepare("SELECT event FROM flow_events WHERE flow_id = ?").all(flow.id);
+        const rows = (conveyor.system as SqliteStore).db.prepare("SELECT event FROM flow_events WHERE flow_id = ?").all(flow.id);
         expect(rows, `round ${round}`).toEqual([{ event: expected }]);
 
         const delivered = await Promise.all([send(threads[0]!, { round: ++barrier, op: "deliver" }), send(threads[1]!, { round: barrier, op: "deliver" })]);
@@ -261,7 +263,7 @@ describe("two connections, one database file", { timeout: 120_000 }, () => {
         expect(sent[0]! - sentBefore[0]! + (sent[1]! - sentBefore[1]!), `round ${round}: webhook calls`).toBe(1);
         sentBefore = sent;
       }
-      const deliveries = store.db.prepare("SELECT event, COUNT(*) AS n FROM webhook_deliveries GROUP BY event").all();
+      const deliveries = (conveyor.system as SqliteStore).db.prepare("SELECT event, COUNT(*) AS n FROM webhook_deliveries GROUP BY event").all();
       expect(deliveries).toEqual([{ event: expected, n: rounds }]);
       expect(concurrentFinish).toBeGreaterThanOrEqual(NEEDED_HERE);
       expect(concurrentDeliver).toBeGreaterThanOrEqual(NEEDED_HERE);
