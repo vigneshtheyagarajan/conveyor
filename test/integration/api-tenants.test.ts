@@ -99,6 +99,9 @@ describe("the tenant comes from the token, and from nothing else", () => {
     expect(acme).not.toContain("bravo-only");
     expect(own).not.toContain("conveyor_jobs_enqueued_total{");
     expect(own).toMatch(/^conveyor_event_log_rows \d+$/m);
+    // Job log metrics: each tenant's own, without labels.
+    for (const text of [acme, bravo, own]) expect(text).toMatch(/^conveyor_job_log_lines 0$/m);
+    expect(acme).not.toMatch(/conveyor_job_log_\w+\{/);
     expect(acme).not.toMatch(/^conveyor_event_log_rows /m);
     expect(bravo).not.toMatch(/^conveyor_event_log_rows /m);
   });
@@ -138,6 +141,7 @@ describe("system tokens and /v1/tenants", () => {
       name: "Charlie Inc.",
       status: "active",
       quotas: { maxUnfinishedJobs: null, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: null, maxOpenBatches: null, maxJobsPerBatch: null, maxWorkers: null, maxLabelsPerJob: null },
+      jobLogCaps: { lineBytes: null, attemptBytes: null, jobBytes: null, tenantBytes: null },
       createdAt: expect.any(String),
       updatedAt: expect.any(String),
     });
@@ -158,6 +162,31 @@ describe("system tokens and /v1/tenants", () => {
     expect((await api.req("PATCH", "/v1/tenants/acme", { ...as("ops"), body: { status: "deleted" } })).status).toBe(400);
     expect((await api.req("PATCH", "/v1/tenants/nobody", { ...as("ops"), body: { status: "active" } })).body).toEqual(errorBody("not_found", "tenant nobody not found"));
     expect((await api.req("GET", "/v1/tenants/Not%20An%20Id", as("ops"))).status).toBe(404);
+  });
+
+  it("a tenant's own job log caps: set at creation or with PATCH (null: the server's setting), checked, audited, and recorded as tenant.log_caps when they change", async () => {
+    const created = await api.req("POST", "/v1/tenants", { ...as("ops"), body: { id: "charlie", jobLogCaps: { jobBytes: 100_000 } } });
+    expect(created.body.jobLogCaps).toEqual({ lineBytes: null, attemptBytes: null, jobBytes: 100_000, tenantBytes: null });
+    const patched = await api.req("PATCH", "/v1/tenants/acme", { ...as("ops"), body: { jobLogCaps: { attemptBytes: 50_000, tenantBytes: 10_000_000 }, quotas: { maxTokens: 9 } } });
+    expect(patched.status).toBe(200);
+    expect(patched.body).toMatchObject({ jobLogCaps: { lineBytes: null, attemptBytes: 50_000, jobBytes: null, tenantBytes: 10_000_000 }, quotas: { maxTokens: 9 } });
+    // The same again: no second entry, no second event.
+    expect((await api.req("PATCH", "/v1/tenants/acme", { ...as("ops"), body: { jobLogCaps: { attemptBytes: 50_000 } } })).status).toBe(200);
+    expect((await api.req("PATCH", "/v1/tenants/acme", { ...as("ops"), body: { jobLogCaps: { attemptBytes: null } } })).body.jobLogCaps.attemptBytes).toBeNull();
+    const audit = await api.req("GET", "/v1/audit?tenant=acme", as("ops"));
+    expect(audit.body.items.filter((e: { action: string }) => e.action === "tenant.log_caps").map((e: { actor: { kind: string } }) => e.actor.kind)).toEqual(["system", "system"]);
+    await api.system.sequenceEvents(1000);
+    const events = (await api.system.forTenant(ACME).listEvents()).filter((e) => e.type === "tenant.log_caps");
+    expect(events.map((e) => (e.data as { caps: { attemptBytes: number | null } }).caps.attemptBytes)).toEqual([50_000, null]);
+    // Refused (400), changing nothing: unknown, not a whole number, out of range, or out of order with the caps kept.
+    for (const jobLogCaps of [{ lines: 5 }, { jobBytes: "big" }, { jobBytes: 0 }, { lineBytes: 100 }, { lineBytes: 20_000_000 }, { jobBytes: 20_000_000 }, []]) {
+      const res = await api.req("PATCH", "/v1/tenants/acme", { ...as("ops"), body: { jobLogCaps } });
+      expect({ jobLogCaps, status: res.status, code: res.body.error?.code }).toEqual({ jobLogCaps, status: 400, code: "validation_error" });
+    }
+    expect((await api.req("GET", "/v1/tenants/acme", as("ops"))).body.jobLogCaps).toEqual({ lineBytes: null, attemptBytes: null, jobBytes: null, tenantBytes: 10_000_000 });
+    // Only a system token changes them; an unknown tenant is 404.
+    expect((await api.req("PATCH", "/v1/tenants/acme", { ...as("acme-admin"), body: { jobLogCaps: { jobBytes: 1 } } })).status).toBe(403);
+    expect((await api.req("PATCH", "/v1/tenants/nobody", { ...as("ops"), body: { jobLogCaps: { jobBytes: 1000 } } })).status).toBe(404);
   });
 
   it("mint a tenant's token, which then works in that tenant only", async () => {
@@ -209,6 +238,14 @@ describe("another tenant's ids are exactly as missing as ids that don't exist", 
     const job = (await api.req("POST", "/v1/jobs", { ...B, body: { queue: "q", name: "x" } })).body;
     const leased = (await api.req("POST", "/v1/jobs", { ...B, body: { queue: "lq", name: "x" } })).body;
     const lease = (await api.req("POST", "/v1/leases", { ...as("bravo-worker"), body: { queues: ["lq"], workerId: "bw" } })).body;
+    // Its log: lines another tenant must not see, or even learn exist.
+    const logged = await api.system.forTenant(BRAVO).appendJobLogs(leased.id, lease.leaseToken, [{ level: "error", message: "bravo's secret", at: api.clock.now() }], {
+      maxLineBytes: 8192,
+      maxAttemptBytes: 65_536,
+      maxJobBytes: 65_536,
+      maxTenantBytes: 65_536,
+    });
+    expect(logged).toMatchObject({ stored: 1 });
     const flow = (await api.req("POST", "/v1/flows", { ...B, body: { jobs: [{ key: "a", queue: "f", name: "x" }] } })).body;
     const schedule = (await api.req("POST", "/v1/schedules", { ...B, body: { name: "s", queue: "q", jobName: "x", cron: "0 * * * *" } })).body;
     const hook = (await api.req("POST", "/v1/webhooks", { ...B, body: { url: "http://127.0.0.1:9/h", events: ["*"] } })).body;
@@ -228,10 +265,14 @@ describe("another tenant's ids are exactly as missing as ids that don't exist", 
       ["GET", (id) => `/v1/jobs/${id}/explain`, job.id],
       ["GET", (id) => `/v1/jobs/${id}/dependencies`, job.id],
       ["GET", (id) => `/v1/jobs/${id}/dependents`, job.id],
+      ["GET", (id) => `/v1/jobs/${id}/logs`, leased.id],
+      ["GET", (id) => `/v1/jobs/${id}/logs?attempt=1&minLevel=warn&limit=5`, leased.id],
+      ["GET", (id) => `/v1/jobs/${id}/logs/summary`, leased.id],
       ["POST", (id) => `/v1/jobs/${id}/cancel`, job.id],
       ["POST", (id) => `/v1/jobs/${id}/retry`, job.id],
       ["POST", (id) => `/v1/jobs/${id}/heartbeat`, leased.id, { leaseToken: lt }],
       ["POST", (id) => `/v1/jobs/${id}/progress`, leased.id, { leaseToken: lt, progress: 0.5 }],
+      ["POST", (id) => `/v1/jobs/${id}/logs`, leased.id, { leaseToken: lt, lines: [{ level: "info", message: "acme was here" }] }],
       ["POST", (id) => `/v1/jobs/${id}/complete`, leased.id, { leaseToken: lt }],
       ["POST", (id) => `/v1/jobs/${id}/fail`, leased.id, { leaseToken: lt, error: "x" }],
       ["POST", (id) => `/v1/jobs/${id}/release`, leased.id, { leaseToken: lt }],
@@ -273,6 +314,8 @@ describe("another tenant's ids are exactly as missing as ids that don't exist", 
       expect(foreign.status, `${method} ${path("<id>")}`).not.toBe(500);
     }
     expect(await snapshot(BRAVO)).toEqual(before);
+    // Its log too: only its own line.
+    expect((await api.system.forTenant(BRAVO).listJobLogs(leased.id))!.items.map((l) => l.message)).toEqual(["bravo's secret"]);
   });
 
   /** A tenant's rows, as its admin sees them through the API. */

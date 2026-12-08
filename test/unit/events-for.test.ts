@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { ValidationError } from "../../src/core/errors.js";
 import { busArgs, domainEventTenant, type DomainEvent } from "../../src/core/events.js";
 import type { Batch, FlowOutcome, GroupLimit, Job, JobState } from "../../src/core/types.js";
-import { DEFAULT_TENANT } from "../../src/core/tenant.js";
+import { DEFAULT_TENANT, type TenantJobLogCaps } from "../../src/core/tenant.js";
 import { BATCH_EVENTS, batchCallbackJob, batchFinishEvents, currentEventData, defaultQueue, eventRow, eventsFor, groupLimitFrees, jobSnapshot, mergeQueueSettings, type Transition } from "../../src/storage/shared.js";
 import type { JobTransition } from "../../src/storage/store.js";
 
@@ -59,6 +59,7 @@ function shape(events: DomainEvent[]): unknown[] {
     if (e.type === "queue.paused" || e.type === "queue.resumed") return [e.type, e.queue];
     if (e.type === "flow.completed" || e.type === "flow.failed") return [e.type, e.outcome.flowId];
     if (e.type === "schedule.fired") return [e.type, e.job.id, e.scheduleId];
+    if (e.type === "tenant.log_caps") return [e.type, e.tenantId, e.caps, e.before];
     if (!("from" in e)) throw new Error(`unexpected event ${e.type}`);
     return [e.type, e.job.id, e.from, e.cause];
   });
@@ -224,6 +225,18 @@ describe("eventsFor", () => {
     expect(busArgs(eventsFor({ kind: "queue-update", tenantId: DEFAULT_TENANT, before: q, after: { ...q, paused: true }, patch: { paused: true }, at: T })[0]!)).toEqual(["q", DEFAULT_TENANT]);
   });
 
+  it("tenant-log-caps: tenant.log_caps only when a cap changed, with the caps before and after", () => {
+    const none: TenantJobLogCaps = { lineBytes: null, attemptBytes: null, jobBytes: null, tenantBytes: null };
+    const set = { ...none, jobBytes: 5000 };
+    const caps = (before: TenantJobLogCaps, after: TenantJobLogCaps) => shape(eventsFor({ kind: "tenant-log-caps", tenantId: DEFAULT_TENANT, before, after, at: T }));
+    expect(caps(none, set)).toEqual([["tenant.log_caps", DEFAULT_TENANT, set, none]]);
+    expect(caps(set, none)).toEqual([["tenant.log_caps", DEFAULT_TENANT, none, set]]);
+    expect(caps(set, { ...set })).toEqual([]);
+    expect(busArgs(eventsFor({ kind: "tenant-log-caps", tenantId: DEFAULT_TENANT, before: none, after: set, at: T })[0]!)).toEqual([DEFAULT_TENANT, set, none]);
+    const row = eventRow(eventsFor({ kind: "tenant-log-caps", tenantId: DEFAULT_TENANT, before: none, after: set, at: T })[0]!);
+    expect({ ...row, data: JSON.parse(row.data) }).toEqual({ type: "tenant.log_caps", jobId: null, queue: null, flowId: null, orderKey: "tenant:default", data: { tenantId: "default", caps: set, before: none }, traceparent: null, at: T });
+  });
+
   it("every kind of transition is covered", () => {
     // A new kind must be added to eventsFor's switch; TypeScript checks that, and this lists them.
     const kinds: Transition["kind"][] = [
@@ -249,8 +262,9 @@ describe("eventsFor", () => {
       "worker-release",
       "group-limit-set",
       "group-limit-delete",
+      "tenant-log-caps",
     ];
-    expect(new Set(kinds).size).toBe(22);
+    expect(new Set(kinds).size).toBe(23);
   });
 
   it("worker-release: one event per job taken, job.released (with its reason) or job.dead, then what dying settled", () => {

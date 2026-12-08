@@ -213,13 +213,19 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
     const ARCHIVE_TABLES = ["job_archive"];
     const BATCH_TABLES = ["batches"];
     const WORKER_TABLES = ["workers"];
-    const WITH_TENANT = [...TENANT_TABLES, "audit_log", ...EVENT_TABLES, "rate_limit_buckets", "job_groups", ...ARCHIVE_TABLES, ...BATCH_TABLES, ...WORKER_TABLES].sort();
+    // Job logs (schema version 37): an attempt's row and a tenant's usage carry the tenant, never
+    // empty; an attempt's never changes (a trigger). The lines themselves have none: like job_events,
+    // each belongs to its job.
+    const JOB_LOG_TABLES = ["job_log_attempts", "job_log_usage"];
+    const WITH_TENANT = [...TENANT_TABLES, "audit_log", ...EVENT_TABLES, "rate_limit_buckets", "job_groups", ...ARCHIVE_TABLES, ...BATCH_TABLES, ...WORKER_TABLES, ...JOB_LOG_TABLES].sort();
     const NOT_EMPTY = WITH_TENANT.filter((t) => t !== "event_consumers");
     const APPEND_ONLY = "audit_log: audit_log_append_only";
     // The other guards, the same on both: the audit log's deletes only by retention (and its
     // cutoff only moving forward), and dependency edges within one tenant.
     // SQLite alone: the high-water mark of the event positions, saved as the newest events are deleted.
     const SQLITE_ONLY = "events: events_high_water";
+    // Job logs: lines never change, and the triggers that keep the counters the caps are checked
+    // against (a stored line adds to its attempt and tenant; a deleted attempt gives its bytes back).
     const OTHER_GUARDS = [
       APPEND_ONLY,
       "audit_log: audit_log_delete_retained",
@@ -230,6 +236,13 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
       // A job's batch is of its own tenant and never changes (schema version 21).
       "jobs: jobs_batch_immutable",
       "jobs: jobs_batch_same_tenant",
+      "job_logs: job_logs_append_only",
+      "job_logs: job_logs_counted",
+      "job_log_attempts: job_log_attempts_released",
+      // Retention: pruning an attempt gives its bytes back to its tenant.
+      "job_log_attempts: job_log_attempts_pruned",
+      // Metrics: a dropped count adds to the tenant's lifetime totals (and counts a capped job once).
+      "job_log_attempts: job_log_attempts_dropped",
     ];
 
     it("gives tenant_id, NOT NULL, to the same tables on both, and keys them by tenant", () => {
@@ -246,7 +259,7 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
 
     it("guards every tenant-scoped table with the same triggers: no row changes tenant, on either", () => {
       const immutable = (s: Schema) => s.triggers.filter((t) => t.endsWith("_tenant_immutable"));
-      expect(immutable(sqlite)).toEqual([...TENANT_TABLES, "events", ...ARCHIVE_TABLES, ...BATCH_TABLES].sort().map((t) => `${t}: ${t}_tenant_immutable`));
+      expect(immutable(sqlite)).toEqual([...TENANT_TABLES, "events", ...ARCHIVE_TABLES, ...BATCH_TABLES, "job_log_attempts"].sort().map((t) => `${t}: ${t}_tenant_immutable`));
       expect(immutable(postgres)).toEqual(immutable(sqlite));
       // Every trigger is one of these, the audit log's (or SQLite's "required" below): none unaccounted for.
       expect(postgres.triggers).toEqual([...immutable(postgres), ...OTHER_GUARDS].sort());

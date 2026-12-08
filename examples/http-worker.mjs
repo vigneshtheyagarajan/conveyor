@@ -1,6 +1,8 @@
 // A worker in plain JavaScript that talks to `conveyor serve` over HTTP.
 //   CONVEYOR_URL=http://127.0.0.1:7420 CONVEYOR_TOKEN=... node examples/http-worker.mjs
 // The API always needs a token: `conveyor token-create worker --scopes workers,jobs:read`.
+// (In TypeScript or JavaScript on Node, `new Worker(new HttpLeaseSource({ url, token }), ...)` from
+// this package does all of this, with the same handlers and ctx.log as an in-process worker.)
 const base = process.env.CONVEYOR_URL ?? "http://127.0.0.1:7420";
 const headers = { "content-type": "application/json" };
 if (process.env.CONVEYOR_TOKEN) headers.authorization = `Bearer ${process.env.CONVEYOR_TOKEN}`;
@@ -22,6 +24,9 @@ for (;;) {
   }
   const { job, leaseToken, dependencies } = lease;
   console.log("processing", job.id, job.name);
+  // The job's own log, read with GET /v1/jobs/:id/logs or `conveyor logs <id>`. Lines longer than
+  // lease.jobLogCaps.maxLineBytes (as counted: text, fields and 64 bytes) are dropped and counted.
+  await call(`/v1/jobs/${job.id}/logs`, { leaseToken, lines: [{ level: "info", message: "picked up", fields: { worker: workerId } }] });
   if (dependencies.length > 0) {
     // The lease lists the dependencies (id, key, name, state); their results come from here.
     // A token needs the jobs:read scope as well as workers for this call.

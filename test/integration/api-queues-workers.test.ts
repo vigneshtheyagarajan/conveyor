@@ -133,8 +133,20 @@ describe("worker protocol", () => {
       leaseToken: expect.stringMatching(/^[0-9a-f-]{36}$/),
       leaseExpiresAt: new Date(T + 1000).toISOString(),
       dependencies: [],
+      // The job's tenant, and the caps its log lines are held to: the server's settings (the
+      // defaults here), since the tenant has none of its own.
+      tenantId: "default",
+      jobLogCaps: { maxLineBytes: 8192, maxAttemptBytes: 1_048_576, maxJobBytes: 4_194_304, maxTenantBytes: 1_073_741_824 },
     });
     expect(res.body.job).not.toHaveProperty("leaseToken");
+  });
+
+  it("POST /v1/leases: jobLogCaps are the tenant's own where it set them, the server's settings otherwise", async () => {
+    await api.system.setTenantJobLogCaps(api.conveyor.tenant, { lineBytes: 512, jobBytes: 100_000 }, api.clock.now());
+    await api.conveyor.enqueue({ queue: "q", name: "x" });
+    const res = await lease();
+    expect(res.status).toBe(201);
+    expect(res.body.jobLogCaps).toEqual({ maxLineBytes: 512, maxAttemptBytes: 1_048_576, maxJobBytes: 100_000, maxTenantBytes: 1_073_741_824 });
   });
 
   it.each<[string, unknown, string]>([

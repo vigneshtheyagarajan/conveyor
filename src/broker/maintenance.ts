@@ -2,6 +2,9 @@ import type { Conveyor } from "../core/conveyor.js";
 import type { Logger } from "../core/logger.js";
 import type { Job } from "../core/types.js";
 import type { EventLogStats } from "../storage/store.js";
+import { TenantUnavailableError } from "../core/errors.js";
+import type { TenantId } from "../core/tenant.js";
+import type { JobLogPruneLimits } from "../core/job-logs.js";
 import { backoffDelay, DEFAULT_BACKOFF } from "../util/backoff.js";
 
 export interface MaintenanceOptions {
@@ -17,6 +20,10 @@ export interface MaintenanceOptions {
   batchSize?: number;
   /** Audit entries deleted per statement (default 500). */
   auditBatchSize?: number;
+  /** Job log pruning: finished jobs looked at, and lines removed, per batch (default 500 and 10000). */
+  jobLogPruneBatch?: JobLogPruneLimits;
+  /** Job log pruning: batches per run, every tenant together (default 50; at most 10 a tenant). */
+  jobLogPruneRunBatches?: number;
   /** Jitter source for retry backoff (tests pass a fixed one). */
   random?: () => number;
 }
@@ -47,6 +54,11 @@ export interface WorkerSweepResult {
   /** Jobs taken back from stale or left workers (waiting again, or dead when out of attempts). */
   released: number;
 }
+/** Job log pruning batches per tenant per run, at most: the rest wait for the next run. */
+const JOB_LOG_BATCHES = 10;
+
+/** Job log pruning batches per run, every tenant together, unless the options say otherwise. */
+const JOB_LOG_RUN_BATCHES = 50;
 
 /** What one pass over the event log did and found (Maintenance.eventLog). */
 export interface EventLogCheck {
@@ -57,18 +69,39 @@ export interface EventLogCheck {
   warnings: ("over-cap" | "consumer-behind" | "unsequenced")[];
 }
 
+/** What one job log pruning run did (Maintenance.pruneJobLogs). */
+export interface JobLogPruneRun {
+  jobs: number;
+  lines: number;
+  bytes: number;
+  /** Batches run (at most the run's budget). */
+  batches: number;
+  /** Some tenant had more to prune when the run stopped: the next run goes on. */
+  more: boolean;
+  /** A run was already under way: this is its result, and nothing more was done. */
+  skipped: boolean;
+}
+
 export class Maintenance {
   private timers: NodeJS.Timeout[] = [];
   private running = false;
   /** Tasks in progress, so that stop() can wait for them. */
   private inflight = new Set<Promise<unknown>>();
   private logger: Logger;
+  /** The job log pruning run under way: a run that comes due meanwhile is skipped, not stacked. */
+  private pruning?: Promise<JobLogPruneRun>;
+  /** The tenant the next pruning run starts at (the first the last run didn't get to). */
+  private pruneFrom?: string;
 
   constructor(
     private conveyor: Conveyor,
     private opts: MaintenanceOptions = {},
   ) {
     this.logger = conveyor.logger.child({ component: "maintenance" });
+    const runBatches = opts.jobLogPruneRunBatches;
+    if (runBatches !== undefined && !(Number.isSafeInteger(runBatches) && runBatches >= 1)) {
+      throw new Error(`jobLogPruneRunBatches must be a positive integer, got ${String(runBatches)}`);
+    }
   }
 
   start(): void {
@@ -89,6 +122,9 @@ export class Maintenance {
     }
     if (cfg.auditRetentionMs > 0) {
       this.every(this.opts.janitorIntervalMs ?? 60_000, () => this.cleanupAudit());
+    }
+    if (cfg.jobLogRetentionMs > 0) {
+      this.every(this.opts.janitorIntervalMs ?? 60_000, () => this.pruneJobLogs());
     }
     this.every(this.opts.eventLogIntervalMs ?? 60_000, () => this.eventLog());
   }
@@ -345,6 +381,69 @@ export class Maintenance {
     }
     if (removed) this.logger.info("removed old workers (stale or left)", { removed });
     return removed;
+  }
+
+  /**
+   * Job log retention: the lines of jobs that finished more than jobLogRetentionMs ago are
+   * removed; the jobs stay (docs/job-logs.md, "Retention"). Each active tenant in turn, through its
+   * own view (every statement is the tenant's), at most JOB_LOG_BATCHES bounded batches each, and
+   * at most jobLogPruneRunBatches in the whole run: a run costs at most that many batches, however
+   * many tenants there are. The rest waits for the next run, which starts with the first tenant
+   * this one didn't get to (round robin), so every tenant's lines are pruned in turn. A run that comes due while
+   * one is under way (a slow database) is skipped: the call gets the running one's result.
+   */
+  pruneJobLogs(): Promise<JobLogPruneRun> {
+    if (this.pruning) return this.pruning.then((r) => ({ ...r, skipped: true }));
+    const run = this.pruneJobLogsOnce().finally(() => (this.pruning = undefined));
+    this.pruning = run;
+    return run;
+  }
+
+  private async pruneJobLogsOnce(): Promise<JobLogPruneRun> {
+    const { system, clock, config } = this.conveyor;
+    const now = clock.now();
+    const before = now - config.jobLogRetentionMs;
+    const limits = this.opts.jobLogPruneBatch ?? { jobs: 500, lines: 10_000 };
+    let budget = this.opts.jobLogPruneRunBatches ?? JOB_LOG_RUN_BATCHES;
+    const total: JobLogPruneRun = { jobs: 0, lines: 0, bytes: 0, batches: 0, more: false, skipped: false };
+    const tenants = (await system.listTenants())
+      .filter((t) => t.status === "active")
+      .map((t) => t.id as string)
+      .sort();
+    // Round robin: from the tenant the last run chose (or the next one after it, if it is gone).
+    const from = this.pruneFrom === undefined ? 0 : Math.max(0, tenants.findIndex((id) => id >= this.pruneFrom!));
+    const order = [...tenants.slice(from), ...tenants.slice(0, from)];
+    // Tenants that had their turn in this run (at least one batch, or were found unavailable).
+    let turns = 0;
+    for (const id of order) {
+      if (budget === 0) {
+        total.more = true;
+        break;
+      }
+      turns++;
+      try {
+        const view = system.forTenant(id as TenantId);
+        for (let n = 0; n < JOB_LOG_BATCHES && budget > 0; n++) {
+          const res = await view.pruneJobLogs(before, now, limits);
+          budget--;
+          total.batches++;
+          total.jobs += res.jobs;
+          total.lines += res.lines;
+          total.bytes += res.bytes;
+          if (res.more) total.more = true;
+          if (!res.more) break;
+        }
+      } catch (err) {
+        // Suspended (or removed) since the list was read: its lines wait.
+        if (!(err instanceof TenantUnavailableError)) throw err;
+      }
+    }
+    // The next run starts with the first tenant that had no turn in this one; if every tenant had
+    // one, with the second of this run, so no tenant is always first. A tenant whose turn the
+    // budget cut short doesn't go first again: one tenant's backlog can't hold up the others.
+    this.pruneFrom = turns < order.length ? order[turns] : order[1];
+    if (total.jobs > 0) this.logger.info("pruned job log lines", { jobs: total.jobs, lines: total.lines, bytes: total.bytes, batches: total.batches });
+    return total;
   }
 
   /**

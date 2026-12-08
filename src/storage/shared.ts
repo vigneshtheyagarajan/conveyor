@@ -46,9 +46,30 @@ import type { DomainEvent, JobDomainEvent, WorkerReleaseReason } from "../core/e
 import type { BackoffStrategy } from "../util/backoff.js";
 import { safeParse, type Json } from "../util/json.js";
 import { storedErrorText, withoutNul } from "../util/text.js";
-import { DEFAULTED_QUOTAS, QUOTA_NAMES, USAGE_COUNT_CAP, type DefaultedQuota, type QuotaDefaults, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus, type TenantUsage } from "../core/tenant.js";
+import { DEFAULTED_QUOTAS, JOB_LOG_CAP_NAMES, QUOTA_NAMES, USAGE_COUNT_CAP, type DefaultedQuota, type JobLogCapName, type QuotaDefaults, type QuotaName, type Tenant, type TenantId, type TenantJobLogCaps, type TenantQuotas, type TenantStatus, type TenantUsage } from "../core/tenant.js";
 import { checkConcurrencyKey, filterTags, jobTags, NAME_PATTERN, checkRegistryWorkerId, claimQueues, MAX_CLAIM_QUEUES, MAX_LABELS, normalizeLabels } from "../util/validate.js";
 import type { ClaimParams, ClaimStats, Credential, EventConsumer, JobTransition, MetricIncrements, NewFlow, QueuePatch, QueueRetentionPatch, RetentionDefaults, SchedulePatch, StoredEvent } from "./store.js";
+import { createHash } from "node:crypto";
+import {
+  checkJobLogCaps,
+  checkJobLogLine,
+  DEFAULT_JOB_LOG_PAGE,
+  isJobLogLevel,
+  JOB_LOG_MAX_BATCH,
+  JOB_LOG_MAX_DROPPED_BEFORE,
+  DEFAULT_JOB_LOG_PAGE_BYTES,
+  levelsFrom,
+  type JobLogAttempt,
+  type JobLogCaps,
+  type JobLogFields,
+  type JobLogInput,
+  type JobLogLevel,
+  type JobLogLine,
+  type JobLogPage,
+  type JobLogQuery,
+  type JobLogPruneLimits,
+  type JobLogUsage,
+} from "../core/job-logs.js";
 
 /** Longest relative deadline a queue default can have: 100 years (MAX_DELAY_MS in Conveyor). */
 const MAX_DEADLINE_MS = 100 * 365.25 * 24 * 60 * 60 * 1000;
@@ -763,6 +784,7 @@ function jobMoves(t: Transition): { job: Job; from: JobState | null }[] {
     case "group-limit-set":
     case "group-limit-delete":
     case "tags":
+    case "tenant-log-caps":
       return [];
     case "insert":
       return [...t.inserted.map((job) => ({ job, from: null })), ...chain(t.settled)];
@@ -1060,7 +1082,9 @@ export type Transition =
   /** A group's limit set (before: the one it replaced, if any). */
   | { kind: "group-limit-set"; before: GroupLimit | undefined; after: GroupLimit; at: number }
   /** A group's limit removed. */
-  | { kind: "group-limit-delete"; removed: GroupLimit; at: number };
+  | { kind: "group-limit-delete"; removed: GroupLimit; at: number }
+  /** A tenant's own job log caps set (only if they changed: the store decides from the row it read). */
+  | { kind: "tenant-log-caps"; tenantId: TenantId; before: TenantJobLogCaps; after: TenantJobLogCaps; at: number };
 
 /** The events a transition records, in order. Pure: the stores call it inside their transactions. */
 export function eventsFor(t: Transition): DomainEvent[] {
@@ -1164,6 +1188,9 @@ export function eventsFor(t: Transition): DomainEvent[] {
       return [{ type: "group.limit_set", limit: t.after, previous: t.before?.limit ?? null, at: t.at }];
     case "group-limit-delete":
       return [{ type: "group.limit_removed", limit: t.removed, at: t.at }];
+    case "tenant-log-caps":
+      if (JOB_LOG_CAP_NAMES.every((c) => t.before[c] === t.after[c])) return [];
+      return [{ type: "tenant.log_caps", tenantId: t.tenantId, caps: t.after, before: t.before, at: t.at }];
   }
 }
 
@@ -1260,6 +1287,17 @@ export function eventRow(e: DomainEvent): EventRow {
         // The job's tags (the schedule's), if it has any: what a tag filter matches the event on.
         data: JSON.stringify({ scheduleId: e.scheduleId, jobId: e.job.id, ...(e.job.tags.length > 0 ? { tags: e.job.tags } : {}) }),
         traceparent: e.job.traceparent ?? null,
+        at: e.at,
+      };
+    case "tenant.log_caps":
+      return {
+        type: e.type,
+        jobId: null,
+        queue: null,
+        flowId: null,
+        orderKey: `tenant:${e.tenantId}`,
+        data: JSON.stringify({ tenantId: e.tenantId, caps: e.caps, before: e.before }),
+        traceparent: null,
         at: e.at,
       };
     case "flow.completed":
@@ -2269,7 +2307,35 @@ export function checkOwnTenant(row: { tenantId?: TenantId }, tenant: TenantId, w
 
 
 export function toTenant(r: Row): Tenant {
-  return { id: s(r.id) as TenantId, name: s(r.name), status: s(r.status) as TenantStatus, createdAt: n(r.created_at), updatedAt: n(r.updated_at), quotas: toQuotas(r) };
+  return {
+    id: s(r.id) as TenantId,
+    name: s(r.name),
+    status: s(r.status) as TenantStatus,
+    createdAt: n(r.created_at),
+    updatedAt: n(r.updated_at),
+    quotas: toQuotas(r),
+    jobLogCaps: toTenantJobLogCaps(r),
+  };
+}
+
+/** Each job log cap's column in tenants. */
+export const JOB_LOG_CAP_COLUMNS: Record<JobLogCapName, string> = {
+  lineBytes: "job_log_max_line_bytes",
+  attemptBytes: "job_log_max_attempt_bytes",
+  jobBytes: "job_log_max_job_bytes",
+  tenantBytes: "job_log_max_tenant_bytes",
+};
+
+/** The job log cap columns, for an INSERT or SELECT list. */
+export const JOB_LOG_CAP_SELECT = JOB_LOG_CAP_NAMES.map((c) => JOB_LOG_CAP_COLUMNS[c]).join(", ");
+
+export function toTenantJobLogCaps(r: Row): TenantJobLogCaps {
+  return Object.fromEntries(JOB_LOG_CAP_NAMES.map((c) => [c, nn(r[JOB_LOG_CAP_COLUMNS[c]])])) as unknown as TenantJobLogCaps;
+}
+
+export function toJobLogUsage(r: Row | undefined): JobLogUsage {
+  if (!r) return { lines: 0, bytes: 0, droppedTotal: 0, prunedTotal: 0, cappedJobs: 0 };
+  return { lines: n(r.lines), bytes: n(r.bytes), droppedTotal: n(r.dropped_total), prunedTotal: n(r.pruned_total), cappedJobs: n(r.capped_jobs) };
 }
 
 /** Each quota's column in tenants. */
@@ -2387,4 +2453,137 @@ export function auditCursor(cursor: string | undefined): number | undefined {
   if (cursor === undefined) return undefined;
   if (!/^\d{1,15}$/.test(cursor)) throw new ValidationError("invalid cursor");
   return Number(cursor);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Job logs (docs/job-logs.md)
+
+/** A line as every backend stores it: message without NUL (PostgreSQL can't store it), fields as JSON or NULL. */
+export interface StoredJobLogInput {
+  level: JobLogLevel;
+  message: string;
+  fields: string | null;
+  at: number;
+}
+
+/**
+ * Check an append before any SQL runs (ValidationError: nothing is stored), and give its lines in
+ * the form every backend stores. Sizes are not looked at: the store's statement counts them.
+ */
+export function checkJobLogAppend(lines: JobLogInput[], caps: JobLogCaps, droppedBefore = 0): StoredJobLogInput[] {
+  checkJobLogCaps(caps);
+  if (!Number.isSafeInteger(droppedBefore) || droppedBefore < 0 || droppedBefore > JOB_LOG_MAX_DROPPED_BEFORE) {
+    throw new ValidationError(`droppedBefore must be a whole number from 0 to ${JOB_LOG_MAX_DROPPED_BEFORE}, got ${String(droppedBefore)}`);
+  }
+  if (!Array.isArray(lines)) throw new ValidationError("log lines must be an array");
+  if (lines.length > JOB_LOG_MAX_BATCH) throw new ValidationError(`at most ${JOB_LOG_MAX_BATCH} log lines at a time, got ${lines.length}`);
+  return lines.map((line) => {
+    checkJobLogLine(line);
+    const fields = line.fields && Object.keys(line.fields).length > 0 ? JSON.stringify(line.fields) : null;
+    return { level: line.level, message: withoutNul(line.message), fields, at: line.at };
+  });
+}
+
+/**
+ * What identifies an attempt's lease in job_log_attempts: a hash of its token (the token itself is
+ * a credential of the running attempt, and stays out of the log).
+ */
+export function leaseKey(leaseToken: string): string {
+  return createHash("sha256").update(leaseToken).digest("hex");
+}
+
+/** A listJobLogs query, checked, with its defaults. */
+export function jobLogQuery(q: JobLogQuery = {}): { after: number; limit: number; attempt: number | null; levels: JobLogLevel[] | null; maxBytes: number } {
+  const after = q.after ?? 0;
+  if (!Number.isSafeInteger(after) || after < 0) throw new ValidationError(`after must be a non-negative integer, got ${String(q.after)}`);
+  const limit = q.limit ?? DEFAULT_JOB_LOG_PAGE;
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new ValidationError(`limit must be a positive integer, got ${String(q.limit)}`);
+  if (q.attempt !== undefined && (!Number.isSafeInteger(q.attempt) || q.attempt < 1)) throw new ValidationError(`attempt must be a positive integer, got ${String(q.attempt)}`);
+  if (q.minLevel !== undefined && !isJobLogLevel(q.minLevel)) throw new ValidationError(`invalid log level ${JSON.stringify(q.minLevel)}`);
+  const maxBytes = q.maxBytes ?? DEFAULT_JOB_LOG_PAGE_BYTES;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new ValidationError(`maxBytes must be a positive integer, got ${String(q.maxBytes)}`);
+  return { after, limit: Math.min(limit, MAX_PAGE), attempt: q.attempt ?? null, levels: q.minLevel && q.minLevel !== "debug" ? levelsFrom(q.minLevel) : null, maxBytes };
+}
+
+/**
+ * A page of lines from the rows a listJobLogs statement read: the lines that fit the page's byte
+ * budget (always the first: a line larger than the budget is read alone, so paging never gets
+ * stuck), at most `limit + 1` of them in seq order, each with `page_rows`, how many lines matched
+ * from the cursor on (at most `limit + 1`) before the budget was applied. The page is the first
+ * `limit` of them; there is more (a cursor) if more lines matched than it kept.
+ *
+ * The line limit is applied here and not by the statement: PostgreSQL 16.15 ignores a
+ * `row_number() <= n` condition on a subquery that also has a running sum (it drops the condition
+ * from the plan and returns every row; a bare generate_series query shows it too). The contract
+ * caught it on a real server; PGlite and SQLite get it right. The statement reads at most one line
+ * more than the page for it.
+ */
+export function jobLogPageOf(rows: Row[], limit: number): JobLogPage {
+  const items = rows.slice(0, limit).map(toJobLogLine);
+  const found = rows.length === 0 ? 0 : n(rows[0]!.page_rows);
+  return { items, nextCursor: found > items.length ? items[items.length - 1]!.seq : null };
+}
+
+export function toJobLogLine(r: Row): JobLogLine {
+  return {
+    jobId: s(r.job_id),
+    seq: n(r.seq),
+    attempt: n(r.attempt),
+    level: s(r.level) as JobLogLevel,
+    message: s(r.message),
+    fields: safeParse<JobLogFields | null>(r.fields as string | null, null),
+    at: n(r.at),
+    bytes: n(r.bytes),
+  };
+}
+
+export function toJobLogAttempt(r: Row): JobLogAttempt {
+  return {
+    jobId: s(r.job_id),
+    attempt: n(r.attempt),
+    jobAttempt: n(r.job_attempt),
+    startedAt: nn(r.started_at),
+    lines: n(r.lines),
+    bytes: n(r.bytes),
+    dropped: n(r.dropped),
+    levels: { debug: n(r.debug_lines), info: n(r.info_lines), warn: n(r.warn_lines), error: n(r.error_lines) },
+    prunedAt: nn(r.pruned_at),
+  };
+}
+
+/** Throws a ValidationError unless the pruning batch's limits are positive whole numbers. */
+export function checkJobLogPruneLimits(limits: JobLogPruneLimits): void {
+  for (const key of ["jobs", "lines"] as const) {
+    if (!Number.isSafeInteger(limits?.[key]) || limits[key] < 1) throw new ValidationError(`${key} must be a positive integer, got ${String(limits?.[key])}`);
+  }
+}
+
+/** A candidate of a pruning batch, as read (in finish order). */
+export interface PruneCandidate {
+  id: string;
+  finishedAt: number;
+  /** Lines of its attempts not pruned yet (0: nothing to prune). */
+  lines: number;
+  due: boolean;
+}
+
+/**
+ * Which of the candidates (finished jobs, in finish order) a pruning batch takes, and how far it
+ * has looked: jobs with lines to prune, in order, while their lines fit `maxLines` (the first one
+ * always, however many it has); a job without any is only looked at. It stops before the first
+ * job that doesn't fit: the watermark (`through`) is the last candidate looked at before it.
+ */
+export function pruneBatch(candidates: PruneCandidate[], maxLines: number): { take: string[]; through: PruneCandidate | undefined; stopped: boolean } {
+  const take: string[] = [];
+  let lines = 0;
+  let through: PruneCandidate | undefined;
+  for (const c of candidates) {
+    if (c.due) {
+      if (take.length > 0 && lines + c.lines > maxLines) return { take, through, stopped: true };
+      take.push(c.id);
+      lines += c.lines;
+    }
+    through = c;
+  }
+  return { take, through, stopped: false };
 }

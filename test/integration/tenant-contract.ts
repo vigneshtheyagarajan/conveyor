@@ -32,7 +32,7 @@ import { makeDelivery, makeJob, makeQueue, makeSchedule, makeToken, makeWebhook,
 
 export const A = tenantId("acme");
 export const B = tenantId("bravo");
-const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "events", "event_consumers", "metric_samples", "batches", "workers", "group_limits"];
+const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "events", "event_consumers", "metric_samples", "batches", "workers", "group_limits", "job_log_attempts", "job_log_usage"];
 
 type MethodName = Exclude<keyof TenantStore, "tenantId">;
 
@@ -70,6 +70,8 @@ async function seed(store: Store, tenant: TenantId, p: "a" | "b"): Promise<void>
   await v.insertJobs([job({ id: `${p}-child`, queue: "emails", state: "blocked" })], [], [{ childId: `${p}-child`, parentId: parent.id, onFailure: "fail" }]);
   await v.insertJob(job({ id: `${p}-only`, queue: "emails", uniqueKey: `only-${p}`, priority: p === "a" ? 100 : 0, runAt: T + older, tags: ["customer:1"] }));
   await v.insertJob(job({ id: `${p}-active`, queue: "work", state: "active", leaseToken: `${p}-lease`, leaseExpiresAt: T + 1000, attempts: 1, workerId: "w", startedAt: T }));
+  // Its log: lines stored, and one dropped (over the line cap), so every counter has something in it.
+  await v.appendJobLogs(`${p}-active`, `${p}-lease`, [{ level: "info", message: `${p} working`, fields: { step: 1 }, at: T }, { level: "error", message: "x".repeat(300), at: T }], LOG_CAPS);
   await v.insertJob(job({ id: `${p}-dead`, queue: "work", state: "dead", attempts: 3, maxAttempts: 3, finishedAt: T, lastError: "boom", tags: ["campaign:spring"] }));
   await v.insertJob(job({ id: `${p}-delayed`, queue: "work", state: "delayed", runAt: T + 60_000 }));
   // A group of the same name in both tenants, in a queue of its own.
@@ -83,6 +85,8 @@ async function seed(store: Store, tenant: TenantId, p: "a" | "b"): Promise<void>
     events: [],
   });
   await v.insertJob(job({ id: `${p}-v1`, queue: "work", state: "active", leaseToken: `${p}-vlease`, flowId: `${p}-vflow`, flowKey: "only" }));
+  // A finished job with a log, for retention to find.
+  await v.appendJobLogs(`${p}-v1`, `${p}-vlease`, [{ level: "info", message: `${p} finished`, at: T }], LOG_CAPS);
   await v.completeJob(`${p}-v1`, `${p}-vlease`, null, T); // records the flow's verdict
   await v.insertSchedule(makeSchedule({ tenantId: tenant, id: `${p}-schedule`, name: "nightly", nextRunAt: T - 1 }));
   await v.insertSchedule(makeSchedule({ tenantId: tenant, id: `${p}-schedule2`, name: `only-${p}` }));
@@ -118,6 +122,9 @@ async function seed(store: Store, tenant: TenantId, p: "a" | "b"): Promise<void>
   await v.insertJob(job({ id: `${p}-grouped-running`, queue: "emails", concurrencyKey: `only-${p}`, state: "active", leaseToken: `${p}-glease`, attempts: 1, startedAt: T }));
   await v.insertJob(job({ id: `${p}-grouped-held`, queue: "emails", concurrencyKey: `only-${p}` }));
 }
+
+/** Job log caps for the seeds and cases: a line of 300 characters is over the line cap. */
+const LOG_CAPS = { maxLineBytes: 256, maxAttemptBytes: 10_000, maxJobBytes: 10_000, maxTenantBytes: 10_000 };
 
 /** An audit entry as the API would write it (a tenant admin's token). */
 const audit = (action: AuditAction, targetId: string): AuditInput => ({ actor: { kind: "tenant", tokenId: "some-token", requestId: "req-1" }, action, targetId, at: T + 1 });
@@ -301,6 +308,15 @@ const CASES: Record<MethodName, (b: TenantStore) => Promise<unknown>> = {
   deleteConsumer: (b) => b.deleteConsumer(webhookConsumer("a-hook")),
   consumeEvents: (b) => b.consumeEvents(webhookConsumer("a-hook"), 10, () => ({}), T + 5),
   listMetricSamples: (b) => b.listMetricSamples(),
+  // job logs of A's running job, with A's lease token
+  appendJobLogs: (b) => b.appendJobLogs("a-active", "a-lease", [{ level: "warn", message: "from b", at: T + 5 }], LOG_CAPS),
+  listJobLogs: (b) => b.listJobLogs("a-active", { limit: 500 }),
+  listJobLogAttempts: (b) => b.listJobLogAttempts("a-active"),
+  jobLogSummary: (b) => b.jobLogSummary("a-active"),
+  // Retention, with a cutoff after everything: B prunes its own finished job's lines, never A's.
+  pruneJobLogs: (b) => b.pruneJobLogs(T + 10 ** 9, T + 5, { jobs: 100, lines: 1000 }),
+  // (B's own counters: the same whether A's exist or not.)
+  jobLogUsage: (b) => b.jobLogUsage(),
   // usage and audit (ids left out: they count every tenant's entries)
   usage: (b) => b.usage(T),
   listAudit: async (b) => (await b.listAudit({ limit: 100 })).items.map(({ id: _id, ...e }) => e),
@@ -321,6 +337,8 @@ async function snapshot(store: Store, tenant: TenantId) {
   // History ids depend on what else was written: compared by order, not value.
   out.job_events = await raw(store, `SELECT e.job_id, e.type, e.data, e.at FROM {job_events} e JOIN {jobs} j ON j.id = e.job_id WHERE j.tenant_id = '${tenant}' ORDER BY e.id`);
   out.webhook_deliveries = await raw(store, `SELECT d.* FROM {webhook_deliveries} d JOIN {webhooks} w ON w.id = d.webhook_id WHERE w.tenant_id = '${tenant}' ORDER BY d.id`);
+  // Log lines have no tenant of their own either: through their job.
+  out.job_logs = await raw(store, `SELECT l.* FROM {job_logs} l JOIN {jobs} j ON j.id = l.job_id WHERE j.tenant_id = '${tenant}' ORDER BY l.job_id, l.seq`);
   return normalize(out);
 }
 
@@ -353,6 +371,8 @@ async function expectNothingInDefault(store: Store): Promise<void> {
   }
   const events = await raw(store, "SELECT count(*) AS n FROM {job_events} e JOIN {jobs} j ON j.id = e.job_id WHERE j.tenant_id = 'default'");
   expect(Number(events[0]!.n), "default tenant history").toBe(0);
+  const lines = await raw(store, "SELECT count(*) AS n FROM {job_logs} l JOIN {jobs} j ON j.id = l.job_id WHERE j.tenant_id = 'default'");
+  expect(Number(lines[0]!.n), "default tenant log lines").toBe(0);
 }
 
 export function describeTenantContract(spec: StoreSpec): void {

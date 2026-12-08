@@ -48,7 +48,8 @@ Every change to a job, a queue, a flow or a concurrency group's limit records it
 `schedule.fired`, `flow.completed`, `flow.failed`, a batch's `batch.completed`,
 `batch.failed` or `batch.cancelled` each time it finishes, `batch.retried`, and a group's
 `group.limit_set` and `group.limit_removed` (not
-`job.progress`, which stays in-process).
+`job.progress`, which stays in-process), and `tenant.log_caps` when a tenant's own job log caps change
+(not sent to webhooks).
 A simple job makes three (enqueued, claimed, completed); each retry adds a few. An event row is
 the job's state as JSON (no payload; the result on `job.completed`; its tags, if it has any),
 typically under a kilobyte.
@@ -203,6 +204,13 @@ label, and no label takes a value from a tag, a filter or anything else a caller
 the series bounded: at most 12 call series, 3 + 3 changed, 15 skipped and 3 histograms per tenant
 (see docs/tags.md, "Metrics of bulk actions"). To see what a particular call did (its filter,
 tags included), read its audit entry (`jobs.bulk_*`, with `details`).
+**Job logs** (per tenant, no labels: six series for each tenant's scrape, whatever it runs; read
+from the tenant's one counters row, never the lines): `conveyor_job_log_lines`,
+`conveyor_job_log_bytes`, `conveyor_job_log_tenant_cap_bytes` (gauges),
+`conveyor_job_log_dropped_lines_total`, `conveyor_job_log_pruned_lines_total`,
+`conveyor_job_log_capped_jobs_total` (counters, over the tenant's whole life). Alert on
+`conveyor_job_log_bytes / conveyor_job_log_tenant_cap_bytes > 0.9` (the tenant is about to drop
+lines), and on a rising `rate(conveyor_job_log_dropped_lines_total[5m])`.
 
 **Gauges** are read from the database at scrape time, so they are also the same in every serve:
 `conveyor_queue_jobs{queue,state}`, `conveyor_jobs_overdue{queue}`, `conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`,
@@ -457,3 +465,9 @@ variable.
 | `CONVEYOR_STREAM_HEARTBEAT_MS` | `15000` | serve | event stream heartbeat |
 | `CONVEYOR_METRICS_MAX_QUEUES` | `100` | serve | queues with their own metrics label; the rest are `other` |
 | `CONVEYOR_METRICS_MAX_GROUPS` | `50` | serve | concurrency groups with `conveyor_group_*` series per tenant (0-1000; `0`: none), full ones first |
+| `CONVEYOR_JOB_LOG_RETENTION_MS` | `0` | serve, worker | lines of finished jobs kept this long after they finished, then pruned (the jobs stay); `0`: as long as the job ([job-logs.md](job-logs.md)) |
+| `CONVEYOR_JOB_LOG_MAX_LINE_BYTES` | `8192` | serve, worker | largest job log line (256 to 1 MiB); a handler's longer message is cut to fit ([job-logs.md](job-logs.md)) |
+| `CONVEYOR_JOB_LOG_MAX_ATTEMPT_BYTES` / `_JOB_BYTES` / `_TENANT_BYTES` | 1 MiB / 4 MiB / 1 GiB | serve, worker | job log lines of one attempt, one job, one tenant; past a cap, lines are dropped and counted. Each cap at least the one before it. A tenant's own caps, where set, take their place. serve applies them to HTTP workers' lines |
+| `CONVEYOR_JOB_LOG_PAGE_MAX_BYTES` | `1048576` | serve, CLI | bytes of lines in one page of a job's log (at least one line); at least `1024` |
+| `CONVEYOR_JOB_LOG_READS_PER_SECOND` | `50` | serve | job log reads (page and summary) a tenant may make of one serve process a second; past it `429` with `Retry-After` |
+| `CONVEYOR_JOB_LOG_APPENDS_PER_SECOND` | `200` | serve | job log appends (`POST /v1/jobs/:id/logs`) a tenant may make to one serve process a second; past it `429`, and an HTTP worker tries again after `Retry-After` |

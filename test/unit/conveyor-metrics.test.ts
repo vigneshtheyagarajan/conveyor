@@ -35,12 +35,18 @@ function fakeConveyor(
     listMetricSamples: async () => samples,
     countWorkers: async () => ({ active: 0, draining: 0, stale: 0, left: 0 }),
     countUnroutableJobs: async () => 0,
+    jobLogUsage: async () => logUsage,
+    getTenant: async () => ({ jobLogCaps: { lineBytes: null, attemptBytes: null, jobBytes: null, tenantBytes: ownTenantCap } }),
   };
   const clock = { now: () => 100_000 };
   const folds = { n: 0 };
   const folder = { fold: async () => (folds.n++, 0) } as unknown as MetricsFolder;
-  return { conveyor: { store, system: store, tenant: DEFAULT_TENANT, clock, config: { eventMaxRows, metricsMaxGroups } } as unknown as Conveyor, queues, folder, folds, gaugeCalls };
+  return { conveyor: { store, system: store, tenant: DEFAULT_TENANT, clock, config: { eventMaxRows, metricsMaxGroups, jobLogMaxTenantBytes: 1_073_741_824 } } as unknown as Conveyor, queues, folder, folds, gaugeCalls };
 }
+
+/** What the fake store's jobLogUsage answers, and the tenant's own tenant cap (null: the server's). */
+let logUsage = { lines: 0, bytes: 0, droppedTotal: 0, prunedTotal: 0, cappedJobs: 0 };
+let ownTenantCap: number | null = null;
 
 let id = 0;
 const job = (over: Partial<Job>) => ({ tenantId: DEFAULT_TENANT, queue: "q", runAt: 0, startedAt: null, finishedAt: null, terminatedBy: null, ...over }) as Job;
@@ -284,5 +290,31 @@ describe("conveyorMetrics", () => {
     // No cap: nothing is over it.
     const g = fakeConveyor({}, log, 0);
     expect(line(await conveyorMetrics(g.conveyor, { folder: g.folder }).render(), "conveyor_event_log_over_cap ")).toBe("conveyor_event_log_over_cap 0");
+  });
+});
+
+describe("job log metrics", () => {
+  it("six series for the tenant, from its counters row, with no label: lines and bytes kept, its tenant cap, and lifetime dropped, pruned and capped", async () => {
+    logUsage = { lines: 120, bytes: 9000, droppedTotal: 7, prunedTotal: 300, cappedJobs: 2 };
+    ownTenantCap = null;
+    const f = fakeConveyor({});
+    const text = await conveyorMetrics(f.conveyor, { folder: f.folder, global: false }).render();
+    const series = text.split("\n").filter((l) => l.startsWith("conveyor_job_log_"));
+    expect(series).toEqual([
+      "conveyor_job_log_lines 120",
+      "conveyor_job_log_bytes 9000",
+      "conveyor_job_log_tenant_cap_bytes 1073741824",
+      "conveyor_job_log_dropped_lines_total 7",
+      "conveyor_job_log_pruned_lines_total 300",
+      "conveyor_job_log_capped_jobs_total 2",
+    ]);
+    expect(text).toContain("# TYPE conveyor_job_log_dropped_lines_total counter");
+    expect(text).toContain("# TYPE conveyor_job_log_lines gauge");
+    // A tenant cap of its own is shown instead of the server's.
+    ownTenantCap = 5_000_000;
+    const own = await conveyorMetrics(f.conveyor, { folder: f.folder, global: false }).render();
+    expect(line(own, "conveyor_job_log_tenant_cap_bytes ")).toBe("conveyor_job_log_tenant_cap_bytes 5000000");
+    logUsage = { lines: 0, bytes: 0, droppedTotal: 0, prunedTotal: 0, cappedJobs: 0 };
+    ownTenantCap = null;
   });
 });

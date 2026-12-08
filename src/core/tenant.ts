@@ -37,10 +37,28 @@ export interface Tenant {
   updatedAt: number;
   /** The tenant's limits; null for one that isn't set (unlimited). */
   quotas: TenantQuotas;
+  /** The tenant's own job log caps; null for one that isn't set (the server's setting applies). */
+  jobLogCaps: TenantJobLogCaps;
 }
 
-/** A tenant to create: quotas not given are unlimited. */
-export type NewTenant = Omit<Tenant, "quotas"> & { quotas?: Partial<TenantQuotas> };
+/** A tenant to create: quotas not given are unlimited, job log caps not given are the server's. */
+export type NewTenant = Omit<Tenant, "quotas" | "jobLogCaps"> & { quotas?: Partial<TenantQuotas>; jobLogCaps?: Partial<TenantJobLogCaps> };
+
+/**
+ * A tenant's own job log caps, in bytes (docs/job-logs.md, "Per-tenant caps"). null: the server's
+ * setting (CONVEYOR_JOB_LOG_MAX_*_BYTES). Read by the statement that stores each line.
+ */
+export interface TenantJobLogCaps {
+  lineBytes: number | null;
+  attemptBytes: number | null;
+  jobBytes: number | null;
+  tenantBytes: number | null;
+}
+
+export type JobLogCapName = keyof TenantJobLogCaps;
+/** In the order each must be at least the one before it. */
+export const JOB_LOG_CAP_NAMES: JobLogCapName[] = ["lineBytes", "attemptBytes", "jobBytes", "tenantBytes"];
+export const NO_JOB_LOG_CAPS: TenantJobLogCaps = { lineBytes: null, attemptBytes: null, jobBytes: null, tenantBytes: null };
 
 /**
  * A tenant's limits (null: unlimited). Checked in the transaction of the write they limit, so

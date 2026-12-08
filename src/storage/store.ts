@@ -39,10 +39,11 @@ import { JOB_STATES, type Unscoped } from "../core/types.js";
 import type { RecordedEvent, WorkerReleaseReason } from "../core/events.js";
 import type { MetricSample } from "../metrics/fold.js";
 import type { RetryDeadline } from "./shared.js";
-import type { NewTenant, QuotaDefaults, Tenant, TenantId, TenantQuotas, TenantStatus, TenantUsage } from "../core/tenant.js";
+import type { NewTenant, QuotaDefaults, Tenant, TenantId, TenantJobLogCaps, TenantQuotas, TenantStatus, TenantUsage } from "../core/tenant.js";
 import type { MigrationStatus } from "./migrate.js";
 import type { RetentionKey } from "./shared.js";
 import type { Json } from "../util/json.js";
+import type { JobLogAppendResult, JobLogAttempt, JobLogCaps, JobLogInput, JobLogPage, JobLogPruneLimits, JobLogPruneResult, JobLogQuery, JobLogSummary, JobLogUsage } from "../core/job-logs.js";
 
 export interface ClaimParams {
   queues: string[];
@@ -577,7 +578,7 @@ export interface StoredEvent {
  * (tables, columns, constraints) in every backend, so a migration that changes it is added to each
  * backend's list in the same change, and this number goes up by one. `migrate()` returns it.
  */
-export const SCHEMA_VERSION = 36;
+export const SCHEMA_VERSION = 40;
 
 /** A reader of the event log that keeps its place in the log (its cursor) in the database. */
 export interface EventConsumer {
@@ -1275,6 +1276,48 @@ export interface TenantStore {
    */
   rotateToken(id: string, replacement: Unscoped<ApiToken>, expiresAt: number, now: number, audit?: AuditInput): Promise<boolean>;
 
+  // job logs (docs/job-logs.md): a job's lines belong to its job, and are reached only through it
+  /**
+   * Append lines to the log of the attempt holding `leaseToken`: only while the job is active and
+   * holds that lease (undefined otherwise, storing nothing, like the lease calls). The first
+   * append of a lease starts a new log attempt (JobLogAttempt.attempt). Lines are stored in the
+   * order given, each with the next seq of the job. Each line is checked against every cap, in
+   * the statement that stores it, against what is stored at that moment (earlier lines of the
+   * same call included): one that would pass a cap is dropped, counted on the attempt, and the
+   * next line is checked on its own. Concurrent appends to one job take turns (the job's row is
+   * locked), and so do a tenant's appends at the tenant cap's counter. `droppedBefore`: lines the
+   * caller dropped itself (the worker's writer: its buffer was full, a write failed, the attempt
+   * was full), added to the attempt's dropped count in the same transaction; not included in the
+   * result's `dropped`. Throws a ValidationError, storing nothing, for a malformed line or caps,
+   * or more than JOB_LOG_MAX_BATCH lines.
+   */
+  appendJobLogs(jobId: string, leaseToken: string, lines: JobLogInput[], caps: JobLogCaps, droppedBefore?: number): Promise<JobLogAppendResult | undefined>;
+  /** A page of a job's lines by seq, optionally one attempt's and from a level up. Undefined if there is no such job. */
+  listJobLogs(jobId: string, query?: JobLogQuery): Promise<JobLogPage | undefined>;
+  /** The attempts of a job that wrote to its log, in order, with their counts. Undefined if there is no such job. */
+  listJobLogAttempts(jobId: string): Promise<JobLogAttempt[] | undefined>;
+  /**
+   * The job's log at a glance: its attempts with their counters (per level too), the times of its
+   * first and last line, and its tenant's usage. Reads the counters and two lines by key, never
+   * every line. Undefined if there is no such job.
+   */
+  jobLogSummary(jobId: string): Promise<JobLogSummary | undefined>;
+  /**
+   * Retention of log lines, not of jobs (docs/job-logs.md, "Retention"): remove the lines of this
+   * tenant's finished jobs (completed, dead or cancelled) that finished before `before`, and mark
+   * their attempts pruned at `now`. The jobs stay, and so do the attempts' counters; the tenant
+   * gets their bytes back. One bounded batch: at most `limits.jobs` finished jobs looked at, in
+   * finish order from where the last batch stopped, and their lines up to `limits.lines` (at least
+   * one job's). The jobs are locked and their state re-checked first, so a job retried meanwhile
+   * is left alone (and pruning can't meet an append: only a running job is appended to).
+   */
+  pruneJobLogs(before: number, now: number, limits: JobLogPruneLimits): Promise<JobLogPruneResult>;
+  /**
+   * The tenant's job log counters, for /metrics: lines and bytes kept, and over its whole life
+   * lines dropped, lines pruned and jobs that hit a cap. One row (kept by triggers); no line read.
+   */
+  jobLogUsage(): Promise<JobLogUsage>;
+
   // usage and audit
   /**
    * The tenant's counts against its quotas: unfinished jobs, schedules, webhooks, usable tokens,
@@ -1337,6 +1380,13 @@ export interface SystemStore {
    * one), with their audit entries, in one transaction. Undefined if there is no such tenant.
    */
   updateTenant(id: TenantId, patch: { status?: TenantStatus; quotas?: Partial<TenantQuotas> }, now: number, audit?: AuditInput[]): Promise<Tenant | undefined>;
+  /**
+   * Set a tenant's own job log caps (the given ones; null: back to the server's setting), checked
+   * together with those it keeps, whatever its status. If they changed, tenant.log_caps is recorded
+   * and `audit` written, in the same transaction; publish the returned events. Undefined if there
+   * is no such tenant.
+   */
+  setTenantJobLogCaps(id: TenantId, caps: Partial<TenantJobLogCaps>, now: number, audit?: AuditInput): Promise<{ tenant: Tenant; events: RecordedEvent[] } | undefined>;
   /** A tenant's counts against its quotas, whatever its status (TenantStore.usage of any tenant). */
   tenantUsage(id: TenantId, now: number): Promise<TenantUsage>;
 

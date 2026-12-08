@@ -9,9 +9,11 @@
                               |                             written in the change's transaction,
                               |                             read by webhooks, GET /v1/events, metrics
                               |
-                           Broker  (claim / heartbeat / complete / fail)
+                           Broker  (claim / heartbeat / complete / fail / appendLogs)
                          /         \
               in-process Worker    HTTP worker endpoints (/v1/leases ...)
+                                        |
+                                   Worker over HTTP (HttpLeaseSource), or any client
 
            Maintenance: reaper, delayed-job promoter, janitor, reconcile sweep
 ```
@@ -26,8 +28,8 @@
 | `src/core/dependencies.ts` | What a running job sees of its dependencies (`dependencyResult`, `isVisibleToDependent`, `DependencyError`) |
 | `src/storage/` | `Store` interface, SQLite implementation, migrations, and the logic every backend shares (`shared.ts`: the child check, flow verdicts, flow-order validation, error texts, row mapping) |
 | `src/broker/broker.ts` | Lease protocol used by every kind of worker |
-| `src/broker/maintenance.ts` | Reaper (expired leases), worker sweep (stale workers and their jobs, finished drains, drain deadlines), promoter (delayed → waiting), janitor (retention per queue: deletes, or archives, finished jobs past their queue's limits; dead jobs are kept unless a queue sets a limit; docs/retention.md; and old stale and left workers), expiry sweep (overdue waiting and delayed jobs → expired), reconcile sweep (blocked jobs whose dependencies settled) |
-| `src/worker/` | In-process worker (optionally registered, with labels; drains when told), handler registry, worker-thread runner |
+| `src/broker/maintenance.ts` | Reaper (expired leases), worker sweep (stale workers and their jobs, finished drains, drain deadlines), job log pruning (the lines of finished jobs past `CONVEYOR_JOB_LOG_RETENTION_MS`), promoter (delayed → waiting), janitor (retention per queue: deletes, or archives, finished jobs past their queue's limits; dead jobs are kept unless a queue sets a limit; docs/retention.md; and old stale and left workers), expiry sweep (overdue waiting and delayed jobs → expired), reconcile sweep (blocked jobs whose dependencies settled) |
+| `src/worker/` | Worker (its jobs from a `LeaseSource`: a `Broker` in process, or `HttpLeaseSource` over HTTP; optionally registered, with labels, which needs a `Broker`; drains when told), handler registry, the job log writer behind `ctx.log`, worker-thread runner |
 | `src/scheduler/` | Cron parser and the scheduler that turns schedules into jobs |
 | `src/ratelimit/` | An in-memory token bucket and per-queue limiter: an optional extra, per-process limit a `Broker` can be given (deprecated). Queue rate limits, groups, group limits and aging are in the store's claim: [fairness.md](fairness.md) |
 | `src/webhooks/` | Delivery of job, batch and worker events and flow verdicts to HTTP endpoints, signing |
@@ -948,13 +950,14 @@ in `schema_migrations` with the SHA-256 of their SQL. A SQLite database migrated
 release, which has only `user_version`, gets its history recorded (without applied times) the first
 time a release with the runner opens it.
 
-Both backends are at the same `SCHEMA_VERSION` (36). SQLite has its full history (migrations
-1-36); PostgreSQL starts at a baseline that creates the version-9 schema in one step, and from then
+Both backends are at the same `SCHEMA_VERSION` (40). SQLite has its full history (migrations
+1-40); PostgreSQL starts at a baseline that creates the version-9 schema in one step, and from then
 on every migration is added to both (10: token expiry and rotation; 11: tenants; 12: the event log;
 13-29: fair claiming, retention, batches, the worker registry, job deadlines, see [upgrading.md](upgrading.md);
 30-31: concurrency groups, see [concurrency-groups.md](concurrency-groups.md);
 32: job tags; 33: their indexes; 34: schedule tags; 35: webhook tag filters; 36: archive tags; see
-[tags.md](tags.md); `schema-parity.test.ts` compares the two schemas).
+[tags.md](tags.md); 37: job logs, 38: their per-level counts, 39: their retention and 40: per-tenant
+caps and metrics, see [job-logs.md](job-logs.md); `schema-parity.test.ts` compares the two schemas).
 
 ### Tenants
 
@@ -1196,6 +1199,7 @@ lock, and every decision that reads and then writes happens under it:
 | The promoter and retention don't undo other changes | They select and update under the write lock. | They pick rows in a locking CTE (once; an `IN (subquery ... LIMIT)` can be rescanned per row) and repeat their conditions in the `UPDATE`/`DELETE`; retention re-checks for unfinished dependents in a second statement. |
 | Migrations run once when processes start together | `BEGIN IMMEDIATE`, then the version is read again. | A transaction-scoped advisory lock per schema, then the history is read again. |
 | Idle workers hear about new work | Polling (`pollMs` to `maxPollMs`), plus in-process wake-ups. | `NOTIFY` in the same transaction as the change (delivered only on commit) on a channel per schema, `LISTEN` on one dedicated connection that reconnects and then wakes everything once, because notifications sent while it was down are lost. Polling stays as the fallback. |
+| Job log caps hold exactly; appends to a job take turns; a lease that ended writes no line ([job-logs.md](job-logs.md)) | The append's `INSERT`s run one per line in one `BEGIN IMMEDIATE` transaction, against counters the triggers keep. | The job's row `FOR NO KEY UPDATE` with the lease in the `WHERE` (so every way of ending the lease waits for an append in flight, or the append finds it ended), then the tenant's usage row; one `INSERT` then decides every line against the counters. |
 | A crashed client can't hold locks forever | A writer's lock ends with its process. | Locks end with the transaction; a session that stays idle inside one for `CONVEYOR_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS` (60 s by default) is ended by the server, which rolls it back. No store transaction waits on anything but the database while open (`transaction-audit.test.ts` checks this); `conveyor import`, which reads its file inside its one transaction, turns the timeout off for it. |
 
 Lock order: parents before children, and several rows of a kind in id order (a dependent is

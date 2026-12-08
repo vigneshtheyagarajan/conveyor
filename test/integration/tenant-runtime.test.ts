@@ -99,6 +99,8 @@ describe("events", () => {
     await b.setGroupLimit("q", "k", 1); // group.limit_set
     await b.deleteGroupLimit("q", "k"); // group.limit_removed
     await b.addTags(first.id, ["customer:1"]); // job.tags_changed
+    const caps = await store.setTenantJobLogCaps(B, { lineBytes: 512 }, clock.now());
+    base.publish(caps!.events); // tenant.log_caps
 
     expect([...seen.keys()].sort()).toEqual([...ALL_EVENTS].sort());
     for (const [event, calls] of seen) for (const args of calls) expect(eventTenant(event, args as never), event).toBe(B);

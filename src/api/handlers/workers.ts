@@ -1,5 +1,6 @@
 import { dependencySummary, isVisibleToDependent } from "../../core/dependencies.js";
 import { ValidationError } from "../../core/errors.js";
+import { JOB_LOG_MAX_BATCH, parseJobLogLineJson } from "../../core/job-logs.js";
 import type { Json } from "../../util/json.js";
 import { WORKER_STATES, type WorkerStatus } from "../../core/types.js";
 import { asObject, bool, claimQueues, int, MAX_WORKER_ID, str, strArray } from "../../util/validate.js";
@@ -111,9 +112,13 @@ export function registerWorkerRoutes(router: Router): void {
         status: 201,
         body: {
           job: jobView(lease.job),
+          tenantId: lease.job.tenantId,
           leaseToken: lease.token,
           leaseExpiresAt: new Date(lease.expiresAt).toISOString(),
           dependencies,
+          // The caps the job's log lines are held to (the tenant's own where set): a worker cuts
+          // long messages to maxLineBytes rather than lose them (docs/job-logs.md).
+          jobLogCaps: await broker.jobLogCaps(),
         },
       };
     },
@@ -128,6 +133,30 @@ export function registerWorkerRoutes(router: Router): void {
       const o = asObject(body);
       const expiresAt = await broker.heartbeat(params.id!, str(o, "leaseToken", { required: true })!);
       return { body: { leaseExpiresAt: new Date(expiresAt).toISOString() } };
+    },
+    "workers",
+  );
+
+  // Log lines of the run holding the lease (docs/job-logs.md, "Writing from an HTTP worker"):
+  // the same append, caps and checks as an in-process worker's ctx.log, at most JOB_LOG_MAX_BATCH
+  // lines a request and jobLogAppendsPerSecond requests a second per tenant (429 past it). A lost
+  // lease is 409 and stores nothing; an unknown job, or another tenant's, 404.
+  router.post(
+    "/v1/jobs/:id/logs",
+    async (ctx) => {
+      const { broker, limits } = tenantOf(ctx);
+      limits.logAppends.take();
+      const { params, body } = ctx;
+      const o = asObject(body);
+      const token = str(o, "leaseToken", { required: true })!;
+      if (!Array.isArray(o.lines)) throw new ValidationError("lines must be an array");
+      if (o.lines.length > JOB_LOG_MAX_BATCH) throw new ValidationError(`at most ${JOB_LOG_MAX_BATCH} log lines at a time, got ${o.lines.length}`);
+      const now = broker.conveyor.clock.now();
+      const lines = o.lines.map((raw, i) => parseJobLogLineJson(raw, i, now));
+      // Checked by the store's append, as every caller's (null is not "absent" there either).
+      const droppedBefore = (o.droppedBefore === undefined ? 0 : o.droppedBefore) as number;
+      const res = await broker.appendLogs(params.id!, token, lines, droppedBefore);
+      return { body: { attempt: res.attempt, stored: res.stored, dropped: res.dropped } };
     },
     "workers",
   );

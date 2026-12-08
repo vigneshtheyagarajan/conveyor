@@ -78,11 +78,6 @@ migrations, on both SQLite and PostgreSQL:
 | 10 | token expiry and rotation, webhook secret rotation | adds `api_tokens.expires_at` and `replaced_by`, and `webhooks.previous_secret` and `previous_secret_expires_at` (all empty for existing rows) |
 | 11 | tenants | adds the `tenants` table with one row, `default`; gives `jobs`, `job_dependencies`, `queues`, `schedules`, `webhooks`, `flow_events` and `api_tokens` a `tenant_id`, set to `default` on every existing row; adds `system_tokens` and `audit_log` (both empty) and `audit_retention`; adds guards (triggers) against changing a row's tenant, an empty tenant, a dependency edge across tenants, and updating or deleting audit entries other than by retention; rebuilds the job indexes with the tenant first; adds the quota and usage indexes |
 | 12 | the event log | adds `events` (every change of a job, flow, queue or schedule, with its tenant: never empty, never changed), `event_sequence`, `event_consumers` (keyed by tenant and name) and `metric_samples` (per tenant); adds `jobs.traceparent` and the webhook delivery columns that make deliveries leased and fenced; and copies the flow verdicts no dispatcher had delivered into the log (as events of their flow's tenant), marks them dispatched and drops the index that found them. An existing webhook gets its consumer from the first dispatcher that runs, starting at the oldest event |
-| 13 | job tags | adds `jobs.tags` (a JSON array, `NOT NULL DEFAULT '[]'`): every existing job gets no tags, through the default, without the table being rewritten (see [tags.md](tags.md)) |
-| 14 | job tag indexes | adds ten partial indexes on `jobs`, `idx_jobs_tag_0` to `idx_jobs_tag_9`, one per tag slot, over the jobs that have a tag in that slot, for listing jobs by tag. Each is built over the existing jobs and reads the whole table. After an upgrade from version 9, no job has tags yet, so the indexes start empty |
-| 15 | schedule tags | adds `schedules.tags` (a JSON array, `NOT NULL DEFAULT '[]'`), the tags every job of the schedule gets: every existing schedule gets none, through the default, without the table being rewritten |
-| 16 | audit details | adds `audit_log.details` (JSON, nullable): a bulk action's filter and counts. Existing entries get none (NULL, no default: the table is not rewritten), and the log stays append-only |
-| 17 | webhook tag filters | adds `webhooks.tags` (a JSON array, `NOT NULL DEFAULT '[]'`) and `webhooks.tag_match` (`'all'` or `'any'`, `NOT NULL DEFAULT 'all'`, checked). Every existing webhook gets no tag filter, so it is sent what it was sent before. Constant defaults, so the table is not rewritten. On PostgreSQL the check reads the table once |
 
 `test/integration/upgrade.test.ts` runs this upgrade on SQLite, PGlite and a PostgreSQL server,
 from a database the old release wrote.
@@ -597,3 +592,24 @@ webhooks' tag filters, and the archive's tags. Lost: those tags and filters. The
 event log stay, and so do the audit entries of tag changes and bulk actions.
 `test/integration/rollback.test.ts` runs this script together with the older ones, and checks that
 the schema then matches a fresh version 12 database exactly.
+
+## The job log migrations (37 to 40)
+
+Job logs (lines a handler writes while its job runs, with caps, retention and metrics) add four
+migrations after the tag migrations, on both SQLite and PostgreSQL. What they store, and every
+setting, is in [job-logs.md](job-logs.md).
+
+| Version | Name | What it does | On a large `jobs` table |
+|---|---|---|---|
+| 37 | job logs | adds `job_logs`, `job_log_attempts` and `job_log_usage` (all empty) with their triggers: the lines handlers write while their jobs run, deleted with their jobs ([job-logs.md](job-logs.md)). Existing tables are not changed | quick |
+| 38 | job log level counts | adds per-level line counts to `job_log_attempts` (counted once from the lines already there), kept by the job log trigger, for the log summary | quick (the tables are empty before the first lines) |
+| 39 | job log retention | adds `job_log_attempts.pruned_at` and the pruning watermark of `job_log_usage` (empty); adds the index `idx_jobs_ended` on a tenant's finished jobs (completed, dead, cancelled or expired) by finish time, and a trigger. Nothing is pruned unless `CONVEYOR_JOB_LOG_RETENTION_MS` is set | PostgreSQL builds the index in the migration's transaction, so not `CONCURRENTLY`: it reads the table once, and writes to `jobs` wait until it commits |
+| 40 | per-tenant job log caps and job log metrics | adds the tenants' own job log caps (empty: the server's settings apply, as before), `job_log_attempts.capped`, and the counters of `job_log_usage` for `/metrics` (lines kept, and lifetime dropped, pruned and capped jobs), filled in from what is there (capped jobs start at 0: they weren't recorded before); replaces the job log triggers | quick |
+
+### Rolling back
+
+`scripts/rollback/40-to-36.sqlite.sql` and `scripts/rollback/40-to-36.postgres.sql` (with the schema's
+name in place of `{{schema}}`, as for the other rollback scripts) take a database from version 40
+back to 36, in one transaction. Stop every Conveyor process first and back up the data. They LOSE every
+job log line and the tenants' own job log caps; the jobs are untouched, and `tenant.log_caps` events
+stay in the event log as history.

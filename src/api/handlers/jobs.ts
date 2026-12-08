@@ -1,12 +1,14 @@
 import { MAX_GROUP_LENGTH } from "../../core/conveyor.js";
 import { ValidationError } from "../../core/errors.js";
+import { parseJobLogFilters } from "../../core/job-logs.js";
 import type { BulkAction, BulkFilter, DependencyInput, EnqueueRequest, JobFilter, JobState, TagMatch } from "../../core/types.js";
 import { BULK_ACTIONS, JOB_STATES, MAX_BULK_BATCH, MAX_PREVIEW_SAMPLE, TAG_MATCHES } from "../../core/types.js";
 import { parseBackoff } from "../../util/backoff.js";
 import type { Json } from "../../util/json.js";
 import { asObject, bool, checkConcurrencyKey, commaTags, int, isoTime, str, strArray } from "../../util/validate.js";
 import { actorOf, tenantOf, type RequestContext, type Router } from "../router.js";
-import { explanationView, jobView, linkedJobView } from "../serialize.js";
+import { INVALID_CURSOR } from "../cursor.js";
+import { explanationView, jobLogLineView, jobLogPrunedView, jobLogSummaryView, jobView, linkedJobView } from "../serialize.js";
 
 /**
  * A deadline in a request body: `expireAfterMs` (an integer, 0: none) or `expiresAt` (an ISO-8601
@@ -279,6 +281,45 @@ export function registerJobRoutes(router: Router): void {
       const list = { list: "dependents", job: params.id! };
       const page = await conveyor.dependents(params.id!, { cursor: cursors.take(query.get("cursor"), tenant, list), limit: limitParam(query) });
       return { body: { items: page.items.map(linkedJobView), nextCursor: cursors.next(tenant, list, page.nextCursor) } };
+    },
+    "jobs:read",
+  );
+
+  // The job's log (docs/job-logs.md, "Reading over HTTP"), a page at a time by its line number.
+  // The cursor is bound to the tenant, the job and the filters, like every list's, and always
+  // given: it is where to go on from, even when this page is empty, so a client can follow a
+  // running job's log with it. `complete` says that nothing more can come.
+  router.get(
+    "/v1/jobs/:id/logs",
+    async (ctx) => {
+      const { conveyor, cursors, id: tenant, limits } = tenantOf(ctx);
+      limits.logReads.take();
+      const { params, query } = ctx;
+      // The CLI's parser too: both take and refuse the same filters.
+      const { attempt, minLevel, limit } = parseJobLogFilters({ attempt: query.get("attempt"), minLevel: query.get("minLevel"), limit: query.get("limit") });
+      const list = { list: "job-logs", job: params.id!, attempt, minLevel };
+      const position = cursors.take(query.get("cursor"), tenant, list);
+      if (position !== undefined && !/^[0-9]{1,15}$/.test(position)) throw new ValidationError(INVALID_CURSOR);
+      const after = position === undefined ? 0 : Number(position);
+      const { job, page, complete, pruned } = await conveyor.jobLogs(params.id!, { after, limit, attempt, minLevel });
+      const last = page.items.at(-1)?.seq ?? after;
+      return {
+        body: { items: page.items.map(jobLogLineView), nextCursor: cursors.encode(tenant, list, String(last)), complete, jobState: job.state, pruned: jobLogPrunedView(pruned) },
+      };
+    },
+    "jobs:read",
+  );
+
+  // Counts, dropped lines, bytes against each cap and the first and last line's times, from the
+  // log's counters: no line is read but the first and the last.
+  router.get(
+    "/v1/jobs/:id/logs/summary",
+    async (ctx) => {
+      const { conveyor, broker, limits } = tenantOf(ctx);
+      limits.logReads.take();
+      const { job, summary } = await conveyor.jobLogSummary(ctx.params.id!);
+      // The caps the tenant's lines are held to: its own where it set them (cached 2 s).
+      return { body: jobLogSummaryView(job, summary, await broker.jobLogCaps()) };
     },
     "jobs:read",
   );

@@ -65,6 +65,16 @@ export function conveyorMetrics(
   const deprecatedGroupLimit = reg.gauge(DEPRECATED_GROUP_LIMIT_METRIC, "Deprecated: use conveyor_group_limit (the same values); removed in the next release");
   const groupsTruncated = reg.gauge("conveyor_group_metrics_truncated", "1 if the tenant has more group limits than CONVEYOR_METRICS_MAX_GROUPS (some groups have no series), else 0");
 
+  // Job logs (docs/job-logs.md, "Metrics"): this tenant's, from its one counters row. No label at
+  // all (no job, attempt, queue or level), so six series per tenant whatever it runs; and a scrape
+  // reads one row, never a line.
+  const logLines = reg.gauge("conveyor_job_log_lines", "Job log lines kept (stored and not pruned) of this tenant's jobs");
+  const logBytes = reg.gauge("conveyor_job_log_bytes", "Bytes of the job log lines kept: what the tenant's job log cap counts");
+  const logCap = reg.gauge("conveyor_job_log_tenant_cap_bytes", "The tenant's job log cap: its own, or the server's setting");
+  const logDropped = reg.counter("conveyor_job_log_dropped_lines_total", "Job log lines not stored (past a cap, or dropped by a worker's writer), over the tenant's life");
+  const logPruned = reg.counter("conveyor_job_log_pruned_lines_total", "Job log lines removed by retention, over the tenant's life");
+  const logCapped = reg.counter("conveyor_job_log_capped_jobs_total", "Jobs that had a log line refused for a cap, each counted once, over the tenant's life");
+
   let folded: MetricSample[] = [];
   reg.collect(async () => {
     await folder.fold();
@@ -144,6 +154,17 @@ export function conveyorMetrics(
     // Through the partial expiry index: only jobs with a deadline, and of those only the overdue ones.
     overdue.reset();
     for (const [queue, n] of Object.entries(await conveyor.store.countOverdue(conveyor.clock.now()))) overdue.set({ queue }, n);
+  });
+
+  reg.collect(async () => {
+    const u = await conveyor.store.jobLogUsage();
+    logLines.set({}, u.lines);
+    logBytes.set({}, u.bytes);
+    logDropped.setTotal({}, u.droppedTotal);
+    logPruned.setTotal({}, u.prunedTotal);
+    logCapped.setTotal({}, u.cappedJobs);
+    const own = (await conveyor.system.getTenant(conveyor.tenant))?.jobLogCaps.tenantBytes ?? null;
+    logCap.set({}, own ?? conveyor.config.jobLogMaxTenantBytes);
   });
 
   reg.collect(async () => {

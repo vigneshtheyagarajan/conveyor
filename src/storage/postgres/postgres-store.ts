@@ -12,6 +12,11 @@
 //   count of active jobs and the claim must not interleave), shared otherwise. Changing a queue's
 //   settings takes it exclusively, so once a pause has returned no claim that read the queue as
 //   running can still commit. The job itself is picked with FOR NO KEY UPDATE SKIP LOCKED.
+// - Job logs (appendJobLogs): the job's row FOR NO KEY UPDATE with the lease in the WHERE, so
+//   appends to one job take turns and a lease that ended (completed, failed, reaped, cancelled,
+//   deleted) can't write any more; then the tenant's usage row (job_log_usage), so two appends of
+//   one tenant can't both take its last room. The caps are decided by the INSERT, in a new
+//   statement, against the counters the triggers keep (docs/job-logs.md).
 // - The promoter and retention repeat their conditions outside the subquery that picks rows,
 //   and lock the rows they pick.
 // - Unique keys: an advisory lock per (queue, key) first (see lockKey), then INSERT ... ON
@@ -267,6 +272,16 @@ import {
   toAuditEntry,
   auditCursor,
   checkQuotas,
+  checkJobLogAppend,
+  jobLogQuery,
+  leaseKey,
+  toJobLogAttempt,
+  jobLogPageOf,
+  checkJobLogPruneLimits,
+  pruneBatch,
+  JOB_LOG_CAP_SELECT,
+  toTenantJobLogCaps,
+  toJobLogUsage,
 } from "../shared.js";
 import {
   emptyCounts,
@@ -340,8 +355,22 @@ import {
   type WorkerSweep,
   type WorkerSweepParams,
 } from "../store.js";
-import { DEFAULT_TENANT, effectiveQuotas, isTenantId, NO_QUOTAS, QUOTA_NAMES, USAGE_COUNT_CAP, type NewTenant, type QuotaDefaults, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus, type TenantUsage } from "../../core/tenant.js";
+import { DEFAULT_TENANT, effectiveQuotas, isTenantId, JOB_LOG_CAP_NAMES, NO_JOB_LOG_CAPS, NO_QUOTAS, QUOTA_NAMES, USAGE_COUNT_CAP, type NewTenant, type QuotaDefaults, type QuotaName, type Tenant, type TenantId, type TenantJobLogCaps, type TenantQuotas, type TenantStatus, type TenantUsage } from "../../core/tenant.js";
 import { TenantGate } from "../tenant-gate.js";
+import {
+  JOB_LOG_LINE_OVERHEAD_BYTES,
+  type JobLogAppendResult,
+  type JobLogAttempt,
+  type JobLogCaps,
+  type JobLogInput,
+  type JobLogPage,
+  type JobLogPruneLimits,
+  type JobLogPruneResult,
+  type JobLogQuery,
+  type JobLogSummary,
+  type JobLogUsage,
+  checkTenantJobLogCaps,
+} from "../../core/job-logs.js";
 import { checkSchemaName, isOpenTransaction, quoteIdent, sqlState, type Db, type Listener, type Queryable, type Row } from "./db.js";
 import { PG_MIGRATIONS, PG_SCHEMA_MIGRATIONS, withSchema } from "./migrations.js";
 
@@ -569,7 +598,10 @@ type Tables = Record<
   | "groups"
   | "batches"
   | "workers"
-  | "groupLimits",
+  | "groupLimits"
+  | "logs"
+  | "logAttempts"
+  | "logUsage",
   string
 >;
 
@@ -646,6 +678,9 @@ export class PostgresStore implements SystemStore {
       batches: `${q}.batches`,
       workers: `${q}.workers`,
       groupLimits: `${q}.group_limits`,
+      logs: `${q}.job_logs`,
+      logAttempts: `${q}.job_log_attempts`,
+      logUsage: `${q}.job_log_usage`,
     };
     this.ctx = { db: this.db, schema: this.schema, channel: this.channel, t: this.t, state: { localSequencers: 0 }, claimStats: newClaimStats() };
     this.log = new PgEventLog(this.ctx);
@@ -677,16 +712,14 @@ export class PostgresStore implements SystemStore {
     if (!isTenantId(t.id)) throw new ValidationError(`invalid tenant id ${JSON.stringify(t.id)}`);
     const quotas: TenantQuotas = { ...NO_QUOTAS, ...t.quotas };
     checkQuotas(quotas);
+    const caps: TenantJobLogCaps = { ...NO_JOB_LOG_CAPS, ...t.jobLogCaps };
+    checkTenantJobLogCaps(caps);
     try {
       await this.db.transaction(async (tx) => {
-        await tx.query(`INSERT INTO ${this.t.tenants} (id, name, status, created_at, updated_at, ${QUOTA_SELECT}) VALUES ($1, $2, $3, $4, $5, ${QUOTA_NAMES.map((_, i) => "$" + (i + 6)).join(", ")})`, [
-          t.id,
-          t.name,
-          t.status,
-          t.createdAt,
-          t.updatedAt,
-          ...QUOTA_NAMES.map((q) => quotas[q]),
-        ]);
+        await tx.query(
+          `INSERT INTO ${this.t.tenants} (id, name, status, created_at, updated_at, ${QUOTA_SELECT}, ${JOB_LOG_CAP_SELECT}) VALUES ($1, $2, $3, $4, $5, ${[...QUOTA_NAMES, ...JOB_LOG_CAP_NAMES].map((_, i) => "$" + (i + 6)).join(", ")})`,
+          [t.id, t.name, t.status, t.createdAt, t.updatedAt, ...QUOTA_NAMES.map((q) => quotas[q]), ...JOB_LOG_CAP_NAMES.map((c) => caps[c])],
+        );
         if (audit) await this.writeAudit(tx, t.id, audit);
       });
     } catch (err) {
@@ -727,6 +760,17 @@ export class PostgresStore implements SystemStore {
     });
     this.gate.forget(id);
     return row ? toTenant(row) : undefined;
+  }
+
+  async setTenantJobLogCaps(id: TenantId, caps: Partial<TenantJobLogCaps>, now: number, audit?: AuditInput): Promise<{ tenant: Tenant; events: RecordedEvent[] } | undefined> {
+    // Through the tenant's own (ungated: a suspended tenant's caps can be set too) view, whose
+    // statements are all the tenant's; the audit entry only if the caps changed.
+    const res = await this.db.transaction(async (tx) => {
+      const done = await this.view(id).writeJobLogCaps(tx, caps, now);
+      if (done && done.events.length > 0 && audit) await this.writeAudit(tx, id, audit);
+      return done;
+    });
+    return res && { tenant: toTenant(res.row), events: res.events };
   }
 
   async tenantUsage(id: TenantId, now: number): Promise<TenantUsage> {
@@ -4173,6 +4217,281 @@ class PostgresTenantStore implements TenantStore {
         this.tenantId,
       ])
     ).rows.map(toJobEvent);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Job logs (docs/job-logs.md). Every statement reaches the log through the job's row, under the
+  // tenant condition: a job of another tenant is not found, and nothing is written for it.
+
+  /**
+   * Three statements, whatever the number of lines (at most JOB_LOG_MAX_BATCH): lock the job,
+   * find or start the attempt and lock the tenant's usage row, store the lines. Locks are taken in
+   * that order (the job, then the tenant's counter), by every append.
+   */
+  async appendJobLogs(jobId: string, leaseToken: string, lines: JobLogInput[], caps: JobLogCaps, droppedBefore = 0): Promise<JobLogAppendResult | undefined> {
+    const input = checkJobLogAppend(lines, caps, droppedBefore);
+    const key = leaseKey(leaseToken);
+    return this.db.transaction(async (tx) => {
+      // The job's row, locked while it still holds this lease. A completion, failure, reap, cancel
+      // or delete that committed first makes this find nothing (PostgreSQL re-checks the WHERE on
+      // the row it waited for); one that comes later waits until this append has committed. So
+      // does every other append to the job: their seqs and the attempt's and job's counters are
+      // never read by two at once.
+      const held = await tx.query(`SELECT 1 AS held FROM ${this.t.jobs} WHERE id = $1 AND tenant_id = $2 AND state = 'active' AND lease_token = $3 FOR NO KEY UPDATE`, [
+        jobId,
+        this.tenantId,
+        leaseToken,
+      ]);
+      if (held.rows.length === 0) return undefined;
+      // A new statement, so it sees what appends that held the lock before this one committed.
+      // The attempt of this lease (started if this is its first append: see SqliteStore), and the
+      // tenant's usage row, created if need be and locked (a no-op update): the tenant cap's
+      // counter, which appends to the tenant's other jobs also change, is read by one at a time.
+      const attempt = Number(
+        (
+          await tx.query<{ attempt: number }>(
+            `WITH latest AS (
+               SELECT a.attempt, a.lease_key FROM ${this.t.logAttempts} a WHERE a.job_id = $1 ORDER BY a.attempt DESC LIMIT 1
+             ), created AS (
+               INSERT INTO ${this.t.logAttempts} (job_id, attempt, job_attempt, started_at, lease_key, tenant_id)
+               SELECT j.id, GREATEST(j.attempts, COALESCE((SELECT attempt FROM latest), 0) + 1), j.attempts, j.started_at, $3, j.tenant_id
+                 FROM ${this.t.jobs} j WHERE j.id = $1 AND j.tenant_id = $2 AND NOT EXISTS (SELECT 1 FROM latest WHERE lease_key = $3)
+               RETURNING attempt
+             ), usage AS (
+               INSERT INTO ${this.t.logUsage} AS u (tenant_id, bytes)
+               SELECT j.tenant_id, 0 FROM ${this.t.jobs} j WHERE j.id = $1 AND j.tenant_id = $2
+               ON CONFLICT (tenant_id) DO UPDATE SET bytes = u.bytes
+             )
+             SELECT attempt FROM created UNION ALL SELECT attempt FROM latest WHERE lease_key = $3`,
+            [jobId, this.tenantId, key],
+          )
+        ).rows[0]!.attempt,
+      );
+      // The lines, in one statement that decides each line against the caps: it starts from the
+      // counters (the attempt's, the sum of the job's unpruned attempts', the tenant's usage, and
+      // the lines the job's attempts have stored, which numbers the next one) and walks the
+      // lines in order, adding each one that fits, so a line is checked against everything before
+      // it. The triggers add the stored lines to the counters once the statement is done; the
+      // dropped ones are counted here, with those the caller dropped itself ($13).
+      const stored = (
+        await tx.query(
+          `WITH RECURSIVE start AS (
+             SELECT j.id AS job_id, a.attempt, a.bytes AS attempt_bytes,
+                    (SELECT sum(t.bytes) FROM ${this.t.logAttempts} t WHERE t.job_id = j.id AND t.pruned_at IS NULL)::bigint AS job_bytes,
+                    u.bytes AS tenant_bytes,
+                    (SELECT sum(t.lines) FROM ${this.t.logAttempts} t WHERE t.job_id = j.id)::bigint AS seq
+               FROM ${this.t.jobs} j
+               JOIN ${this.t.logAttempts} a ON a.job_id = j.id AND a.attempt = $3
+               JOIN ${this.t.logUsage} u ON u.tenant_id = j.tenant_id
+              WHERE j.id = $1 AND j.tenant_id = $2
+           ), caps AS (
+             -- The tenant's own caps where it has them, the server's ($9-$12) otherwise.
+             SELECT COALESCE(tc.job_log_max_line_bytes, $9::bigint) AS line, COALESCE(tc.job_log_max_attempt_bytes, $10::bigint) AS attempt,
+                    COALESCE(tc.job_log_max_job_bytes, $11::bigint) AS job, COALESCE(tc.job_log_max_tenant_bytes, $12::bigint) AS tenant
+               FROM ${this.t.jobs} j JOIN ${this.t.tenants} tc ON tc.id = j.tenant_id WHERE j.id = $1 AND j.tenant_id = $2
+           ), walk (n, bytes, attempt_bytes, job_bytes, tenant_bytes, seq, keep) AS (
+             SELECT 0, 0::bigint, attempt_bytes, job_bytes, tenant_bytes, seq, false FROM start
+             UNION ALL
+             SELECT w.n + 1, s.bytes, w.attempt_bytes + f.add, w.job_bytes + f.add, w.tenant_bytes + f.add,
+                    w.seq + CASE WHEN f.add > 0 THEN 1 ELSE 0 END, f.add > 0
+               FROM walk w
+              CROSS JOIN caps c
+              CROSS JOIN LATERAL (
+                SELECT $8::bigint + octet_length(($5::text[])[w.n + 1]) + COALESCE(octet_length(($6::text[])[w.n + 1]), 0) AS bytes
+              ) s
+              CROSS JOIN LATERAL (
+                SELECT CASE WHEN s.bytes <= c.line AND w.attempt_bytes + s.bytes <= c.attempt AND w.job_bytes + s.bytes <= c.job AND w.tenant_bytes + s.bytes <= c.tenant
+                            THEN s.bytes ELSE 0 END AS add
+              ) f
+              WHERE w.n < cardinality($5::text[])
+           ), dropped AS (
+             UPDATE ${this.t.logAttempts} a SET dropped = a.dropped + d.n + $13::bigint, capped = a.capped + d.n
+               FROM (SELECT count(*) AS n FROM walk WHERE n > 0 AND NOT keep) d
+              WHERE a.job_id = $1 AND a.attempt = $3 AND d.n + $13::bigint > 0
+           )
+           INSERT INTO ${this.t.logs} (job_id, seq, attempt, at, level, message, fields, bytes)
+           SELECT s.job_id, w.seq, s.attempt, ($7::bigint[])[w.n], ($4::text[])[w.n], ($5::text[])[w.n], ($6::text[])[w.n], w.bytes
+             FROM walk w CROSS JOIN start s WHERE w.keep`,
+          [
+            jobId,
+            this.tenantId,
+            attempt,
+            input.map((l) => l.level),
+            input.map((l) => l.message),
+            input.map((l) => l.fields),
+            input.map((l) => l.at),
+            JOB_LOG_LINE_OVERHEAD_BYTES,
+            caps.maxLineBytes,
+            caps.maxAttemptBytes,
+            caps.maxJobBytes,
+            caps.maxTenantBytes,
+            droppedBefore,
+          ],
+        )
+      ).rowCount;
+      return { attempt, stored, dropped: input.length - stored };
+    });
+  }
+
+  async listJobLogs(jobId: string, query?: JobLogQuery): Promise<JobLogPage | undefined> {
+    const q = jobLogQuery(query);
+    if (!(await this.hasJob(jobId))) return undefined;
+    const where: string[] = ["l.job_id = $1", "j.tenant_id = $2", "l.seq > $3"];
+    const params: unknown[] = [jobId, this.tenantId, q.after];
+    if (q.attempt !== null) {
+      params.push(q.attempt);
+      where.push(`l.attempt = $${params.length}`);
+    }
+    if (q.levels !== null) {
+      params.push(q.levels);
+      where.push(`l.level = ANY($${params.length}::text[])`);
+    }
+    params.push(q.limit + 1, q.maxBytes);
+    const [limitAt, bytesAt] = [params.length - 1, params.length];
+    // The page's keys and sizes first (at most limit + 1 rows; a long message stays in TOAST, not
+    // read), then only the lines that fit its byte budget (the first one always), and how many the
+    // first part found (which says whether there is more). The line limit is applied by
+    // jobLogPageOf, not here: see there.
+    const rows = (
+      await this.db.query(
+        `WITH page AS (SELECT l.job_id, l.seq, l.bytes FROM ${this.t.logs} l JOIN ${this.t.jobs} j ON j.id = l.job_id WHERE ${where.join(" AND ")} ORDER BY l.seq LIMIT $${limitAt}),
+              sized AS (SELECT job_id, seq, SUM(bytes) OVER (ORDER BY seq ROWS UNBOUNDED PRECEDING) AS run_bytes, ROW_NUMBER() OVER (ORDER BY seq) AS rn FROM page)
+         SELECT l.*, (SELECT count(*) FROM page) AS page_rows FROM sized s JOIN ${this.t.logs} l ON l.job_id = s.job_id AND l.seq = s.seq
+          WHERE s.run_bytes <= $${bytesAt} OR s.rn = 1 ORDER BY l.seq`,
+        params,
+      )
+    ).rows;
+    return jobLogPageOf(rows, q.limit);
+  }
+
+  async listJobLogAttempts(jobId: string): Promise<JobLogAttempt[] | undefined> {
+    if (!(await this.hasJob(jobId))) return undefined;
+    return (
+      await this.db.query(`SELECT a.* FROM ${this.t.logAttempts} a JOIN ${this.t.jobs} j ON j.id = a.job_id WHERE a.job_id = $1 AND j.tenant_id = $2 ORDER BY a.attempt`, [
+        jobId,
+        this.tenantId,
+      ])
+    ).rows.map(toJobLogAttempt);
+  }
+
+  async jobLogSummary(jobId: string): Promise<JobLogSummary | undefined> {
+    // The first and last line by key (the primary key's index), and the tenant's counter: no scan.
+    const row = (
+      await this.db.query(
+        `SELECT (SELECT l.at FROM ${this.t.logs} l WHERE l.job_id = j.id ORDER BY l.seq LIMIT 1) AS first_at,
+                (SELECT l.at FROM ${this.t.logs} l WHERE l.job_id = j.id ORDER BY l.seq DESC LIMIT 1) AS last_at,
+                (SELECT u.bytes FROM ${this.t.logUsage} u WHERE u.tenant_id = j.tenant_id) AS tenant_bytes
+           FROM ${this.t.jobs} j WHERE j.id = $1 AND j.tenant_id = $2`,
+        [jobId, this.tenantId],
+      )
+    ).rows[0];
+    const attempts = await this.listJobLogAttempts(jobId);
+    if (!row || !attempts) return undefined;
+    return {
+      jobId,
+      attempts,
+      firstAt: row.first_at === null ? null : Number(row.first_at),
+      lastAt: row.last_at === null ? null : Number(row.last_at),
+      tenantBytes: Number(row.tenant_bytes ?? 0),
+    };
+  }
+
+  /**
+   * See TenantStore.pruneJobLogs. Locks, in the order appends take them: the candidate jobs' rows
+   * (FOR NO KEY UPDATE, with their state and finish time re-checked on the latest row: a retry
+   * that committed first takes the job out; one that comes later waits for this batch), then the
+   * tenant's usage row (the pruning trigger, and the watermark).
+   */
+  async pruneJobLogs(before: number, now: number, limits: JobLogPruneLimits): Promise<JobLogPruneResult> {
+    checkJobLogPruneLimits(limits);
+    return this.db.transaction(async (tx) => {
+      const none = { jobs: 0, attempts: 0, lines: 0, bytes: 0, more: false };
+      const mark = (
+        await tx.query(
+          `SELECT u.pruned_through_at AS at, u.pruned_through_id AS id FROM ${this.t.logUsage} u WHERE u.tenant_id = (SELECT id FROM ${this.t.tenants} WHERE id = $1)`,
+          [this.tenantId],
+        )
+      ).rows[0];
+      if (!mark) return none;
+      const candidates = (
+        await tx.query(
+          `SELECT j.id, j.finished_at,
+                  (SELECT COALESCE(sum(a.lines), 0) FROM ${this.t.logAttempts} a WHERE a.job_id = j.id AND a.pruned_at IS NULL) AS lines,
+                  EXISTS (SELECT 1 FROM ${this.t.logAttempts} a WHERE a.job_id = j.id AND a.pruned_at IS NULL) AS due
+             FROM ${this.t.jobs} j
+            WHERE j.tenant_id = $1 AND j.state IN ('completed', 'dead', 'cancelled', 'expired') AND j.finished_at < $2
+              AND (j.finished_at, j.id) > ($3::bigint, $4::text)
+            ORDER BY j.finished_at, j.id LIMIT $5
+            FOR NO KEY UPDATE OF j`,
+          [this.tenantId, before, mark.at ?? -1, mark.id ?? "", limits.jobs],
+        )
+      ).rows.map((r) => ({ id: String(r.id), finishedAt: Number(r.finished_at), lines: Number(r.lines), due: r.due === true }));
+      const { take, through, stopped } = pruneBatch(candidates, limits.lines);
+      let res = { jobs: 0, attempts: 0, lines: 0, bytes: 0 };
+      if (take.length > 0) {
+        // Marking the attempts gives their bytes back to the tenant (a trigger); the lines go.
+        const row = (
+          await tx.query(
+            `WITH marked AS (
+               UPDATE ${this.t.logAttempts} a SET pruned_at = $3 FROM ${this.t.jobs} j
+                WHERE a.job_id = j.id AND j.id = ANY($1::text[]) AND j.tenant_id = $2 AND a.pruned_at IS NULL
+               RETURNING a.job_id, a.bytes
+             ), gone AS (
+               DELETE FROM ${this.t.logs} l WHERE l.job_id IN (SELECT j.id FROM ${this.t.jobs} j WHERE j.id = ANY($1::text[]) AND j.tenant_id = $2)
+               RETURNING 1
+             )
+             SELECT (SELECT count(DISTINCT job_id) FROM marked) AS jobs, (SELECT count(*) FROM marked) AS attempts,
+                    (SELECT COALESCE(sum(bytes), 0) FROM marked) AS bytes, (SELECT count(*) FROM gone) AS lines`,
+            [take, this.tenantId, now],
+          )
+        ).rows[0]!;
+        res = { jobs: Number(row.jobs), attempts: Number(row.attempts), lines: Number(row.lines), bytes: Number(row.bytes) };
+      }
+      if (through) {
+        await tx.query(
+          `UPDATE ${this.t.logUsage} u SET pruned_through_at = $1, pruned_through_id = $2
+            WHERE u.tenant_id = (SELECT id FROM ${this.t.tenants} WHERE id = $3)
+              AND (COALESCE(u.pruned_through_at, -1), COALESCE(u.pruned_through_id, '')) < ($1::bigint, $2::text)`,
+          [through.finishedAt, through.id, this.tenantId],
+        );
+      }
+      return { ...res, more: stopped || candidates.length === limits.jobs };
+    });
+  }
+
+  async jobLogUsage(): Promise<JobLogUsage> {
+    return toJobLogUsage(
+      (await this.db.query(`SELECT u.* FROM ${this.t.logUsage} u WHERE u.tenant_id = (SELECT id FROM ${this.t.tenants} WHERE id = $1)`, [this.tenantId])).rows[0],
+    );
+  }
+
+  /**
+   * Set this tenant's own job log caps in the caller's transaction (see SqliteTenantStore): the
+   * row locked and read, merged, checked as a whole, written, and tenant.log_caps recorded if they
+   * changed. Undefined if the tenant doesn't exist.
+   */
+  async writeJobLogCaps(tx: Queryable, patch: Partial<TenantJobLogCaps>, now: number): Promise<{ row: Row; events: RecordedEvent[] } | undefined> {
+    const current = (await tx.query(`SELECT * FROM ${this.t.tenants} WHERE id = $1 FOR UPDATE`, [this.tenantId])).rows[0];
+    if (!current) return undefined;
+    const before = toTenantJobLogCaps(current);
+    const after: TenantJobLogCaps = { ...before };
+    for (const name of JOB_LOG_CAP_NAMES) if (name in patch) after[name] = patch[name] ?? null;
+    checkTenantJobLogCaps(after);
+    const changed = JOB_LOG_CAP_NAMES.some((c) => before[c] !== after[c]);
+    const row = (
+      await tx.query(
+        `UPDATE ${this.t.tenants} SET job_log_max_line_bytes = $1, job_log_max_attempt_bytes = $2, job_log_max_job_bytes = $3, job_log_max_tenant_bytes = $4,
+                updated_at = CASE WHEN $5 THEN $6 ELSE updated_at END
+          WHERE id = $7 RETURNING *`,
+        [after.lineBytes, after.attemptBytes, after.jobBytes, after.tenantBytes, changed, now, this.tenantId],
+      )
+    ).rows[0]!;
+    return { row, events: await this.recordEvents(tx, { kind: "tenant-log-caps", tenantId: this.tenantId, before, after, at: now }) };
+  }
+
+  /** Whether this tenant has the job (without reading it). */
+  private async hasJob(id: string): Promise<boolean> {
+    return (await this.db.query(`SELECT 1 AS found FROM ${this.t.jobs} WHERE id = $1 AND tenant_id = $2`, [id, this.tenantId])).rows.length > 0;
   }
 
   // ---------------------------------------------------------------------------------------------

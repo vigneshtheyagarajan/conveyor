@@ -82,9 +82,9 @@ Secrets start with `cvy_`. Scopes:
 
 | Scope | Allows |
 | --- | --- |
-| `jobs:read` | reading jobs, flows, queues, schedules, usage, registered workers, unroutable jobs, concurrency group limits and what full groups hold back, and why a job hasn't started (`/v1/jobs/:id/explain`) |
+| `jobs:read` | reading jobs (and their logs), flows, queues, schedules, usage, registered workers, unroutable jobs, concurrency group limits and what full groups hold back, and why a job hasn't started (`/v1/jobs/:id/explain`) |
 | `jobs:write` | enqueueing, cancelling and retrying jobs and flows, triggering schedules |
-| `workers` | the lease protocol (`/v1/leases`, heartbeat, progress, complete, fail, release), and registering a worker and its registry heartbeat (`POST /v1/workers`, `/v1/workers/:id/heartbeat`). The registry trusts the labels a worker gives: a token with this scope can register any labels in its tenant |
+| `workers` | the lease protocol (`/v1/leases`, heartbeat, progress, complete, fail, release, and a job's log lines: `POST /v1/jobs/:id/logs`), and registering a worker and its registry heartbeat (`POST /v1/workers`, `/v1/workers/:id/heartbeat`). The registry trusts the labels a worker gives: a token with this scope can register any labels in its tenant |
 | `metrics` | `GET /metrics` |
 | `admin` | all of the above, plus queue settings, concurrency group limits (set, remove), schedules, webhooks, tokens, draining and resuming workers, and the tenant's audit log |
 
@@ -175,7 +175,7 @@ log; any other value is replaced by a generated id.
 
 ## Cursors
 
-List cursors (`nextCursor` of `/v1/jobs`, `/dependencies`, `/dependents`, `/v1/group-limits` and `/v1/audit`) are
+List cursors (`nextCursor` of `/v1/jobs`, `/dependencies`, `/dependents`, `/logs`, `/v1/group-limits` and `/v1/audit`) are
 opaque and signed with HMAC-SHA256. They are bound to the caller (a tenant, or the system), the
 list and its filters. A cursor from another tenant, another list, other filters, an edited cursor
 or a raw id gets `400`. The key is `CONVEYOR_CURSOR_SECRET` (at least 32 characters). Without it,
@@ -201,7 +201,7 @@ tokens.
 
 ## Audit log
 
-Recorded: token create, rotate and revoke; tenant create, suspend, resume and quota changes;
+Recorded: token create, rotate and revoke; tenant create, suspend, resume, quota and job log cap changes;
 webhook create, secret rotation and delete; schedule create, update and delete; queue pause,
 resume and settings changes; concurrency group limits set and removed; tags added to or removed from a job (`job.tag`, `job.untag`); bulk
 actions, one entry per call, with the filter and the counts in `details` (`jobs.bulk_cancel`,

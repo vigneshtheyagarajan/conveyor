@@ -1,6 +1,7 @@
 // `conveyor export` / `conveyor import` (src/storage/transfer.ts): SQLite to PostgreSQL, on PGlite
 // and (with CONVEYOR_TEST_DATABASE_URL) a real server.
 import type { PGlite } from "@electric-sql/pglite";
+import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { PassThrough, Readable } from "node:stream";
 import { SCHEMA_VERSION } from "../../src/storage/store.js";
@@ -20,7 +21,8 @@ import { exportSqlite, ImportMismatch, importPostgres, ImportRefused, TABLES } f
 import { Scheduler } from "../../src/scheduler/scheduler.js";
 import { ManualClock } from "../../src/util/clock.js";
 import { tempDir } from "../helpers.js";
-import { richSource, T } from "../fixtures/rich-source.js";
+import { LOG_CAPS, richSource, T } from "../fixtures/rich-source.js";
+import { jobLogSize } from "../../src/core/job-logs.js";
 import { createPGlite, pgliteDb } from "../pglite-db.js";
 import { TEST_DATABASE_URL } from "../store-specs.js";
 import { testSchema } from "../pg-schemas.js";
@@ -29,7 +31,14 @@ import { testSchema } from "../pg-schemas.js";
 async function everything(root: Store) {
   const store = root.forTenant(DEFAULT_TENANT);
   const jobs = (await store.listJobs({ limit: 500 })).items;
-  const perJob = await Promise.all(jobs.map(async (j) => ({ events: await store.listJobEvents(j.id), deps: await store.listDependencies(j.id) })));
+  const perJob = await Promise.all(
+    jobs.map(async (j) => ({
+      events: await store.listJobEvents(j.id),
+      deps: await store.listDependencies(j.id),
+      logs: await store.listJobLogs(j.id, { limit: 500 }),
+      logAttempts: await store.listJobLogAttempts(j.id),
+    })),
+  );
   const flows = [...new Set(jobs.map((j) => j.flowId).filter(Boolean))] as string[];
   return {
     jobs,
@@ -60,6 +69,29 @@ async function exportToString(file: string): Promise<string> {
 }
 
 const fromString = (s: string) => Readable.from([s]);
+
+/**
+ * An export with one table's rows edited, and its footer made to match (row count and checksum
+ * recomputed as the export computes them): a tampering the checksums can't catch.
+ */
+function tamper(exported: string, table: string, edit: (row: unknown[], i: number) => unknown[] | null): string {
+  const lines = exported.trimEnd().split("\n");
+  const footer = JSON.parse(lines.pop()!);
+  const hash = createHash("sha256");
+  let i = 0;
+  let rows = 0;
+  const out = lines.flatMap((line) => {
+    const parsed = JSON.parse(line);
+    if (parsed.t !== table) return [line];
+    const r = edit(parsed.r, i++);
+    if (r === null) return []; // removed
+    rows++;
+    hash.update(JSON.stringify(r) + "\n");
+    return [JSON.stringify({ t: table, r })];
+  });
+  footer.tables[table] = { rows, checksum: hash.digest("hex") };
+  return [...out, JSON.stringify(footer)].join("\n") + "\n";
+}
 
 const targets: { name: string; setup(): Promise<{ open(): Promise<PostgresStore>; admin: Db; close(): Promise<void> }> }[] = [
   {
@@ -215,6 +247,82 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
     expect(metrics).toMatchObject({ status: "consumed", position: eventLog.lastPosition + 1 });
     const webhooks = await target.consumeEvents("webhooks", 1000, () => {}, T);
     expect(webhooks.status === "consumed" && webhooks.events.map((e) => e.position)).toEqual(Array.from({ length: eventLog.lastPosition + 1 - 6 }, (_, i) => 7 + i));
+  });
+
+  it("carries job logs: the lines, each attempt's counters and dropped count, the tenant's usage; appends go on from them", async () => {
+    const target = await open();
+    const report = await importPostgres(target, fromString(exported));
+    for (const name of ["job_logs", "job_log_attempts", "job_log_usage"]) {
+      const table = report.tables.find((tb) => tb.table === name)!;
+      expect({ name, ok: table.ok, rows: table.target.rows }).toEqual({ name, ok: true, rows: table.source.rows });
+      expect(table.source.rows, name).toBeGreaterThan(0);
+    }
+    const view = target.forTenant(DEFAULT_TENANT);
+    const src = new SqliteStore(source, { readOnly: true });
+    try {
+      for (const id of [made.doomed.id, made.running.id, made.flowA]) {
+        expect(await view.listJobLogs(id, { limit: 500 })).toEqual(await src.forTenant(DEFAULT_TENANT).listJobLogs(id, { limit: 500 }));
+        expect(await view.listJobLogAttempts(id)).toEqual(await src.forTenant(DEFAULT_TENANT).listJobLogAttempts(id));
+      }
+    } finally {
+      await src.close();
+    }
+    expect((await view.listJobLogAttempts(made.doomed.id))!.map((a) => [a.attempt, a.lines, a.dropped])).toEqual([[1, 2, 1]]);
+    // The pruned job's log reads as pruned after the move too: no lines, its attempt's counts and when.
+    expect((await view.listJobLogs(made.flowA))!.items).toEqual([]);
+    expect((await view.listJobLogAttempts(made.flowA))!.map((a) => [a.attempt, a.lines, a.prunedAt])).toEqual([[1, 2, T + 5]]);
+    // The imported lease of the running job writes on: the same attempt, the next seq, and the
+    // caps count what was imported (the tenant's usage came with it).
+    const usage = (await t.admin.query<{ bytes: number }>(`SELECT bytes FROM "${target.schema}".job_log_usage WHERE tenant_id = 'default'`)).rows[0]!.bytes;
+    const caps = { ...LOG_CAPS, maxTenantBytes: Number(usage) + 100 };
+    const line = { level: "info" as const, message: "y".repeat(100 - 64), at: T + 2000 };
+    expect(jobLogSize(line)).toBe(100);
+    expect(await view.appendJobLogs(made.running.id, made.lease.token, [line, line], caps)).toEqual({ attempt: 1, stored: 1, dropped: 1 });
+    expect((await view.listJobLogs(made.running.id))!.items.map((l) => [l.seq, l.message])).toEqual([
+      [1, "started"],
+      [2, line.message],
+    ]);
+  });
+
+  it("refuses a file with a line of a pruned attempt put back (checksums matching)", async () => {
+    const target = await open();
+    const lines = exported.trimEnd().split("\n");
+    const footer = JSON.parse(lines.pop()!);
+    const first = lines.findIndex((l) => l.startsWith('{"t":"job_logs"'));
+    const back = JSON.stringify({ t: "job_logs", r: [made.flowA, 1, 1, T, "info", "step a", null, 70] });
+    lines.splice(first, 0, back);
+    const hash = createHash("sha256");
+    let rows = 0;
+    for (const l of lines) {
+      const parsed = JSON.parse(l);
+      if (parsed.t === "job_logs") (rows++, hash.update(JSON.stringify(parsed.r) + "\n"));
+    }
+    footer.tables.job_logs = { rows, checksum: hash.digest("hex") };
+    const tampered = [...lines, JSON.stringify(footer)].join("\n") + "\n";
+    await expect(importPostgres(target, fromString(tampered))).rejects.toThrow(/attempt \S+\/1 was pruned, but 1 of its lines are left/);
+    expect(onlySeeded(await tableCounts(target))).toBe(true);
+  });
+
+  it.each([
+    // (job_logs: job_id, seq, attempt, at, level, message, fields, bytes; job_log_attempts: job_id,
+    // attempt, job_attempt, started_at, lease_key, lines, bytes, dropped, tenant_id, debug_lines,
+    // info_lines, warn_lines, error_lines.)
+    ["a line's text edited (its size no longer matches)", "job_logs", (r: unknown[], i: number) => (i === 0 ? r.map((v, c) => (c === 5 ? `${String(v)} (edited)` : v)) : r), /line \S+#1 has size \d+, but its text makes \d+/],
+    ["a line removed (its attempt still counts it)", "job_logs", (r: unknown[], i: number) => (i === 0 ? null : r), /attempt \S+\/1 counts 2 lines of \d+ bytes, but has 1 of \d+/],
+    ["a line's size understated", "job_logs", (r: unknown[], i: number) => (i === 0 ? r.map((v, c) => (c === 7 ? 64 : v)) : r), /line \S+#1 has size 64, but its text makes \d+/],
+    ["an attempt's bytes lowered (more room than the caps allow)", "job_log_attempts", (r: unknown[]) => r.map((v, c) => (c === 6 ? 1 : v)), /attempt \S+\/1 counts \d+ lines of 1 bytes, but has/],
+    ["an attempt's count of one level changed (the total still right)", "job_log_attempts", (r: unknown[]) => (r[0] === made.doomed.id ? r.map((v, c) => (c === 10 ? Number(v) + 1 : c === 12 ? Number(v) - 1 : v)) : r), /attempt \S+\/1 counts \d+\/\d+\/\d+\/\d+ lines per level \(debug\/info\/warn\/error\), but has/],
+    // (job_log_usage: tenant_id, bytes, pruned_through_at, pruned_through_id, lines, dropped_total, pruned_total, capped_jobs.)
+    ["a tenant's kept lines counted wrong (the metrics)", "job_log_usage", (r: unknown[]) => r.map((v, c) => (c === 4 ? Number(v) + 1 : v)), /tenant default counts \d+ log lines kept/],
+    ["a tenant's lifetime dropped total lowered below what its attempts hold", "job_log_usage", (r: unknown[]) => r.map((v, c) => (c === 5 ? 0 : v)), /tenant default counts \d+ log lines kept, 0 dropped/],
+    ["a tenant's usage lowered", "job_log_usage", (r: unknown[]) => r.map((v, c) => (c === 1 ? 0 : v)), /tenant default uses 0 bytes of logs, but its attempts have \d+/],
+  ] as const)("refuses a file whose job log counters don't add up, with matching checksums: %s", async (_what, table, edit, message) => {
+    const target = await open();
+    const tampered = tamper(exported, table, edit);
+    expect(tampered).not.toBe(exported);
+    await expect(importPostgres(target, fromString(tampered))).rejects.toThrow(message);
+    await expect(importPostgres(target, fromString(tampered))).rejects.toThrow(/the export's job logs don't add up .*: the file is inconsistent; nothing was imported/);
+    expect(onlySeeded(await tableCounts(target))).toBe(true);
   });
 
   it("carries on after the import: the blocked flow runs to the end, the unique key holds, the schedule fires its slot once", async () => {

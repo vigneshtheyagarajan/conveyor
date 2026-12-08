@@ -4,6 +4,10 @@ import { MAX_TIMER_MS } from "../util/limits.js";
 import type { Job } from "../core/types.js";
 import type { ClaimParams, ClaimResult } from "../storage/store.js";
 import type { RateLimiter } from "../ratelimit/limiter.js";
+import { jobLogCaps, type JobLogAppendResult, type JobLogCaps, type JobLogInput } from "../core/job-logs.js";
+
+/** How long the tenant's own job log caps are trusted before they are read again (ms). */
+const LOG_CAPS_TTL_MS = 2000;
 import { backoffDelay, DEFAULT_BACKOFF } from "../util/backoff.js";
 import { leaseToken } from "../util/ids.js";
 import type { Json } from "../util/json.js";
@@ -14,6 +18,8 @@ export interface Lease {
   job: Job;
   token: string;
   expiresAt: number;
+  /** The caps the job's log lines are held to, when the lease came with them (over HTTP). */
+  jobLogCaps?: JobLogCaps;
 }
 
 export interface FailOptions {
@@ -39,6 +45,7 @@ export class Broker {
   readonly rateLimiter: RateLimiter | undefined;
   readonly leaseMs: number;
   private random: () => number;
+  private logCaps?: { caps: JobLogCaps; at: number };
 
   constructor(
     readonly conveyor: Conveyor,
@@ -141,6 +148,39 @@ export class Broker {
     const clamped = Math.max(0, Math.min(1, progress));
     this.held(jobId, await this.store.updateProgress(jobId, token, clamped, this.clock.now()));
     this.conveyor.events.emit("job.progress", { ...job, progress: clamped }, clamped);
+  }
+
+  /**
+   * Store log lines of the run holding the lease, under the configured caps (docs/job-logs.md);
+   * `droppedBefore` lines the caller dropped itself are added to the attempt's dropped count.
+   * Nothing is stored if the lease isn't held: a LeaseLostError, or a NotFoundError if the job
+   * doesn't exist (in this tenant: another tenant's job is as missing), as complete() tells them
+   * apart. Only an append that stored nothing reads the job, so the path every write takes is
+   * one store call.
+   */
+  async appendLogs(jobId: string, token: string, lines: JobLogInput[], droppedBefore = 0): Promise<JobLogAppendResult> {
+    const res = await this.store.appendJobLogs(jobId, token, lines, jobLogCaps(this.conveyor.config), droppedBefore);
+    if (!res) throw await this.leaseError(jobId);
+    return res;
+  }
+
+  /**
+   * The job log caps this broker's tenant is held to: its own where it set them, the server's
+   * otherwise. For a worker's writer, which cuts long messages to the line cap; the store still
+   * decides every line against the tenant's row itself. Read at most every 2 s; if the read fails,
+   * the server's settings.
+   */
+  async jobLogCaps(): Promise<JobLogCaps> {
+    const server = jobLogCaps(this.conveyor.config);
+    const now = Date.now();
+    if (this.logCaps && now - this.logCaps.at < LOG_CAPS_TTL_MS) return this.logCaps.caps;
+    try {
+      const caps = await this.conveyor.jobLogCaps();
+      this.logCaps = { caps, at: now };
+      return caps;
+    } catch {
+      return server;
+    }
   }
 
   /** A result larger than config.maxResultBytes is refused (ValidationError): the caller can fail the job instead. */

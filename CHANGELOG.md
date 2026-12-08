@@ -2,6 +2,96 @@
 
 ## Unreleased
 
+Job logs, the foundation (schema version 37, both backends; docs/job-logs.md): the tables for lines
+a handler writes while its job runs, stored against the job and the attempt (lease) that wrote
+them, and deleted with the job. Four size caps, new settings `CONVEYOR_JOB_LOG_MAX_LINE_BYTES`,
+`_ATTEMPT_BYTES`, `_JOB_BYTES` and `_TENANT_BYTES` (8 KiB, 1 MiB, 4 MiB, 1 GiB), are checked by the
+statement that stores each line; a line past one is dropped and counted on its attempt.
+`TenantStore` has `appendJobLogs`, `listJobLogs` and `listJobLogAttempts` (breaking for `Store`
+implementations), on SQLite and PostgreSQL. On PostgreSQL an append locks the job's row (with
+the lease in its `WHERE`) and then the tenant's usage row, and one `INSERT` decides every line. So
+appends to a job take turns, a tenant's cap holds under concurrent writers, and a lease that ended
+writes nothing. `conveyor export` / `import` carry the logs, and the import refuses a file whose
+counters don't add up. Handlers write with `ctx.log(message, fields?)` and `ctx.log.debug/info/warn/error`
+(`JobContext.log`, new): it returns at once and never throws or prints. Lines are written in
+batches (100 lines or 250 ms), and the rest before the job's result or failure is recorded. Memory
+per run is bounded (1000 lines, 2 MiB), and writing stops once the attempt's room is used up.
+Lines not stored are counted in the attempt's `dropped` (`appendJobLogs` takes the writer's own
+count, `droppedBefore`). `Broker.appendLogs` stores lines for a lease, with the configured caps.
+The worker no longer reports a heartbeat that finds the lease gone because the run's own outcome
+was just recorded. Reading over HTTP (scope `jobs:read`):
+- `GET /v1/jobs/:id/logs` pages a job's lines by a signed cursor bound to the tenant, the job and
+  the filters (`attempt`, `minLevel`; `limit` 100 by default, 500 at most).
+- `nextCursor` is always given, so a client can follow a running job's log. `complete: true` says
+  no more lines can come.
+- `GET /v1/jobs/:id/logs/summary` gives lines per level, dropped lines per attempt, bytes against
+  each cap and the first and last line's times, from counters.
+- Schema version 38 adds the per-level counts to `job_log_attempts`; `JobLogAttempt` has `levels`,
+  and `TenantStore` has `jobLogSummary`.
+
+Job logs from the command line and their retention:
+- `conveyor logs <id>` prints a job's lines (`--attempt`, `--min-level`, `--limit`; `--json`: one
+  object per line). `--follow` keeps printing new ones until the log is complete, polling every
+  500 ms and backing off to 5 s while nothing comes; Ctrl-C stops it (exit 130).
+  `conveyor logs-summary <id>` prints the summary.
+- `CONVEYOR_JOB_LOG_RETENTION_MS` (default 0: as long as the job) prunes the lines of finished jobs
+  that much after they finished, in bounded batches per tenant from maintenance. The jobs and their
+  log counters stay, and the tenant gets the bytes back.
+- A pruned log reads as pruned: `pruned` on both routes, `prunedAt` per attempt, `lines`/`levels`/
+  `bytes` of the summary count what is kept. `TenantStore.pruneJobLogs` is new.
+- A line's seq now continues from the attempts' counters, so numbering goes on after pruning.
+- Schema version 39 adds `job_log_attempts.pruned_at`, the pruning watermark on `job_log_usage`,
+  the `idx_jobs_ended` index and a trigger.
+
+Job log metrics and per-tenant caps:
+- Each tenant's `/metrics` has six job log series without labels: `conveyor_job_log_lines`,
+  `_bytes`, `_tenant_cap_bytes`, `_dropped_lines_total`, `_pruned_lines_total` and
+  `_capped_jobs_total`. A scrape reads one row of counters (kept by triggers), never the lines.
+- A tenant can have its own job log caps (`tenants.job_log_max_*_bytes`; null: the server's
+  setting). Set them with `PATCH /v1/tenants/:id` or `POST /v1/tenants` (`jobLogCaps`), or
+  `conveyor tenants log-caps <id>`. They are checked like the settings, audited
+  (`tenant.log_caps`), and recorded as a new `tenant.log_caps` event, which is not sent to
+  webhooks.
+- The append's `INSERT` reads them, so concurrent writers still can't pass a cap.
+- New API: `SystemStore.setTenantJobLogCaps`, `TenantStore.jobLogUsage`, `Tenant.jobLogCaps`,
+  `Broker.jobLogCaps()`. `JobLogPruneResult.jobs` now counts the jobs a batch actually pruned.
+- Schema version 40 adds the tenants' caps, `job_log_attempts.capped`, the usage counters and a
+  trigger.
+
+Job logs from HTTP workers, and bounds on reading and writing them (no schema change):
+- `POST /v1/jobs/:id/logs` (scope `workers`) stores an HTTP worker's lines with its lease: the same
+  caps, checks and dropped counts as `ctx.log` in process. 409 for a lost lease, 404 for a missing
+  job or another tenant's, 400 naming a malformed line (nothing stored), at most 1000 lines.
+- The lease (`POST /v1/leases`) also returns `jobLogCaps` and `tenantId`.
+- `HttpLeaseSource` (new) runs a `Worker` against a server over HTTP, `ctx.log` included. `Worker`
+  now takes a `Broker` or any `LeaseSource` (new; `brokerSource(broker)` adapts a broker).
+  `WorkerOptions.jobLogs.batchBytes` (new) caps the bytes of one write.
+- `Broker.appendLogs` now throws `NotFoundError` for a job that doesn't exist (or is another
+  tenant's), and `LeaseLostError` only for a lost lease, as `complete` does. The writer treats both
+  as a lost lease.
+- New settings: `CONVEYOR_JOB_LOG_PAGE_MAX_BYTES` (1 MiB: a page of a job's log stops there, at
+  least one line; `JobLogQuery.maxBytes`), `CONVEYOR_JOB_LOG_READS_PER_SECOND` (50) and
+  `CONVEYOR_JOB_LOG_APPENDS_PER_SECOND` (200), per tenant per API process. Past a rate: `429`
+  `rate_limited` with `Retry-After` (`RateLimitedError`, new).
+- The log routes' `attempt` and `limit` take only plain positive numbers (`02`, ` 2`, `1e2` are now
+  400), and `conveyor logs` takes the same (it took `01` and ` 2` before); one parser,
+  `parseJobLogFilters`. Messages name the value given.
+- The summary's `caps` are the tenant's own where set (they were the server's settings), on the
+  route and in `conveyor logs-summary`. `Conveyor.jobLogCaps()` is new.
+- Job log pruning: at most 50 batches a run for all tenants together
+  (`MaintenanceOptions.jobLogPruneRunBatches`), round robin across tenants, and a run that comes
+  due while one is going is skipped. `Maintenance.pruneJobLogs()` returns `batches`, `more` and
+  `skipped` as well.
+- `appendJobLogs`' `droppedBefore` is at most 2^32 (`JOB_LOG_MAX_DROPPED_BEFORE`).
+- An import checks every log line as an append does, and refuses a file with one no append would
+  have stored (naming it).
+- A handler's field named `__proto__` is now kept as a field by `ctx.log`.
+- A page's line limit is applied in code, not in SQL: PostgreSQL 16.15 ignored the statement's
+  `row_number() <= n` next to a running sum and returned one line too many with no cursor (found by
+  the contract on a real server; PGlite and SQLite were right).
+
+Migrations 37 to 40 are unreleased.
+
 New: job tags (schema versions 32 and 33, on both backends; design in docs/tags.md).
 `EnqueueRequest.tags` (`enqueue`, `enqueueBulk`, flow jobs) takes up to 10 (`MAX_TAGS`) distinct
 tags of 1-64 characters (`MAX_TAG_LENGTH`), ASCII letters, digits and `_ . : -`, starting with a
