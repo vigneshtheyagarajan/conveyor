@@ -12,7 +12,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ConflictError, NotFoundError, ValidationError } from "../../src/core/errors.js";
 import type { RecordedEvent } from "../../src/core/events.js";
-import type { AuditAction, AuditInput, Job, Schedule } from "../../src/core/types.js";
+import type { Job, Schedule } from "../../src/core/types.js";
 import { PostgresStore } from "../../src/storage/postgres/postgres-store.js";
 import { EventOutsideTransactionError, eventRow } from "../../src/storage/shared.js";
 import { SqliteStore } from "../../src/storage/sqlite-store.js";
@@ -35,9 +35,6 @@ export async function rawRows(store: Store, sql: (t: (table: string) => string) 
   throw new Error("unknown store");
 }
 
-/** An audit entry for a group limit change, as Conveyor writes it. */
-const groupAudit = (action: AuditAction): AuditInput => ({ actor: { kind: "cli", tokenId: null, requestId: null }, action, targetId: "q", at: T + 1 });
-
 /** Everything a change can touch, to compare before and after. */
 async function dump(store: Store): Promise<unknown> {
   const tables: [string, string][] = [
@@ -47,13 +44,8 @@ async function dump(store: Store): Promise<unknown> {
     ["queues", "name"],
     ["schedules", "id"],
     ["flow_events", "flow_id"],
-    ["batches", "id"],
-    ["tenants", "id"],
     ["events", "id"],
     ["event_sequence", "id"],
-    ["group_limits", "tenant_id, queue, concurrency_key"],
-    // A change's audit entry rolls back with it too.
-    ["audit_log", "id"],
   ];
   const out: Record<string, unknown> = {};
   for (const [table, key] of tables) out[table] = await rawRows(store, (t) => `SELECT * FROM ${t(table)} ORDER BY ${key}`);
@@ -86,16 +78,12 @@ function shape(events: (RecordedEvent | StoredEvent)[]): unknown[] {
       const data = e.data as { cause?: string | null; scheduleId?: string };
       if (e.type.startsWith("queue.")) return [e.type, e.queue];
       if (e.type.startsWith("flow.")) return [e.type, e.flowId];
-      if (e.type.startsWith("batch.")) return [e.type, (e.data as { batchId: string }).batchId];
       if (e.type === "schedule.fired") return [e.type, e.jobId, data.scheduleId];
-      if (e.type === "tenant.log_caps") return [e.type, (e.data as { tenantId: string }).tenantId];
       return [e.type, e.jobId, data.cause ?? null];
     }
     if (e.type === "queue.paused" || e.type === "queue.resumed") return [e.type, e.queue];
     if (e.type === "flow.completed" || e.type === "flow.failed") return [e.type, e.outcome.flowId];
-    if (e.type === "batch.completed" || e.type === "batch.failed" || e.type === "batch.cancelled") return [e.type, e.batch.batchId];
     if (e.type === "schedule.fired") return [e.type, e.job.id, e.scheduleId];
-    if (e.type === "tenant.log_caps") return [e.type, e.tenantId];
     if (!("from" in e)) throw new Error(`unexpected event ${e.type}`);
     return [e.type, e.job.id, e.cause];
   });
@@ -206,56 +194,6 @@ export function describeOutboxContract(spec: StoreSpec): void {
         await expectRecorded(res.events, [
           ["job.enqueued", a.id, null],
           ["job.enqueued", b.id, null],
-        ]);
-      });
-
-      it("createBatch and addBatchJobs: each job inserted, then those settled at once", async () => {
-        const [done] = await insert(makeJob({ state: "completed" }));
-        const a = makeJob({ batchId: "b1" });
-        const released = makeJob({ batchId: "b1", state: "blocked" });
-        const created = await store.forTenant(DEFAULT_TENANT).createBatch({
-          id: "b1",
-          name: "b",
-          metadata: null,
-          open: true,
-          createdAt: T,
-          jobs: [a, released],
-          events: [],
-          dependencies: [{ childId: released.id, parentId: done!.id, onFailure: "fail" }],
-        });
-        await expectRecorded(created.events, [
-          ["job.enqueued", a.id, null],
-          ["job.enqueued", released.id, null],
-          ["job.unblocked", released.id, null],
-        ]);
-        const later = makeJob({ batchId: "b1" });
-        await expectRecorded((await store.forTenant(DEFAULT_TENANT).addBatchJobs("b1", [later], [])).events, [["job.enqueued", later.id, null]]);
-        // Creating an empty open batch, or closing one with jobs unfinished, changes no job: nothing is recorded.
-        await store.forTenant(DEFAULT_TENANT).createBatch({ id: "b2", name: "b", metadata: null, open: true, createdAt: T, jobs: [], events: [] });
-        await store.forTenant(DEFAULT_TENANT).closeBatch("b1", T + 1);
-        await expectNothingRecorded();
-      });
-
-      it("a batch's finish: after the finishing transition's own events, the batch's event and its callback job's job.enqueued (a close that finishes too)", async () => {
-        const a = running({ batchId: "b1" });
-        const callback = { queue: "done", name: "cb", data: {}, maxAttempts: 3, backoff: null };
-        const v = store.forTenant(DEFAULT_TENANT);
-        await v.createBatch({ id: "b1", name: "b", metadata: null, open: false, callback, createdAt: T, jobs: [a], events: [] });
-        await logged();
-        const done = await v.completeJob(a.id, "tok", null, T + 1);
-        const cb = (await v.listJobs({ queue: "done" })).items[0]!;
-        await expectRecorded(done!.events, [
-          ["job.completed", a.id, null],
-          ["batch.completed", "b1"],
-          ["job.enqueued", cb.id, null],
-        ]);
-        await v.createBatch({ id: "b2", name: "b", metadata: null, open: true, callback, createdAt: T, jobs: [], events: [] });
-        await logged();
-        const closed = await v.closeBatch("b2", T + 2);
-        const cb2 = (await v.listJobs({ queue: "done" })).items[0]!;
-        await expectRecorded(closed!.events, [
-          ["batch.completed", "b2"],
-          ["job.enqueued", cb2.id, null],
         ]);
       });
 
@@ -374,22 +312,6 @@ export function describeOutboxContract(spec: StoreSpec): void {
         ]);
       });
 
-      it("expireOverdue (the sweep and a tenant's view): one job.expired per job, earliest deadline first, then its dependents", async () => {
-        const [later, sooner, notYet] = await insert(makeJob({ expiresAt: T - 1 }), makeJob({ state: "delayed", runAt: T + 5, expiresAt: T - 5 }), makeJob({ expiresAt: T + 5 }));
-        const kid = await child([later!]);
-        const res = await store.expireOverdue(T, 10);
-        await expectRecorded(res.events, [
-          ["job.expired", sooner!.id, null],
-          ["job.expired", later!.id, null],
-          ["job.cancelled", kid.id, later!.id],
-        ]);
-        const [mine] = await insert(makeJob({ expiresAt: T + 1 }));
-        await expectRecorded((await store.forTenant(DEFAULT_TENANT).expireOverdue(T + 5, 10)).events, [
-          ["job.expired", mine!.id, null],
-          ["job.expired", notYet!.id, null],
-        ]);
-      });
-
       it("reconcileBlocked", async () => {
         // Blocked with nothing to wait for: only the sweep can release it.
         const [stuck] = await insert(makeJob({ state: "blocked" }));
@@ -423,12 +345,6 @@ export function describeOutboxContract(spec: StoreSpec): void {
         await expectRecorded((await store.forTenant(DEFAULT_TENANT).updateQueue("new", { paused: false }, T + 4)).events, []);
       });
 
-      it("setTenantJobLogCaps: tenant.log_caps on a change of the tenant's caps, nothing otherwise", async () => {
-        await expectRecorded((await store.setTenantJobLogCaps(DEFAULT_TENANT, { jobBytes: 5000 }, T))!.events, [["tenant.log_caps", DEFAULT_TENANT]]);
-        await expectRecorded((await store.setTenantJobLogCaps(DEFAULT_TENANT, { jobBytes: 5000 }, T + 1))!.events, []);
-        await expectRecorded((await store.setTenantJobLogCaps(DEFAULT_TENANT, { jobBytes: null }, T + 2))!.events, [["tenant.log_caps", DEFAULT_TENANT]]);
-      });
-
       it("the calls that change neither jobs' states nor queues record nothing", async () => {
         const [j, done] = await insert(running(), makeJob({ state: "completed", finishedAt: T - 10 }));
         expect(await store.forTenant(DEFAULT_TENANT).extendLease(j!.id, "tok", T + 5000, T)).toBe(true);
@@ -454,13 +370,11 @@ export function describeOutboxContract(spec: StoreSpec): void {
         expect(await store.forTenant(DEFAULT_TENANT).getJob(j!.id)).toMatchObject({ state: "active", leaseToken: "tok" });
       });
 
-      it("nothing to claim, promote, reconcile, expire, cancel or retry", async () => {
+      it("nothing to claim, promote, reconcile, cancel or retry", async () => {
         const [done] = await insert(makeJob({ state: "completed" }));
         expect(await store.forTenant(DEFAULT_TENANT).claimNext({ queues: ["empty"], workerId: "w", leaseToken: "t", leaseExpiresAt: T + 1, now: T })).toBeUndefined();
         expect(await store.promoteDelayed(T, 10)).toEqual({ jobs: [], events: [] });
         expect(await store.reconcileBlocked(T, 10)).toEqual({ jobs: [], flowOutcomes: [], events: [] });
-        expect(await store.expireOverdue(T, 10)).toEqual({ jobs: [], dependents: [], flowOutcomes: [], events: [] });
-        expect(await store.forTenant(DEFAULT_TENANT).expireOverdue(T, 10)).toEqual({ jobs: [], dependents: [], flowOutcomes: [], events: [] });
         expect(await store.forTenant(DEFAULT_TENANT).cancelJob(done!.id, T)).toBeUndefined();
         expect(await store.forTenant(DEFAULT_TENANT).retryJob(done!.id, T)).toBeUndefined();
         expect(await store.forTenant(DEFAULT_TENANT).cancelFlow("nope", T)).toBeUndefined();
@@ -516,39 +430,6 @@ export function describeOutboxContract(spec: StoreSpec): void {
           name: "insertFlow",
           fails: "job.enqueued",
           setup: async () => () => store.forTenant(DEFAULT_TENANT).insertFlow({ id: "f", jobs: [makeJob({ flowId: "f", flowKey: "a" })], dependencies: [], events: [] }),
-        },
-        {
-          name: "createBatch",
-          fails: "job.enqueued",
-          setup: async () => () =>
-            store.forTenant(DEFAULT_TENANT).createBatch({ id: "b1", name: "b", metadata: null, open: false, createdAt: T, jobs: [makeJob({ batchId: "b1" }), makeJob({ batchId: "b1" })], events: [] }),
-        },
-        {
-          name: "addBatchJobs",
-          fails: "job.enqueued",
-          setup: async () => {
-            await store.forTenant(DEFAULT_TENANT).createBatch({ id: "b1", name: "b", metadata: null, open: true, createdAt: T, jobs: [], events: [] });
-            return () => store.forTenant(DEFAULT_TENANT).addBatchJobs("b1", [makeJob({ batchId: "b1" })], []);
-          },
-        },
-        {
-          name: "closeBatch (finishing)",
-          fails: "batch.completed",
-          setup: async () => {
-            const callback = { queue: "done", name: "cb", data: {}, maxAttempts: 3, backoff: null };
-            await store.forTenant(DEFAULT_TENANT).createBatch({ id: "b1", name: "b", metadata: null, open: true, callback, createdAt: T, jobs: [], events: [] });
-            return () => store.forTenant(DEFAULT_TENANT).closeBatch("b1", T + 1);
-          },
-        },
-        {
-          name: "completeJob (finishing a batch)",
-          fails: "batch.completed",
-          setup: async () => {
-            const callback = { queue: "done", name: "cb", data: {}, maxAttempts: 3, backoff: null };
-            const a = running({ batchId: "b2" });
-            await store.forTenant(DEFAULT_TENANT).createBatch({ id: "b2", name: "b", metadata: null, open: false, callback, createdAt: T, jobs: [a], events: [] });
-            return () => store.forTenant(DEFAULT_TENANT).completeJob(a.id, "tok", null, T + 1);
-          },
         },
         {
           name: "claimNext",
@@ -628,58 +509,11 @@ export function describeOutboxContract(spec: StoreSpec): void {
           },
         },
         {
-          name: "addJobTags",
-          fails: "job.tags_changed",
-          setup: async () => {
-            const [j] = await insert(makeJob({ state: "completed", finishedAt: T, tags: ["a"] }));
-            const audit = { actor: { kind: "cli" as const, tokenId: null, requestId: null }, action: "job.tag" as const, targetId: j!.id, at: T };
-            return () => store.forTenant(DEFAULT_TENANT).addJobTags(j!.id, ["b"], T + 1, audit);
-          },
-        },
-        {
-          name: "removeJobTags",
-          fails: "job.tags_changed",
-          setup: async () => {
-            const [j] = await insert(running({ tags: ["a", "b"] }));
-            return () => store.forTenant(DEFAULT_TENANT).removeJobTags(j!.id, ["a"], T + 1);
-          },
-        },
-        {
-          // The whole batch: the jobs cancelled before the failing one, and the call's audit entry.
-          name: "applyBulk",
-          fails: "job.cancelled",
-          setup: async () => {
-            await insert(makeJob({ tags: ["b"] }), makeJob({ tags: ["b"] }), running({ tags: ["b"] }));
-            const view = store.forTenant(DEFAULT_TENANT);
-            return async () => {
-              const found = await view.bulkCandidates("cancel", { tags: ["b"] }, undefined, 10);
-              const audit = { actor: { kind: "cli" as const, tokenId: null, requestId: null }, action: "jobs.bulk_cancel" as const, targetId: "bulk-1", at: T };
-              return view.applyBulk({ action: "cancel", filter: { tags: ["b"] }, candidates: found.jobs, moreMatched: found.more, cap: 10, now: T, audit });
-            };
-          },
-        },
-        {
           name: "promoteDelayed",
           fails: "job.promoted",
           setup: async () => {
             await insert(makeJob({ state: "delayed", runAt: T - 1 }));
             return () => store.promoteDelayed(T, 10);
-          },
-        },
-        {
-          name: "expireOverdue",
-          fails: "job.expired",
-          setup: async () => {
-            await insert(makeJob({ expiresAt: T - 1 }));
-            return () => store.expireOverdue(T, 10);
-          },
-        },
-        {
-          name: "expireOverdue (a tenant's view)",
-          fails: "job.expired",
-          setup: async () => {
-            await insert(makeJob({ state: "delayed", runAt: T + 5, expiresAt: T - 1 }));
-            return () => store.forTenant(DEFAULT_TENANT).expireOverdue(T, 10);
           },
         },
         {
@@ -698,27 +532,6 @@ export function describeOutboxContract(spec: StoreSpec): void {
             await store.forTenant(DEFAULT_TENANT).insertSchedule(s);
             return () => store.forTenant(DEFAULT_TENANT).fireSchedule({ scheduleId: s.id, slot: T, cron: s.cron, timezone: s.timezone, nextRunAt: T + 60_000, now: T, job: makeJob({ scheduleId: s.id }) });
           },
-        },
-        {
-          name: "setGroupLimit",
-          fails: "group.limit_set",
-          setup: async () => {
-            await store.forTenant(DEFAULT_TENANT).setGroupLimit("q", "k", 1, T);
-            return () => store.forTenant(DEFAULT_TENANT).setGroupLimit("q", "k", 3, T + 1, groupAudit("group_limit.set"));
-          },
-        },
-        {
-          name: "deleteGroupLimit",
-          fails: "group.limit_removed",
-          setup: async () => {
-            await store.forTenant(DEFAULT_TENANT).setGroupLimit("q", "k", 1, T);
-            return () => store.forTenant(DEFAULT_TENANT).deleteGroupLimit("q", "k", T + 1, groupAudit("group_limit.delete"));
-          },
-        },
-        {
-          name: "setTenantJobLogCaps",
-          fails: "tenant.log_caps",
-          setup: async () => () => store.setTenantJobLogCaps(DEFAULT_TENANT, { attemptBytes: 5000 }, T + 1),
         },
         {
           name: "updateQueue",

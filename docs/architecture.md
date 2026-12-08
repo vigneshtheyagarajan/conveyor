@@ -9,11 +9,9 @@
                               |                             written in the change's transaction,
                               |                             read by webhooks, GET /v1/events, metrics
                               |
-                           Broker  (claim / heartbeat / complete / fail / appendLogs)
+                           Broker  (claim / heartbeat / complete / fail)
                          /         \
               in-process Worker    HTTP worker endpoints (/v1/leases ...)
-                                        |
-                                   Worker over HTTP (HttpLeaseSource), or any client
 
            Maintenance: reaper, delayed-job promoter, janitor, reconcile sweep
 ```
@@ -22,17 +20,17 @@
 
 | Path | Responsibility |
 | --- | --- |
-| `src/core/conveyor.ts` | Producer API: enqueue, cancel, retry, queue settings and stats; the worker registry (register, heartbeat, list, drain, resume, unroutable jobs) |
+| `src/core/conveyor.ts` | Producer API: enqueue, cancel, retry, queue settings and stats |
 | `src/core/events.ts` | Typed in-process event bus, and the events the event log records (`DomainEvent`) |
 | `src/core/flow.ts` | Flow validation and ordering (`planFlow`), flow status |
 | `src/core/dependencies.ts` | What a running job sees of its dependencies (`dependencyResult`, `isVisibleToDependent`, `DependencyError`) |
 | `src/storage/` | `Store` interface, SQLite implementation, migrations, and the logic every backend shares (`shared.ts`: the child check, flow verdicts, flow-order validation, error texts, row mapping) |
 | `src/broker/broker.ts` | Lease protocol used by every kind of worker |
-| `src/broker/maintenance.ts` | Reaper (expired leases), worker sweep (stale workers and their jobs, finished drains, drain deadlines), job log pruning (the lines of finished jobs past `CONVEYOR_JOB_LOG_RETENTION_MS`), promoter (delayed → waiting), janitor (retention per queue: deletes, or archives, finished jobs past their queue's limits; dead jobs are kept unless a queue sets a limit; docs/retention.md; and old stale and left workers), expiry sweep (overdue waiting and delayed jobs → expired), reconcile sweep (blocked jobs whose dependencies settled) |
-| `src/worker/` | Worker (its jobs from a `LeaseSource`: a `Broker` in process, or `HttpLeaseSource` over HTTP; optionally registered, with labels, which needs a `Broker`; drains when told), handler registry, the job log writer behind `ctx.log`, worker-thread runner |
+| `src/broker/maintenance.ts` | Reaper (expired leases), promoter (delayed → waiting), janitor (deletes old completed and cancelled jobs; dead jobs are kept), reconcile sweep (blocked jobs whose dependencies settled) |
+| `src/worker/` | In-process worker, handler registry, worker-thread runner |
 | `src/scheduler/` | Cron parser and the scheduler that turns schedules into jobs |
-| `src/ratelimit/` | An in-memory token bucket and per-queue limiter: an optional extra, per-process limit a `Broker` can be given (deprecated). Queue rate limits, groups, group limits and aging are in the store's claim: [fairness.md](fairness.md) |
-| `src/webhooks/` | Delivery of job, batch and worker events and flow verdicts to HTTP endpoints, signing |
+| `src/ratelimit/` | Token bucket and per-queue limiter (in memory, per process) |
+| `src/webhooks/` | Delivery of job events and flow verdicts to HTTP endpoints, signing |
 | `src/api/` | Router, auth, HTTP server and route handlers |
 | `src/metrics/` | Prometheus-format metrics: the registry, metrics folded from the event log (`fold.ts`, `folder.ts`), gauges |
 | `src/cli/` | `conveyor` command |
@@ -55,10 +53,7 @@
                  └──no attempts left / unrecoverable──> dead
 
  cancel(): blocked | delayed | waiting | active ──> cancelled
- retry():  dead | cancelled | expired ──> waiting (blocked while a dependency is unfinished)
- worker sweep: active (its registered worker stale, or past its drain deadline)
-               ──attempts left──> waiting (at once) | ──none left──> dead
-  sweep:    waiting | delayed ──(deadline passed before it started)──> expired
+ retry():  dead | cancelled ──> waiting (blocked while a dependency is unfinished)
 ```
 
 Every transition is applied by a store update whose `WHERE` clause repeats the state (and,
@@ -102,14 +97,9 @@ backend (`outbox-contract.ts`).
 | cancel | `job.cancelled`, then its dependents, then verdicts; `cancelFlow`: each unfinished job, dependents outside the flow, verdicts |
 | retry | `job.enqueued`, then dependents brought back (`job.enqueued` from `cancelled`) |
 | release | `job.released` (new) |
-| tags added or removed (`addJobTags`, `removeJobTags`) | `job.tags_changed` (new), only if a tag was added or removed |
-| bulk cancel or retry (`applyBulk`) | each job's events as its single cancel or retry records them, job after job; a bulk delete records none, as retention doesn't |
 | delayed job due (promoter) | `job.promoted` (new), one per job |
-| deadline passed (expiry sweep) | `job.expired`, one per job, earliest deadline first; then their dependents; then verdicts |
 | reconcile sweep | the jobs it settled, then verdicts |
 | queue settings | `queue.paused` / `queue.resumed`, only when `paused` was given and changed (decided from the locked row) |
-| group limit set or changed | `group.limit_set` (the limit now, and the one before: null if none) |
-| group limit removed | `group.limit_removed` (the limit it had); nothing if the group had none |
 
 A dependent's event carries the job that caused it (`cause`). `job.progress` is **not** recorded:
 progress changes too often to write each one, so it stays an in-process event of the process that
@@ -222,135 +212,13 @@ transaction and returns at once if nothing is claimable, so idle workers don't
 queue up for the lock. That first look is only a hint; the decision is made
 again inside the transaction.
 
-Rate limits are enforced by the claim itself, across every process: a
-queue's token bucket is a row of `rate_limit_buckets`, read and written in the
-claim's transaction, and only the queue that supplies the job pays a token. A
-queue out of tokens is left out, so it doesn't hold up the other queues of the
-claim. The claim also takes a queue's job groups in turns, applies per-group
-limits and priority aging; the rules, the settings and what they cost are in
-[fairness.md](fairness.md).
-
-Concurrency groups (a job's `concurrencyKey`, a limit per tenant, queue and key) are decided in
-the same claim: a job whose group is full is never leased, and the claim passes over such jobs to
-the best one after them, so a full group never blocks its queue. See
-[concurrency-groups.md](concurrency-groups.md) for how, on each backend, and what it costs.
+Rate limits are enforced per process, before the claim: `Broker.claim()`
+takes a token from each requested queue's in-memory bucket, leaves out queues
+that have none (so they don't block the other queues), and gives back the
+tokens of queues that did not supply the job. With several processes, each
+has its own buckets.
 Blocked jobs and the dependents of a finishing job are settled in the same transaction (see
 [Dependencies](#dependencies)).
-
-## Workers and label routing
-
-Until schema version 13 the server didn't know which workers existed: any worker could take any
-job, and a dead worker's jobs waited for their leases to run out. The worker registry adds three
-things, all opt-in for the worker: a record of each worker, label routing, and drain.
-
-**The record.** A worker registers (`POST /v1/workers`, `Conveyor.registerWorker`, or the built-in
-`Worker` given a `name` or `labels`) under an id of its choosing, in its tenant: the `workers` table
-is keyed by `(tenant_id, id)`, so the same id in two tenants is two workers. The row holds its
-labels (sorted, without duplicates), queues, state, when it registered, last heartbeat, last state
-change, a drain deadline, and what it says about itself (name, version, host, concurrency).
-Registering again under the same id replaces all that and makes it active, whatever it was. A
-worker that never registers has no row, and claims exactly as before: any job that requires no
-labels.
-
-**States.**
-
-```
-            register (any state)            drain                  no running job, and a heartbeat
-  (none) ─────────────────────────► active ─────────► draining ───── since the drain; or the deadline ──► left
-                                      ▲  ◄─────────────┘  │
-                                      │      resume        │
-                                      │                    │ no heartbeat for workerTimeoutMs
-                                      │                    ▼  (from active or draining)
-                                      └──── register ──── stale
-```
-
-Only an active worker claims. A heartbeat is accepted from an active or draining worker and
-returns its state, which is how a worker hears it was drained. A stale or left worker's heartbeat
-changes nothing (409: register again), and an unknown worker's is a 404.
-
-**Stale detection without a read-then-write race.** No step reads a worker's state and then writes
-on what it read. The heartbeat is one conditional `UPDATE` (`SET last_heartbeat_at =
-max(last_heartbeat_at, now) WHERE state IN ('active', 'draining')`, so it never moves back). The
-worker sweep, run by the maintenance loop of every `serve` and `worker` process (each
-`CONVEYOR_REAPER_INTERVAL_MS`), marks stale with an `UPDATE` whose `WHERE` is the staleness
-condition itself (`state IN ('active', 'draining') AND last_heartbeat_at < now - timeout`). On
-SQLite it runs inside `BEGIN IMMEDIATE`, which holds the only write lock, so nothing commits
-between its statements. On PostgreSQL the whole sweep is one statement: the overdue rows are
-locked as they are picked (`FOR UPDATE SKIP LOCKED`), and the `UPDATE` states the condition again,
-so a heartbeat that committed first keeps its worker, and one that comes after finds it stale and
-changes nothing. Both cannot succeed. Several sweeps at once skip each other's rows.
-
-**A stale worker's jobs** are taken back at once, in the sweep's transaction, without waiting for
-their leases: each is waiting again from now (the attempt its claim counted stays used) or dead
-with none left, its lease token is cleared (the old worker's late complete or fail is refused with
-409), and it gets a history entry, a `job.released` event with reason `worker_stale` (or `job.dead`),
-and an audit entry `job.stale_release` by the system. Dead jobs settle their dependents and flows
-as any dead job does. The running jobs are found through `idx_jobs_worker` (running jobs by
-worker), never by reading old workers.
-
-**Drain.** An operator drains a worker (`POST /v1/workers/:id/drain`, `conveyor worker-drain`): it
-is `draining`, with a deadline (`timeoutMs`, or `CONVEYOR_DRAIN_TIMEOUT_MS`). It claims nothing
-more and its running jobs go on. The sweep makes it `left` once it has no running job and has sent
-a heartbeat since the drain began (so a live worker has heard about it before it is counted gone),
-or once the deadline passes: jobs still running then are handed over like a stale worker's, with
-reason `drain_deadline` and audit `job.drain_handover`. The built-in `Worker` stops claiming when
-its heartbeat says `draining`, finishes what it runs, and stops (`worker.done`, and `conveyor
-worker` exits). `resume` puts a draining worker back to active. On PostgreSQL a claim holds its
-worker's row `FOR SHARE` until it commits, so a drain (which updates that row) either comes before
-the claim and the claim sees `draining`, or waits for the claim to commit; a draining worker the
-sweep finds with no running job really has none.
-
-**Label routing, in the claim itself.** A job may require labels (`requiredLabels`: 1-32 labels,
-each 1-63 lower case letters, digits and `_ . : = -`; stored sorted and de-duplicated, as a JSON
-array in `jobs.required_labels`, NULL when it requires none). The claim's statement checks them
-against the worker's registry row in the claim's tenant, with nothing read beforehand:
-
-- SQLite: `required_labels IS NULL OR NOT EXISTS (a required label not among the worker's)`, with
-  `json_each` on both lists, plus `NOT EXISTS (the worker's row in a state other than active)`.
-  Claims take the write lock, so no registry change slips in between.
-- PostgreSQL: a CTE reads the worker's row (`FOR SHARE`), and the pick keeps
-  `required_labels IS NULL OR required_labels::jsonb <@ (the worker's labels)`.
-
-So a job requiring labels goes only to a registered, active worker that has all of them (a worker
-may have more), and a job requiring none goes to any worker, registered or not. A job requiring
-none passes on its NULL without looking at the worker's labels: it is stored, read, claimed and
-logged as before (no `requiredLabels` key in its JSON), and costs the same (see "Bounded work" in
-[operations.md](operations.md): the same statements, and on PostgreSQL the same rows read as
-before labels existed). How many labels a job may require is the tenant quota `maxLabelsPerJob`
-(default `CONVEYOR_MAX_LABELS_PER_JOB`, at most 32); how many workers may be active or draining,
-`maxWorkers` (default `CONVEYOR_MAX_WORKERS`, unlimited). Registration counts the tenant's live
-workers in its own transaction (PostgreSQL: under a lock on the tenant's row), so concurrent
-registrations can't both take the last slot.
-
-**Unroutable jobs.** A waiting job whose labels no active worker of its tenant has waits, by
-design, until one registers. `GET /v1/unroutable-jobs` and `conveyor unroutable` list them, and
-`conveyor_unroutable_jobs` counts them. Each call looks at the newest 1000 waiting jobs that require
-labels (through `idx_jobs_labelled`), so a page can be short and still have a cursor.
-
-**Events.** `worker.registered`, `worker.draining`, `worker.resumed`, `worker.stale` and
-`worker.left` are recorded in the event log with the change that caused them (same transaction),
-like job events, and reach webhooks and the event stream (`?worker=<id>` keeps one worker's).
-Registrations, drains and resumes are audited with who did them.
-
-**Retention.** Stale and left workers stay in the table (their jobs keep `workerId`) until the
-janitor removes those older than `CONVEYOR_WORKER_RETENTION_MS` (7 days; 0: forever) that run
-nothing. Active and draining workers are never removed. Everything that reads workers goes
-through an index of the rows it can need, so old rows don't slow it down: `idx_workers_heartbeat`
-(active and draining, by heartbeat: the sweep), `idx_workers_active` (the unroutable view),
-`idx_workers_gone` (stale and left, by state and age: retention and counts), `idx_workers_state`
-(the list by state). A list filtered by label reads at most 1000 workers a call.
-
-**Known limitations.**
-
-- Labels are what a worker says it has: any token with the `workers` scope can register any
-  labels in its tenant, and nothing checks them against the machine. A worker that never
-  registers can't take labelled jobs.
-- A waiting job that requires labels nobody has sits ahead of the others in its queue: a claim
-  passes over it, reading it (SQLite reads its index entry; PostgreSQL's claim already reads every
-  waiting job of the queues it claims from, labels or not, to sort them: `queue = ANY(...)` can't
-  walk the claim index in order, which predates labels).
-- Workers are not exported by `conveyor export`: they are processes of the old database (see
-  [postgres.md](postgres.md)).
 
 ## Dependencies
 
@@ -481,16 +349,13 @@ A job is never retried without a dependency it was created with. Edges outlive t
 dependency: `parent_id` has no foreign key, and an edge is deleted only with its dependent. So a
 retry can see that a dependency is gone, and refuses with a 409 naming it. The alternatives were
 recording the dependency ids on the job, which would be a second copy of the edges, or having
-retention keep the dependencies of dead and cancelled jobs. Dead jobs are kept by default (forever,
-unless their queue sets a limit), so that would pin whole job rows (payloads and results) indefinitely, where a leftover edge is a few
+retention keep the dependencies of dead and cancelled jobs. Dead jobs are kept forever, so that
+would pin whole job rows (payloads and results) indefinitely, where a leftover edge is a few
 dozen bytes. The child check treats a missing dependency as fatal for the same reason.
 
 ### Retention
 
-Per queue since schema version 18: a queue can set its own max age and max count for completed,
-cancelled and dead jobs (expired ones use the cancelled limits), falling back to `CONVEYOR_RETENTION_MS` (dead jobs are kept unless the queue
-says otherwise). How a pass is bounded and safe from several processes is in docs/retention.md. By
-default, the janitor deletes completed, cancelled and expired jobs older than the retention period, except those
+The janitor deletes completed and cancelled jobs older than the retention period, except those
 an unfinished job depends on: that job may still read their results. Once every dependent has
 finished, normal retention applies, measured from when the job itself finished, so a job that was
 kept past its time goes at the next cleanup. A flow verdict is deleted once its flow has no jobs
@@ -508,228 +373,6 @@ transition record a second verdict.
   send `flow.completed`.
 - Results have no size limit yet (`maxResultBytes` is a follow-up). A job with many large
   dependency results loads them all in `ctx.dependencies()`; over HTTP they are paged.
-- Concurrency groups: while a group is full, every claim of its queue examines each of the group's
-  waiting jobs ahead of the first claimable one (with a group lookup for each keyed one), and on
-  SQLite reads their rows: measured at about 4 buffers per held job on PostgreSQL (200 held jobs:
-  855 buffers against 39; see [concurrency-groups.md](concurrency-groups.md#cost)). Idle workers
-  polling queues that hold only jobs of full groups pay it on every poll (on SQLite under the write
-  lock). They are woken when a slot of a group comes back or a limit is raised or removed: in the
-  same process always, from another process on PostgreSQL only (SQLite: by polling).
-
-## Batches
-
-A batch is jobs submitted as one unit (`createBatch`, `addToBatch`, `closeBatch`). Its jobs are
-ordinary jobs with `batch_id` set; everything about them (claims, retries, dependencies) works as
-for any job. What is new is the `batches` row: name, metadata, state, one count column per job
-state, its callback, and when it was created, closed, finished and cancelled.
-
-**States.** `open` (jobs can be added) → `running` (closed; some job unfinished) → `completed`,
-`failed` or `cancelled` (closed, nothing unfinished; see "What the outcome means" below). A batch
-created with its jobs starts `running`; an empty one closed finishes at once. A retry (of one job,
-or of the batch) takes a finished batch back to `running`; it finishes again later.
-
-**Where the counts live, and why they can't drift.** The counts are on the batch's row, so
-reading a batch is one row, whatever its size. They are moved in the same transaction as every
-change of one of its jobs, from one place: every store method that changes jobs already describes
-the change as a `Transition` for `recordEvents` (the event log). `recordEvents` first applies
-`batchMovesFor(transition)` (shared.ts, pure): for each batch touched, how many jobs left and
-entered each state. So a transition that records its events moves its batches, a new transition
-can't forget to, and one that is rolled back (its events failed, say) moves nothing. Each count
-has `CHECK (>= 0)`: a bookkeeping mistake fails the transaction instead of storing a wrong number.
-Retention deletes finished jobs but not their counts, so the counts always add up to every job
-ever added.
-
-**Many workers finishing jobs at once.** The counts are moved with a relative `UPDATE ... SET
-jobs_completed = jobs_completed + 1` on the batch row. SQLite has one writer, so nothing
-interleaves. On PostgreSQL the update takes the row's lock until commit: transactions moving the
-same batch queue on it, and under READ COMMITTED each one, after waiting, applies its change to
-the row the previous one committed, so no move is lost. The batch row is the last thing a
-transition locks (the moves are applied in `recordEvents`, just before the events), and several
-batches are locked in id order, so batch locks can't take part in a deadlock. The price is that
-transitions of one batch's jobs serialize on that row for the end of their transaction (the
-update, the events insert and the commit).
-
-**Finishing exactly once.** A closed batch (`running`) finishes when its last unfinished job
-finishes, with the outcome below; an empty one finishes when it is closed. The decision (`nextBatchState`) is made on the counts
-the transaction's own update just returned, while it holds the row, and written with
-`... WHERE state = 'running'`. Of transactions finishing a batch's last jobs at once, only the
-last to take the lock sees no unfinished job left; a close racing the last job is serialized on
-the same row. An open batch never finishes (`addToBatch` checks it is open under the same lock,
-after inserting its jobs, so an add and a close at once are ordered too). Retrying a job of a
-finished batch makes it `running` again; it finishes again when that job has.
-
-**The finish's event and callback.** The transaction that finishes a batch (the job transition
-whose moves leave nothing unfinished, or the close) writes, right after its own events, exactly
-one event for that finish, `batch.completed`, `batch.failed` or `batch.cancelled`, with the
-batch's id, name, outcome and final counts. If the batch has a callback, the same transaction
-inserts the callback job (waiting; its payload the callback's data with `batchId` and `outcome`;
-not one of the batch's jobs, and no quota refuses it) and its `job.enqueued`, and the event names
-it (`callbackJobId`). All of it comes from the one decision made on the locked row, so a finish
-has one event and one callback job, and a rolled-back transaction has neither. A batch reopened
-by a retry records nothing; when it finishes again, that is a new finish with its own event and
-callback job. Batch events are keyed `batch:<id>` in the log (a webhook gets a batch's finishes
-in order) and have no queue: a webhook or stream filtered by queue doesn't get them.
-`test/integration/batch-races.test.ts` races the last finishers, a close and reopening across
-connections on a PostgreSQL server.
-
-**Whole-batch cancel and retry.** `cancelBatch` is one transaction: it marks the batch cancelled
-(`cancelled_at`; an open batch is closed), cancels every unfinished job directly, in one statement
-(a running one loses its lease, as with `cancelJob`: its worker finds out at its next heartbeat;
-if a job's write fails, the cancel is rolled back and the jobs are tried one by one, in a
-transaction that is always rolled back, to name it: nothing is changed), writes
-their history in one statement, settles the dependents outside the batch of those that have any
-(one look for the whole batch), and writes the audit entry. The jobs' moves then finish the batch
-through the usual path, so its one event is the `batch.cancelled` of that finish (with its
-callback job). On PostgreSQL it locks the batch's unfinished jobs first, then the batch (the order
-of every transition), so a job finishing at the same moment either commits first and is left as it
-finished, or waits and finds its lease gone. `retryBatch` is one transaction too: each dead or
-cancelled job, in id order, goes through the same step as `retryJob` (back to waiting, or blocked
-on an unfinished dependency; dependents it cancelled come back with it), then the audit entry and
-one `batch.retried` event; a finished batch runs again (its cancel forgotten) and finishes again
-later with a new event. Either refuses, changing nothing, a batch with more jobs to change than
-`batchOperationMaxJobs`, and a job that refuses (a ConflictError naming it); a cancel refuses a
-finished batch, a retry one with nothing to retry.
-
-**What the outcome means.** A finished batch is `cancelled` if it was cancelled as a whole since it
-last started running, whatever its jobs did: a job that died before the cancel is counted as dead
-in the event's counts, but the batch is `cancelled`, not `failed`, because the cancel is what
-ended it. Without a batch cancel, it is `failed` if a job died, `cancelled` if a job was cancelled
-on its own (and none died), and `completed` otherwise.
-
-**Retention.** The retention sweep (`deleteFinishedBefore`) leaves every job of an unfinished
-batch alone, checked when the jobs are picked and again by the delete, which sees a batch a retry
-reopened meanwhile. A finished batch's removable jobs go like any other; its row stays while any
-job points to it (the foreign key requires it too), and goes in the same pass, after its last jobs
-(its own transaction), once it finished before the cutoff: each active tenant with such batches, a
-fair share each, through the tenant's own view (every statement bound to the tenant, which the SQL
-audit checks), picked with `SKIP LOCKED` on PostgreSQL. No job can join a finished batch, so none
-can come to point at a batch while it goes. Nothing else goes with it, and nothing is recorded
-(the `conveyor_batches` gauge reads the table at each scrape). A
-removed job stays counted, in the state it was removed in: a batch whose cancelled jobs were
-removed can be retried only for what is left, and finishes, after that, as `cancelled` at best.
-
-**Bounded work.** Reading a batch is one row, whatever its size, and the calls that touch a whole
-batch send a number of statements that doesn't grow with it. `test/integration/batch-bounded.test.ts`
-counts the statements the store sends (each statement SQLite runs; each query PostgreSQL is sent)
-for a batch of 50 and of 5000 jobs:
-
-| One call | SQLite, 50 jobs | SQLite, 5000 jobs | PostgreSQL (PGlite), 50 | PostgreSQL (PGlite), 5000 |
-| --- | ---: | ---: | ---: | ---: |
-| complete the last job (the finish, its event and callback job included) | 13 | 13 | 7 | 7 |
-| cancel the batch (every unfinished job) | 15 | 15 | 12 | 12 |
-| read the batch and a page of 50 of its jobs | 2 | 2 | 2 | 2 |
-
-(The work inside the statements does grow with the batch, of course: a cancel of 5000 jobs
-updates 5000 rows. Before cancel was made set-based, it sent 263 and 25013 statements on SQLite,
-110 and 10010 on PostgreSQL. A whole-batch retry still retries job by job, as `retryJob` does, so
-it sends statements in proportion to the jobs it retries; `batchOperationMaxJobs` bounds it.)
-
-**Export and import.** `conveyor export` (from SQLite) / `import` (into PostgreSQL) carry the batch
-rows (counts, state, callback, times), every job's `batch_id`, and the tenants' batch quotas. Before
-the import commits (and with `--verify-only`) it checks
-each batch's counts against its jobs in the file (unfinished and dead jobs exactly; a finished
-batch may count more completed and cancelled jobs than the file has, as retention removed them)
-and each tenant's open batches against its batch quotas, with the importing deployment's defaults:
-a file over them is refused (`ImportRefused`: the command prints the reason and exits 1), and
-nothing is imported, rather than leaving a tenant over its limits.
-
-**Locks of a whole-batch retry.** Every transition locks a batch last; `retryBatch` locks it first
-on PostgreSQL. It picks the jobs to retry from the batch, and picked without the batch's lock, a
-cancel committing meanwhile left the jobs it cancelled out of the retry (a state no order of the
-two gives; `batch-quota-races.test.ts` found it). The price: a retry can deadlock with a job of the
-same batch that completes while it is a dependency of a dead one; PostgreSQL breaks the deadlock
-and the retry runs again.
-
-## Expiry (job deadlines)
-
-A job can have a deadline to **start** by. It is stored as `jobs.expires_at` (ms since the epoch;
-NULL: none) and, for a relative one, `jobs.expire_after_ms` (the duration it is counted from). No
-attempt starts at or after it; an attempt already running is never interrupted (that is
-`timeoutMs`).
-
-**States.** `expired` is terminal, like `completed`, `dead` and `cancelled`: the job frees its
-unique key, counts toward no quota, and is a failure for its dependents (`fail`: cancelled,
-`terminatedBy` naming it; `ignore`: released, and left out of what they see; `continue`: released,
-seeing it as `expired`). In a flow the verdict is `flow.failed` with reason `cancelled` and the
-expired job as `jobId` (`flow_events.reason` keeps its two values).
-
-**When a relative deadline counts from.** Every transition that makes a job runnable sets
-`expires_at` in the same statement, so a job is never waiting or delayed without its deadline:
-
-| The job becomes runnable | `expires_at` is |
-| --- | --- |
-| inserted waiting | its creation + duration (a run time in the past doesn't count) |
-| inserted delayed | its run time + duration |
-| its last dependency settles | that moment (or its run time, if later) + duration |
-| a retry after a failed attempt (`fail`, the reaper) | the retry's run time + duration |
-| a released lease, a manual retry | that moment + duration |
-| blocked (inserted, revived by a retry) | NULL: no deadline yet, so a blocked job whose dependencies never finish never expires |
-
-An absolute `expiresAt` never moves. A queue's `defaultExpireAfterMs` is copied onto each job
-enqueued without its own (`expireAfterMs: 0` turns it off), so changing it never changes queued jobs.
-
-**The claim refuses it.** Both the statement that picks the next job and the one that makes it
-active check `expires_at IS NULL OR expires_at > now`: an overdue job is never claimed, whether or
-not the sweep has run.
-
-**The sweep.** `Store.expireOverdue` (run by `Maintenance` every second, 500 a pass, a fair share
-per tenant) finds overdue waiting and delayed jobs through `idx_jobs_expiring` (`tenant_id,
-expires_at, id` where the job could still be claimed and has a deadline), marks them expired, writes
-a history row and one `job.expired` event each, and settles their dependents, in one transaction.
-PostgreSQL picks them `FOR UPDATE SKIP LOCKED`, then updates them by id: a job a claim holds is
-left to the claim. The sweep across tenants reads the tenant list from the registry and checks
-each tenant is active in the statements themselves; it writes no audit entries.
-
-**Retry.** A dead, cancelled or expired job can be retried: back to waiting (or blocked), attempts
-reset, dependents cancelled because of it revived. A relative deadline counts again; an absolute
-one that has passed is refused unless the retry gives a new `expireAfterMs` or `expiresAt`. A
-retry is refused, changing nothing, while a newer job holds its unique key or when the tenant's
-`maxUnfinishedJobs` is full.
-
-**Retention.** The janitor deletes expired jobs after `CONVEYOR_RETENTION_MS` like completed and
-cancelled ones (`idx_jobs_finished` covers the three), not while a dependent is unfinished; the
-deletion records no event, and the job's `job.expired` stays in the event log until the log's own
-retention.
-
-**Tenants, audit, metrics.** Every deadline statement is its tenant's (the SQL audit classifies
-them `tenant`; none is exempt). A queue's default deadline is one of the settings in a `queue.update`
-entry's `changes` (old and new value), and retrying with a new deadline writes a `job.deadline`
-entry with `details` of the old and new deadline, each in the change's transaction. `conveyor_jobs_expired_total{queue}` is folded from
-`job.expired`; `conveyor_jobs_overdue{queue}` is read at scrape time through `idx_jobs_expiring`.
-
-**Races** (`test/integration/expiry-races.test.ts`, on a real server, each order forced): a claim
-racing the sweep at the deadline ends claimed or expired, never both; a retry racing the janitor
-and a second retry ends with exactly one retry or the deletion; two sweeps give each job one
-`job.expired` and one history row; a retry and an enqueue racing for the last unfinished-job slot
-leave exactly one of them done.
-
-### Bounded work
-
-Counted, never timed, by `test/integration/expiry-bounds.test.ts` at two sizes each (statements on
-both backends, the tenant-status check of each call included; table rows and index entries read on
-PostgreSQL, from PGlite's statistics, with every table analyzed as on a running server):
-
-| Operation | Sizes | SQLite statements | PostgreSQL statements | PostgreSQL rows read | PostgreSQL index entries read |
-| --- | --- | --- | --- | --- | --- |
-| sweep, limit 100 | 1,000 / 10,000 overdue | 504 / 504 | 106 / 106 | 404 / 404 | 600 / 600 |
-| usage view + overdue gauge | 5,000 / 50,000 expired | 10 / 10 | 9 / 9 | 1,003 / 1,003 | 0 / 0 |
-| janitor, batch 100 | 1,000 / 10,000 old expired | 3 / 3 | 3 / 3 | 202 / 202 | 200 / 200 |
-| claim behind overdue jobs not swept yet | 1,000 / 10,000 overdue ahead | 9 / 9 | 6 / 6 | 1,008 / 10,008 | 7 / 7 |
-
-Two of these took work to bound. The sweep used to update its picked rows through a join the
-planner could turn into a scan of every job; it now updates them by id, and history rows look their
-job up by key. The usage view counts expired jobs and jobs with a deadline up to 1,000 each
-(`deadlineCountsCapped: true` past that): an exact count would read every one.
-
-**The claim is not bounded** by the overdue jobs ahead of it: it reads each waiting job it passes
-in (priority, run time) order, and filters out the overdue ones, until it finds one it may take.
-It can't skip them through an index: the claim's order and the deadline are different orders. It
-could be fixed by having the claim expire the overdue jobs it passes (then each would be read once),
-but that changes what a claim does (it would write `job.expired` events, and could come back empty
-with claimable work behind a large backlog), so it wasn't done here. What bounds it in practice is
-the sweep: overdue jobs stay ahead only until it reaches them (500 a second per process running
-maintenance, by default). A burst of many overdue jobs at a queue's head costs each claim up to
-that many rows for the seconds the sweep needs; `expireIntervalMs` and `batchSize` shorten that.
 
 ## Webhook delivery
 
@@ -742,9 +385,7 @@ is created with it, in the same transaction, after the last position given, so a
 only events after its creation (on PostgreSQL, `create` first numbers the events already
 committed). A pass reads each webhook's next events and, in the transaction that moves its cursor
 (`Store.consumeEvents`), writes a pending delivery for each event the webhook subscribes to (its
-event types, its queues and tags; for a flow verdict, any one of the flow's jobs that is in the
-queues and has the tags; tags are matched against the ones the event recorded, see
-[tags.md](tags.md#events-webhooks-and-the-event-stream)): a crash can neither
+event types, its queues; for a flow verdict, any of the flow's jobs' queues): a crash can neither
 skip nor duplicate an event, and of several dispatchers only one holds a cursor at a time. The
 delivery keeps the event's uid, position (`seq`) and ordering key. A disabled webhook's cursor
 moves on without deliveries; deleting a webhook deletes its cursor (and deliveries), so retention
@@ -773,9 +414,8 @@ hold one delivery's lease at the same time. `webhooks-e2e.test.ts` runs it end t
 `conveyor worker`, a receiver) on both backends: one signed delivery per event, retries, and a
 serve killed mid-send whose delivery another serve takes over.
 
-Webhook URLs are checked against private and internal addresses when a webhook is created and
-again at every delivery, on the address connected to (`src/webhooks/address.ts`, `transport.ts`;
-see security.md, "Where deliveries may go"). Only admins can create webhooks.
+There is no SSRF check on webhook URLs (private or internal addresses): only admins can create
+webhooks.
 
 ## Event stream
 
@@ -806,22 +446,15 @@ cumulative when rendered, so increments from any process simply add up.
 
 Webhook delivery latency isn't an event: the dispatcher passes its observation to
 `finishDelivery`, which adds it in the transaction that records the success, and only if it is
-still the delivery's lease holder (a stalled sender records nothing). Bulk actions aren't events
-either: `applyBulk` adds its call's samples (`bulkSamples`: the call by outcome, jobs changed and
-skipped, the apply time) in its own transaction, so a batch is counted once, when it commits; a
-call that fails is counted as `failed` in a transaction of its own after the rollback.
+still the delivery's lease holder (a stalled sender records nothing).
 
 Label cardinality: the store reads the distinct queues already in `metric_samples` in the same
 transaction and gives a new queue its own label only while there are fewer than
 `CONVEYOR_METRICS_MAX_QUEUES`; the rest go to `queue="other"` (`capQueues`). On SQLite this is
 exact (one writer). On PostgreSQL two transactions adding different new queues at once can both
 see room, so the cap can be passed by a few labels; it is a bound on growth, not an exact limit.
-Every other label takes its values from a fixed list (event types; bulk actions, their outcomes
-and skip reasons): never a tag, a filter or an id.
 
-Gauges (queue depth, deliveries, the event log, concurrency groups with a limit) are read from
-the database at scrape time; the group gauges are bounded by `CONVEYOR_METRICS_MAX_GROUPS` and a
-per-group waiting cap (concurrency-groups.md, "Metrics"). A few
+Gauges (queue depth, deliveries, the event log) are read from the database at scrape time. A few
 metrics are the serve process's own: webhook attempts it made and its event streams.
 
 ## Trace context
@@ -950,14 +583,10 @@ in `schema_migrations` with the SHA-256 of their SQL. A SQLite database migrated
 release, which has only `user_version`, gets its history recorded (without applied times) the first
 time a release with the runner opens it.
 
-Both backends are at the same `SCHEMA_VERSION` (40). SQLite has its full history (migrations
-1-40); PostgreSQL starts at a baseline that creates the version-9 schema in one step, and from then
-on every migration is added to both (10: token expiry and rotation; 11: tenants; 12: the event log;
-13-29: fair claiming, retention, batches, the worker registry, job deadlines, see [upgrading.md](upgrading.md);
-30-31: concurrency groups, see [concurrency-groups.md](concurrency-groups.md);
-32: job tags; 33: their indexes; 34: schedule tags; 35: webhook tag filters; 36: archive tags; see
-[tags.md](tags.md); 37: job logs, 38: their per-level counts, 39: their retention and 40: per-tenant
-caps and metrics, see [job-logs.md](job-logs.md); `schema-parity.test.ts` compares the two schemas).
+Both backends are at the same `SCHEMA_VERSION` (12). SQLite has its full history (migrations
+1-12); PostgreSQL starts at a baseline that creates the version-9 schema in one step, and from then
+on every migration is added to both (10: token expiry and rotation; 11: tenants; 12: the event log; `schema-parity.test.ts` compares the two
+schemas).
 
 ### Tenants
 
@@ -1046,9 +675,9 @@ reconcile sweep, due schedules, verdicts and deliveries are still taken oldest f
 `forTenant(id)` returns the one `Conveyor` for that tenant, sharing the system store, clock, events
 and config. A `Worker` belongs to its broker's tenant (`worker.tenantId`, also in its status and
 log lines): it claims only that tenant's jobs, and wakes only for that tenant's queues (in process
-through the events; across processes through the `<tenant>:<queue>` payload). Rate-limit buckets,
-group turns and per-group buckets are keyed by tenant, queue (and group), so two tenants' queues
-and groups of the same name share nothing. Every event names its tenant (jobs, flows, schedules and webhooks carry
+through the events; across processes through the `<tenant>:<queue>` payload). The rate limiter is
+keyed by tenant and queue (`acquire(tenantId, queue)`), so two tenants' queues of the same name
+have separate buckets. Every event names its tenant (jobs, flows, schedules and webhooks carry
 `tenantId`; `queue.paused`/`queue.resumed` and `schedule.fired` have it as an argument;
 `eventTenant(event, args)` reads it), and `events.forTenant(id)` is a view that delivers only that
 tenant's events (the in-process listeners and the metrics' gauges use it; the webhook dispatcher
@@ -1066,7 +695,7 @@ server maps to `403` (`tenant_unavailable`), as it does when a suspension lands 
 under way (the store's gate). Routes declare a tenant scope or `"system"`: a system token is
 `403` on every tenant route, and a tenant token (even `admin`) is `403` on a system route. The
 server then gives the handler the token's tenant's services (`TenantServices`: its `Conveyor`, a
-`Broker`, a `Scheduler`, and `WebhookDispatcher.forTenant`), made
+`Broker` sharing the server's rate limiter, a `Scheduler`, and `WebhookDispatcher.forTenant`), made
 once per tenant. The handlers use nothing else, so another tenant's id is missing the way an id
 that doesn't exist is: the same status and body, from the same code path (the store answers "not
 found" for both). System tokens are created only by the CLI (`tokens create --system`); no route
@@ -1130,15 +759,13 @@ a retry (and the dependents it revives). A schedule at its tenant's job quota sk
 (`fireSchedule` returns `"quota"`) and moves on to its next slot. Claims, completions and the other
 lease calls make no quota checks.
 
-**Audit log.** `audit_log` (tenant, actor kind and token id, action, target id, time, request id,
-and `details`: the values a change of settings changed, as JSON, so far only for group limits, with
-their key and their limit before and after; schema version 14) is written by the store in the same transaction as the change it records: the `TenantStore` and
+**Audit log.** `audit_log` (tenant, actor kind and token id, action, target id, time, request id)
+is written by the store in the same transaction as the change it records: the `TenantStore` and
 `SystemStore` methods that make audited changes take an optional `AuditInput`. The entry is only
 written if something changed (revoking an unknown token writes none), and it rolls back with the
 change (a write refused by a quota leaves none). Callers name the actor: the API a tenant's or the
 system's token (`actorOf`), the CLI `cli`, and code calling the library without one `library`.
-Secrets, signatures and payloads never reach it; it has no column for them (`details` holds limits
-and keys only). The API's and the CLI's audit listings don't show `details` yet. A trigger refuses
+Secrets, signatures and payloads never reach it; it has no column for them. A trigger refuses
 every `UPDATE` on both backends, a CHECK refuses an empty tenant, and a trigger refuses the
 `DELETE` of an entry at or after the retention cutoff: `audit_retention` holds one row whose cutoff
 the sweep moves forward (a trigger keeps it from moving back, or the row from being deleted) in the
@@ -1184,7 +811,6 @@ lock, and every decision that reads and then writes happens under it:
 | --- | --- | --- |
 | A job is leased to one worker at a time | The claim's read and update run in one `BEGIN IMMEDIATE` transaction; no other writer can run in between. | The claim picks the job with `FOR NO KEY UPDATE SKIP LOCKED` (a job another claim is taking is skipped, not waited for) and activates it with an `UPDATE` that repeats `state = 'waiting'`, which PostgreSQL re-checks against the latest row. |
 | Queue concurrency limits | Counting a queue's active jobs and activating one happen under the write lock. | Claims take a per-queue (per tenant) advisory lock: exclusive for a queue with a limit, so counting its active jobs and activating one can't interleave with another claim; shared for a queue without one. |
-| Concurrency group limits | The group's count and the activation happen under the write lock. | A queue with a group limit is claimed under its exclusive advisory lock (like a queue with a concurrency limit), so the group's count and the activation happen with no other claim of the queue in flight. Setting or removing a limit takes the same lock exclusively, so once `setGroupLimit` returns every later claim sees it. |
 | Pause is strict (once `pauseQueue` returns, no claim from that queue commits) | Pausing waits for the write lock, so a claim that read the queue as running has already committed. | Changing a queue's settings takes the queue's advisory lock exclusively, so it waits for every claim holding it (even shared); a later claim reads the queue paused. |
 | Changes to a queue's settings don't undo each other | `updateQueue` reads, merges, checks and writes (only the given columns) in one `BEGIN IMMEDIATE` transaction. | `updateQueue` takes the queue's advisory lock exclusively, reads the row `FOR UPDATE` in a new statement (so it sees the update before it), merges, checks, and writes only the given columns. |
 | A change's events commit with it | The event rows are written inside the change's `BEGIN IMMEDIATE` transaction. | The event rows are written through the change's transaction client, before its function returns. |
@@ -1198,8 +824,7 @@ lock, and every decision that reads and then writes happens under it:
 | A schedule slot fires once; overlap "skip" is atomic | The slot is compared and moved in the same write transaction. | The schedule row is locked `FOR UPDATE` with the slot in the `WHERE`: a second scheduler waits, then finds the slot moved on (stale). The overlap check, the insert and the move happen under that lock. |
 | The promoter and retention don't undo other changes | They select and update under the write lock. | They pick rows in a locking CTE (once; an `IN (subquery ... LIMIT)` can be rescanned per row) and repeat their conditions in the `UPDATE`/`DELETE`; retention re-checks for unfinished dependents in a second statement. |
 | Migrations run once when processes start together | `BEGIN IMMEDIATE`, then the version is read again. | A transaction-scoped advisory lock per schema, then the history is read again. |
-| Idle workers hear about new work | Polling (`pollMs` to `maxPollMs`), plus in-process wake-ups. | `NOTIFY` in the same transaction as the change (delivered only on commit) on a channel per schema, `LISTEN` on one dedicated connection that reconnects and then wakes everything once, because notifications sent while it was down are lost. Polling stays as the fallback. |
-| Job log caps hold exactly; appends to a job take turns; a lease that ended writes no line ([job-logs.md](job-logs.md)) | The append's `INSERT`s run one per line in one `BEGIN IMMEDIATE` transaction, against counters the triggers keep. | The job's row `FOR NO KEY UPDATE` with the lease in the `WHERE` (so every way of ending the lease waits for an append in flight, or the append finds it ended), then the tenant's usage row; one `INSERT` then decides every line against the counters. |
+| Idle workers hear about new work | Polling (`minPollMs` to `maxPollMs`), plus in-process wake-ups. | `NOTIFY` in the same transaction as the change (delivered only on commit) on a channel per schema, `LISTEN` on one dedicated connection that reconnects and then wakes everything once, because notifications sent while it was down are lost. Polling stays as the fallback. |
 | A crashed client can't hold locks forever | A writer's lock ends with its process. | Locks end with the transaction; a session that stays idle inside one for `CONVEYOR_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS` (60 s by default) is ended by the server, which rolls it back. No store transaction waits on anything but the database while open (`transaction-audit.test.ts` checks this); `conveyor import`, which reads its file inside its one transaction, turns the timeout off for it. |
 
 Lock order: parents before children, and several rows of a kind in id order (a dependent is
@@ -1244,7 +869,6 @@ Nothing reads state in one call and then writes by id in another.
 | --- | --- | --- |
 | A job is leased to one worker at a time, however many loops, HTTP workers and processes claim | `claimNext` picks and activates the job in one `BEGIN IMMEDIATE` transaction; the `UPDATE` also requires `state = 'waiting'` | `claim-race.test.ts` (processes), store contract `claimNext`, `worker.test.ts` "runs each job once when its loops claim at the same moment" |
 | A queue's concurrency limit holds across processes, and paused queues are skipped | The limit and the pause are checked inside that transaction; the lock-free pre-check is only a hint | `claim-race.test.ts`, `sqlite-store.test.ts` "claimNext against a claim committed by another process", `broker.test.ts` |
-| A concurrency group never has more active jobs than its limit, and a full group doesn't block its queue | The claim's `UPDATE` activates a job only if its group has room, inside that transaction (the single writer covers every process) | store contract "concurrency groups: keys and limits > claims" (every backend), `postgres-group-races.test.ts` |
 | Only the current lease holder can change a running job (heartbeat, progress, complete, fail, release) | Each `UPDATE` requires `state = 'active' AND lease_token = ?`; no row changed means `LeaseLostError` | `broker-stale-worker.test.ts`, store contract "without the lease" |
 | An expired lease is ended at most once, and only if it is unchanged since the reaper read it: a heartbeat or completion in between wins, and any number of reapers can run | `expireLease` requires the same token and `lease_expires_at`; only a reaper whose update applied logs and emits | `lifecycle-races.test.ts` "a reaper whose expired lease changed", `claim-race.test.ts` "reapers in several processes" |
 | An expired lease is a failed attempt: retried after backoff, dead after `maxAttempts` | The reaper decides from the attempts it read; the decision is valid because the lease (and so the attempt count) is unchanged when its update applies | `maintenance.test.ts` |
@@ -1288,9 +912,11 @@ finishes.
 
 ### Not enforced across processes
 
-- **Wake-ups from other processes need PostgreSQL.** `job.enqueued`, `queue.resumed`, and what
-  frees a held job of a concurrency group (a job with a key leaving `active`, a limit raised or
-  removed), are in-process events. With SQLite, a worker notices work that appears through another process (for
+- **Rate limits are per process.** Each process has its own in-memory token buckets, so N
+  processes can together claim up to N times `rateLimitMax` per interval. A limited queue does
+  not block the other queues in the same claim.
+- **Wake-ups from other processes need PostgreSQL.** `job.enqueued` and `queue.resumed` are
+  in-process events. With SQLite, a worker notices work that appears through another process (for
   example `conveyor enqueue`, or the API of a separate `serve`) only by polling, within `pollMs` to
   `maxPollMs` (5s by default). With PostgreSQL, every change that can make a job claimable sends a
   NOTIFY on the schema's channel (payload: `<tenant>:<queue>`) in its own transaction, so it is delivered

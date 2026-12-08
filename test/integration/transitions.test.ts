@@ -105,7 +105,7 @@ describe("racing transitions: exactly one wins", () => {
       () => conveyor.retry(job.id),
     );
     expect(outcomes.filter((o) => o.ok)).toHaveLength(1);
-    expect((outcomes.find((o) => !o.ok) as { error: Error }).error.message).toMatch(/only dead, cancelled or expired/);
+    expect((outcomes.find((o) => !o.ok) as { error: Error }).error.message).toMatch(/only dead or cancelled/);
     expect((await conveyor.jobEvents(job.id)).filter((e) => e.type === "retried")).toHaveLength(1);
   });
 

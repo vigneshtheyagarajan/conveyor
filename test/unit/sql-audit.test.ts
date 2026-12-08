@@ -41,13 +41,11 @@ describe("the audit catches", () => {
 
   it.each([
     ["postgres", "getJob", "`SELECT * FROM ${this.t.jobs} WHERE id = $1 AND tenant_id = $2`, [id, this.tenantId]", "`SELECT * FROM ${this.t.jobs} WHERE id = $1 AND $2::text IS NOT NULL`, [id, this.tenantId]", "PostgresTenantStore.jobRow#1", "no tenant_id in the statement"],
-    ["postgres", "the claim query", "WHERE c.tenant_id = $6 AND queue = ANY($1::text[]) AND state = 'waiting' AND run_at <= $2", "WHERE $6::text IS NOT NULL AND queue = ANY($1::text[]) AND state = 'waiting' AND run_at <= $2", "PostgresTenantStore.claimNext#4", "not constrained to the tenant: jobs c"], // the pick; the UPDATE still has its own
+    ["postgres", "the claim query", "WHERE tenant_id = $6 AND queue = ANY($1::text[]) AND state = 'waiting' AND run_at <= $2", "WHERE $6::text IS NOT NULL AND queue = ANY($1::text[]) AND state = 'waiting' AND run_at <= $2", "PostgresTenantStore.claimNext#3", "not constrained to the tenant: jobs"], // the pick; the UPDATE still has its own
     ["postgres", "the dependency parent lookup", "SELECT id, state FROM ${this.t.jobs} WHERE id = ANY($1::text[]) AND tenant_id = $2 ORDER BY id FOR SHARE", "SELECT id, state FROM ${this.t.jobs} WHERE id = ANY($1::text[]) AND $2::text IS NOT NULL ORDER BY id FOR SHARE", "PostgresTenantStore.insertBatch#1", "no tenant_id in the statement"],
     ["sqlite", "getJob", 'this.get("SELECT * FROM jobs WHERE id = ? AND tenant_id = ?", id, this.tenantId)', 'this.get("SELECT * FROM jobs WHERE id = ? AND ? IS NOT NULL", id, this.tenantId)', "SqliteTenantStore.jobRow#1", "no tenant_id in the statement"],
-    ["sqlite", "the claim query", "WHERE tenant_id = ? AND queue IN (${placeholders}) AND state = 'waiting' AND run_at <= ?", "WHERE ? IS NOT NULL AND queue IN (${placeholders}) AND state = 'waiting' AND run_at <= ?", "SqliteTenantStore.pickClaimable#1", "not constrained to the tenant: jobs"],
+    ["sqlite", "the claim query", "WHERE tenant_id = ? AND queue IN (${placeholders}) AND state = 'waiting' AND run_at <= ?", "WHERE ? IS NOT NULL AND queue IN (${placeholders}) AND state = 'waiting' AND run_at <= ?", "SqliteTenantStore.pickClaimable#1", "no tenant_id in the statement"],
     ["sqlite", "the dependency parent lookup", 'this.get("SELECT state FROM jobs WHERE id = ? AND tenant_id = ?", d.parentId, this.tenantId)', 'this.get("SELECT state FROM jobs WHERE id = ? AND ? IS NOT NULL", d.parentId, this.tenantId)', "SqliteTenantStore.insertBatch#1", "no tenant_id in the statement"],
-    ["postgres", "the batch counts' update (in the event log's helper)", "WHERE tenant_id = $10 AND id = $11 RETURNING *", "WHERE $10::text IS NOT NULL AND id = $11 RETURNING *", "PgEventLog.moveBatch#1", "no tenant_id in the statement"],
-    ["sqlite", "getBatch", 'this.get("SELECT * FROM batches WHERE id = ? AND tenant_id = ?", batchId, this.tenantId)', 'this.get("SELECT * FROM batches WHERE id = ? AND ? IS NOT NULL", batchId, this.tenantId)', "SqliteTenantStore.batchRow#1", "no tenant_id in the statement"],
   ] as const)("%s: the tenant condition removed from %s", (backend, _what, from, to, at, why) => {
     expect(gapsIn(altered(backend, from, to))).toEqual([`${backend} ${at}: ${why}`]);
   });
@@ -81,8 +79,7 @@ describe("the audit catches", () => {
 
   it("the tenant only in a conditional part of a built statement", () => {
     const srcs = altered("postgres", 'const where: string[] = ["tenant_id = $1"];', 'const where: string[] = [];\n    if (filter.queue) where.push("tenant_id = $1");');
-    // (The listing's statement is in matching(), which listJobs, previews and bulk actions share.)
-    expect(gapsIn(srcs)).toEqual(["postgres PostgresTenantStore.matching#1: tenant_id only in a conditional part"]);
+    expect(gapsIn(srcs)).toEqual(["postgres PostgresTenantStore.listJobs#1: tenant_id only in a conditional part"]);
   });
 
   it("an exemption no statement needs (stale), and a statement whose exemption is gone (a gap)", () => {

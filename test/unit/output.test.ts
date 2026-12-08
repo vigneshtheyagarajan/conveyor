@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cliJson, print, table } from "../../src/cli/output.js";
+import { print, table } from "../../src/cli/output.js";
 
 describe("table", () => {
   it("prints (none) for no rows", () => {
@@ -39,16 +39,5 @@ describe("print", () => {
     print("hello", true);
     print({ a: 1 }, false);
     expect(out).toEqual(["hello\n", '"hello"\n', '{\n  "a": 1\n}\n']);
-  });
-});
-
-describe("cliJson", () => {
-  it("leaves out unset deadlines (a job's null expireAfterMs and expiresAt, a queue's 0 default), and keeps a token's null expiresAt", () => {
-    const job = { id: "j", tenantId: "default", expiresAt: null, expireAfterMs: null, runAt: 1 };
-    expect(JSON.parse(cliJson(job))).toEqual({ id: "j", runAt: 1 });
-    expect(JSON.parse(cliJson({ ...job, expiresAt: 5, expireAfterMs: 4 }))).toEqual({ id: "j", runAt: 1, expiresAt: 5, expireAfterMs: 4 });
-    expect(JSON.parse(cliJson({ name: "q", defaultExpireAfterMs: 0 }))).toEqual({ name: "q" });
-    expect(JSON.parse(cliJson({ name: "q", defaultExpireAfterMs: 9 }))).toEqual({ name: "q", defaultExpireAfterMs: 9 });
-    expect(JSON.parse(cliJson({ id: "t", expiresAt: null, revokedAt: null }))).toEqual({ id: "t", expiresAt: null, revokedAt: null });
   });
 });

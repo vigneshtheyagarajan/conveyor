@@ -1,7 +1,5 @@
-import type { ApiToken, AuditEntry, Batch, Flow, GroupLimit, GroupStatus, Job, LinkedJob, QueueSettings, Schedule, Webhook, WebhookDelivery, WorkerRecord } from "../core/types.js";
+import type { ApiToken, AuditEntry, Flow, Job, LinkedJob, Schedule, Webhook, WebhookDelivery } from "../core/types.js";
 import type { Tenant } from "../core/tenant.js";
-import type { WaitExplanation } from "../core/explain.js";
-import { prunedOf, type JobLogAttempt, type JobLogCaps, type JobLogLine, type JobLogPruned, type JobLogSummary } from "../core/job-logs.js";
 
 const iso = (ms: number | null) => (ms == null ? null : new Date(ms).toISOString());
 
@@ -19,129 +17,18 @@ export function jobView(j: Job) {
     result: j.result,
     lastError: j.lastError,
     uniqueKey: j.uniqueKey,
-    concurrencyKey: j.concurrencyKey,
     scheduleId: j.scheduleId,
     flowId: j.flowId,
     flowKey: j.flowKey,
     terminatedBy: j.terminatedBy,
     timeoutMs: j.timeoutMs,
     runAt: iso(j.runAt),
-    // Only for a job that has a deadline: a job without one looks as it did before deadlines.
-    ...(j.expireAfterMs !== null ? { expireAfterMs: j.expireAfterMs } : {}),
-    ...(j.expiresAt !== null ? { expiresAt: iso(j.expiresAt) } : {}),
     createdAt: iso(j.createdAt),
     startedAt: iso(j.startedAt),
     finishedAt: iso(j.finishedAt),
     workerId: j.workerId,
     leaseExpiresAt: iso(j.leaseExpiresAt),
     traceparent: j.traceparent,
-    // Only when the job has one, as on the job itself.
-    ...(j.group !== undefined ? { group: j.group } : {}),
-    // Only for a job in a batch: every other job is shown as it always was.
-    ...(j.batchId !== null ? { batchId: j.batchId } : {}),
-    // Only for a job that requires labels: a job without them looks as it always did.
-    ...(j.requiredLabels ? { requiredLabels: j.requiredLabels } : {}),
-    tags: j.tags,
-  };
-}
-
-/** A worker of the registry (its tenant left out, as in every tenant route's view). */
-export function workerView(w: WorkerRecord) {
-  return {
-    id: w.id,
-    state: w.state,
-    labels: w.labels,
-    queues: w.queues,
-    name: w.name,
-    version: w.version,
-    host: w.host,
-    concurrency: w.concurrency,
-    registeredAt: iso(w.registeredAt),
-    lastHeartbeatAt: iso(w.lastHeartbeatAt),
-    stateChangedAt: iso(w.stateChangedAt),
-    drainDeadline: iso(w.drainDeadline),
-  };
-}
-
-/**
- * A batch: its state and per-state counts (stored, never counted from its jobs), its callback
- * (queue, name and data; attempts and backoff are internal), and its times.
- */
-export function batchView(b: Batch) {
-  return {
-    id: b.id,
-    name: b.name,
-    metadata: b.metadata,
-    state: b.state,
-    counts: b.counts,
-    total: b.total,
-    callback: b.callback && { queue: b.callback.queue, name: b.callback.name, data: b.callback.data },
-    createdAt: iso(b.createdAt),
-    updatedAt: iso(b.updatedAt),
-    closedAt: iso(b.closedAt),
-    finishedAt: iso(b.finishedAt),
-    cancelledAt: iso(b.cancelledAt),
-  };
-}
-
-/** One group of a queue (GET /v1/queues/:name/groups). */
-export function groupView(g: GroupStatus) {
-  return { ...g, lastServedAt: iso(g.lastServedAt) };
-}
-
-/**
- * A queue's settings (and stats) as the API shows them: defaultExpireAfterMs only when a queue has
- * a default deadline (0: none), so a queue without one looks as it did before deadlines.
- */
-export function queueView<Q extends QueueSettings>(q: Q): Omit<Q, "defaultExpireAfterMs"> & { defaultExpireAfterMs?: number } {
-  const { defaultExpireAfterMs, ...rest } = q;
-  return (defaultExpireAfterMs ?? 0) > 0 ? { ...rest, defaultExpireAfterMs } : rest;
-}
-
-
-/** A job log line: its place in the job's log, its attempt, and what the handler wrote. */
-export function jobLogLineView(l: JobLogLine) {
-  return { seq: l.seq, attempt: l.attempt, level: l.level, message: l.message, fields: l.fields, at: iso(l.at) };
-}
-
-/** What retention removed of a job's log (or of an attempt's), or null. */
-export function jobLogPrunedView(p: JobLogPruned | null) {
-  return p === null ? null : { at: iso(p.at), lines: p.lines, bytes: p.bytes, attempts: p.attempts };
-}
-
-function jobLogAttemptView(a: JobLogAttempt) {
-  return { attempt: a.attempt, jobAttempt: a.jobAttempt, startedAt: iso(a.startedAt), lines: a.lines, levels: a.levels, bytes: a.bytes, dropped: a.dropped, prunedAt: iso(a.prunedAt) };
-}
-
-/**
- * A job's log summary. `lines`, `levels` and `bytes` are what is kept (not pruned); `pruned` is
- * what retention removed (null if nothing); `dropped` counts every attempt's. Each attempt shows
- * what it wrote, and when it was pruned. The bytes used against each cap: the latest attempt's
- * (each attempt has its own cap; 0 once pruned), the job's kept bytes, the tenant's usage. The
- * caps are those the tenant's lines are held to (its own where set, the server's otherwise).
- */
-export function jobLogSummaryView(job: Job, s: JobLogSummary, caps: JobLogCaps) {
-  const kept = s.attempts.filter((a) => a.prunedAt === null);
-  const sum = (rows: JobLogAttempt[], f: (a: JobLogAttempt) => number) => rows.reduce((n, a) => n + f(a), 0);
-  const bytes = sum(kept, (a) => a.bytes);
-  const latest = s.attempts.at(-1);
-  return {
-    jobId: job.id,
-    jobState: job.state,
-    lines: sum(kept, (a) => a.lines),
-    levels: { debug: sum(kept, (a) => a.levels.debug), info: sum(kept, (a) => a.levels.info), warn: sum(kept, (a) => a.levels.warn), error: sum(kept, (a) => a.levels.error) },
-    dropped: sum(s.attempts, (a) => a.dropped),
-    bytes,
-    pruned: jobLogPrunedView(prunedOf(s.attempts)),
-    firstAt: iso(s.firstAt),
-    lastAt: iso(s.lastAt),
-    attempts: s.attempts.map(jobLogAttemptView),
-    caps: {
-      line: { limitBytes: caps.maxLineBytes },
-      attempt: { limitBytes: caps.maxAttemptBytes, usedBytes: latest && latest.prunedAt === null ? latest.bytes : 0 },
-      job: { limitBytes: caps.maxJobBytes, usedBytes: bytes },
-      tenant: { limitBytes: caps.maxTenantBytes, usedBytes: s.tenantBytes },
-    },
   };
 }
 
@@ -222,23 +109,10 @@ export function tokenView(t: ApiToken) {
 }
 
 export function tenantView(t: Tenant) {
-  return { id: t.id, name: t.name, status: t.status, quotas: t.quotas, jobLogCaps: t.jobLogCaps, createdAt: iso(t.createdAt), updatedAt: iso(t.updatedAt) };
+  return { id: t.id, name: t.name, status: t.status, quotas: t.quotas, createdAt: iso(t.createdAt), updatedAt: iso(t.updatedAt) };
 }
 
-/**
- * An audit entry: ids only (token id, never a secret; no bodies), and the values a change of
- * settings changed (`detail`: a group limit's key and its limit before and after; null otherwise).
- */
+/** An audit entry: ids only (token id, never a secret; no bodies). */
 export function auditView(e: AuditEntry) {
-  return { id: e.id, tenantId: e.tenantId, actor: e.actor, action: e.action, targetId: e.targetId, at: iso(e.at), requestId: e.requestId, ...(e.changes ? { changes: e.changes } : {}), ...(e.details != null ? { details: e.details } : {}) };
-}
-
-/** Why a job hasn't started (core/explain.ts), with its time as ISO-8601. */
-export function explanationView(e: WaitExplanation) {
-  return { ...e, checkedAt: iso(e.checkedAt) };
-}
-
-/** A concurrency group's limit (its tenant is the token's: left out, like the other views). */
-export function groupLimitView(l: GroupLimit) {
-  return { queue: l.queue, concurrencyKey: l.concurrencyKey, limit: l.limit, createdAt: iso(l.createdAt), updatedAt: iso(l.updatedAt) };
+  return { id: e.id, tenantId: e.tenantId, actor: e.actor, action: e.action, targetId: e.targetId, at: iso(e.at), requestId: e.requestId };
 }

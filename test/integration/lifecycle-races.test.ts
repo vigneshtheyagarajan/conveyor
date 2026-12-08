@@ -202,7 +202,7 @@ describe("retry", () => {
     expect(results.map((r) => r.status).toSorted()).toEqual(["fulfilled", "rejected"]);
     const refused = results.find((r) => r.status === "rejected") as PromiseRejectedResult;
     expect(refused.reason).toBeInstanceOf(ConflictError);
-    expect(refused.reason.message).toBe("only dead, cancelled or expired jobs can be retried (job is waiting)");
+    expect(refused.reason.message).toBe("only dead or cancelled jobs can be retried (job is waiting)");
     expect(await events(job.id, "retried")).toHaveLength(1);
   });
 

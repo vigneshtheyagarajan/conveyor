@@ -6,7 +6,6 @@ import {
   LeaseLostError,
   NotFoundError,
   QueuePausedError,
-  RateLimitedError,
   UnauthorizedError,
   UnrecoverableError,
   ValidationError,
@@ -27,13 +26,6 @@ describe("errors", () => {
     expect(err.code).toBe(code);
     expect(err.name).toBe(name);
     expect(err.message).toBe(message);
-  });
-
-  it("RateLimitedError is rate_limited, naming the limit, its rate and when to try again (the 429's body)", () => {
-    const e = new RateLimitedError("jobLogReadsPerSecond", 50, 20);
-    expect(e).toBeInstanceOf(ConveyorError);
-    expect([e.code, e.name, e.message]).toEqual(["rate_limited", "RateLimitedError", "too many requests: jobLogReadsPerSecond is 50 a second per tenant; try again in 20 ms"]);
-    expect(e.details()).toEqual({ limit: "jobLogReadsPerSecond", perSecond: 50, retryAfterMs: 20 });
   });
 
   it("allows custom messages for auth errors", () => {

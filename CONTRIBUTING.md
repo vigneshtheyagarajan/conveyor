@@ -31,8 +31,7 @@ so a `CONVEYOR_DATABASE_URL` you use for your own work doesn't change what the t
 and prints the URL. Each test uses its own schema, dropped afterwards. With the URL set,
 `test/integration/postgres-races.test.ts` runs races between separate connections, 50 rounds each
 (`CONVEYOR_RACE_ROUNDS` changes that). Every lock in `PostgresStore` has a race there that fails
-without it; keep it that way when adding one. Job logs' locks have theirs in
-`test/integration/job-log-races.test.ts` (30 rounds by default).
+without it; keep it that way when adding one.
 
 ## Guidelines
 

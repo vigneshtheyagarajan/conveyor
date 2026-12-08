@@ -107,19 +107,19 @@ describe.each(specs)("tenant guards: $name", (spec) => {
   it("quotas: each limited write is refused past its limit (nothing stored), null is unlimited, and usage counts", async () => {
     await store.insertTenant({ id: ACME, name: "acme", status: "active", createdAt: T, updatedAt: T, quotas: { maxUnfinishedJobs: 1, maxSchedules: 1, maxWebhooks: 1, maxTokens: 1 } });
     const v = store.forTenant(ACME);
-    const job = (id: string) => ({ tenantId: ACME, id, queue: "q", name: "x", payload: null, state: "waiting" as const, priority: 0, attempts: 0, maxAttempts: 1, backoff: null, timeoutMs: 0, runAt: T, expiresAt: null, expireAfterMs: null, createdAt: T, updatedAt: T, startedAt: null, finishedAt: null, workerId: null, leaseToken: null, leaseExpiresAt: null, progress: 0, result: null, lastError: null, uniqueKey: null, scheduleId: null, flowId: null, flowKey: null, terminatedBy: null, traceparent: null, batchId: null, concurrencyKey: null, tags: [] });
+    const job = (id: string) => ({ tenantId: ACME, id, queue: "q", name: "x", payload: null, state: "waiting" as const, priority: 0, attempts: 0, maxAttempts: 1, backoff: null, timeoutMs: 0, runAt: T, createdAt: T, updatedAt: T, startedAt: null, finishedAt: null, workerId: null, leaseToken: null, leaseExpiresAt: null, progress: 0, result: null, lastError: null, uniqueKey: null, scheduleId: null, flowId: null, flowKey: null, terminatedBy: null, traceparent: null });
     await v.insertJob(job("j1"));
     await expect(v.insertJob(job("j2"))).rejects.toThrow(new QuotaExceededError("maxUnfinishedJobs", 1));
     await expect(v.insertJobs([job("j3")], [])).rejects.toThrow(QuotaExceededError);
     expect(await v.getJob("j2")).toBeUndefined();
-    const s = { tenantId: ACME, id: "s1", name: "s1", queue: "q", jobName: "x", payload: null, cron: "* * * * *", timezone: "UTC", enabled: true, overlap: "allow" as const, concurrencyKey: null, nextRunAt: T, lastRunAt: null, lastJobId: null, createdAt: T, updatedAt: T, tags: [] };
+    const s = { tenantId: ACME, id: "s1", name: "s1", queue: "q", jobName: "x", payload: null, cron: "* * * * *", timezone: "UTC", enabled: true, overlap: "allow" as const, nextRunAt: T, lastRunAt: null, lastJobId: null, createdAt: T, updatedAt: T };
     await v.insertSchedule(s);
     await expect(v.insertSchedule({ ...s, id: "s2", name: "s2" })).rejects.toThrow(new QuotaExceededError("maxSchedules", 1));
     await createToken(v, "a", ["admin"], T);
     await expect(createToken(v, "b", ["admin"], T)).rejects.toThrow(new QuotaExceededError("maxTokens", 1));
-    expect(await v.usage(T)).toEqual({ unfinishedJobs: 1, schedules: 1, webhooks: 0, tokens: 1, enqueuesLastMinute: 1, openBatches: 0, largestOpenBatch: 0, workers: 0 });
+    expect(await v.usage(T)).toEqual({ unfinishedJobs: 1, schedules: 1, webhooks: 0, tokens: 1, enqueuesLastMinute: 1 });
     const updated = await store.updateTenant(ACME, { quotas: { maxUnfinishedJobs: null } }, T + 1);
-    expect(updated?.quotas).toEqual({ maxUnfinishedJobs: null, maxSchedules: 1, maxWebhooks: 1, maxTokens: 1, maxEnqueuePerMinute: null, maxOpenBatches: null, maxJobsPerBatch: null, maxWorkers: null, maxLabelsPerJob: null });
+    expect(updated?.quotas).toEqual({ maxUnfinishedJobs: null, maxSchedules: 1, maxWebhooks: 1, maxTokens: 1, maxEnqueuePerMinute: null });
     await v.insertJob(job("j2"));
     expect(await store.tenantUsage(ACME, T)).toMatchObject({ unfinishedJobs: 2 });
     expect(await store.updateTenant(tenantId("nobody"), { status: "suspended" }, T)).toBeUndefined();
@@ -277,13 +277,6 @@ async function workload(store: Store, tenant: TenantId, clock: ManualClock): Pro
   await scheduler.tick();
   await scheduler.update(schedule.id, { enabled: false });
   await maintenance.reconcile();
-  // Concurrency groups: a job with a key, and its group's limit set, changed, and another set and
-  // removed. (Before the last delivery pass: the enqueue records an event.)
-  await conveyor.enqueue({ queue: "grouped", name: "x", concurrencyKey: "customer:1" });
-  await conveyor.setGroupLimit("grouped", "customer:1", 2);
-  await conveyor.setGroupLimit("grouped", "customer:1", 3);
-  await conveyor.setGroupLimit("grouped", "customer:2", 1);
-  expect(await conveyor.deleteGroupLimit("grouped", "customer:2")).toBeDefined();
   // Every event of this tenant delivered before the next tenant's turn (a pass delivers every tenant's events, so what is left over would be delivered, and counted, in the next one).
   await store.sequenceEvents(1000);
   await dispatcher.fanOut();

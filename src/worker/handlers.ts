@@ -2,7 +2,6 @@ import type { Job } from "../core/types.js";
 import type { Logger } from "../core/logger.js";
 import type { DependencyResult } from "../core/dependencies.js";
 import type { Json } from "../util/json.js";
-import type { JobLog } from "./job-log-writer.js";
 
 export interface JobContext<P = Json> {
   job: Job & { payload: P };
@@ -13,18 +12,7 @@ export interface JobContext<P = Json> {
    * happens to a handler that doesn't.
    */
   signal: AbortSignal;
-  /** The worker's own logger (its output, with the job's fields). Not stored with the job. */
   logger: Logger;
-  /**
-   * The job's log, stored with the job and this attempt (docs/job-logs.md): `log(message,
-   * fields?)` at info, or `log.debug/info/warn/error(message, fields?)`. Fields are a small flat
-   * object (at most 16; strings, numbers, booleans, null). Returns at once: lines are written in
-   * the background, in batches, and what is left when the handler returns or throws is written
-   * before the job's result is recorded. Never throws. Prints nothing. Called after the handler
-   * returned, or after the lease was lost, it does nothing. Lines past the caps, or past what a run
-   * may hold in memory, are dropped and counted (the attempt's `dropped`).
-   */
-  log: JobLog;
   /** Report progress between 0 and 1. */
   progress(value: number): Promise<void>;
   /** Extend the lease immediately (normally done automatically). */

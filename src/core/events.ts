@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
-import type { GroupLimit, BatchEventName, BatchFinish, BatchRetried, FlowOutcome, Job, JobState, WorkerEventType, WorkerRecord } from "./types.js";
-import type { TenantId, TenantJobLogCaps } from "./tenant.js";
+import type { FlowOutcome, Job, JobState } from "./types.js";
+import type { TenantId } from "./tenant.js";
 
 export interface ConveyorEvents {
   "job.enqueued": [job: Job];
@@ -16,21 +16,12 @@ export interface ConveyorEvents {
    */
   "job.unblocked": [job: Job, blockedMs: number];
   "job.reaped": [job: Job];
-  /**
-   * A running job went back to waiting: handed back by its worker without using an attempt (e.g.
-   * it shut down), or taken from its worker by the maintenance sweep (the attempt counts; the
-   * logged event's data has the reason: "worker_stale", or "drain_deadline" for a worker that had
-   * not finished draining by its deadline).
-   */
+  /** A running job was handed back without using an attempt (e.g. its worker shut down). */
   "job.released": [job: Job, workerId: string | null];
   /** A delayed job's run time came: it is waiting now. */
   "job.promoted": [job: Job];
-  /** A waiting or delayed job's deadline passed before it started: it is expired and will never run. */
-  "job.expired": [job: Job];
   /** In-process only: never written to the event log (progress changes too often for that). */
   "job.progress": [job: Job, progress: number];
-  /** Tags were added to or removed from a job (its state is unchanged): the job with its new tags. */
-  "job.tags_changed": [job: Job, added: string[], removed: string[]];
   "queue.paused": [queue: string, tenantId: TenantId];
   "queue.resumed": [queue: string, tenantId: TenantId];
   "schedule.fired": [scheduleId: string, jobId: string, tenantId: TenantId];
@@ -40,50 +31,18 @@ export interface ConveyorEvents {
    */
   "flow.completed": [outcome: FlowOutcome];
   "flow.failed": [outcome: FlowOutcome];
-  /**
-   * A batch finished (once per finish: a batch reopened by a retry and finished again has a new
-   * one), recorded in the transaction that finished it, with its callback job if it has one.
-   */
-  "batch.completed": [finish: BatchFinish];
-  "batch.failed": [finish: BatchFinish];
-  "batch.cancelled": [finish: BatchFinish];
-  /** A batch's dead and cancelled jobs were retried at once (retryBatch): it runs again. */
-  "batch.retried": [retry: BatchRetried];
-  /** A worker registered (or registered again). */
-  "worker.registered": [worker: WorkerRecord];
-  /** An operator drained a worker: it takes no new work. */
-  "worker.draining": [worker: WorkerRecord];
-  /** A draining worker was put back in service. */
-  "worker.resumed": [worker: WorkerRecord];
-  /** A worker sent no heartbeat within workerTimeoutMs (its running jobs are taken back). */
-  "worker.stale": [worker: WorkerRecord];
-  /** A drained worker left: its jobs had finished, or its drain deadline had passed. */
-  "worker.left": [worker: WorkerRecord];
-  /**
-   * A concurrency group's limit was set or changed: the limit as it is now, and the group's limit
-   * before (null: it had none).
-   */
-  "group.limit_set": [limit: GroupLimit, previousLimit: number | null];
-  /** A concurrency group's limit was removed (the group is unlimited now): the limit it had. */
-  "group.limit_removed": [limit: GroupLimit];
-  /** A tenant's own job log caps changed (null: the server's setting). Not delivered to webhooks. */
-  "tenant.log_caps": [tenantId: TenantId, caps: TenantJobLogCaps, before: TenantJobLogCaps];
 }
 
 export type EventName = keyof ConveyorEvents;
 
-/** Why the maintenance sweep took a running job from its worker. */
-export type WorkerReleaseReason = "worker_stale" | "drain_deadline";
-
 /**
  * The tenant an event is about. Every event carries it: job events in their job, flow events in
- * their verdict, group events in their limit, queue and schedule events as their last argument.
+ * their verdict, queue and schedule events as their last argument.
  */
 export function eventTenant<E extends EventName>(event: E, args: ConveyorEvents[E]): TenantId {
   const a = args as unknown[];
   if (event === "queue.paused" || event === "queue.resumed") return a[1] as TenantId;
   if (event === "schedule.fired") return a[2] as TenantId;
-  if (event === "tenant.log_caps") return a[0] as TenantId;
   return (a[0] as { tenantId: TenantId }).tenantId;
 }
 
@@ -162,24 +121,15 @@ export class EventBus {
  * job.progress is recorded.
  */
 export type DomainEvent =
-  | (JobEventBase & { type: "job.enqueued" | "job.completed" | "job.cancelled" | "job.reaped" | "job.promoted" | "job.expired" })
-  | (JobEventBase & { type: "job.claimed"; workerId: string; /** Priority aging: taken because it had aged (docs/fairness.md); absent otherwise. */ aged?: true })
-  | (JobEventBase & { type: "job.released"; workerId: string | null; reason?: WorkerReleaseReason })
-  | (JobEventBase & { type: "job.failed"; error: string })
-  /** `reason`: the job died because the worker sweep took it from its worker (out of attempts). */
-  | (JobEventBase & { type: "job.dead"; error: string; reason?: WorkerReleaseReason })
+  | (JobEventBase & { type: "job.enqueued" | "job.completed" | "job.cancelled" | "job.reaped" | "job.promoted" })
+  | (JobEventBase & { type: "job.claimed"; workerId: string })
+  | (JobEventBase & { type: "job.released"; workerId: string | null })
+  | (JobEventBase & { type: "job.failed" | "job.dead"; error: string })
   | (JobEventBase & { type: "job.retrying"; error: string; delayMs: number })
   | (JobEventBase & { type: "job.unblocked"; blockedMs: number })
-  | (JobEventBase & { type: "job.tags_changed"; added: string[]; removed: string[] })
   | { type: "queue.paused" | "queue.resumed"; queue: string; tenantId: TenantId; at: number }
   | { type: "schedule.fired"; scheduleId: string; job: Job; at: number }
-  | { type: "flow.completed" | "flow.failed"; outcome: FlowOutcome; at: number }
-  | { type: BatchEventName; batch: BatchFinish; at: number }
-  | { type: "batch.retried"; retry: BatchRetried; at: number }
-  | { type: WorkerEventType; worker: WorkerRecord; at: number }
-  | { type: "group.limit_set"; limit: GroupLimit; previous: number | null; at: number }
-  | { type: "group.limit_removed"; limit: GroupLimit; at: number }
-  | { type: "tenant.log_caps"; tenantId: TenantId; caps: TenantJobLogCaps; before: TenantJobLogCaps; at: number };
+  | { type: "flow.completed" | "flow.failed"; outcome: FlowOutcome; at: number };
 
 /** Job events (DomainEvent) with what each one adds to the job: see eventRow for their data. */
 export type JobDomainEvent = Extract<DomainEvent, { job: Job; from: unknown }>;
@@ -228,8 +178,6 @@ export function busArgs(event: DomainEvent): unknown[] {
       return [event.job, event.error, event.delayMs];
     case "job.unblocked":
       return [event.job, event.blockedMs];
-    case "job.tags_changed":
-      return [event.job, event.added, event.removed];
     case "queue.paused":
     case "queue.resumed":
       return [event.queue, event.tenantId];
@@ -238,31 +186,10 @@ export function busArgs(event: DomainEvent): unknown[] {
     case "flow.completed":
     case "flow.failed":
       return [event.outcome];
-    case "batch.completed":
-    case "batch.failed":
-    case "batch.cancelled":
-      return [event.batch];
-    case "batch.retried":
-      return [event.retry];
-    case "worker.registered":
-    case "worker.draining":
-    case "worker.resumed":
-    case "worker.stale":
-    case "worker.left":
-      return [event.worker];
-    case "group.limit_set":
-      return [event.limit, event.previous];
-    case "group.limit_removed":
-      return [event.limit];
-    case "tenant.log_caps":
-      return [event.tenantId, event.caps, event.before];
     default:
       return [event.job];
   }
 }
-
-/** The worker events, in their order of a worker's life. */
-export const WORKER_EVENTS = ["worker.registered", "worker.draining", "worker.resumed", "worker.stale", "worker.left"] as const satisfies readonly WorkerEventType[];
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
   return typeof (value as PromiseLike<unknown> | null)?.then === "function";
@@ -280,26 +207,12 @@ export const ALL_EVENTS: EventName[] = [
   "job.reaped",
   "job.released",
   "job.promoted",
-  "job.expired",
   "job.progress",
-  "job.tags_changed",
   "queue.paused",
   "queue.resumed",
   "schedule.fired",
   "flow.completed",
   "flow.failed",
-  "batch.completed",
-  "batch.failed",
-  "batch.cancelled",
-  "batch.retried",
-  "worker.registered",
-  "worker.draining",
-  "worker.resumed",
-  "worker.stale",
-  "worker.left",
-  "group.limit_set",
-  "group.limit_removed",
-  "tenant.log_caps",
 ];
 
 /** The tenant a domain event is about: its job's, its verdict's, or (queue events) its own. */
@@ -307,26 +220,10 @@ export function domainEventTenant(event: DomainEvent): TenantId {
   switch (event.type) {
     case "queue.paused":
     case "queue.resumed":
-    case "tenant.log_caps":
       return event.tenantId;
     case "flow.completed":
     case "flow.failed":
       return event.outcome.tenantId;
-    case "batch.completed":
-    case "batch.failed":
-    case "batch.cancelled":
-      return event.batch.tenantId;
-    case "batch.retried":
-      return event.retry.tenantId;
-    case "worker.registered":
-    case "worker.draining":
-    case "worker.resumed":
-    case "worker.stale":
-    case "worker.left":
-      return event.worker.tenantId;
-    case "group.limit_set":
-    case "group.limit_removed":
-      return event.limit.tenantId;
     default:
       return event.job.tenantId;
   }

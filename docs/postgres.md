@@ -47,7 +47,7 @@ The other settings (`CONVEYOR_LEASE_MS` and so on, in the README) mean the same 
 ## Migrations
 
 Both backends record every applied migration, with the SHA-256 of its SQL, in the schema's
-`schema_migrations` table, and share one schema version (40 today).
+`schema_migrations` table, and share one schema version (12 today).
 
 ```bash
 conveyor migrate              # apply what is pending
@@ -80,23 +80,15 @@ CONVEYOR_DATABASE_URL=postgres://... conveyor import conveyor.jsonl
 ```
 
 What moves: jobs in every state (blocked ones too) with their history, dependencies and flows,
-flow verdicts, batches (their counts, state and callback, and each job's batch), queues, schedules,
-webhooks, webhook deliveries and API tokens. Ids, timestamps,
+flow verdicts, queues, schedules, webhooks, webhook deliveries and API tokens. Ids, timestamps,
 attempts, unique keys, leases and schedules' next run times are kept exactly; new history
 entries are numbered after the highest imported one. A flow that was half done carries on where
-it was, and a schedule fires its next slot. Job deadlines move as stored (`expires_at`,
-`expire_after_ms`, expired jobs, queues' `default_expire_after_ms`, audit entries' `details`); a
-job whose deadline passed before the import arrives waiting (or delayed) as it was, the claim
-refuses it, and the first sweep expires it.
+it was, and a schedule fires its next slot.
 
 How it checks itself:
 
 - `import` refuses a schema that isn't empty, and an export of another schema version (migrate
   the SQLite database first, then export again).
-- It refuses deadline data Conveyor can't have written (an expired job without a deadline or with
-  a worker; a relative deadline not after the run time of a waiting or delayed job, missing, or
-  already counted on a blocked one; a negative or fractional `expire_after_ms`; a queue default
-  below 0; audit details that aren't JSON), naming the row, and imports nothing.
 - Everything is written in one transaction, with every table locked against other writers. Any
   failure part-way (a damaged or truncated file, a row PostgreSQL can't store) rolls it all back:
   the target stays empty.
@@ -104,12 +96,6 @@ How it checks itself:
   content with the export's (computed from the source while exporting). It prints the comparison
   and exits 1, rolling back, on any difference. `conveyor import <file> --verify-only` compares
   again later, changing nothing.
-- Before committing it also checks the batches: each batch's counts against its jobs in the file
-  (exactly for unfinished and dead jobs; a finished batch may count more completed and cancelled
-  jobs than remain, as retention removed them), and each tenant's open batches against its batch
-  quotas (its own, or this deployment's `CONVEYOR_DEFAULT_MAX_OPEN_BATCHES` /
-  `CONVEYOR_DEFAULT_MAX_JOBS_PER_BATCH`). Either problem refuses the file, naming the batch or
-  tenant, and nothing is imported (exit 1).
 - Both steps stream: memory stays nearly flat however big the database is (see Benchmarks).
 
 **Stop the workers first.** A job that was active when exported keeps its lease on PostgreSQL.
@@ -119,30 +105,10 @@ backoff (the attempt counts), or goes to dead if it has no attempts left. Nothin
 attempt is used and the job runs again. `export` and `import` both say how many such jobs there
 were.
 
-**Workers and labels.** Jobs keep their required labels, and tenants their worker quotas
-(`maxWorkers`, `maxLabelsPerJob`). The worker registry doesn't move: its rows are processes of the
-old database, which can't reach the new one. The imported tenants have no worker until the workers,
-started against PostgreSQL, register there; until then their waiting jobs that require labels
-wait (`conveyor unroutable` lists them), and jobs requiring none are claimed by any worker as
-usual. A job's `workerId` (and the audit log's and event log's worker entries) are kept, as
-history. The worker retention (`CONVEYOR_WORKER_RETENTION_MS`) is a setting of each deployment,
-not data: the export records the old one, and `import` says so if the new deployment's differs.
-The import refuses, importing nothing:
-
-- a job whose labels break the rules (more than 32, invalid characters or length, unsorted or
-  duplicated, an empty list): a file edited, or a database written by other means;
-- a job with more labels than its tenant's `maxLabelsPerJob` (the tenant's own quota, or the new
-  deployment's `CONVEYOR_MAX_LABELS_PER_JOB` for a tenant without one): raise the quota and import
-  again;
-- a tenant quota out of range (`maxLabelsPerJob` above 32, a negative `maxWorkers`);
-- a target schema with workers registered (a worker started against it too early): they would
-  count against the imported tenants' `maxWorkers`, and could claim jobs mid-import. Stop them,
-  drop and recreate the schema, and import again.
-
 **Rows PostgreSQL can't store fail loudly.** SQLite accepts values PostgreSQL doesn't: times with a
 fraction of a millisecond (written by releases before times were rounded), text containing NUL
 characters (error messages, before they were cleaned). The import stops at the first such row,
-naming the table and the rows it was inserting, and rolls back. Fix those rows in the SQLite database
+naming the table and the rows of the batch, and rolls back. Fix those rows in the SQLite database
 (round the times, replace the NULs) and export again.
 
 ## Wake-ups: LISTEN/NOTIFY
@@ -171,9 +137,7 @@ uses transaction-scoped advisory locks and `SET LOCAL`, and no named prepared st
 
 ## Trade-offs
 
-- **Rate limits, group limits and aging hold across every process** (docs/fairness.md). A claim
-  on a queue that uses them, or that has grouped jobs waiting, takes that queue's advisory lock
-  exclusively: such claims run one at a time.
+- **Rate limits are per process**, as on SQLite: a rate limit of N per interval is N per process.
   Metrics and webhooks come from the event log, so they see every process's changes; every `serve`
   shows the same job metrics (don't `sum()` them across serves).
 - **Clocks must be in sync.** Lease expiry, run times and schedule slots compare times taken by

@@ -43,11 +43,8 @@ their settings, schedules, webhooks (URLs and secrets), API tokens, quotas and a
   reads a row and discards it. Job ids are time-ordered (they reveal when a job was created), not
   secret.
 - **Noisy neighbours.** Tenants share the database, its connections and its locks. Quotas bound
-  stored rows and enqueue rates, and promotion and retention take a fair share per tenant. Bulk
-  calls and event streams have a per-tenant limit in each process. CPU, I/O, claims, the reaper,
-  the other sweeps and list queries are not partitioned: a filter that reads many jobs to find few
-  costs what it costs, up to PostgreSQL's statement timeout (see
-  [tags.md](tags.md#abuse-and-limits)).
+  stored rows and enqueue rates, and promotion and retention take a fair share per tenant. CPU, I/O,
+  claims, the reaper and the other sweeps are not partitioned.
 - **Data at rest.** Payloads, results and webhook secrets are stored as given, unencrypted. Token
   secrets are stored only as SHA-256 hashes. Exports (`conveyor export`) contain every tenant's
   data, webhook secrets and token hashes; the file is created with mode 0600.
@@ -82,11 +79,11 @@ Secrets start with `cvy_`. Scopes:
 
 | Scope | Allows |
 | --- | --- |
-| `jobs:read` | reading jobs (and their logs), flows, queues, schedules, usage, registered workers, unroutable jobs, concurrency group limits and what full groups hold back, and why a job hasn't started (`/v1/jobs/:id/explain`) |
+| `jobs:read` | reading jobs, flows, queues, schedules, usage |
 | `jobs:write` | enqueueing, cancelling and retrying jobs and flows, triggering schedules |
-| `workers` | the lease protocol (`/v1/leases`, heartbeat, progress, complete, fail, release, and a job's log lines: `POST /v1/jobs/:id/logs`), and registering a worker and its registry heartbeat (`POST /v1/workers`, `/v1/workers/:id/heartbeat`). The registry trusts the labels a worker gives: a token with this scope can register any labels in its tenant |
+| `workers` | the lease protocol (`/v1/leases`, heartbeat, progress, complete, fail, release) |
 | `metrics` | `GET /metrics` |
-| `admin` | all of the above, plus queue settings, concurrency group limits (set, remove), schedules, webhooks, tokens, draining and resuming workers, and the tenant's audit log |
+| `admin` | all of the above, plus queue settings, schedules, webhooks, tokens and the tenant's audit log |
 
 **System tokens** belong to no tenant and have no scopes. They manage tenants (`/v1/tenants`:
 create, list, suspend, resume, quotas, usage), mint tenant tokens, and read the whole audit log.
@@ -159,23 +156,13 @@ log; any other value is replaced by a generated id.
 | queue, job and schedule names | 1-128 of `A-Z a-z 0-9 _ . : -`, starting with a letter or digit |
 | tenant ids | 1-63 of `a-z 0-9 _ -`, starting with a letter or digit |
 | bulk enqueue, flow jobs, dependencies per job | 1000 each |
-| job and schedule tags | 10 per job (or schedule), each 1-64 of `A-Z a-z 0-9 _ . : -`, starting with a letter or digit |
-| tags in a filter (`GET /v1/jobs?tags=`, bulk actions, a webhook's `tags`, `GET /v1/events?tags=`) | 5 |
-| jobs changed by one bulk action call (`limit`) | 1-500 (default 100), dependents included; a filter with no condition needs `all: true` |
-| bulk preview | counts up to 10000 ("more than" beyond), shows at most 100 jobs |
-| bulk calls (previews and batches) | `CONVEYOR_BULK_MAX_CALLS_PER_MINUTE` (60) per tenant per minute, per process (429 `limit_exceeded`, `Retry-After`) |
-| changes of one job's tags | 100 (`MAX_TAG_CHANGES_PER_JOB`; 429 `limit_exceeded` from then on) |
-| event streams | `CONVEYOR_STREAM_MAX_CONNECTIONS` (100) per process (503), `CONVEYOR_STREAM_MAX_PER_TENANT` (50) of them per tenant (429) |
 | queues per claim | 1-100 |
-| concurrency keys (jobs, schedules, group limits, the job list filter) | 1-256 characters, no NUL |
-| a group's `limit` | a whole number from 1 to 2^53 - 1 |
-| held-back view (`/v1/queues/:name/held`) | at most 500 groups (`limit`), each counted up to 100,000 waiting jobs (`countCap`) |
 | webhook queues, URL length | 100, 2048 characters |
 | page size | 500 |
 
 ## Cursors
 
-List cursors (`nextCursor` of `/v1/jobs`, `/dependencies`, `/dependents`, `/logs`, `/v1/group-limits` and `/v1/audit`) are
+List cursors (`nextCursor` of `/v1/jobs`, `/dependencies`, `/dependents` and `/v1/audit`) are
 opaque and signed with HMAC-SHA256. They are bound to the caller (a tenant, or the system), the
 list and its filters. A cursor from another tenant, another list, other filters, an edited cursor
 or a raw id gets `400`. The key is `CONVEYOR_CURSOR_SECRET` (at least 32 characters). Without it,
@@ -201,23 +188,16 @@ tokens.
 
 ## Audit log
 
-Recorded: token create, rotate and revoke; tenant create, suspend, resume, quota and job log cap changes;
+Recorded: token create, rotate and revoke; tenant create, suspend, resume and quota changes;
 webhook create, secret rotation and delete; schedule create, update and delete; queue pause,
-resume and settings changes; concurrency group limits set and removed; tags added to or removed from a job (`job.tag`, `job.untag`); bulk
-actions, one entry per call, with the filter and the counts in `details` (`jobs.bulk_cancel`,
-`jobs.bulk_retry`, `jobs.bulk_delete`). Each entry has the actor (a tenant's token id or a system token's
+resume and settings changes. Each entry has the actor (a tenant's token id or a system token's
 id, `cli`, or `library` for code calling the library directly), the tenant, the action, the
-target's id, the time and the request id. A `queue.update` entry also has `changes`: each queue
-setting it changed, with its old and new value (limits, the rate limit, the per-group limits,
-priority aging; `null` for one that is unset), for example
-`{"agingMs": {"from": null, "to": 600000}}`. No other entry has it. A group limit's entry has `details`: its key and its limit before and after
-(values of a setting, never secrets or bodies; shown by `GET /v1/audit` and `conveyor audit`).
+target's id, the time and the request id.
 
 - Each entry is written **in the same transaction as the change**: a change that fails or doesn't
   happen leaves no entry, and a recorded change did happen.
-- **No secrets, signatures or payloads.** The table has no column for them: `changes` holds only
-  queue settings (numbers and `null`), never a job's payload or a token or webhook secret. Token
-  secrets never reach the store anyway.
+- **No secrets, signatures or payloads.** The table has no column for them. Token secrets never
+  reach the store anyway.
 - **Append-only, enforced by the database** on both backends: a trigger refuses any update, and
   another refuses any delete of an entry at or after the retention cutoff (`audit_retention`, one
   row). The retention sweep, in one transaction, moves the cutoff forward (a trigger keeps it from
@@ -245,34 +225,19 @@ priority aging; `null` for one that is unset), for example
   jobs, flows and webhook deliveries only (the folded samples carry the tenant of the event they
   came from). The log-wide and process-wide gauges (the event log's size, consumer backlogs, open
   streams, the process's counters) are shown to the server's own tenant (`default`) only, because
-  they describe the whole installation. A system token has no metrics. The concurrency group
-  gauges (`conveyor_group_*`) are the tenant's own groups, read in its tenant (`groupGauges`, in the
-  tenant contract); their `key` label is the job's key as given, so a `metrics` token sees the keys
-  of the tenant's limited groups (what `GET /v1/group-limits` shows a `jobs:read` token). Keep
-  secrets and personal data out of keys, or give the `metrics` token only to whoever may see them.
+  they describe the whole installation. A system token has no metrics.
 - **The event log is tenant-scoped**: every event carries its tenant (never empty, never changed),
   and a tenant's webhooks, `GET /v1/events` streams and consumers receive that tenant's events
   only. Positions are one global order, so a tenant sees gaps in them: that leaks, at most, how
   many events other tenants wrote between two of its own, not what they are. The metrics folder is
   the one consumer that reads every tenant's events (a system consumer, `tenant_id = ''`).
-- **Rate limits, group turns, per-group limits and aging** are per tenant and queue, kept in the
-  database and shared by every process: no two tenants share a bucket or a turn, whatever their
-  queues and groups are called.
+- **Rate limits are per process**, per tenant and queue, not global.
 - **Cross-tenant dependency edges** are refused twice: by the store (its parent lookup binds the
   tenant) and by the database (a trigger on `job_dependencies` refuses an edge whose child or
   parent belongs to another tenant). Other cross-table tenant links (history, deliveries) have no
   database guard of their own: they carry no tenant and reach it through their job or webhook.
 - **The SQL audit** (`scripts/sql-audit.ts`) reads the stores' SQL with patterns, not a SQL parser.
-  It is a check, not a proof. It doesn't list `group_limits` among the tenant tables yet, so the
-  statements that touch only that table are reported as binding the tenant without their tenant
-  condition being checked; every one of them binds `tenant_id`, and the tenant contract
-  (`tenant-contract.ts`, every backend) and `api-tenants.test.ts` check that another tenant's group
-  limits behave exactly like ones that don't exist.
-- **Concurrency groups are per tenant.** A limit, a job's key and the held-back view belong to the
-  token's tenant: the same queue and key in another tenant is another group, with its own limit and
-  counts. The group routes take the key as a query parameter, validated like a job's key (a path
-  couldn't carry every character a key may have: the server refuses backslashes and `.`/`..`
-  segments). The held-back view shows counts of the caller's own waiting jobs only.
+  It is a check, not a proof.
 - **Quota checks serialize a tenant's writes** on PostgreSQL while a relevant quota is set (per
   tenant; other tenants are unaffected), and read the tenant's row on every job insert.
 

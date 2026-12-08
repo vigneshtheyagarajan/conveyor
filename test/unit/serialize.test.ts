@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { jobView, queueView, scheduleView, tokenView, webhookView } from "../../src/api/serialize.js";
+import { jobView, scheduleView, tokenView, webhookView } from "../../src/api/serialize.js";
 import type { ApiToken, Job, Schedule, Webhook } from "../../src/core/types.js";
 import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
@@ -19,8 +19,6 @@ const job: Job = {
   backoff: { type: "fixed", delayMs: 10 },
   timeoutMs: 0,
   runAt: T,
-  expiresAt: null,
-  expireAfterMs: null,
   createdAt: T,
   updatedAt: T,
   startedAt: T,
@@ -32,14 +30,11 @@ const job: Job = {
   result: null,
   lastError: null,
   uniqueKey: "u",
-  concurrencyKey: null,
   flowId: null,
   flowKey: null,
   terminatedBy: null,
   scheduleId: null,
   traceparent: null,
-  batchId: null,
-  tags: [],
 };
 
 describe("jobView", () => {
@@ -62,31 +57,10 @@ describe("jobView", () => {
     expect(Object.keys(jobView(job)).sort()).toEqual(
       [
         "id", "queue", "name", "state", "payload", "priority", "attempts", "maxAttempts", "progress",
-        "result", "lastError", "uniqueKey", "concurrencyKey", "scheduleId", "timeoutMs", "runAt", "createdAt",
-        "startedAt", "finishedAt", "workerId", "leaseExpiresAt", "flowId", "flowKey", "terminatedBy", "traceparent", "tags",
+        "result", "lastError", "uniqueKey", "scheduleId", "timeoutMs", "runAt", "createdAt",
+        "startedAt", "finishedAt", "workerId", "leaseExpiresAt", "flowId", "flowKey", "terminatedBy", "traceparent",
       ].sort(),
     );
-  });
-});
-
-describe("deadlines in views", () => {
-  it("jobView shows expireAfterMs and expiresAt (ISO) only for a job that has them", () => {
-    expect(jobView({ ...job, expireAfterMs: 5_000, expiresAt: T + 5_000 })).toMatchObject({ expireAfterMs: 5_000, expiresAt: "2026-01-05T12:00:05.000Z" });
-    const absolute = jobView({ ...job, expiresAt: T + 5_000 });
-    expect(absolute).toMatchObject({ expiresAt: "2026-01-05T12:00:05.000Z" });
-    expect(absolute).not.toHaveProperty("expireAfterMs");
-    // A relative deadline of a blocked job: the duration, no time yet.
-    const blocked = jobView({ ...job, state: "blocked", expireAfterMs: 5_000 });
-    expect(blocked).toMatchObject({ expireAfterMs: 5_000 });
-    expect(blocked).not.toHaveProperty("expiresAt");
-  });
-
-  it("queueView shows defaultExpireAfterMs only when the queue has one (not 0)", () => {
-    const q = { name: "q", paused: false, concurrency: 0, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, defaultExpireAfterMs: 0, createdAt: T, updatedAt: T };
-    expect(queueView(q)).toEqual({ name: "q", paused: false, concurrency: 0, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, createdAt: T, updatedAt: T });
-    expect(queueView({ ...q, defaultExpireAfterMs: 60_000 })).toEqual({ ...q, defaultExpireAfterMs: 60_000 });
-    // Stats keep their counts.
-    expect(queueView({ ...q, counts: { waiting: 1 } })).toMatchObject({ counts: { waiting: 1 } });
   });
 });
 
@@ -95,7 +69,7 @@ describe("scheduleView", () => {
     const s: Schedule = {
       tenantId: DEFAULT_TENANT,
       id: "s1", name: "nightly", queue: "q", jobName: "j", payload: null, cron: "0 0 * * *", timezone: "UTC",
-      enabled: true, overlap: "allow", concurrencyKey: "customer:1", nextRunAt: T, lastRunAt: null, lastJobId: null, createdAt: T, updatedAt: T, tags: ["report"],
+      enabled: true, overlap: "allow", nextRunAt: T, lastRunAt: null, lastJobId: null, createdAt: T, updatedAt: T,
     };
     const { tenantId: _tenant, ...columns } = s; // the API doesn't show tenants yet
     expect(scheduleView(s)).toEqual({ ...columns, nextRunAt: ISO, lastRunAt: null, createdAt: ISO, updatedAt: ISO });
@@ -103,10 +77,10 @@ describe("scheduleView", () => {
 });
 
 describe("webhookView", () => {
-  const w: Webhook = { tenantId: DEFAULT_TENANT, id: "w1", url: "https://x.test/h", secret: "whsec_x", events: ["*"], queues: [], tags: [], tagMatch: "all", enabled: true, createdAt: T, previousSecret: "whsec_old", previousSecretExpiresAt: null };
+  const w: Webhook = { tenantId: DEFAULT_TENANT, id: "w1", url: "https://x.test/h", secret: "whsec_x", events: ["*"], queues: [], enabled: true, createdAt: T, previousSecret: "whsec_old", previousSecretExpiresAt: null };
 
   it("hides the secret by default, and the previous secret always", () => {
-    expect(webhookView(w)).toEqual({ id: "w1", url: "https://x.test/h", events: ["*"], queues: [], tags: [], tagMatch: "all", enabled: true, createdAt: ISO, previousSecretExpiresAt: null });
+    expect(webhookView(w)).toEqual({ id: "w1", url: "https://x.test/h", events: ["*"], queues: [], enabled: true, createdAt: ISO, previousSecretExpiresAt: null });
     expect(JSON.stringify(webhookView(w, true))).not.toContain("whsec_old");
   });
 

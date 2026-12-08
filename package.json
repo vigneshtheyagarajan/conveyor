@@ -52,11 +52,9 @@
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "bench": "tsx bench/throughput.ts",
-    "bench:fairness": "tsx bench/fairness.ts",
     "stress": "tsx stress/run.ts",
     "audit:sql": "tsx scripts/sql-audit.ts",
-    "clean": "rm -rf dist coverage",
-    "bench:retention": "tsx bench/retention.ts"
+    "clean": "rm -rf dist coverage"
   },
   "devDependencies": {
     "@electric-sql/pglite": "0.5.17",

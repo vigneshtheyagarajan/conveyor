@@ -12,8 +12,6 @@ import { Scheduler } from "../../src/scheduler/scheduler.js";
 import { WebhookDispatcher, type FetchLike } from "../../src/webhooks/dispatcher.js";
 import type { Resolver } from "../../src/webhooks/transport.js";
 import { manualClock, setup } from "../helpers.js";
-import type { Store } from "../../src/storage/store.js";
-import type { SqliteStore } from "../../src/storage/sqlite-store.js";
 
 export interface ApiResponse<T = any> {
   status: number;
@@ -41,14 +39,12 @@ export interface HarnessOptions {
   /** How the dispatcher resolves host names (tests point names at chosen addresses). */
   resolve?: Resolver;
   logger?: Logger;
-  /** The store to serve (default: a new in-memory SQLite store); the caller closes it. */
-  store?: Store;
 }
 
-export async function startApi<S extends Store = SqliteStore>(opts: HarnessOptions & { store?: S } = {}) {
+export async function startApi(opts: HarnessOptions = {}) {
   const clock = manualClock();
   const auth = opts.auth ?? (opts.tokens || opts.systemTokens ? "required" : "disabled");
-  const s = await setup({ clock, config: { insecureDisableAuth: auth === "disabled", ...opts.config }, logger: opts.logger, store: opts.store });
+  const s = await setup({ clock, config: { insecureDisableAuth: auth === "disabled", ...opts.config }, logger: opts.logger });
   const scheduler = new Scheduler(s.conveyor);
   const webhooks = new WebhookDispatcher(s.conveyor, opts.fetchImpl ?? (opts.realTransport ? undefined : async () => new Response("ok")), { resolve: opts.resolve });
   const secrets: Record<string, string> = {};

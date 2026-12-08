@@ -123,7 +123,6 @@ describe("stateCounts", () => {
       completed: 0,
       dead: 1,
       cancelled: 0,
-      expired: 0,
     });
   });
 });

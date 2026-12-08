@@ -2,12 +2,8 @@ import { wholeDelay, type Conveyor } from "../core/conveyor.js";
 import { LeaseLostError, NotFoundError, UnrecoverableError, ValidationError } from "../core/errors.js";
 import { MAX_TIMER_MS } from "../util/limits.js";
 import type { Job } from "../core/types.js";
-import type { ClaimParams, ClaimResult } from "../storage/store.js";
-import type { RateLimiter } from "../ratelimit/limiter.js";
-import { jobLogCaps, type JobLogAppendResult, type JobLogCaps, type JobLogInput } from "../core/job-logs.js";
-
-/** How long the tenant's own job log caps are trusted before they are read again (ms). */
-const LOG_CAPS_TTL_MS = 2000;
+import type { ClaimResult } from "../storage/store.js";
+import { LocalRateLimiter, type RateLimiter } from "../ratelimit/limiter.js";
 import { backoffDelay, DEFAULT_BACKOFF } from "../util/backoff.js";
 import { leaseToken } from "../util/ids.js";
 import type { Json } from "../util/json.js";
@@ -18,8 +14,6 @@ export interface Lease {
   job: Job;
   token: string;
   expiresAt: number;
-  /** The caps the job's log lines are held to, when the lease came with them (over HTTP). */
-  jobLogCaps?: JobLogCaps;
 }
 
 export interface FailOptions {
@@ -30,10 +24,6 @@ export interface FailOptions {
 }
 
 export interface BrokerOptions {
-  /**
-   * @deprecated Queue rate limits are enforced by the store, across every process sharing the
-   * database (docs/fairness.md). A limiter given here is applied as well, in this process only.
-   */
   rateLimiter?: RateLimiter;
   leaseMs?: number;
   random?: () => number;
@@ -41,17 +31,15 @@ export interface BrokerOptions {
 
 // Lease protocol between the store and workers
 export class Broker {
-  /** @deprecated An extra per-process limit, if one was given (see BrokerOptions.rateLimiter). */
-  readonly rateLimiter: RateLimiter | undefined;
+  readonly rateLimiter: RateLimiter;
   readonly leaseMs: number;
   private random: () => number;
-  private logCaps?: { caps: JobLogCaps; at: number };
 
   constructor(
     readonly conveyor: Conveyor,
     opts: BrokerOptions = {},
   ) {
-    this.rateLimiter = opts.rateLimiter;
+    this.rateLimiter = opts.rateLimiter ?? new LocalRateLimiter(conveyor.clock);
     this.leaseMs = opts.leaseMs ?? conveyor.config.leaseMs;
     if (!Number.isInteger(this.leaseMs) || this.leaseMs < 1 || this.leaseMs > MAX_TIMER_MS) {
       throw new Error(`leaseMs must be an integer from 1 to ${MAX_TIMER_MS}, got ${this.leaseMs}`);
@@ -72,10 +60,9 @@ export class Broker {
    * at its concurrency limit, is decided by the store in one atomic step, so this is safe with
    * any number of concurrent claims in this process and in other processes.
    *
-   * Rate limits are part of that step too: the store takes a token from the bucket of the queue
-   * that supplies the job, in the claim's own transaction, and leaves out queues that are out of
-   * tokens, so they don't block the others. The buckets are in the database, shared by every
-   * process (docs/fairness.md).
+   * Rate limits are per process (see LocalRateLimiter). A token is reserved in every rate-limited
+   * queue before the claim and queues without one are left out, so a queue that is out of tokens
+   * doesn't block the others. Tokens of queues that did not supply the job are given back.
    */
   async claim(queues: string[], workerId: string): Promise<Lease | undefined> {
     checkWorkerId(workerId);
@@ -83,35 +70,24 @@ export class Broker {
     const now = this.clock.now();
     const token = leaseToken();
     const expiresAt = now + this.leaseMs;
-    const params: ClaimParams = { queues: names, workerId, leaseToken: token, leaseExpiresAt: expiresAt, now };
-    const claimed = this.rateLimiter ? await this.claimWithLocalLimit(this.rateLimiter, params) : await this.store.claimNext(params);
-    if (!claimed) return undefined;
-    this.conveyor.publish(claimed.events);
-    return { job: claimed.job, token, expiresAt };
-  }
-
-  /**
-   * A claim with an extra per-process limit (deprecated; BrokerOptions.rateLimiter): a token is
-   * reserved in each of its rate-limited queues before the claim, queues without one are left
-   * out, and the tokens of queues that did not supply the job are given back.
-   */
-  private async claimWithLocalLimit(limiter: RateLimiter, params: ClaimParams): Promise<ClaimResult | undefined> {
     const reserved: string[] = [];
     const exclude: string[] = [];
     let claimed: ClaimResult | undefined;
     try {
-      for (const name of params.queues) {
+      for (const name of names) {
         // Take the token as soon as the settings are read, so parallel claims in this process
         // can't both count on the last one.
-        if (await limiter.acquire(this.conveyor.tenant, await this.conveyor.queueSettings(name))) reserved.push(name);
+        if (await this.rateLimiter.acquire(this.conveyor.tenant, await this.conveyor.queueSettings(name))) reserved.push(name);
         else exclude.push(name);
       }
-      if (exclude.length === params.queues.length) return undefined;
-      claimed = await this.store.claimNext({ ...params, exclude });
+      if (exclude.length === names.length) return undefined;
+      claimed = await this.store.claimNext({ queues: names, workerId, leaseToken: token, leaseExpiresAt: expiresAt, now, exclude });
     } finally {
-      for (const name of reserved) if (name !== claimed?.job.queue) await limiter.release(this.conveyor.tenant, name);
+      for (const name of reserved) if (name !== claimed?.job.queue) await this.rateLimiter.release(this.conveyor.tenant, name);
     }
-    return claimed;
+    if (!claimed) return undefined;
+    this.conveyor.publish(claimed.events);
+    return { job: claimed.job, token, expiresAt };
   }
 
   /**
@@ -148,39 +124,6 @@ export class Broker {
     const clamped = Math.max(0, Math.min(1, progress));
     this.held(jobId, await this.store.updateProgress(jobId, token, clamped, this.clock.now()));
     this.conveyor.events.emit("job.progress", { ...job, progress: clamped }, clamped);
-  }
-
-  /**
-   * Store log lines of the run holding the lease, under the configured caps (docs/job-logs.md);
-   * `droppedBefore` lines the caller dropped itself are added to the attempt's dropped count.
-   * Nothing is stored if the lease isn't held: a LeaseLostError, or a NotFoundError if the job
-   * doesn't exist (in this tenant: another tenant's job is as missing), as complete() tells them
-   * apart. Only an append that stored nothing reads the job, so the path every write takes is
-   * one store call.
-   */
-  async appendLogs(jobId: string, token: string, lines: JobLogInput[], droppedBefore = 0): Promise<JobLogAppendResult> {
-    const res = await this.store.appendJobLogs(jobId, token, lines, jobLogCaps(this.conveyor.config), droppedBefore);
-    if (!res) throw await this.leaseError(jobId);
-    return res;
-  }
-
-  /**
-   * The job log caps this broker's tenant is held to: its own where it set them, the server's
-   * otherwise. For a worker's writer, which cuts long messages to the line cap; the store still
-   * decides every line against the tenant's row itself. Read at most every 2 s; if the read fails,
-   * the server's settings.
-   */
-  async jobLogCaps(): Promise<JobLogCaps> {
-    const server = jobLogCaps(this.conveyor.config);
-    const now = Date.now();
-    if (this.logCaps && now - this.logCaps.at < LOG_CAPS_TTL_MS) return this.logCaps.caps;
-    try {
-      const caps = await this.conveyor.jobLogCaps();
-      this.logCaps = { caps, at: now };
-      return caps;
-    } catch {
-      return server;
-    }
   }
 
   /** A result larger than config.maxResultBytes is refused (ValidationError): the caller can fail the job instead. */

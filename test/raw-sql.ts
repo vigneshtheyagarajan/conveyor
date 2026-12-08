@@ -22,7 +22,7 @@ export async function raw(store: Store, sql: string): Promise<RawRow[]> {
   throw new Error("raw SQL needs a SqliteStore or a PostgresStore");
 }
 
-/** Every tenant-scoped table (migration 11, and group_limits from 13), and the columns a row needs besides its tenant. */
+/** Every tenant-scoped table (migration 11), and the columns a row needs besides its tenant. */
 export const TENANT_TABLES: { table: string; columns: string }[] = [
   { table: "jobs", columns: "(id, queue, name, state, run_at, created_at, updated_at) VALUES ('raw-job', 'q', 'x', 'waiting', 0, 0, 0)" },
   { table: "job_dependencies", columns: "(child_id, parent_id, on_failure) VALUES ('guard-child', 'guard-parent', 'fail')" },
@@ -31,18 +31,4 @@ export const TENANT_TABLES: { table: string; columns: string }[] = [
   { table: "webhooks", columns: "(id, url, secret, events, created_at) VALUES ('raw-w', 'https://x.test/', 'whsec_raw', '[\"*\"]', 0)" },
   { table: "flow_events", columns: "(flow_id, event, at) VALUES ('raw-f', 'flow.completed', 0)" },
   { table: "api_tokens", columns: "(id, name, hash, scopes, created_at) VALUES ('raw-t', 'raw', 'raw-hash', '[\"admin\"]', 0)" },
-  { table: "group_limits", columns: "(queue, concurrency_key, max_active, created_at, updated_at) VALUES ('q', 'raw-key', 1, 0, 0)" },
 ];
-
-/**
- * Rewrite the stored group events (group.limit_set, group.limit_removed) to the shape they were
- * written in before the limit was renamed: `maxActive` and `previousMaxActive` for `limit` and
- * `previousLimit`. For tests that replay old events through today's readers.
- */
-export async function writeGroupEventsAsBeforeRename(store: Store): Promise<void> {
-  await raw(
-    store,
-    `UPDATE {events} SET data = replace(replace(data, '"previousLimit"', '"previousMaxActive"'), '"limit"', '"maxActive"')
-      WHERE type IN ('group.limit_set', 'group.limit_removed')`,
-  );
-}

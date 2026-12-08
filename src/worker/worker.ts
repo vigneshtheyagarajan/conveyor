@@ -1,21 +1,15 @@
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
-import { Broker, type Lease } from "../broker/broker.js";
+import type { Broker, Lease } from "../broker/broker.js";
 import { dependencyOutput, isVisibleToDependent, type DependencyResult } from "../core/dependencies.js";
-import { ConflictError, LeaseLostError, NotFoundError, UnrecoverableError } from "../core/errors.js";
+import { LeaseLostError, UnrecoverableError } from "../core/errors.js";
 import type { Logger } from "../core/logger.js";
 import type { Json } from "../util/json.js";
 import { MAX_TIMER_MS } from "../util/limits.js";
 import { claimQueues } from "../util/validate.js";
-import { workerRegistration } from "../storage/shared.js";
+import type { QueueWatch } from "../storage/store.js";
 import type { TenantId } from "../core/tenant.js";
-import type { Job } from "../core/types.js";
 import type { HandlerRegistry, JobContext } from "./handlers.js";
-import { ClaimStatsFlusher } from "../metrics/claim-stats.js";
-import { checkJobLogWriterOptions, DEFAULT_JOB_LOG_WRITER, JobLogWriter, type JobLogWriterOptions } from "./job-log-writer.js";
-import { brokerSource, type LeaseSource } from "./lease-source.js";
-import { DEFAULT_CONFIG } from "../core/config.js";
-import { jobLogCaps } from "../core/job-logs.js";
 
 export interface WorkerOptions {
   queues: string[];
@@ -31,24 +25,9 @@ export interface WorkerOptions {
    */
   shutdownTimeoutMs?: number;
   id?: string;
-  /**
-   * The worker registry. With a `name` or `labels`, the worker registers under its id when it
-   * starts (with these, its queues, concurrency, `version` and host), sends the registry a
-   * heartbeat every `registryHeartbeatMs` (default: heartbeatMs), and claims jobs that require
-   * its labels. When an operator drains it, it takes no new job, finishes those it runs and stops
-   * (`done` resolves). If it finds it was marked stale, or gone, it registers again. Without a
-   * name or labels it doesn't register, and claims as it always did.
-   */
-  name?: string;
-  labels?: string[];
-  version?: string;
-  registryHeartbeatMs?: number;
-  /** How handlers' log lines (ctx.log) are batched and held; see DEFAULT_JOB_LOG_WRITER. */
-  jobLogs?: Partial<JobLogWriterOptions>;
 }
 
-/** draining: told to by an operator, it takes no new job and stops once those it runs are done. */
-export type WorkerState = "idle" | "running" | "draining" | "stopping" | "stopped";
+export type WorkerState = "idle" | "running" | "stopping" | "stopped";
 
 export class JobTimeoutError extends Error {
   constructor(ms: number) {
@@ -80,8 +59,8 @@ export class Worker {
   readonly tenantId: TenantId;
   private state: WorkerState = "idle";
   private loops: Promise<void>[] = [];
-  /** Stops the source's wake-ups, if it has them. */
-  private unwatch?: () => Promise<void>;
+  /** The store's wake-ups from other processes (PostgreSQL LISTEN), if it has them. */
+  private watch?: Promise<QueueWatch | undefined>;
   /** How many wake-ups came from the store: a loop that got one while claiming looks again at once. */
   private storeWakes = 0;
   /**
@@ -95,61 +74,31 @@ export class Worker {
   /** Wake-ups of the loops that are idle right now. */
   private idleLoops = new Set<() => void>();
   private logger: Logger;
-  /** Where jobs come from and their outcomes go: a Broker in this process, or a server over HTTP. */
-  private readonly source: LeaseSource;
-  /** The Broker, when the source is one: the worker registry and claim statistics need its Conveyor. */
-  private readonly broker: Broker | undefined;
-  private readonly opts: Required<Omit<WorkerOptions, "id" | "name" | "labels" | "version" | "registryHeartbeatMs">>;
+  private unsubscribe: (() => void)[] = [];
+  private readonly opts: Required<Omit<WorkerOptions, "id">>;
   private processedCount = 0;
-  /** Writes what this process's claims ran into (throttled, groups passed over) every few seconds. */
-  private claimStats?: ClaimStatsFlusher;
   private failedCount = 0;
-  /** What it registers with, if it uses the registry. */
-  private readonly registry?: { name: string | null; labels: string[]; version: string | null; heartbeatMs: number };
-  private registryTimer?: NodeJS.Timeout;
-  /** The first registration (loops wait for it before they claim). */
-  private registered?: Promise<void>;
-  /** The last registration failed: the next registry heartbeat tries again. */
-  private unregistered = false;
-  /** A registry heartbeat is under way (they don't overlap). */
-  private ticking = false;
-  private finished!: () => void;
-  /** Resolves once the worker has stopped: stop() has finished, or it drained (told to by an operator). */
-  readonly done: Promise<void> = new Promise((resolve) => (this.finished = resolve));
 
-  /**
-   * `source`: a Broker (jobs of its tenant, in this process), or any LeaseSource, such as an
-   * HttpLeaseSource for a Conveyor server over HTTP.
-   */
-  constructor(source: Broker | LeaseSource, options: WorkerOptions) {
+  constructor(
+    private broker: Broker,
+    options: WorkerOptions,
+  ) {
     if (options.queues.length === 0) throw new Error("worker needs at least one queue");
     // The same check every claim makes, up front, so a bad list fails here and not at each poll.
     claimQueues(options.queues);
-    this.broker = source instanceof Broker ? source : undefined;
-    this.source = source instanceof Broker ? brokerSource(source) : source;
+    const cfg = broker.conveyor.config;
     this.opts = {
       queues: options.queues,
       handlers: options.handlers,
       concurrency: options.concurrency ?? 1,
       pollMs: options.pollMs ?? 250,
       maxPollMs: options.maxPollMs ?? 5000,
-      heartbeatMs: options.heartbeatMs ?? this.source.heartbeatMs,
+      heartbeatMs: options.heartbeatMs ?? cfg.heartbeatMs,
       shutdownTimeoutMs: options.shutdownTimeoutMs ?? 30_000,
-      jobLogs: { ...DEFAULT_JOB_LOG_WRITER, ...options.jobLogs },
     };
-    checkJobLogWriterOptions(this.opts.jobLogs as JobLogWriterOptions);
     this.id = options.id ?? `${hostname()}:${process.pid}:${randomBytes(3).toString("hex")}`;
-    if (options.name !== undefined || options.labels !== undefined) {
-      if (!this.broker) throw new Error("name and labels register the worker in this process's Conveyor: they need a Broker as the source, not an HTTP lease source");
-      const heartbeatMs = options.registryHeartbeatMs ?? this.source.heartbeatMs;
-      if (!Number.isSafeInteger(heartbeatMs) || heartbeatMs < 1 || heartbeatMs > MAX_TIMER_MS) throw new Error(`registryHeartbeatMs must be an integer from 1 to ${MAX_TIMER_MS}`);
-      // What the registry would refuse (a bad label, a name too long...) is refused now, not
-      // logged at every heartbeat by a worker that then claims as if unregistered.
-      const checked = workerRegistration({ id: this.id, labels: options.labels ?? [], queues: options.queues, name: options.name ?? null, version: options.version ?? null });
-      this.registry = { name: checked.name, labels: JSON.parse(checked.labels) as string[], version: checked.version, heartbeatMs };
-    }
-    this.tenantId = this.source.tenantId;
-    this.logger = this.source.logger.child({ component: "worker", workerId: this.id, tenant: this.tenantId });
+    this.tenantId = broker.conveyor.tenant;
+    this.logger = broker.conveyor.logger.child({ component: "worker", workerId: this.id, tenant: this.tenantId });
   }
 
   get status() {
@@ -162,123 +111,51 @@ export class Worker {
       running: [...this.running.values()].map((r) => r.lease.job.id),
       processed: this.processedCount,
       failed: this.failedCount,
-      registered: this.registry !== undefined,
     };
   }
 
   start(): void {
     if (this.state !== "idle") throw new Error(`worker is ${this.state}`);
     this.state = "running";
-    // Wake the idle loops when the source says there may be new work (a Broker: this process's
-    // events, and the store's hints from other processes where it has them). Polling goes on
-    // regardless: if the hints stop, work is still found.
-    const wakeIdle = () => {
+    // Wake every idle loop when there may be new work: a job enqueued into, unblocked in, or a
+    // resume of, one of our queues. Each loop tries to claim; those that find nothing go back to
+    // sleep. (These are in-process events: work appearing through another process is found by
+    // polling.)
+    // Only this worker's tenant's events: another tenant's queue of the same name is not ours.
+    const events = this.broker.conveyor.events.forTenant(this.broker.conveyor.tenant);
+    const wakeFor = (queue: string) => {
+      if (this.opts.queues.includes(queue)) for (const wake of [...this.idleLoops]) wake();
+    };
+    this.unsubscribe = [
+      events.on("job.enqueued", (job) => wakeFor(job.queue)),
+      events.on("job.unblocked", (job) => wakeFor(job.queue)),
+      events.on("queue.resumed", (queue) => wakeFor(queue)),
+    ];
+    // From other processes, where the store can tell (PostgreSQL's LISTEN/NOTIFY): a hint to
+    // look, for one of our queues, or for all of them after the store's connection came back
+    // (hints sent meanwhile were lost). Polling goes on regardless: if the hints stop, work is
+    // still found.
+    const tenant = this.broker.conveyor.tenant;
+    const storeWake = (queue?: string) => {
+      if (queue !== undefined && !this.opts.queues.includes(queue)) return;
+      this.storeWakes++;
       for (const wake of [...this.idleLoops]) wake();
     };
-    this.unwatch = this.source.watch?.({
-      queues: this.opts.queues,
-      onWork: wakeIdle,
-      onStoreWork: () => {
-        this.storeWakes++;
-        wakeIdle();
-      },
-      logger: this.logger,
-    });
-    if (this.registry) {
-      this.registered = this.register();
-      this.registryTimer = setInterval(() => void this.registryTick(), this.registry.heartbeatMs);
-      this.registryTimer.unref();
-    }
+    this.watch = this.broker.conveyor.system
+      // Only our tenant's queues: another tenant's queue of the same name is not ours.
+      .watchQueues?.({ onWake: (queue, tenantId) => tenantId === tenant && storeWake(queue), onReconnect: () => storeWake() })
+      .then((w) => {
+        if (w) this.logger.info("worker woken by the database when work arrives (LISTEN)");
+        return w;
+      })
+      .catch((err) => {
+        this.logger.warn("no wake-ups from the database; finding work by polling", { err });
+        return undefined;
+      });
     for (let i = 0; i < this.opts.concurrency; i++) {
       this.loops.push(this.loop(i));
     }
-    // The claim counts into the database every few seconds (no write per claim): every serve's
-    // /metrics then shows this process's claims too (docs/fairness.md).
-    if (this.broker) {
-      this.claimStats = new ClaimStatsFlusher(this.broker.conveyor.system, this.logger);
-      this.claimStats.start();
-    }
-    this.logger.info("worker started", { queues: this.opts.queues, concurrency: this.opts.concurrency, registered: this.registry !== undefined });
-  }
-
-  /** Register (again) in the registry. A failure is logged, and retried at the next heartbeat. */
-  private async register(): Promise<void> {
-    const r = this.registry!;
-    try {
-      await this.broker!.conveyor.registerWorker({
-        id: this.id,
-        labels: r.labels,
-        queues: this.opts.queues,
-        name: r.name,
-        version: r.version,
-        host: hostname().slice(0, 255) || null,
-        concurrency: this.opts.concurrency,
-      });
-      this.unregistered = false;
-      this.logger.info("registered", { labels: r.labels, name: r.name });
-    } catch (err) {
-      this.unregistered = true;
-      this.logger.error("could not register; trying again at the next heartbeat", { err });
-    }
-  }
-
-  /**
-   * One registry heartbeat: learn whether to drain, and register again if the registry no longer
-   * has this worker active (it was found stale, or is gone). While draining, a worker that has
-   * left is done: it registers no more.
-   */
-  private async registryTick(): Promise<void> {
-    if (this.ticking || (this.state !== "running" && this.state !== "draining")) return;
-    this.ticking = true;
-    try {
-      if (this.unregistered) {
-        if (this.state === "running") await this.register();
-        return;
-      }
-      const w = await this.broker!.conveyor.heartbeatWorker(this.id);
-      if (w.state === "draining") this.beginDrain();
-    } catch (err) {
-      if (!(err instanceof NotFoundError || err instanceof ConflictError)) {
-        this.logger.error("registry heartbeat failed", { err });
-      } else if (this.state === "running") {
-        this.logger.warn("the registry no longer has this worker active (stale, or gone): registering again", { reason: (err as Error).message });
-        await this.register();
-      }
-    } finally {
-      this.ticking = false;
-    }
-  }
-
-  /**
-   * Drain, as an operator asked: take no new job, finish those running (however long they take:
-   * the registry hands them over at the drain deadline), then stop. `done` resolves then.
-   */
-  private beginDrain(): void {
-    if (this.state !== "running") return;
-    this.state = "draining";
-    this.logger.info("draining: taking no new job, finishing those running", { running: this.running.size });
-    for (const wake of [...this.idleLoops]) wake();
-    void Promise.all(this.loops).then(async () => {
-      if (this.state !== "draining") return; // stop() was called meanwhile: it finishes
-      await this.finish();
-      this.logger.info("worker drained and stopped", { processed: this.processedCount });
-    });
-  }
-
-  /** The end of a run, however it ended: timers, subscriptions and the store's wake-ups go. */
-  private async finish(): Promise<void> {
-    clearInterval(this.registryTimer);
-    await this.stopWatch();
-    await this.claimStats?.stop();
-    this.state = "stopped";
-    this.finished();
-  }
-
-  /** Stop the wake-ups of the source (once, however many ways the run ends). */
-  private async stopWatch(): Promise<void> {
-    const unwatch = this.unwatch;
-    this.unwatch = undefined;
-    await unwatch?.();
+    this.logger.info("worker started", { queues: this.opts.queues, concurrency: this.opts.concurrency });
   }
 
   /**
@@ -296,10 +173,10 @@ export class Worker {
   }
 
   private async shutdown(): Promise<void> {
-    if (this.state === "stopped") return; // drained and stopped already
     this.state = "stopping";
     this.stopController.abort(); // wakes every idle loop
-    await this.stopWatch();
+    for (const off of this.unsubscribe) off();
+    await (await this.watch)?.close();
 
     const inFlight = [...this.running.values()].map((r) => r.done);
     let timer: NodeJS.Timeout | undefined;
@@ -317,20 +194,17 @@ export class Worker {
       }
     }
     await Promise.all(this.loops);
-    await this.finish();
+    this.state = "stopped";
     this.logger.info("worker stopped", { processed: this.processedCount });
   }
 
   private async loop(index: number): Promise<void> {
     let idleMs = this.opts.pollMs;
-    // A registered worker claims as itself once it is registered (until then, its claims would
-    // be an unregistered worker's: no labels).
-    await this.registered;
     while (this.state === "running") {
       let lease: Lease | undefined;
       const storeWakes = this.storeWakes;
       try {
-        lease = await this.source.claim(this.opts.queues, this.id);
+        lease = await this.broker.claim(this.opts.queues, this.id);
       } catch (err) {
         this.logger.error("claim failed", { err, loop: index });
       }
@@ -344,7 +218,7 @@ export class Worker {
       }
       if (this.state !== "running") {
         // stop() was called while this claim was in progress: hand the job back unrun.
-        await this.source.release(lease.job.id, lease.token).catch((err) => {
+        await this.broker.release(lease.job.id, lease.token).catch((err) => {
           this.logger.error("could not release job claimed during shutdown", { err, jobId: lease!.job.id });
         });
         break;
@@ -382,33 +256,12 @@ export class Worker {
     let giveUp!: () => void;
     const givenUp = new Promise<void>((r) => (giveUp = r));
     this.running.set(token, { lease, controller, done, giveUp });
-    // The handler's log (ctx.log): written in the background, flushed before the result is
-    // recorded, dropped as soon as the lease is lost. Failed writes are only told at debug level:
-    // nothing new is printed by default, and their lines are counted as dropped.
-    const writerOpts = this.opts.jobLogs as JobLogWriterOptions;
-    const jobLog = new JobLogWriter(
-      (lines, droppedBefore) => this.source.appendLogs(job.id, token, lines, droppedBefore),
-      // The tenant's own caps where it set them, as the source knows them (the default settings'
-      // if it can't tell: only the line cap is used here, to cut long messages; the store decides).
-      await this.source.jobLogCaps(lease).catch(() => jobLogCaps(DEFAULT_CONFIG)),
-      () => this.source.now(),
-      // A source whose appends are smaller (an HTTP body) gets writes of at most that many bytes.
-      { ...writerOpts, batchBytes: Math.min(writerOpts.batchBytes, this.source.logBatchBytes ?? writerOpts.batchBytes) },
-      (err, lines) => log.debug("job log lines could not be stored; they are counted as dropped", { err, lines }),
-    );
 
-    // Set once the run's outcome is being recorded (completed, failed, released): the heartbeat
-    // stops then, and one still in flight may find the lease gone because of that very outcome,
-    // which is not a lost lease to report. (The last log lines are written before this, under
-    // the heartbeat.)
-    let recording = false;
     const heartbeat = setInterval(() => {
-      this.source.heartbeat(job.id, token).catch((err) => {
-        if (recording) return;
+      this.broker.heartbeat(job.id, token).catch((err) => {
         if (err instanceof LeaseLostError) {
           // The lease is gone for good (reaped, cancelled, claimed by another worker).
           clearInterval(heartbeat);
-          jobLog.abandon();
           if (!controller.signal.aborted) log.warn("lease lost during execution");
           else log.warn("lease lost while waiting for the handler to stop");
           controller.abort(err);
@@ -418,10 +271,6 @@ export class Worker {
       });
     }, this.opts.heartbeatMs);
     heartbeat.unref();
-    const recordOutcome = () => {
-      recording = true;
-      clearInterval(heartbeat);
-    };
 
     let timeout: NodeJS.Timeout | undefined;
     let handlerStopped: Promise<void> | undefined;
@@ -434,7 +283,7 @@ export class Worker {
       // not cached, so a later call tries again.
       let loaded: Promise<DependencyResult[]> | undefined;
       const allDependencies = () => {
-        loaded ??= this.source.dependencyResults(job).catch((err: unknown) => {
+        loaded ??= this.broker.conveyor.dependencyResults(job).catch((err: unknown) => {
           loaded = undefined;
           throw err;
         });
@@ -444,10 +293,9 @@ export class Worker {
         job,
         signal: controller.signal,
         logger: log,
-        log: jobLog.log,
-        progress: (value) => this.source.progress(job.id, token, value),
+        progress: (value) => this.broker.progress(job.id, token, value),
         heartbeat: async () => {
-          await this.source.heartbeat(job.id, token);
+          await this.broker.heartbeat(job.id, token);
         },
         dependencies: async () => (await allDependencies()).filter(isVisibleToDependent),
         dependency: async <R>(key: string) => dependencyOutput(job.id, await allDependencies(), key) as R,
@@ -470,19 +318,14 @@ export class Worker {
       }
       const result: Json | void = await Promise.race([run, aborted]);
 
-      // The handler's last lines go before its result.
-      await jobLog.close();
-      recordOutcome();
-      await this.source.complete(job.id, token, result ?? null);
+      await this.broker.complete(job.id, token, result ?? null);
       this.processedCount++;
       log.info("job completed", { durationMs: Date.now() - started });
     } catch (err) {
       if (controller.signal.reason instanceof WorkerShutdownError) {
         // Shutting down is not the job's fault: hand it back without using up an attempt.
-        await jobLog.close();
-        recordOutcome();
         try {
-          await this.source.release(job.id, token);
+          await this.broker.release(job.id, token);
           log.info("job released on shutdown");
         } catch (releaseErr) {
           log.error("could not release job on shutdown", { err: releaseErr });
@@ -501,14 +344,10 @@ export class Worker {
       }
       this.failedCount++;
       if (err instanceof LeaseLostError) {
-        jobLog.abandon();
         log.warn("job finished after its lease was lost; result discarded");
       } else {
-        // The handler's last lines go before its failure (for a timeout, once it has stopped).
-        await jobLog.close();
-        recordOutcome();
         try {
-          await this.source.fail(job.id, token, err);
+          await this.broker.fail(job.id, token, err);
           log.warn("job failed", { err, durationMs: Date.now() - started });
         } catch (failErr) {
           if (failErr instanceof LeaseLostError) {
@@ -520,8 +359,6 @@ export class Worker {
         }
       }
     } finally {
-      // Whatever happened, nothing more is written for this run.
-      jobLog.abandon();
       clearInterval(heartbeat);
       if (timeout) clearTimeout(timeout);
       this.running.delete(token);

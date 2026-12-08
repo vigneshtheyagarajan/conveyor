@@ -1,4 +1,4 @@
-import type { Scope, TagMatch } from "../../core/types.js";
+import type { Scope } from "../../core/types.js";
 import { NotFoundError, ValidationError } from "../../core/errors.js";
 import type { ScheduleInput } from "../../scheduler/scheduler.js";
 import type { Json } from "../../util/json.js";
@@ -21,11 +21,6 @@ export function registerScheduleRoutes(router: Router): void {
       enabled: bool(o, "enabled"),
       overlap: overlap as "allow" | "skip" | undefined,
       payload: o.payload as Json | undefined,
-      // The key of the jobs it enqueues: a string (checked by the scheduler, as a job's), or null
-      // for none (on a PATCH: remove it).
-      concurrencyKey: o.concurrencyKey === undefined ? undefined : (o.concurrencyKey as string | null),
-      // Checked by the Scheduler: the tag rules (docs/tags.md).
-      tags: (o.tags ?? undefined) as string[] | undefined,
     };
   };
 
@@ -88,9 +83,6 @@ export function registerWebhookRoutes(router: Router): void {
           url: str(o, "url", { required: true })!,
           events: strArray(o, "events") ?? [],
           queues: strArray(o, "queues"),
-          // Checked by the dispatcher, as a job list's tag filter (docs/tags.md).
-          tags: (o.tags ?? undefined) as string[] | undefined,
-          tagMatch: str(o, "tagMatch") as TagMatch | undefined,
           secret: str(o, "secret"),
         },
         actorOf(ctx),

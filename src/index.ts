@@ -1,4 +1,4 @@
-export { Conveyor, MAX_DELAY_MS, MAX_DEPENDENCIES, MAX_FLOW_JOBS, MAX_RUN_AT, MAX_TIMEOUT_MS, type BulkExecution, type ConveyorOptions } from "./core/conveyor.js";
+export { Conveyor, MAX_DELAY_MS, MAX_DEPENDENCIES, MAX_FLOW_JOBS, MAX_RUN_AT, MAX_TIMEOUT_MS, type ConveyorOptions } from "./core/conveyor.js";
 export { flowStatus, planFlow, type FlowPlan, type PlannedEdge } from "./core/flow.js";
 export { loadConfig, DEFAULT_CONFIG, type ConveyorConfig } from "./core/config.js";
 export * from "./core/errors.js";
@@ -9,31 +9,14 @@ export * from "./core/types.js";
 export { Broker, type Lease, type FailOptions } from "./broker/broker.js";
 export { Maintenance, type EventLogCheck } from "./broker/maintenance.js";
 export type {
-  BatchInsertResult,
-  BatchTransition,
-  ApplyBulkParams,
-  BulkApplyResult,
-  BulkCandidates,
-  BulkPreview,
-  TagChangeResult,
   ConsumeResult,
   ConsumerWrites,
   EventConsumer,
   EventLogStats,
   FlowCancellation,
   JobTransition,
-  NewBatch,
   NewFlow,
   PruneResult,
-  QueueRetentionPatch,
-  QueueRetentionUpdate,
-  RetentionDefaults,
-  RetentionResult,
-  ReplayBatch,
-  ReplayParams,
-  PurgeParams,
-  ArchivePurgeParams,
-  PurgeDone,
   Store,
   StoredEvent,
   SystemStore,
@@ -51,10 +34,6 @@ export { createStore, chooseStore, type CreateStoreOptions, type StoreChoice } f
 export type { MigrationStatus, AppliedMigration, Migration } from "./storage/migrate.js";
 export { Worker, JobTimeoutError, WorkerShutdownError, type WorkerOptions } from "./worker/worker.js";
 export { HandlerRegistry, type JobHandler, type JobContext } from "./worker/handlers.js";
-export { DEFAULT_JOB_LOG_WRITER, type JobLog, type JobLogWriterOptions } from "./worker/job-log-writer.js";
-export { brokerSource, type LeaseSource, type WorkWakeups } from "./worker/lease-source.js";
-export { HttpLeaseSource, HttpStatusError, type HttpLeaseSourceOptions } from "./worker/http-lease-source.js";
-export type { JobLogAttempt, JobLogFields, JobLogFieldValue, JobLogLevel, JobLogLine, JobLogPage, JobLogQuery } from "./core/job-logs.js";
 export { threaded, type ThreadedOptions } from "./worker/thread-runner.js";
 export {
   DependencyError,

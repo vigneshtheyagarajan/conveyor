@@ -72,35 +72,6 @@ describe("events", () => {
     await b.cancelFlow(doomed.id); // flow.failed
     const schedule = await new Scheduler(b).create({ name: "s", queue: "q", jobName: "x", cron: "* * * * *" });
     await new Scheduler(b).trigger(schedule.id); // schedule.fired
-    await b.createBatch({ name: "ok", jobs: [{ queue: "bq", name: "x" }], callback: { queue: "bcb", name: "done" } });
-    let batchLease = (await broker.claim(["bq"], "w"))!;
-    await broker.complete(batchLease.job.id, batchLease.token, null); // batch.completed (and its callback's job.enqueued)
-    await b.createBatch({ name: "bad", jobs: [{ queue: "bq", name: "x", maxAttempts: 1 }] });
-    batchLease = (await broker.claim(["bq"], "w"))!;
-    await broker.fail(batchLease.job.id, batchLease.token, "boom"); // batch.failed
-    const off = await b.createBatch({ name: "off", open: true, jobs: [{ queue: "bq", name: "x" }] });
-    await b.cancel(off.jobs[0]!.id);
-    await b.closeBatch(off.batch.id); // batch.cancelled
-    await b.retryBatch(off.batch.id); // batch.retried
-    // The worker registry: registered, draining, resumed, left (drained again, heard of it, running nothing), stale.
-    await b.registerWorker({ id: "wb", labels: [], queues: ["q"] });
-    await b.drainWorker("wb");
-    await b.resumeWorker("wb");
-    await b.drainWorker("wb");
-    clock.advance(1);
-    await b.heartbeatWorker("wb");
-    await new Maintenance(b).sweepWorkers();
-    await b.registerWorker({ id: "wb2", labels: [], queues: ["q"] });
-    clock.advance(b.config.workerTimeoutMs + 1);
-    await new Maintenance(b).sweepWorkers();
-    await b.enqueue({ queue: "e", name: "x", expireAfterMs: 10 });
-    clock.advance(10);
-    expect(await new Maintenance(b).expireOverdue()).toBe(1); // expired
-    await b.setGroupLimit("q", "k", 1); // group.limit_set
-    await b.deleteGroupLimit("q", "k"); // group.limit_removed
-    await b.addTags(first.id, ["customer:1"]); // job.tags_changed
-    const caps = await store.setTenantJobLogCaps(B, { lineBytes: 512 }, clock.now());
-    base.publish(caps!.events); // tenant.log_caps
 
     expect([...seen.keys()].sort()).toEqual([...ALL_EVENTS].sort());
     for (const [event, calls] of seen) for (const args of calls) expect(eventTenant(event, args as never), event).toBe(B);

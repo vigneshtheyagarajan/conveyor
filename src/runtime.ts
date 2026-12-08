@@ -7,7 +7,6 @@ import { createLogger, type Logger } from "./core/logger.js";
 import { conveyorMetrics } from "./metrics/conveyor-metrics.js";
 import type { MetricsRegistry } from "./metrics/registry.js";
 import { MetricsFolder } from "./metrics/folder.js";
-import { ClaimStatsFlusher } from "./metrics/claim-stats.js";
 import { Scheduler } from "./scheduler/scheduler.js";
 import { createStore, type StoreChoice } from "./storage/create-store.js";
 import type { Store } from "./storage/store.js";
@@ -60,8 +59,6 @@ export async function createRuntime(overrides: Partial<ConveyorConfig> = {}): Pr
   sequencer.onSequenced(() => streams.nudge());
   const metricsFolder = new MetricsFolder(conveyor);
   const metrics = conveyorMetrics(conveyor, { webhooks, streams, folder: metricsFolder });
-  // What this process's claims (HTTP leases) ran into, into the database every few seconds.
-  const claimStats = new ClaimStatsFlusher(store, logger);
   const api = new ApiServer({ conveyor, broker, scheduler, webhooks, metrics, streams });
 
   return {
@@ -84,7 +81,6 @@ export async function createRuntime(overrides: Partial<ConveyorConfig> = {}): Pr
       scheduler.start();
       webhooks.start();
       metricsFolder.start();
-      claimStats.start();
       const addr = await api.listen(config.port, config.host);
       logger.info("conveyor listening", { url: `http://${addr.address}:${addr.port}` });
     },
@@ -96,7 +92,7 @@ export async function createRuntime(overrides: Partial<ConveyorConfig> = {}): Pr
      */
     async stop() {
       await Promise.all([scheduler.stop(), maintenance.stop(), api.close()]);
-      await Promise.all([webhooks.stop(), metricsFolder.stop(), claimStats.stop()]);
+      await Promise.all([webhooks.stop(), metricsFolder.stop()]);
       // Last before the store: what the others committed while stopping gets its positions now
       // or from the next sequencer to run (here or in another process).
       await sequencer.stop();

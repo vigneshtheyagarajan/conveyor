@@ -17,6 +17,6 @@ describe("emptyCounts", () => {
 describe("job states", () => {
   it("terminal states are a subset of all states", () => {
     expect(TERMINAL_STATES.every((s) => JOB_STATES.includes(s))).toBe(true);
-    expect([...TERMINAL_STATES].sort()).toEqual(["cancelled", "completed", "dead", "expired"]);
+    expect([...TERMINAL_STATES].sort()).toEqual(["cancelled", "completed", "dead"]);
   });
 });

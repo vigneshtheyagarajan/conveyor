@@ -2,13 +2,10 @@
 // transactions, and the mapping of rows, which must accept what any driver returns.
 import { describe, expect, it } from "vitest";
 import { ValidationError } from "../../src/core/errors.js";
-import { MAX_FILTER_TAGS, MAX_TAGS, type Job, type TagMatch } from "../../src/core/types.js";
+import type { Job } from "../../src/core/types.js";
 import {
   checkFlow,
-  checkJobFilter,
   checkStorable,
-  tagArms,
-  TAG_SLOTS,
   decideChild,
   decideFlowVerdict,
   decideRelease,
@@ -127,9 +124,8 @@ describe("NUL", () => {
     expect(errorText("plain é \u0001")).toBe("plain é \u0001");
   });
 
-  it("checkStorable refuses only a NUL in the unique key or the concurrency key", () => {
+  it("checkStorable refuses only a NUL in the unique key", () => {
     expect(() => checkStorable(makeJob({ uniqueKey: "k\0" }))).toThrow(ValidationError);
-    expect(() => checkStorable(makeJob({ concurrencyKey: "k\0" }))).toThrow(/concurrencyKey must not contain NUL characters$/);
     expect(() => checkStorable(makeJob({ uniqueKey: "k", payload: "\0" }))).not.toThrow();
     expect(() => checkStorable(makeJob())).not.toThrow();
   });
@@ -143,8 +139,8 @@ describe("row mappers", () => {
     ["strings and true/false", "5", true],
     ["bigints", 5n, true],
   ])("reads integers and booleans given as %s", (_label, five, yes) => {
-    const q = toQueue({ name: "q", paused: yes, concurrency: five, rate_limit_max: five, rate_limit_interval_ms: five, default_max_attempts: five, default_expire_after_ms: five, created_at: five, updated_at: five });
-    expect(q).toEqual({ name: "q", paused: true, concurrency: 5, rateLimitMax: 5, rateLimitIntervalMs: 5, defaultMaxAttempts: 5, defaultExpireAfterMs: 5, createdAt: 5, updatedAt: 5 });
+    const q = toQueue({ name: "q", paused: yes, concurrency: five, rate_limit_max: five, rate_limit_interval_ms: five, default_max_attempts: five, created_at: five, updated_at: five });
+    expect(q).toEqual({ name: "q", paused: true, concurrency: 5, rateLimitMax: 5, rateLimitIntervalMs: 5, defaultMaxAttempts: 5, createdAt: 5, updatedAt: 5 });
     expect(toQueue({ ...q, paused: yes === 1 ? 0 : false }).paused).toBe(false);
     expect(toWebhook({ id: "w", url: "u", secret: "s", events: "[]", queues: "[]", enabled: yes, created_at: five, tenant_id: "default" }).enabled).toBe(true);
   });
@@ -159,14 +155,6 @@ describe("row mappers", () => {
     };
     expect(toJob(row)).toEqual(job);
     expect(toJob({ ...row, payload: "{oops", result: "nope", backoff: "[" })).toMatchObject({ payload: null, result: null, backoff: null });
-  });
-
-  it("refuses a job row without the concurrency_key column rather than reading it as no key", () => {
-    const job = makeJob({ concurrencyKey: "k" });
-    const row = Object.fromEntries(Object.entries(job).map(([k, v]) => [k.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`), v]));
-    expect(toJob({ ...row, payload: "null", concurrency_key: null }).concurrencyKey).toBeNull();
-    const { concurrency_key: _key, ...without } = row;
-    expect(() => toJob({ ...without, payload: "null" })).toThrow("job row has no concurrency_key column");
   });
 
   it("maps schedules and tokens with their JSON and nullable columns", () => {
@@ -196,76 +184,5 @@ describe("row mappers", () => {
     expect(() => toToken(row)).toThrow("row has no tenant_id");
     expect(() => toToken({ ...row, tenant_id: null })).toThrow("row has no tenant_id");
     expect(() => toToken({ ...row, tenant_id: "" })).toThrow("row has no tenant_id");
-  });
-});
-
-describe("tagArms", () => {
-  /** Every ordering of every subset of `pool` with at most `max` tags (a job's tags, as stored). */
-  function tagLists(pool: string[], max: number): string[][] {
-    const out: string[][] = [[]];
-    const grow = (list: string[]) => {
-      if (list.length === max) return;
-      for (const t of pool) {
-        if (list.includes(t)) continue;
-        out.push([...list, t]);
-        grow([...list, t]);
-      }
-    };
-    grow([]);
-    return out;
-  }
-  /** How many arms read a job with these tags (its k-th tag in slot k). */
-  const hits = (jobTags: string[], filter: string[], match: TagMatch) =>
-    tagArms(filter, match).filter((a) => jobTags[a.slot] === a.tag && a.has.every((t) => jobTags.includes(t)) && !a.lacks.some((t) => jobTags.includes(t))).length;
-
-  it("has one slot per tag a job can have", () => {
-    expect(TAG_SLOTS).toBe(MAX_TAGS);
-    expect(tagArms(["a"], "all").map((a) => a.slot)).toEqual(Array.from({ length: MAX_TAGS }, (_, k) => k));
-  });
-
-  it.each<TagMatch>(["all", "any"])("%s: every job that matches is read by exactly one arm, and no other job by any", (match) => {
-    const pool = ["a", "b", "c", "d"];
-    for (const filter of tagLists(["a", "b", "c"], 3).filter((f) => f.length > 0)) {
-      for (const tags of tagLists(pool, 4)) {
-        const matches = match === "all" ? filter.every((t) => tags.includes(t)) : filter.some((t) => tags.includes(t));
-        expect(hits(tags, filter, match), `${JSON.stringify(tags)} against ${match} ${JSON.stringify(filter)}`).toBe(matches ? 1 : 0);
-      }
-    }
-  });
-
-  it("finds a tag in the last slot", () => {
-    const tags = Array.from({ length: MAX_TAGS }, (_, i) => `t${i}`);
-    expect(hits(tags, [`t${MAX_TAGS - 1}`], "all")).toBe(1);
-    expect(hits(tags, ["x", `t${MAX_TAGS - 1}`], "any")).toBe(1);
-  });
-
-  it("has arms only for a tag filter: (slots) for all, (tags x slots) for any", () => {
-    expect(tagArms([], "all")).toEqual([]);
-    expect(tagArms([], "any")).toEqual([]);
-    const most = Array.from({ length: MAX_FILTER_TAGS }, (_, i) => `t${i}`);
-    expect(tagArms(most, "all")).toHaveLength(TAG_SLOTS);
-    expect(tagArms(most, "any")).toHaveLength(TAG_SLOTS * MAX_FILTER_TAGS);
-  });
-});
-
-describe("checkJobFilter", () => {
-  it("defaults: no tags, all, 50 a page; tags without repeats; the page size in 1..500", () => {
-    expect(checkJobFilter({})).toMatchObject({ tags: [], tagMatch: "all", limit: 50 });
-    expect(checkJobFilter({ tags: ["b", "a", "b"], tagMatch: "any", limit: 0 })).toMatchObject({ tags: ["b", "a"], tagMatch: "any", limit: 1 });
-    expect(checkJobFilter({ limit: 10_000, createdFrom: 0, createdBefore: 1 })).toMatchObject({ limit: 500, createdFrom: 0, createdBefore: 1 });
-  });
-
-  it.each<[string, Record<string, unknown>, string]>([
-    ["tags that aren't an array", { tags: "a" }, "tags must be an array of strings"],
-    ["an invalid tag", { tags: ["a b"] }, 'invalid tag "a b"'],
-    ["too many tags", { tags: ["a", "b", "c", "d", "e", "f"] }, `a tag filter can name at most ${MAX_FILTER_TAGS} tags`],
-    ["an unknown match", { tags: ["a"], tagMatch: "some" }, 'tagMatch must be "all" or "any"'],
-    ["a fractional time", { createdFrom: 1.5 }, "createdFrom must be a whole number of milliseconds since the epoch"],
-    ["a negative time", { createdBefore: -1 }, "createdBefore must be a whole number of milliseconds since the epoch"],
-    ["a time as a string", { createdFrom: "2026-01-01" }, "createdFrom must be a whole number"],
-    ["an empty range", { createdFrom: 5, createdBefore: 5 }, "createdFrom must be before createdBefore"],
-  ])("refuses %s", (_label, filter, message) => {
-    expect(() => checkJobFilter(filter)).toThrow(ValidationError);
-    expect(() => checkJobFilter(filter)).toThrow(message);
   });
 });

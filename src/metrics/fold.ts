@@ -8,21 +8,14 @@
 // it the same way (observe) when it records a delivery's success.
 //
 // Label cardinality is bounded: at most metricsMaxQueues distinct queue labels; a queue seen after
-// that is counted under queue="other" (capQueues). Every other label takes its values from a fixed
-// list (event types, bulk actions, their outcomes and skip reasons): never a tag, a filter, a job
-// id or anything else a caller chooses (docs/tags.md, "Metrics of bulk actions").
-//
-// Bulk actions aren't events either: each call's apply step adds its samples (bulkSamples) in its
-// own transaction, so a batch is counted once, exactly when it commits.
+// that is counted under queue="other" (capQueues).
 import type { TenantId } from "../core/tenant.js";
-import { BULK_ACTIONS, BULK_SKIP_REASONS, type BulkAction } from "../core/types.js";
-import type { BulkApplyResult, StoredEvent } from "../storage/store.js";
+import type { StoredEvent } from "../storage/store.js";
 
 export interface FoldedMetric {
   name: string;
   help: string;
-  /** A gauge here is a running total the stores keep up to date in each change's transaction. */
-  type: "counter" | "histogram" | "gauge";
+  type: "counter" | "histogram";
   /** Upper bounds of a histogram's buckets, in seconds (+Inf is implied). */
   buckets?: readonly number[];
 }
@@ -36,40 +29,12 @@ export const METRICS = {
   failed: { name: "conveyor_jobs_failed_total", help: "Job attempts that failed (reaped ones included), by queue", type: "counter" },
   dead: { name: "conveyor_jobs_dead_total", help: "Jobs moved to the dead state, by queue", type: "counter" },
   reaped: { name: "conveyor_jobs_reaped_total", help: "Jobs whose lease expired, by queue", type: "counter" },
-  expired: { name: "conveyor_jobs_expired_total", help: "Jobs whose deadline passed before they started (expired without running), by queue", type: "counter" },
   cancelledByDependency: {
     name: "conveyor_jobs_cancelled_by_dependency_total",
     help: "Jobs cancelled without running because a dependency failed or was cancelled, by queue",
     type: "counter",
   },
   flows: { name: "conveyor_flows_finished_total", help: "Flow verdicts recorded, by event", type: "counter" },
-  claimsThrottled: {
-    name: "conveyor_claims_throttled_total",
-    help: "Claims that got no job because a queue they named was out of rate-limit tokens (with jobs due); counted by each process, added every few seconds",
-    type: "counter",
-  },
-  claimsGroupSkipped: {
-    name: "conveyor_claims_group_skipped_total",
-    help: "Claims that passed over a group at its per-group limit, by reason (concurrency, rate); counted by each process, added every few seconds",
-    type: "counter",
-  },
-  agedClaims: {
-    name: "conveyor_jobs_claimed_aged_total",
-    help: "Jobs claimed because they had aged (priority aging: ready for at least their queue's agingMs), ahead of higher priorities",
-    type: "counter",
-  },
-  batches: { name: "conveyor_batches_finished_total", help: "Batch finishes (a batch retried and finished again counts again), by outcome", type: "counter" },
-  batchDuration: {
-    name: "conveyor_batch_duration_seconds",
-    help: "Batch duration: from a batch's creation to its finish (each finish of a retried batch counts)",
-    type: "histogram",
-    buckets: [1, 10, 60, 300, 900, 3600, 14400, 86400, 604800],
-  },
-  workerReleased: {
-    name: "conveyor_worker_jobs_released_total",
-    help: "Running jobs the worker sweep took from their workers, by queue and reason (worker_stale, drain_deadline), waiting again or (out of attempts) dead",
-    type: "counter",
-  },
   wait: {
     name: "conveyor_job_wait_seconds",
     help: "Queue wait: from when a job was due (its enqueue, or the run time it was given) to when a worker started it, by queue",
@@ -89,47 +54,7 @@ export const METRICS = {
     type: "histogram",
     buckets: [0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 1800],
   },
-  // Retention (docs/retention.md). Not folded from events: the stores add them in the transaction
-  // of the change itself (a pass, a replay batch, a purge batch, a restore, an import), so they are
-  // the same in every process and a dry run (rolled back) counts nothing. Labels: the job's state,
-  // or the outcome; never the queue or the tenant (each tenant's /metrics shows its own).
-  deleted: { name: "conveyor_jobs_deleted_total", help: "Finished jobs retention deleted without archiving them, by state", type: "counter" },
-  archived: { name: "conveyor_jobs_archived_total", help: "Finished jobs retention archived (and deleted), by state", type: "counter" },
-  replayed: { name: "conveyor_jobs_replayed_total", help: "Dead jobs a replay examined, by outcome (replayed, or skipped: left dead)", type: "counter" },
-  purged: { name: "conveyor_jobs_purged_total", help: "Dead jobs deleted for good by a purge, by state", type: "counter" },
-  archivePurged: { name: "conveyor_archive_purged_total", help: "Archived jobs deleted for good by an archive purge, by state", type: "counter" },
-  restored: { name: "conveyor_jobs_restored_total", help: "Archived jobs restored, by state", type: "counter" },
-  archiveSize: { name: "conveyor_archive_jobs", help: "Jobs in the archive, by state", type: "gauge" },
-  bulkCalls: {
-    name: "conveyor_bulk_calls_total",
-    help: "Bulk action calls (their apply step), by action and outcome: done (nothing more matched), more (more to do), quota (stopped by the job quota), failed (rolled back)",
-    type: "counter",
-  },
-  bulkChanged: { name: "conveyor_bulk_jobs_changed_total", help: "Jobs bulk actions changed (matched jobs; their dependents not included), by action", type: "counter" },
-  bulkDependents: {
-    name: "conveyor_bulk_dependents_changed_total",
-    help: "Dependents bulk actions changed along with the jobs they matched (cancelled, revived or released), by action",
-    type: "counter",
-  },
-  bulkSkipped: { name: "conveyor_bulk_jobs_skipped_total", help: "Jobs bulk actions matched and left alone, by action and reason", type: "counter" },
-  bulkApply: {
-    name: "conveyor_bulk_apply_seconds",
-    help: "How long a bulk action call's apply step took (its transaction, lock waits included), by action",
-    type: "histogram",
-    buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30],
-  },
 } as const satisfies Record<string, FoldedMetric>;
-
-/** Increments of a retention metric for one tenant: `counts` by the value of label `label` (no queue label). */
-export function labelledSamples(m: FoldedMetric, tenantId: TenantId, label: "state" | "outcome", counts: Record<string, number>): MetricSample[] {
-  return Object.entries(counts)
-    .filter(([, v]) => v !== 0)
-    .map(([value, n]) => ({ tenantId, name: m.name, queue: "", labels: `${label}="${value}"`, le: "", value: n }));
-}
-
-/** What a bulk action call came to (the `outcome` label of conveyor_bulk_calls_total). */
-export const BULK_OUTCOMES = ["done", "more", "quota", "failed"] as const;
-export type BulkOutcome = (typeof BULK_OUTCOMES)[number];
 
 /** An increment of one stored sample (metric_samples row). */
 export interface MetricSample {
@@ -148,84 +73,44 @@ export interface MetricSample {
 /** The queue label past the cap. */
 export const OTHER_QUEUE = "other";
 
-const counter = (m: FoldedMetric, tenantId: TenantId, queue: string, labels = "", value = 1): MetricSample => ({ tenantId, name: m.name, queue, labels, le: "", value });
+const counter = (m: FoldedMetric, tenantId: TenantId, queue: string, labels = ""): MetricSample => ({ tenantId, name: m.name, queue, labels, le: "", value: 1 });
 
 /** One observation of a histogram: its bucket (the smallest bound it fits under, or +Inf), sum and count. */
-export function observe(m: FoldedMetric, tenantId: TenantId, queue: string, seconds: number, labels = ""): MetricSample[] {
+export function observe(m: FoldedMetric, tenantId: TenantId, queue: string, seconds: number): MetricSample[] {
   const value = Math.max(0, seconds);
   const bound = m.buckets!.find((b) => value <= b);
   return [
-    { tenantId, name: m.name, queue, labels, le: bound === undefined ? "+Inf" : String(bound), value: 1 },
-    { tenantId, name: m.name, queue, labels, le: "sum", value },
-    { tenantId, name: m.name, queue, labels, le: "count", value: 1 },
+    { tenantId, name: m.name, queue, labels: "", le: bound === undefined ? "+Inf" : String(bound), value: 1 },
+    { tenantId, name: m.name, queue, labels: "", le: "sum", value },
+    { tenantId, name: m.name, queue, labels: "", le: "count", value: 1 },
   ];
-}
-
-/**
- * The samples of one bulk action call's apply step (TenantStore.applyBulk): the call, by its
- * outcome; the jobs it changed, the dependents with them, and the jobs it skipped, by reason; and
- * how long it took. `res` undefined: it failed (rolled back; counted as such, and its time). No
- * queue label, and the other labels only from fixed lists, so a tenant has at most 3 x 4 call
- * series, 3 changed, 3 dependents, 3 x 5 skipped and 3 histograms, whatever its filters and tags.
- * Counts of zero add nothing.
- */
-export function bulkSamples(tenantId: TenantId, action: BulkAction, res: Pick<BulkApplyResult, "changed" | "dependents" | "skipped" | "stoppedBy" | "more"> | undefined, seconds: number): MetricSample[] {
-  if (!BULK_ACTIONS.includes(action)) throw new Error(`not a bulk action: ${String(action)}`);
-  const outcome: BulkOutcome = res === undefined ? "failed" : res.stoppedBy === "quota" ? "quota" : res.more ? "more" : "done";
-  const a = `action="${action}"`;
-  const out = [counter(METRICS.bulkCalls, tenantId, "", `${a},outcome="${outcome}"`), ...observe(METRICS.bulkApply, tenantId, "", seconds, a)];
-  if (!res) return out;
-  if (res.changed > 0) out.push(counter(METRICS.bulkChanged, tenantId, "", a, res.changed));
-  if (res.dependents > 0) out.push(counter(METRICS.bulkDependents, tenantId, "", a, res.dependents));
-  for (const reason of BULK_SKIP_REASONS) if (res.skipped[reason] > 0) out.push(counter(METRICS.bulkSkipped, tenantId, "", `${a},reason="${reason}"`, res.skipped[reason]));
-  return out;
 }
 
 interface JobData {
   job: { queue: string; runAt: number; startedAt: number | null; finishedAt: number | null; terminatedBy: string | null };
   blockedMs?: number;
-  /** job.claimed: taken because it had aged. */
-  aged?: boolean;
-  /** A job the worker sweep took (job.released, job.dead): why. Only these two values become a label. */
-  reason?: string;
 }
-
-/** The release reasons that become a label value: a fixed set, whatever the data holds. */
-const RELEASE_REASONS = new Set(["worker_stale", "drain_deadline"]);
 
 /** What one event changes. */
 export function foldEvent(e: StoredEvent): MetricSample[] {
   if (e.type === "flow.completed" || e.type === "flow.failed") return [counter(METRICS.flows, e.tenantId, "", `event="${e.type}"`)];
-  if (e.type === "batch.completed" || e.type === "batch.failed" || e.type === "batch.cancelled") {
-    // Bounded labels: the outcome (three values), never the batch's id or name.
-    const f = e.data as unknown as { outcome: string; createdAt?: number; at: number };
-    const outcome = ["completed", "failed", "cancelled"].includes(f.outcome) ? f.outcome : "other";
-    return [counter(METRICS.batches, e.tenantId, "", `outcome="${outcome}"`), ...(typeof f.createdAt === "number" ? observe(METRICS.batchDuration, e.tenantId, "", (f.at - f.createdAt) / 1000) : [])];
-  }
   if (!e.type.startsWith("job.")) return [];
-  const { job, blockedMs, aged, reason } = e.data as unknown as JobData;
+  const { job, blockedMs } = e.data as unknown as JobData;
   const q = job.queue;
   const t = e.tenantId;
-  // Taken from its worker by the sweep (a job.released, or a job.dead out of attempts).
-  const released = reason !== undefined && RELEASE_REASONS.has(reason) ? [counter(METRICS.workerReleased, t, q, `reason="${reason}"`)] : [];
   switch (e.type) {
     case "job.enqueued":
       return [counter(METRICS.enqueued, t, q)];
     case "job.claimed":
-      // Aged claims carry no queue label: a count for the whole tenant.
-      return [...(job.startedAt === null ? [] : observe(METRICS.wait, t, q, (job.startedAt - job.runAt) / 1000)), ...(aged ? [counter(METRICS.agedClaims, t, "")] : [])];
+      return job.startedAt === null ? [] : observe(METRICS.wait, t, q, (job.startedAt - job.runAt) / 1000);
     case "job.completed":
       return [counter(METRICS.completed, t, q), ...(job.startedAt !== null && job.finishedAt !== null ? observe(METRICS.duration, t, q, (job.finishedAt - job.startedAt) / 1000) : [])];
     case "job.failed":
       return [counter(METRICS.failed, t, q)];
     case "job.dead":
-      return [counter(METRICS.dead, t, q), ...released];
-    case "job.released":
-      return released;
+      return [counter(METRICS.dead, t, q)];
     case "job.reaped":
       return [counter(METRICS.reaped, t, q)];
-    case "job.expired":
-      return [counter(METRICS.expired, t, q)];
     case "job.unblocked":
       return observe(METRICS.blocked, t, q, (blockedMs ?? 0) / 1000);
     case "job.cancelled":
@@ -295,7 +180,7 @@ export function renderSamples(rows: MetricSample[]): string[] {
     for (const r of mine) series.set(`${r.queue}\u0000${r.labels}`, [...(series.get(`${r.queue}\u0000${r.labels}`) ?? []), r]);
     for (const rs of [...series.values()].sort((a, b) => labelText(a[0]!).localeCompare(labelText(b[0]!)))) {
       const s = rs[0]!;
-      if (m.type === "counter" || m.type === "gauge") {
+      if (m.type === "counter") {
         lines.push(`${m.name}${labelText(s)} ${rs.reduce((n, r) => n + r.value, 0)}`);
         continue;
       }

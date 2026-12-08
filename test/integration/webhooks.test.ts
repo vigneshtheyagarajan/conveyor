@@ -5,7 +5,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { deliveryView } from "../../src/api/serialize.js";
 import { Broker } from "../../src/broker/broker.js";
-import { Maintenance } from "../../src/broker/maintenance.js";
 import { Conveyor } from "../../src/core/conveyor.js";
 import { NotFoundError, ValidationError } from "../../src/core/errors.js";
 import { conveyorMetrics } from "../../src/metrics/conveyor-metrics.js";
@@ -17,7 +16,6 @@ import { ManualClock } from "../../src/util/clock.js";
 import { EVENT_ID_HEADER, WebhookDispatcher, type FetchLike, type WebhookInput } from "../../src/webhooks/dispatcher.js";
 import { SIGNATURE_HEADER, verify } from "../../src/webhooks/signing.js";
 import { memoryLogger } from "../helpers.js";
-import { writeGroupEventsAsBeforeRename } from "../raw-sql.js";
 import { pgliteSpec, postgresSpec, sqliteFileSpec, TEST_DATABASE_URL, type StoreHarness, type StoreSpec } from "../store-specs.js";
 import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
@@ -161,7 +159,7 @@ for (const spec of specs) {
           event: "job.completed",
           position: completed!.position,
           createdAt: new Date(T).toISOString(),
-          data: { id: job.id, queue: "q", name: "send", state: "completed", attempts: 1, result: { ok: true }, lastError: null, workerId: "w" },
+          data: { id: job.id, queue: "q", name: "send", state: "completed", attempts: 1, result: { ok: true }, lastError: null },
         });
         expect(call.headers).toMatchObject({
           "content-type": "application/json",
@@ -193,143 +191,6 @@ for (const spec of specs) {
         expect(calls).toHaveLength(1);
       });
 
-      it("batch finishes: signed, with the batch's id, name, outcome, counts and callback, retried like any event; a queue filter doesn't match them; a batch job's body has its batchId", async () => {
-        const x = await hook({ secret: SECRET, events: ["batch.completed", "batch.failed", "job.completed"] });
-        const byQueue = await hook({ url: "https://example.test/by-queue", events: ["*"], queues: ["q"] });
-        const plain = await completeJob("q");
-        const made = await conveyor.createBatch({ name: "import", jobs: [{ queue: "q", name: "row" }], callback: { queue: "after", name: "notify" } });
-        const lease = (await broker.claim(["q"], "w"))!;
-        await broker.complete(lease.job.id, lease.token, null);
-        let failures = 1;
-        respond = (call) => (JSON.parse(call.body).event === "batch.completed" && failures-- > 0 ? new Response("down", { status: 503 }) : new Response("ok"));
-        await pump();
-        const [finish] = (await store.listEvents()).filter((e) => e.type === "batch.completed");
-        const callbackJob = (await conveyor.listJobs({ queue: "after" })).items[0]!;
-        const toX = () => calls.filter((c) => c.url === "https://example.test/hook");
-        // The first attempt failed: pending, retried after the usual delay, the same delivery and event id.
-        let deliveries = (await d.deliveries(x.id)).filter((dl) => dl.event === "batch.completed");
-        expect(deliveries).toMatchObject([{ status: "pending", attempts: 1, lastStatusCode: 503 }]);
-        const delay = backoffDelay({ type: "exponential", baseMs: 1000, maxMs: 60_000, jitter: true }, 1, () => 0.5);
-        clock.advance(delay);
-        await d.deliverDue();
-        deliveries = (await d.deliveries(x.id)).filter((dl) => dl.event === "batch.completed");
-        expect(deliveries).toMatchObject([{ status: "succeeded", attempts: 2, lastStatusCode: 200 }]);
-        const batchCalls = toX().filter((c) => c.headers["conveyor-event"] === "batch.completed");
-        expect(batchCalls).toHaveLength(2);
-        expect(new Set(batchCalls.map((c) => c.headers[EVENT_ID_HEADER]))).toEqual(new Set([finish!.uid]));
-        const last = batchCalls[1]!;
-        expect(verify(SECRET, last.body, last.headers[SIGNATURE_HEADER]!, Math.floor(clock.now() / 1000))).toBe(true);
-        expect(JSON.parse(last.body)).toEqual({
-          id: finish!.uid,
-          event: "batch.completed",
-          position: finish!.position,
-          createdAt: new Date(T).toISOString(),
-          data: {
-            id: made.batch.id,
-            name: "import",
-            outcome: "completed",
-            counts: { blocked: 0, delayed: 0, waiting: 0, active: 0, completed: 1, dead: 0, cancelled: 0, expired: 0 },
-            total: 1,
-            callbackJobId: callbackJob.id,
-            finishedAt: new Date(T).toISOString(),
-          },
-        });
-        // job.completed: the batch job's body has its batchId, the other job's is as it always was.
-        const completedBodies = toX()
-          .filter((c) => c.headers["conveyor-event"] === "job.completed")
-          .map((c) => JSON.parse(c.body).data);
-        expect(completedBodies).toEqual([
-          { id: plain.id, queue: "q", name: "send", state: "completed", attempts: 1, result: { ok: true }, lastError: null, workerId: "w" },
-          { id: lease.job.id, queue: "q", name: "row", state: "completed", attempts: 1, result: null, lastError: null, batchId: made.batch.id, workerId: "w" },
-        ]);
-        // The queue-filtered webhook got the jobs of q, and no batch event (a batch has no queue).
-        const toQueue = calls.filter((c) => c.url === "https://example.test/by-queue").map((c) => JSON.parse(c.body).event as string);
-        expect(toQueue.length).toBeGreaterThan(0);
-        expect(toQueue.filter((e) => e.startsWith("batch."))).toEqual([]);
-        expect((await d.deliveries(byQueue.id)).every((dl) => !dl.event.startsWith("batch."))).toBe(true);
-      });
-
-      it("batch.retried: signed, with the batch's id, name and how many jobs were retried; the same delivery retried after a failure", async () => {
-        const x = await hook({ secret: SECRET, events: ["batch.retried"] });
-        const made = await conveyor.createBatch({ name: "import", jobs: [{ queue: "q", name: "row" }, { queue: "q", name: "row" }] });
-        await conveyor.cancelBatch(made.batch.id);
-        clock.advance(1000);
-        await conveyor.retryBatch(made.batch.id);
-        let failures = 1;
-        respond = () => (failures-- > 0 ? new Response("down", { status: 502 }) : new Response("ok"));
-        await pump();
-        const [retried] = (await store.listEvents()).filter((e) => e.type === "batch.retried");
-        expect((await d.deliveries(x.id)).map((dl) => [dl.event, dl.status, dl.attempts, dl.lastStatusCode])).toEqual([["batch.retried", "pending", 1, 502]]);
-        clock.advance(backoffDelay({ type: "exponential", baseMs: 1000, maxMs: 60_000, jitter: true }, 1, () => 0.5));
-        await d.deliverDue();
-        expect((await d.deliveries(x.id)).map((dl) => [dl.event, dl.status, dl.attempts])).toEqual([["batch.retried", "succeeded", 2]]);
-        // Only the retry's event went to this webhook (it subscribed to nothing else), twice: the same event and delivery.
-        expect(calls.map((c) => c.headers["conveyor-event"])).toEqual(["batch.retried", "batch.retried"]);
-        expect(new Set(calls.map((c) => c.headers[EVENT_ID_HEADER]))).toEqual(new Set([retried!.uid]));
-        expect(new Set(calls.map((c) => c.headers["conveyor-delivery"])).size).toBe(1);
-        const last = calls[1]!;
-        expect(verify(SECRET, last.body, last.headers[SIGNATURE_HEADER]!, Math.floor(clock.now() / 1000))).toBe(true);
-        expect(verify("wrong", last.body, last.headers[SIGNATURE_HEADER]!, Math.floor(clock.now() / 1000))).toBe(false);
-        expect(JSON.parse(last.body)).toEqual({
-          id: retried!.uid,
-          event: "batch.retried",
-          position: retried!.position,
-          createdAt: new Date(T + 1000).toISOString(),
-          data: { id: made.batch.id, name: "import", retried: 2, retriedAt: new Date(T + 1000).toISOString() },
-        });
-        expect(calls[0]!.body).toBe(last.body);
-      });
-
-      it("a job in a concurrency group: its key in every job event's body; a job without one gets the body it always had", async () => {
-        await hook({ events: ["job.enqueued", "job.completed"] });
-        const keyed = await conveyor.enqueue({ queue: "q", name: "send", concurrencyKey: "customer:1", priority: 1 });
-        const plain = await conveyor.enqueue({ queue: "q", name: "send" });
-        for (let i = 0; i < 2; i++) {
-          const lease = (await broker.claim(["q"], "w"))!;
-          await broker.complete(lease.job.id, lease.token, null);
-        }
-        await pump();
-        const data = bodies().map((b) => [b.event, b.data]);
-        expect(data).toEqual([
-          ["job.enqueued", { id: keyed.id, queue: "q", name: "send", state: "waiting", attempts: 0, result: null, lastError: null, workerId: null, concurrencyKey: "customer:1" }],
-          ["job.enqueued", { id: plain.id, queue: "q", name: "send", state: "waiting", attempts: 0, result: null, lastError: null, workerId: null }],
-          ["job.completed", { id: keyed.id, queue: "q", name: "send", state: "completed", attempts: 1, result: null, lastError: null, workerId: "w", concurrencyKey: "customer:1" }],
-          ["job.completed", { id: plain.id, queue: "q", name: "send", state: "completed", attempts: 1, result: null, lastError: null, workerId: "w" }],
-        ]);
-      });
-
-      it("delivers a concurrency group's limit set, changed and removed, with the queue, key and values, filtered by queue like the rest", async () => {
-        await hook({ events: ["group.limit_set", "group.limit_removed"], queues: ["q"] });
-        await hook({ url: "https://example.test/elsewhere", events: ["*"], queues: ["other"] });
-        await conveyor.setGroupLimit("q", "customer:1", 2);
-        await conveyor.setGroupLimit("q", "customer:1", 5);
-        await conveyor.deleteGroupLimit("q", "customer:1");
-        await pump();
-        expect(calls.map((c) => [c.url, c.headers["conveyor-event"]])).toEqual([
-          ["https://example.test/hook", "group.limit_set"],
-          ["https://example.test/hook", "group.limit_set"],
-          ["https://example.test/hook", "group.limit_removed"],
-        ]);
-        expect(bodies().map((b) => b.data)).toEqual([
-          { queue: "q", concurrencyKey: "customer:1", limit: 2, previousLimit: null },
-          { queue: "q", concurrencyKey: "customer:1", limit: 5, previousLimit: 2 },
-          { queue: "q", concurrencyKey: "customer:1", limit: null, previousLimit: 5 },
-        ]);
-      });
-
-      it("group events stored before the rename (maxActive, previousMaxActive) are delivered with today's names", async () => {
-        await hook({ events: ["group.limit_set", "group.limit_removed"] });
-        await conveyor.setGroupLimit("q", "customer:1", 2);
-        await conveyor.deleteGroupLimit("q", "customer:1");
-        await writeGroupEventsAsBeforeRename(store);
-        await pump();
-        expect(bodies().map((b) => b.data)).toEqual([
-          { queue: "q", concurrencyKey: "customer:1", limit: 2, previousLimit: null },
-          { queue: "q", concurrencyKey: "customer:1", limit: null, previousLimit: 2 },
-        ]);
-        expect(calls.some((c) => c.body.includes("maxActive"))).toBe(false);
-      });
-
       it("sends a new webhook only events after its creation", async () => {
         await conveyor.enqueue({ queue: "q", name: "before" });
         await hook();
@@ -341,7 +202,7 @@ for (const spec of specs) {
       it("filters by event type and queue; a disabled webhook's cursor moves on without deliveries", async () => {
         const completedInEmails = await hook({ events: ["job.completed"], queues: ["emails"] });
         const all = await hook({ url: "https://example.test/all" });
-        await store.forTenant(DEFAULT_TENANT).insertWebhook({ id: "off", url: "https://example.test/off", secret: "s", events: ["*"], queues: [], tags: [], tagMatch: "all", enabled: false, createdAt: T, previousSecret: null, previousSecretExpiresAt: null });
+        await store.forTenant(DEFAULT_TENANT).insertWebhook({ id: "off", url: "https://example.test/off", secret: "s", events: ["*"], queues: [], enabled: false, createdAt: T, previousSecret: null, previousSecretExpiresAt: null });
         await completeJob("emails");
         await completeJob("other");
         await conveyor.pause("other"); // not a webhook event
@@ -360,94 +221,6 @@ for (const spec of specs) {
         expect((await store.listConsumers()).map((c) => c.position)).toEqual([last, last, last]);
         expect((await d.deliveries(completedInEmails.id)).length + (await d.deliveries(all.id)).length).toBe(5);
         expect(await d.deliveries("off")).toEqual([]);
-      });
-
-      describe("tags (docs/tags.md, \"Events, webhooks and the event stream\")", () => {
-        it("a job's tags are last in `data`, when it has any; a job without tags gets the body it always got", async () => {
-          await hook({ events: ["job.enqueued"] });
-          const tagged = await conveyor.enqueue({ queue: "q", name: "x", tags: ["customer:42", "vip"] });
-          const plain = await conveyor.enqueue({ queue: "q", name: "y" });
-          await pump();
-          const byId = Object.fromEntries(bodies().map((b) => [b.data.id, b.data]));
-          expect(byId[tagged.id]).toEqual({ id: tagged.id, queue: "q", name: "x", state: "waiting", attempts: 0, result: null, lastError: null, workerId: null, tags: ["customer:42", "vip"] });
-          expect(Object.keys(byId[tagged.id]!).at(-1)).toBe("tags");
-          expect(byId[plain.id]).toEqual({ id: plain.id, queue: "q", name: "y", state: "waiting", attempts: 0, result: null, lastError: null, workerId: null });
-        });
-
-        it("a webhook with a tag filter is sent only events of jobs with the tags (all, or any), matched as the job list matches them", async () => {
-          const all = await hook({ url: "https://example.test/all", tags: ["customer:42", "vip"] });
-          const any = await hook({ url: "https://example.test/any", tags: ["customer:42", "vip"], tagMatch: "any" });
-          const both = await conveyor.enqueue({ queue: "q", name: "both", tags: ["vip", "customer:42"] });
-          const one = await conveyor.enqueue({ queue: "q", name: "one", tags: ["customer:42"] });
-          await conveyor.enqueue({ queue: "q", name: "other", tags: ["customer:7"] });
-          await conveyor.enqueue({ queue: "q", name: "none" });
-          await conveyor.enqueue({ queue: "q", name: "case", tags: ["VIP"] });
-          await pump();
-          const names = (url: string) => bodies().filter((_b, i) => calls[i]!.url === url).map((b) => b.data.name);
-          expect(names("https://example.test/all")).toEqual(["both"]);
-          expect(names("https://example.test/any")).toEqual(["both", "one"]);
-          expect(all).toMatchObject({ tags: ["customer:42", "vip"], tagMatch: "all" });
-          expect(any).toMatchObject({ tags: ["customer:42", "vip"], tagMatch: "any" });
-          // Stored, and read back, as given.
-          expect((await d.list()).map((w) => [w.url, w.tags, w.tagMatch]).sort()).toEqual([
-            ["https://example.test/all", ["customer:42", "vip"], "all"],
-            ["https://example.test/any", ["customer:42", "vip"], "any"],
-          ]);
-          expect([both.id, one.id]).toHaveLength(2);
-        });
-
-        it("the tags an event recorded decide: a tag added or removed later changes which of the job's later events match, not the earlier ones", async () => {
-          await hook({ events: ["job.enqueued", "job.completed", "job.cancelled"], tags: ["campaign:a"] });
-          const kept = await conveyor.enqueue({ queue: "q", name: "kept", tags: ["campaign:a"] });
-          const later = await conveyor.enqueue({ queue: "q", name: "later" });
-          // Fanned out only after the changes: the events written before them still match as they did.
-          await conveyor.removeTags(kept.id, ["campaign:a"]);
-          await conveyor.addTags(later.id, ["campaign:a"]);
-          await conveyor.cancel(kept.id);
-          await conveyor.cancel(later.id);
-          await pump();
-          expect(bodies().map((b) => [b.event, b.data.name, b.data.tags ?? null])).toEqual([
-            ["job.enqueued", "kept", ["campaign:a"]],
-            ["job.cancelled", "later", ["campaign:a"]],
-          ]);
-        });
-
-        it("a flow verdict matches if one of the flow's jobs has the tags", async () => {
-          await hook({ url: "https://example.test/x", events: ["flow.completed"], tags: ["x"] });
-          await hook({ url: "https://example.test/z", events: ["flow.completed"], tags: ["z"] });
-          const flow = await conveyor.enqueueFlow({ jobs: [{ key: "a", queue: "a", name: "x", tags: ["x"] }, { key: "b", queue: "b", name: "y" }] });
-          for (const q of ["a", "b"]) {
-            const lease = (await broker.claim([q], "w"))!;
-            await broker.complete(lease.job.id, lease.token);
-          }
-          await pump();
-          expect(calls.map((c) => c.url)).toEqual(["https://example.test/x"]);
-          expect((bodies()[0]!.data as { jobs: unknown[] }).jobs).toEqual([
-            { id: flow.jobs[0]!.id, key: "a", queue: "a", name: "x", state: "completed", tags: ["x"] },
-            { id: flow.jobs[1]!.id, key: "b", queue: "b", name: "y", state: "completed" },
-          ]);
-        });
-
-        it.each<[string, Partial<WebhookInput>, RegExp]>([
-          ["too many tags", { tags: ["a", "b", "c", "d", "e", "f"] }, /a tag filter can name at most 5 tags/],
-          ["an invalid tag", { tags: ["no spaces"] }, /invalid tag "no spaces"/],
-          ["tags that aren't strings", { tags: [1] as unknown as string[] }, /tags must be an array of strings/],
-          ["an unknown tagMatch", { tags: ["a"], tagMatch: "most" as never }, /tagMatch must be "all" or "any"/],
-        ])("rejects %s", async (_label, patch, message) => {
-          await expect(hook(patch)).rejects.toThrow(message);
-          await expect(hook(patch)).rejects.toBeInstanceOf(ValidationError);
-          expect(await d.list()).toEqual([]);
-        });
-
-        it("a repeated tag counts once; the store refuses a webhook with tags the rules don't allow", async () => {
-          expect((await hook({ tags: ["a", "a", "b"] })).tags).toEqual(["a", "b"]);
-          const raw = { id: "raw", url: "https://example.test/raw", secret: "s", events: ["*"], queues: [], enabled: true, createdAt: T, previousSecret: null, previousSecretExpiresAt: null };
-          const view = store.forTenant(DEFAULT_TENANT);
-          await expect(view.insertWebhook({ ...raw, tags: ["a", "a"], tagMatch: "all" })).rejects.toThrow(/webhook raw: tags must not repeat a tag/);
-          await expect(view.insertWebhook({ ...raw, tags: ["bad tag"], tagMatch: "all" })).rejects.toThrow(ValidationError);
-          await expect(view.insertWebhook({ ...raw, tags: [], tagMatch: "most" as never })).rejects.toThrow(/tagMatch/);
-          expect((await d.list()).map((w) => w.id)).not.toContain("raw");
-        });
       });
 
       it("a failure while writing deliveries leaves the cursor where it was: the next pass makes each delivery once", async () => {
@@ -573,60 +346,6 @@ for (const spec of specs) {
           ["job.enqueued", job.id],
           ["job.cancelled", job.id],
         ]);
-      });
-    });
-
-    describe("job.expired", () => {
-      it("is delivered to a webhook of its queue and to one of *, signed, with the deadline and the reason; a retry sends the same event id", async () => {
-        const ofQueue = await hook({ url: "https://example.test/late", secret: SECRET, events: ["job.expired"], queues: ["late"] });
-        const all = await hook({ secret: SECRET, events: ["*"] });
-        const elsewhere = await hook({ secret: SECRET, events: ["job.expired"], queues: ["other"] });
-        const job = await conveyor.enqueue({ queue: "late", name: "report", expireAfterMs: 1_000 });
-        clock.advance(1_000);
-        expect(await new Maintenance(conveyor).expireOverdue()).toBe(1);
-        await store.sequenceEvents(10_000); // PostgreSQL: events are listed once they have positions
-        const [expired] = (await store.listEvents()).filter((e) => e.type === "job.expired");
-        // The queue's webhook fails once, then succeeds; the * webhook gets it at once.
-        let failOnce = true;
-        respond = (call) => {
-          if (failOnce && call.url === "https://example.test/late" && call.headers["conveyor-event"] === "job.expired") {
-            failOnce = false;
-            return new Response("down", { status: 503 });
-          }
-          return new Response("ok");
-        };
-        await pump();
-        clock.advance(60_000);
-        await d.deliverDue();
-        const expiredCalls = calls.filter((c) => c.headers["conveyor-event"] === "job.expired");
-        // The queue's webhook twice (the failure, then the retry), * once; the other queue's never.
-        expect(expiredCalls).toHaveLength(3);
-        const body = {
-          id: expired!.uid,
-          event: "job.expired",
-          position: expired!.position,
-          createdAt: new Date(T + 1_000).toISOString(),
-          data: { id: job.id, queue: "late", name: "report", state: "expired", attempts: 0, result: null, lastError: null, expiresAt: new Date(T + 1_000).toISOString(), expireAfterMs: 1_000, reason: "deadline_passed", workerId: null },
-        };
-        for (const call of expiredCalls) {
-          expect(JSON.parse(call.body)).toEqual(body);
-          expect(call.headers[EVENT_ID_HEADER]).toBe(expired!.uid);
-          expect(verify(SECRET, call.body, call.headers[SIGNATURE_HEADER]!, Math.floor(clock.now() / 1000))).toBe(true);
-        }
-        expect((await d.deliveries(ofQueue.id)).map((x) => [x.event, x.status, x.attempts, x.eventUid])).toEqual([["job.expired", "succeeded", 2, expired!.uid]]);
-        expect((await d.deliveries(all.id)).filter((x) => x.event === "job.expired").map((x) => [x.status, x.eventUid])).toEqual([["succeeded", expired!.uid]]);
-        expect(await d.deliveries(elsewhere.id)).toEqual([]);
-      });
-
-      it("is an event a webhook can subscribe to by name; a job without a deadline has no deadline fields in its bodies", async () => {
-        await expect(hook({ events: ["job.expired", "job.dead"] })).resolves.toMatchObject({ events: ["job.expired", "job.dead"] });
-        await expect(hook({ events: ["job.claimed"] })).rejects.toThrow(
-          new ValidationError("event job.claimed is not delivered to webhooks; use one of job.enqueued, job.completed, job.failed, job.retrying, job.dead, job.cancelled, job.released, job.expired, flow.completed, flow.failed, batch.completed, batch.failed, batch.cancelled, batch.retried, worker.registered, worker.draining, worker.resumed, worker.stale, worker.left, group.limit_set, group.limit_removed or *"),
-        );
-        await hook({ events: ["job.enqueued"] });
-        await conveyor.enqueue({ queue: "q", name: "plain" });
-        await pump();
-        expect(Object.keys(JSON.parse(calls.at(-1)!.body).data).sort()).toEqual(["attempts", "id", "lastError", "name", "queue", "result", "state", "workerId"]);
       });
     });
 
@@ -839,7 +558,7 @@ for (const spec of specs) {
       });
 
       it("a disabled or deleted webhook's deliveries aren't sent", async () => {
-        await store.forTenant(DEFAULT_TENANT).insertWebhook({ id: "off", url: "https://example.test/off", secret: "s", events: ["*"], queues: [], tags: [], tagMatch: "all", enabled: false, createdAt: T, previousSecret: null, previousSecretExpiresAt: null });
+        await store.forTenant(DEFAULT_TENANT).insertWebhook({ id: "off", url: "https://example.test/off", secret: "s", events: ["*"], queues: [], enabled: false, createdAt: T, previousSecret: null, previousSecretExpiresAt: null });
         await store.forTenant(DEFAULT_TENANT).insertDelivery({
           id: "d1",
           webhookId: "off",

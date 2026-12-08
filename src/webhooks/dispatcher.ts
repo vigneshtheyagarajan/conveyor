@@ -6,16 +6,14 @@ import { AddressNotAllowedError } from "./address.js";
 import type { TenantId } from "../core/tenant.js";
 import { checkUrl, checkUrlAndResolve, guardedFetch, systemResolver, type FetchLike, type Resolver } from "./transport.js";
 import type { EventName } from "../core/events.js";
-import { ALL_EVENTS, WORKER_EVENTS } from "../core/events.js";
+import { ALL_EVENTS } from "../core/events.js";
 import type { Logger } from "../core/logger.js";
 import { flowStatus, stateCounts } from "../core/flow.js";
-import { LIBRARY_ACTOR, type AuditActor, type BatchFinish, type BatchRetried, type Job, type TagMatch, type Webhook, type WebhookDelivery } from "../core/types.js";
-import { checkTagFilter } from "../storage/shared.js";
+import { LIBRARY_ACTOR, type AuditActor, type Job, type Webhook, type WebhookDelivery } from "../core/types.js";
 import { webhookConsumer, type MetricIncrements, type StoredEvent, type TenantDelivery } from "../storage/store.js";
 import { METRICS, observe } from "../metrics/fold.js";
 import { childTraceparent } from "../util/traceparent.js";
-import type { Json } from "../util/json.js";
-import { eventMatches, isBatchEvent, isFlowEvent, loadFlows, MissingFlow } from "../events/filter.js";
+import { eventMatches, isFlowEvent, loadFlows, MissingFlow } from "../events/filter.js";
 import { backoffDelay } from "../util/backoff.js";
 import { checkSecret, SIGNATURE_HEADER, sign } from "./signing.js";
 
@@ -23,10 +21,6 @@ export interface WebhookInput {
   url: string;
   events: string[];
   queues?: string[];
-  /** Only events of jobs with these tags (see Webhook.tags); at most MAX_FILTER_TAGS. */
-  tags?: string[];
-  /** How `tags` match: "all" (the default) or "any". */
-  tagMatch?: TagMatch;
   secret?: string;
 }
 
@@ -52,20 +46,12 @@ const JOB_EVENTS = [
   "job.retrying",
   "job.dead",
   "job.cancelled",
-  // A job taken back from a stale worker, or handed over at a drain deadline (its data says why).
-  "job.released",
-  "job.expired",
 ] as const satisfies readonly EventName[];
 
 const FLOW_EVENTS = ["flow.completed", "flow.failed"] as const satisfies readonly EventName[];
 
-const BATCH_EVENTS = ["batch.completed", "batch.failed", "batch.cancelled", "batch.retried"] as const satisfies readonly EventName[];
-
-/** A concurrency group's limit set (or changed), or removed. */
-const GROUP_EVENTS = ["group.limit_set", "group.limit_removed"] as const satisfies readonly EventName[];
-
 /** The events a webhook can subscribe to (or "*" for all of them). */
-export const WEBHOOK_EVENTS: readonly EventName[] = [...JOB_EVENTS, ...FLOW_EVENTS, ...BATCH_EVENTS, ...WORKER_EVENTS, ...GROUP_EVENTS];
+export const WEBHOOK_EVENTS: readonly EventName[] = [...JOB_EVENTS, ...FLOW_EVENTS];
 
 /** The header with the event's stable id: the same for every delivery (and redelivery) of an event. */
 export const EVENT_ID_HEADER = "conveyor-event-id";
@@ -398,13 +384,11 @@ export class WebhookDispatcher {
     if (queues.length > MAX_WEBHOOK_QUEUES) throw new ValidationError(`queues can list at most ${MAX_WEBHOOK_QUEUES} queues`);
     for (const q of queues) if (typeof q !== "string" || !NAME_PATTERN.test(q)) throw new ValidationError(`invalid queue name ${JSON.stringify(q)}`);
     if (new Set(queues).size !== queues.length) throw new ValidationError("queues must not repeat a queue");
-    // Checked as a job list's tag filter is (repeats dropped: a tag filter is a set).
-    const { tags, tagMatch } = checkTagFilter(input.tags, input.tagMatch);
     if (input.secret !== undefined) checkGivenSecret(input.secret);
     for (const e of input.events) {
       if (e === "*" || (WEBHOOK_EVENTS as readonly string[]).includes(e)) continue;
       if (ALL_EVENTS.includes(e as EventName)) {
-        // A real event, but only job lifecycle events, flow verdicts and batch finishes are sent to webhooks.
+        // A real event, but only job lifecycle events and flow verdicts are sent to webhooks.
         throw new ValidationError(`event ${e} is not delivered to webhooks; use one of ${WEBHOOK_EVENTS.join(", ")} or *`);
       }
       throw new ValidationError(`unknown event ${e}`);
@@ -418,8 +402,6 @@ export class WebhookDispatcher {
       secret: input.secret ?? newSecret(),
       events: input.events,
       queues,
-      tags,
-      tagMatch,
       enabled: true,
       createdAt: c.clock.now(),
       previousSecret: null,
@@ -547,10 +529,8 @@ const iso = (ms: number) => new Date(ms).toISOString();
 
 /**
  * The JSON a receiver gets: the event's stable id (its uid), type, position in the log and time,
- * and what happened. A job event shows the job as the event recorded it (its group only if it has
- * one); a flow verdict shows the verdict and the flow's jobs as they were when it was fanned out. A
- * job's `tags` are there only if it has any, last: a job without tags gets exactly the body it got
- * before tags existed.
+ * and what happened. A job event shows the job as the event recorded it; a flow verdict shows the
+ * verdict and the flow's jobs as they were when it was fanned out.
  */
 export function deliveryBody(e: StoredEvent, flows: Map<string, Job[]>): string {
   const base = { id: e.uid, event: e.type, position: e.position, createdAt: iso(e.at) };
@@ -566,68 +546,15 @@ export function deliveryBody(e: StoredEvent, flows: Map<string, Job[]>): string 
         at: iso(o.at),
         status: flowStatus(jobs),
         counts: stateCounts(jobs),
-        jobs: jobs.map((j) => ({ id: j.id, key: j.flowKey, queue: j.queue, name: j.name, state: j.state, ...withTags(j.tags) })),
+        jobs: jobs.map((j) => ({ id: j.id, key: j.flowKey, queue: j.queue, name: j.name, state: j.state })),
       },
     });
   }
-  if ((GROUP_EVENTS as readonly string[]).includes(e.type)) {
-    // The group and its limit now and before (null: none), as the log has them (eventRow; an event
-    // written before the rename comes in today's shape too: currentEventData in toStoredEvent).
-    const g = e.data as { queue: string; concurrencyKey: string; limit: number | null; previousLimit: number | null };
-    return JSON.stringify({ ...base, data: { queue: g.queue, concurrencyKey: g.concurrencyKey, limit: g.limit, previousLimit: g.previousLimit } });
-  }
-  if (e.type === "batch.retried") {
-    const r = e.data as unknown as BatchRetried;
-    return JSON.stringify({ ...base, data: { id: r.batchId, name: r.name, retried: r.retried, retriedAt: iso(r.at) } });
-  }
-  if (isBatchEvent(e.type)) {
-    // The finish as recorded: the batch's final counts, its outcome, and the callback it enqueued.
-    const f = e.data as unknown as BatchFinish;
-    return JSON.stringify({
-      ...base,
-      data: { id: f.batchId, name: f.name, outcome: f.outcome, counts: f.counts, total: f.total, callbackJobId: f.callbackJobId, finishedAt: iso(f.at) },
-    });
-  }
-  if (e.type.startsWith("worker.")) {
-    // The worker as the change left it (workerEventData), its id as `id` like a job's.
-    const { workerId, drainDeadline, lastHeartbeatAt, ...rest } = e.data as { workerId: string; drainDeadline: number | null; lastHeartbeatAt: number } & Record<string, Json>;
-    return JSON.stringify({ ...base, data: { id: workerId, ...rest, drainDeadline: drainDeadline === null ? null : iso(drainDeadline), lastHeartbeatAt: iso(lastHeartbeatAt) } });
-  }
-  const { job, reason } = e.data as unknown as { job: Job; reason?: string };
+  const { job } = e.data as unknown as { job: Job };
   return JSON.stringify({
     ...base,
-    data: {
-      id: job.id,
-      queue: job.queue,
-      name: job.name,
-      state: job.state,
-      attempts: job.attempts,
-      result: job.result ?? null,
-      lastError: job.lastError,
-      // Only when the job has one (docs/fairness.md), as on the job itself.
-      ...(job.group !== undefined ? { group: job.group } : {}),
-      // Only for a job in a batch: every other job's body is as it was.
-      ...(job.batchId ? { batchId: job.batchId } : {}),
-      // The worker running the job, or that last ran it (null: none yet).
-      workerId: job.workerId ?? null,
-      // job.released by the worker sweep: why (worker_stale, drain_deadline).
-      ...(reason !== undefined ? { reason } : {}),
-      // Its deadline, only for a job that has one; why it ended, for an expired one: the only way a
-      // job expires is its deadline passing before it started.
-      ...(job.expiresAt !== undefined && job.expiresAt !== null ? { expiresAt: iso(job.expiresAt) } : {}),
-      ...(job.expireAfterMs !== undefined && job.expireAfterMs !== null ? { expireAfterMs: job.expireAfterMs } : {}),
-      ...(e.type === "job.expired" ? { reason: "deadline_passed" } : {}),
-      // Only for a job in a concurrency group: a job without one gets the body it always had. (The
-      // snapshot has the key only when set; an event stored with an explicit null gets none either.)
-      ...(job.concurrencyKey ? { concurrencyKey: job.concurrencyKey } : {}),
-      ...withTags(job.tags),
-    },
+    data: { id: job.id, queue: job.queue, name: job.name, state: job.state, attempts: job.attempts, result: job.result ?? null, lastError: job.lastError },
   });
-}
-
-/** `{ tags }` for a job with tags; nothing for one without (its body as before tags existed). */
-function withTags(tags: string[] | undefined): { tags?: string[] } {
-  return tags && tags.length > 0 ? { tags } : {};
 }
 
 /** One tenant's webhooks (see WebhookDispatcher.forTenant). */

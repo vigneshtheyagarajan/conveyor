@@ -14,7 +14,6 @@ import { Scheduler } from "../../src/scheduler/scheduler.js";
 import { connectPostgresStore, PostgresStore } from "../../src/storage/postgres/postgres-store.js";
 import { SqliteStore } from "../../src/storage/sqlite-store.js";
 import type { Store } from "../../src/storage/store.js";
-import { writeGroupEventsAsBeforeRename } from "../raw-sql.js";
 import { WebhookDispatcher } from "../../src/webhooks/dispatcher.js";
 import { pgliteSpec, postgresSpec, sqliteFileSpec, TEST_DATABASE_URL, type StoreHarness, type StoreSpec } from "../store-specs.js";
 
@@ -272,158 +271,9 @@ for (const spec of specs) {
       ]);
     });
 
-    it("filters by batch: that batch's own events and its jobs' events, each with the batch id; nothing of other jobs or batches", async () => {
-      const { conveyor, base } = await serve();
-      const b = (await conveyor.createBatch({ name: "mine", open: true })).batch;
-      const other = (await conveyor.createBatch({ name: "other", open: true })).batch;
-      const mine = await stream(base, `/v1/events?batch=${b.id}`);
-      const finishes = await stream(base, `/v1/events?batch=${b.id}&types=batch.*`);
-      const all = await stream(base, "/v1/events");
-      await mine.until(() => mine.messages.length > 0);
-      await finishes.until(() => finishes.messages.length > 0);
-      await all.until(() => all.messages.length > 0);
-      const [joined] = (await conveyor.addToBatch(b.id, [{ queue: "q", name: "x" }])).jobs;
-      const plain = await conveyor.enqueue({ queue: "q", name: "plain" }); // in no batch
-      const [elsewhere] = (await conveyor.addToBatch(other.id, [{ queue: "q", name: "x" }])).jobs; // another batch
-      await conveyor.cancelBatch(b.id); // its job cancelled, then its finish
-      await mine.until(() => mine.events().length === 3);
-      const data = (m: { data?: string }) => JSON.parse(m.data!) as { type: string; jobId: string | null; batchId?: string; data: { batchId?: string } };
-      expect(mine.events().map((m) => [m.event, data(m).jobId, data(m).batchId])).toEqual([
-        ["job.enqueued", joined!.id, b.id],
-        ["job.cancelled", joined!.id, b.id],
-        ["batch.cancelled", null, b.id],
-      ]);
-      expect(data(mine.events()[2]!).data).toMatchObject({ batchId: b.id, name: "mine", outcome: "cancelled" });
-      await finishes.until(() => finishes.events().length === 1);
-      expect(finishes.events().map((m) => m.event)).toEqual(["batch.cancelled"]);
-      // Unfiltered, every event is there, and only those about a batch carry batchId.
-      await all.until(() => all.events().length === 5);
-      expect(all.events().map((m) => [m.event, data(m).jobId, data(m).batchId ?? "-"])).toEqual([
-        ["job.enqueued", joined!.id, b.id],
-        ["job.enqueued", plain.id, "-"],
-        ["job.enqueued", elsewhere!.id, other.id],
-        ["job.cancelled", joined!.id, b.id],
-        ["batch.cancelled", null, b.id],
-      ]);
-      expect(Object.keys(data(all.events()[1]!))).not.toContain("batchId");
-      // Another tenant's batch (or no such batch) is a filter that matches nothing; an empty one is refused.
-      const bad = await fetch(`${base}/v1/events?batch=`);
-      expect(bad.status).toBe(400);
-      expect(((await bad.json()) as { error: { code: string } }).error.code).toBe("validation_error");
-    });
-
-    it("carries job.expired: a stream filtered by its queue, or by its job id (jobId), gets it; a job without a deadline has no deadline fields", async () => {
-      const { conveyor, base } = await serve();
-      const late = await conveyor.enqueue({ queue: "late", name: "x", expireAfterMs: 60_000 });
-      const other = await conveyor.enqueue({ queue: "other", name: "x", expireAfterMs: 60_000 });
-      const plain = await conveyor.enqueue({ queue: "late", name: "y" });
-      const expired = await store.expireOverdue(Math.max(late.expiresAt!, other.expiresAt!), 10);
-      expect(expired.jobs.map((t) => t.job.id).sort()).toEqual([late.id, other.id].sort());
-      const byQueue = await stream(base, `/v1/events?after=0&queue=late`);
-      const byJob = await stream(base, `/v1/events?after=0&jobId=${late.id}`);
-      const expiries = await stream(base, `/v1/events?after=0&types=job.expired`);
-      await byQueue.until(() => byQueue.events().length === 3);
-      await byJob.until(() => byJob.events().length === 2);
-      await expiries.until(() => expiries.events().length === 2);
-      const seen = (s: Awaited<ReturnType<typeof stream>>) => s.events().map((m) => [m.event, (JSON.parse(m.data!) as { jobId: string }).jobId]);
-      expect(seen(byQueue)).toEqual([
-        ["job.enqueued", late.id],
-        ["job.enqueued", plain.id],
-        ["job.expired", late.id],
-      ]);
-      expect(seen(byJob)).toEqual([
-        ["job.enqueued", late.id],
-        ["job.expired", late.id],
-      ]);
-      expect(seen(expiries).map(([, id]) => id).sort()).toEqual([late.id, other.id].sort());
-      const expiredData = JSON.parse(byJob.events()[1]!.data!) as { queue: string; data: { job: Record<string, unknown>; from: string } };
-      expect(expiredData).toMatchObject({ queue: "late", data: { from: "waiting", job: { id: late.id, state: "expired", expiresAt: late.expiresAt, expireAfterMs: 60_000 } } });
-      const plainJob = (JSON.parse(byQueue.events()[1]!.data!) as { data: { job: Record<string, unknown> } }).data.job;
-      expect(plainJob).not.toHaveProperty("expiresAt");
-      expect(plainJob).not.toHaveProperty("expireAfterMs");
-    });
-
-    it("a job in a concurrency group: its key in the job of its events; a job without one has none", async () => {
-      const { conveyor, base } = await serve();
-      const s = await stream(base, "/v1/events?after=0&types=job.enqueued");
-      const keyed = await conveyor.enqueue({ queue: "q", name: "x", concurrencyKey: "customer:1" });
-      const plain = await conveyor.enqueue({ queue: "q", name: "x" });
-      await s.until(() => s.events().length === 2);
-      const jobs = s.events().map((m) => (JSON.parse(m.data!) as { data: { job: Record<string, unknown> } }).data.job);
-      expect(jobs.map((j) => [j.id, j.concurrencyKey])).toEqual([[keyed.id, "customer:1"], [plain.id, undefined]]);
-      expect("concurrencyKey" in jobs[1]!).toBe(false);
-    });
-
-    it("shows a concurrency group's limit set and removed, filtered by type (group.*) and queue", async () => {
-      const { conveyor, base } = await serve();
-      const s = await stream(base, "/v1/events?after=0&types=group.*&queue=emails");
-      await conveyor.setGroupLimit("emails", "k", 2);
-      await conveyor.setGroupLimit("other", "k", 2);
-      await conveyor.deleteGroupLimit("emails", "k");
-      await s.until(() => s.events().length === 2);
-      await new Promise((r) => setTimeout(r, 100));
-      expect(s.events().map((m) => [m.event, JSON.parse(m.data!).queue, JSON.parse(m.data!).data])).toEqual([
-        ["group.limit_set", "emails", { queue: "emails", concurrencyKey: "k", limit: 2, previousLimit: null }],
-        ["group.limit_removed", "emails", { queue: "emails", concurrencyKey: "k", limit: null, previousLimit: 2 }],
-      ]);
-    });
-
-    it("replays group events stored before the rename (maxActive, previousMaxActive) with today's names", async () => {
-      const { conveyor, base } = await serve();
-      await conveyor.setGroupLimit("emails", "k", 2);
-      await conveyor.deleteGroupLimit("emails", "k");
-      await sequenced(2);
-      await writeGroupEventsAsBeforeRename(store);
-      const s = await stream(base, "/v1/events?after=0&types=group.*");
-      await s.until(() => s.events().length === 2);
-      expect(s.events().map((m) => JSON.parse(m.data!).data)).toEqual([
-        { queue: "emails", concurrencyKey: "k", limit: 2, previousLimit: null },
-        { queue: "emails", concurrencyKey: "k", limit: null, previousLimit: 2 },
-      ]);
-    });
-
-    it("filters by tags (all, or any), against the tags each event recorded: the same whether replayed from the log or sent live", async () => {
-      const { conveyor, base } = await serve();
-      const a = await conveyor.enqueue({ queue: "q", name: "a", tags: ["campaign:a", "vip"] });
-      const b = await conveyor.enqueue({ queue: "q", name: "b", tags: ["campaign:b"] });
-      const plain = await conveyor.enqueue({ queue: "q", name: "plain" });
-      // b gets the tag after its enqueue: that event stays as it was; the change (and what follows) has it.
-      await conveyor.addTags(b.id, ["campaign:a"]);
-      await conveyor.removeTags(a.id, ["campaign:a"]);
-      await sequenced(5);
-      const replay = await stream(base, "/v1/events?after=0&tags=campaign:a");
-      const any = await stream(base, "/v1/events?after=0&tags=campaign:a,vip&tagMatch=any");
-      const all = await stream(base, "/v1/events?after=0&tags=campaign:a,vip");
-      await replay.until(() => replay.events().length === 2);
-      // Live, after both caught up.
-      await conveyor.cancel(b.id);
-      await conveyor.cancel(a.id);
-      await conveyor.cancel(plain.id);
-      await replay.until(() => replay.events().length === 3);
-      await any.until(() => any.events().length === 5);
-      await new Promise((r) => setTimeout(r, 100));
-      const seen = (x: typeof replay) => x.events().map((m) => [m.event, (JSON.parse(m.data!) as { jobId: string }).jobId]);
-      expect(seen(replay)).toEqual([
-        ["job.enqueued", a.id],
-        ["job.tags_changed", b.id],
-        ["job.cancelled", b.id],
-      ]);
-      expect(seen(any)).toEqual([
-        ["job.enqueued", a.id],
-        ["job.tags_changed", b.id],
-        ["job.tags_changed", a.id],
-        ["job.cancelled", b.id],
-        ["job.cancelled", a.id],
-      ]);
-      expect(seen(all)).toEqual([["job.enqueued", a.id]]);
-      // The job as the event recorded it, its tags included.
-      expect(JSON.parse(replay.events()[0]!.data!).data.job.tags).toEqual(["campaign:a", "vip"]);
-      expect(JSON.parse(replay.events()[2]!.data!).data.job.tags).toEqual(["campaign:b", "campaign:a"]);
-    });
-
     it("refuses bad parameters with 400", async () => {
       const { base } = await serve();
-      for (const path of ["/v1/events?types=job.exploded", "/v1/events?types=nope*", "/v1/events?queue=bad%20name", "/v1/events?after=-1", "/v1/events?after=x", `/v1/events?jobId=${Array.from({ length: 101 }, (_, i) => `j${i}`).join(",")}`, `/v1/events?jobId=${"x".repeat(129)}`, "/v1/events?tags=bad%20tag", "/v1/events?tags=a,b,c,d,e,f", "/v1/events?tags=a&tagMatch=most"]) {
+      for (const path of ["/v1/events?types=job.exploded", "/v1/events?types=nope*", "/v1/events?queue=bad%20name", "/v1/events?after=-1", "/v1/events?after=x"]) {
         const res = await fetch(base + path);
         expect({ path, status: res.status }).toEqual({ path, status: 400 });
         expect(((await res.json()) as { error: { code: string } }).error.code).toBe("validation_error");
@@ -450,44 +300,6 @@ for (const spec of specs) {
       const deadline = Date.now() + 5000;
       while (api.streams.stats.open > 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
       expect((await stream(base)).status).toBe(200);
-    });
-
-    it("at most streamMaxPerTenant streams of one tenant per process: the next is refused with 429, naming the limit; a closed one frees its place", async () => {
-      const { base, api } = await serve({ streamMaxPerTenant: 2, streamMaxConnections: 10 });
-      const a = await stream(base);
-      await stream(base, "/v1/events?tags=x");
-      const refused = await fetch(`${base}/v1/events?tags=y`);
-      expect(refused.status).toBe(429);
-      expect(await refused.json()).toEqual({
-        error: {
-          code: "limit_exceeded",
-          message: "too many event streams for tenant default: at most 2 open at once per process (CONVEYOR_STREAM_MAX_PER_TENANT); close one first",
-          limit: "streamMaxPerTenant",
-          max: 2,
-        },
-      });
-      await a.close();
-      const deadline = Date.now() + 5000;
-      while (api.streams.stats.open > 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
-      expect((await stream(base)).status).toBe(200);
-    });
-
-    it("a suspended tenant's streams end, live or catching up, and it can't open another; resumed, it can", async () => {
-      const { base, conveyor } = await serve();
-      await produce(conveyor, 3);
-      await sequenced(3);
-      const live = await stream(base, "/v1/events?after=0&tags=a");
-      await live.until(() => live.messages.length > 0);
-      await new Promise((r) => setTimeout(r, 100)); // caught up: live
-      // Suspended through this process's store: at once (another process's suspension: within the tenant check's interval).
-      await store.setTenantStatus(conveyor.tenant, "suspended", Date.now());
-      await live.until(() => live.ended);
-      const refused = await fetch(`${base}/v1/events?after=0`);
-      expect(refused.status).toBe(403);
-      expect(((await refused.json()) as { error: { code: string } }).error.code).toBe("tenant_unavailable");
-      await store.setTenantStatus(conveyor.tenant, "active", Date.now());
-      const again = await stream(base, "/v1/events?after=0");
-      await again.until(() => again.positions().length === 3);
     });
 
     it("a disconnect frees the stream and stops the tail; close() ends open streams; metrics count streams and bytes", async () => {

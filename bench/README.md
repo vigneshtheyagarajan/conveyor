@@ -16,19 +16,6 @@ whose handler ran more than once).
 
 Numbers depend on the machine; compare runs made on the same one.
 
-## Retention cleanup
-
-```sh
-npm run bench:retention -- [--jobs 50000] [--batch 1000] [--backend sqlite,pglite,postgres] [--mode delete,archive]
-```
-
-Times cleanup passes (`SystemStore.deleteExpiredJobs`, one batch each, as the janitor runs them)
-over `--jobs` finished jobs past their limits, beside 2000 waiting ones, until a pass finds nothing.
-It prints the rows per second, the per-pass median, p95 and max, and an idle pass. `postgres` needs
-`CONVEYOR_DATABASE_URL`, and works in a schema of its own that it drops afterwards. The numbers of
-a run at 50,000, and what they mean, are in docs/retention.md §11. PGlite's are not PostgreSQL
-server numbers.
-
 ## Results
 
 5000 no-op jobs, 3 runs each, median jobs/s. "Duplicates" is the number of extra handler runs
@@ -275,14 +262,3 @@ A bare `conveyor --help` peaks at 92 MB (Node and the TypeScript loader).
 Ten times the data costs about 20 MB more at peak (V8 lets its heap grow before collecting); the
 rows are never all in memory.
 
-
-## Fairness features
-
-```
-npm run bench:fairness -- [--sqlite-jobs 3000] [--pglite-jobs 600]
-```
-
-Claim throughput of one queue with 100 groups, with a per-group limit, and with priority aging,
-each against a plain queue, on SQLite and on PGlite (in process, one connection: not production
-PostgreSQL figures, only for comparing the scenarios). Results and what they mean: docs/fairness.md,
-"What it costs".
