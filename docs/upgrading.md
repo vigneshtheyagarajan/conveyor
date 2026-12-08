@@ -167,3 +167,84 @@ Migration 12 (the event log) is checked the same way:
 
 A database migrated by a development build of the event log made before it was rebased onto tenants
 has a migration 10 (the event log) recorded, which is a different migration here: recreate it.
+
+## The retention migrations (18, 19, 20)
+
+They add per-queue retention, the job archive and audit details (docs/retention.md). All three
+only **add**: no existing row changes, and no existing behaviour changes until a queue sets its
+own limits or turns the archive on. Dead jobs are still kept, and completed and cancelled jobs
+still go after `CONVEYOR_RETENTION_MS`.
+
+| Version | What it does | Slow on a large database? |
+| --- | --- | --- |
+| 18 per-queue retention | six nullable columns on `queues`; the partial index `idx_jobs_retention (tenant_id, queue, state, finished_at, id)` on finished jobs | **Yes, the index.** It is built over every completed, cancelled and dead job. On PostgreSQL it is a plain `CREATE INDEX` (migrations run in a transaction, where `CONCURRENTLY` isn't allowed), and **writes to `jobs` wait until it is built**: enqueues, claims and completions all stop. On SQLite the migration holds the write lock while it builds. The columns are instant on both. |
+| 19 job archive | `queues.archive` (0/1, default 0); the empty `job_archive` table, its tenant guards and its index | No: a column with a constant default (instant on PostgreSQL 11+) and an empty table. |
+| 20 audit details | the nullable `audit_log.details` | No: a nullable column, instant on both. |
+
+**What to run first:**
+1. **Back up** the database (see the procedure above).
+2. **See the size** of what migration 13 indexes, to estimate its time:
+   - PostgreSQL: `SELECT count(*) FROM conveyor.jobs WHERE state IN ('completed','cancelled','dead');`
+     (your schema for `conveyor`).
+   - SQLite: the same query without the schema.
+
+   As a rough guide, building an index over a few million rows takes seconds to minutes,
+   depending on the disk. Running cleanup first, with the old release, shrinks it.
+3. **Check** what will run: `conveyor migrate --status`, then `conveyor migrate --dry-run`.
+4. **Run it in a quiet window**, with every `serve` and `worker` stopped (as for every migration),
+   using `conveyor migrate`. Then start the new release.
+5. **After it, on PostgreSQL**, run `ANALYZE` on the jobs table (`ANALYZE conveyor.jobs;`) so the
+   planner has statistics for the new index before the first cleanup passes.
+
+**Rolling back.** The safe way is to **restore the backup** taken before migrating. The old
+release refuses a database whose schema is newer than it knows, so the schema must go back too.
+
+If you must keep data written since, the three migrations can be undone by hand, in one
+transaction, with every process stopped. This drops the archive, the per-queue retention settings
+and the audit details, so **export the archive first** if you need it (`conveyor archive-export`;
+only this release can read the file back). Entries with the new audit actions stay in the audit
+log, which is append-only; the old release lists them like any other. The SQL below was checked
+on SQLite and PGlite: after it the database reports version 12 with 13 to 15 pending, and the new
+release migrates it forward again.
+
+SQLite (3.35 or later, which Node 22's `node:sqlite` is):
+
+```sql
+BEGIN;
+ALTER TABLE audit_log DROP COLUMN details;
+DROP TABLE job_archive;
+ALTER TABLE queues DROP COLUMN archive;
+DROP INDEX idx_jobs_retention;
+ALTER TABLE queues DROP COLUMN completed_max_age_ms;
+ALTER TABLE queues DROP COLUMN cancelled_max_age_ms;
+ALTER TABLE queues DROP COLUMN dead_max_age_ms;
+ALTER TABLE queues DROP COLUMN completed_max_count;
+ALTER TABLE queues DROP COLUMN cancelled_max_count;
+ALTER TABLE queues DROP COLUMN dead_max_count;
+DELETE FROM metric_samples WHERE name IN ('conveyor_jobs_deleted_total', 'conveyor_jobs_archived_total',
+  'conveyor_jobs_replayed_total', 'conveyor_jobs_purged_total', 'conveyor_archive_purged_total',
+  'conveyor_jobs_restored_total', 'conveyor_archive_jobs');
+DELETE FROM schema_migrations WHERE version >= 18;
+PRAGMA user_version = 17;
+COMMIT;
+```
+
+PostgreSQL (schema `conveyor`; use yours):
+
+```sql
+BEGIN;
+ALTER TABLE conveyor.audit_log DROP COLUMN details;
+DROP TABLE conveyor.job_archive;
+DROP INDEX conveyor.idx_jobs_retention;
+ALTER TABLE conveyor.queues DROP COLUMN archive, DROP COLUMN completed_max_age_ms,
+  DROP COLUMN cancelled_max_age_ms, DROP COLUMN dead_max_age_ms, DROP COLUMN completed_max_count,
+  DROP COLUMN cancelled_max_count, DROP COLUMN dead_max_count;
+DELETE FROM conveyor.metric_samples WHERE name IN ('conveyor_jobs_deleted_total', 'conveyor_jobs_archived_total',
+  'conveyor_jobs_replayed_total', 'conveyor_jobs_purged_total', 'conveyor_archive_purged_total',
+  'conveyor_jobs_restored_total', 'conveyor_archive_jobs');
+DELETE FROM conveyor.schema_migrations WHERE version >= 18;
+COMMIT;
+```
+
+To go back only to 18 or 19, run just the lines of the later migrations, and delete only their
+`schema_migrations` rows (and on SQLite set `user_version` to the version you keep).

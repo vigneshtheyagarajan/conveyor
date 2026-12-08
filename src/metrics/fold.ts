@@ -15,7 +15,8 @@ import type { StoredEvent } from "../storage/store.js";
 export interface FoldedMetric {
   name: string;
   help: string;
-  type: "counter" | "histogram";
+  /** A gauge here is a running total the stores keep up to date in each change's transaction. */
+  type: "counter" | "histogram" | "gauge";
   /** Upper bounds of a histogram's buckets, in seconds (+Inf is implied). */
   buckets?: readonly number[];
 }
@@ -69,7 +70,25 @@ export const METRICS = {
     type: "histogram",
     buckets: [0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 1800],
   },
+  // Retention (docs/retention.md). Not folded from events: the stores add them in the transaction
+  // of the change itself (a pass, a replay batch, a purge batch, a restore, an import), so they are
+  // the same in every process and a dry run (rolled back) counts nothing. Labels: the job's state,
+  // or the outcome; never the queue or the tenant (each tenant's /metrics shows its own).
+  deleted: { name: "conveyor_jobs_deleted_total", help: "Finished jobs retention deleted without archiving them, by state", type: "counter" },
+  archived: { name: "conveyor_jobs_archived_total", help: "Finished jobs retention archived (and deleted), by state", type: "counter" },
+  replayed: { name: "conveyor_jobs_replayed_total", help: "Dead jobs a replay examined, by outcome (replayed, or skipped: left dead)", type: "counter" },
+  purged: { name: "conveyor_jobs_purged_total", help: "Dead jobs deleted for good by a purge, by state", type: "counter" },
+  archivePurged: { name: "conveyor_archive_purged_total", help: "Archived jobs deleted for good by an archive purge, by state", type: "counter" },
+  restored: { name: "conveyor_jobs_restored_total", help: "Archived jobs restored, by state", type: "counter" },
+  archiveSize: { name: "conveyor_archive_jobs", help: "Jobs in the archive, by state", type: "gauge" },
 } as const satisfies Record<string, FoldedMetric>;
+
+/** Increments of a retention metric for one tenant: `counts` by the value of label `label` (no queue label). */
+export function labelledSamples(m: FoldedMetric, tenantId: TenantId, label: "state" | "outcome", counts: Record<string, number>): MetricSample[] {
+  return Object.entries(counts)
+    .filter(([, v]) => v !== 0)
+    .map(([value, n]) => ({ tenantId, name: m.name, queue: "", labels: `${label}="${value}"`, le: "", value: n }));
+}
 
 /** An increment of one stored sample (metric_samples row). */
 export interface MetricSample {
@@ -198,7 +217,7 @@ export function renderSamples(rows: MetricSample[]): string[] {
     for (const r of mine) series.set(`${r.queue}\u0000${r.labels}`, [...(series.get(`${r.queue}\u0000${r.labels}`) ?? []), r]);
     for (const rs of [...series.values()].sort((a, b) => labelText(a[0]!).localeCompare(labelText(b[0]!)))) {
       const s = rs[0]!;
-      if (m.type === "counter") {
+      if (m.type === "counter" || m.type === "gauge") {
         lines.push(`${m.name}${labelText(s)} ${rs.reduce((n, r) => n + r.value, 0)}`);
         continue;
       }

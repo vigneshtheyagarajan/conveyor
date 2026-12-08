@@ -10,7 +10,10 @@ import type {
   LinkedJob,
   Page,
   QueueCounts,
+  QueueRetention,
   QueueSettings,
+  ArchivedJob,
+  ReplayFilter,
   Schedule,
   SystemToken,
   Webhook,
@@ -25,6 +28,7 @@ import type { RecordedEvent } from "../core/events.js";
 import type { MetricSample } from "../metrics/fold.js";
 import type { NewTenant, Tenant, TenantId, TenantQuotas, TenantStatus, TenantUsage } from "../core/tenant.js";
 import type { MigrationStatus } from "./migrate.js";
+import type { RetentionKey } from "./shared.js";
 import type { Json } from "../util/json.js";
 
 export interface ClaimParams {
@@ -207,6 +211,104 @@ export type QueuePatch = Partial<
   Pick<QueueSettings, "concurrency" | "rateLimitMax" | "rateLimitIntervalMs" | "defaultMaxAttempts" | "paused" | "groupConcurrency" | "groupRateLimitMax" | "groupRateLimitIntervalMs" | "agingMs">
 >;
 
+/** The retention limits updateQueueRetention can change. undefined: leave it; null: fall back (QueueRetention). */
+export type QueueRetentionPatch = Partial<QueueRetention>;
+
+/** A queue's retention limits before and after updateQueueRetention (all null when none were stored). */
+export interface QueueRetentionUpdate {
+  before: QueueRetention;
+  after: QueueRetention;
+}
+
+/** One replay batch's input (TenantStore.replayDeadJobs). */
+export type ReplayParams = {
+  queue: string;
+  filter: ReplayFilter;
+  /** Start after this one (the previous batch's `last`). */
+  after?: RetentionKey;
+  /** Jobs examined at most. */
+  limit: number;
+  now: number;
+  /** Do it all, report it, then roll the transaction back: nothing changes (a replay's dry run). */
+  dryRun?: boolean;
+} & BatchAudit;
+
+/**
+ * A batch's audit entry, written in the batch's own transaction with what it did merged into its
+ * details: so no committed batch is ever without its entry. Not written for a batch that examined
+ * nothing, unless `auditIfEmpty` (a call's first batch: every call has an entry).
+ */
+export interface BatchAudit {
+  audit?: AuditInput;
+  auditIfEmpty?: boolean;
+}
+
+/** A purge's input (TenantStore.purgeDeadJobs): one transaction, all or nothing. */
+export interface PurgeParams {
+  queue: string;
+  filter: ReplayFilter;
+  /** The confirmed count: refused unless exactly this many would be deleted. */
+  expect: number;
+  /** Refused if more than this many would be deleted. */
+  max: number;
+  /** Written in the purge's transaction, its details with `deleted` and `kept` added. */
+  audit?: AuditInput;
+}
+
+/** TenantStore.purgeArchive's input: as PurgeParams, for the entries archived before `archivedBefore`. */
+export interface ArchivePurgeParams {
+  queue: string;
+  archivedBefore?: number;
+  expect: number;
+  max: number;
+  audit?: AuditInput;
+}
+
+/** What a purge deleted, and (dead jobs) kept because an unfinished job depends on them. */
+export interface PurgeDone {
+  deleted: number;
+  kept: number;
+}
+
+/** What one replay batch did. `events` are the retries' (published by the caller). */
+export interface ReplayBatch extends Recorded {
+  replayed: Job[];
+  skipped: { jobId: string; error: string }[];
+  /** Jobs examined: replayed, skipped for a refusal, or found no longer dead (not the one at the quota). */
+  examined: number;
+  /** The last job examined; undefined if none was. */
+  last: RetentionKey | undefined;
+  /** No more matching dead jobs after `last`. */
+  exhausted: boolean;
+  /** Stopped at the tenant's job quota: that job is in `skipped`, and `last` is the one before it. */
+  quotaReached: boolean;
+}
+
+/** One queue's retention usage (TenantStore.retentionUsage). */
+export interface QueueRetentionUsage {
+  queue: string;
+  counts: QueueCounts;
+  archived: number;
+  oldestFinishedAt: number | null;
+  oldestDeadAt: number | null;
+}
+
+/** What a retention pass did: jobs deleted (archived ones included), and of those, archived. */
+export interface RetentionResult {
+  deleted: number;
+  archived: number;
+}
+
+/**
+ * The global retention, for queues that don't set their own (null in QueueRetention): ms after
+ * finishing that a job of each state is deleted; 0 keeps them.
+ */
+export interface RetentionDefaults {
+  completedMaxAgeMs: number;
+  cancelledMaxAgeMs: number;
+  deadMaxAgeMs: number;
+}
+
 /** A queue's settings before and after updateQueue (before: undefined if it had none stored). */
 export interface QueueUpdate extends Recorded {
   before: QueueSettings | undefined;
@@ -234,7 +336,7 @@ export interface StoredEvent {
  * (tables, columns, constraints) in every backend, so a migration that changes it is added to each
  * backend's list in the same change, and this number goes up by one. `migrate()` returns it.
  */
-export const SCHEMA_VERSION = 17;
+export const SCHEMA_VERSION = 20;
 
 /** A reader of the event log that keeps its place in the log (its cursor) in the database. */
 export interface EventConsumer {
@@ -495,6 +597,80 @@ export interface TenantStore {
    */
   updateQueue(name: string, patch: QueuePatch, now: number, audit?: AuditInput): Promise<QueueUpdate>;
   listQueues(): Promise<QueueSettings[]>;
+  /** A queue's own retention limits (all null when it has none: everything falls back). */
+  getQueueRetention(name: string): Promise<QueueRetention>;
+  /**
+   * Change a queue's retention limits like updateQueue changes its settings: in one transaction,
+   * under the same locks, only the patched columns, with the audit entry; a queue with no stored
+   * settings gets the default ones. Records no events. Throws a ValidationError, changing
+   * nothing, for limits that don't make sense (mergeQueueRetention in shared.ts).
+   */
+  updateQueueRetention(name: string, patch: QueueRetentionPatch, now: number, audit?: AuditInput): Promise<QueueRetentionUpdate>;
+  /**
+   * A queue's archived jobs, newest archived first ((archivedAt, id) descending), at most `limit`
+   * (default 50, at most MAX_PAGE) after `cursor` (the previous page's nextCursor).
+   */
+  listArchivedJobs(queue: string, page: { cursor?: string; limit?: number; archivedBefore?: number }): Promise<Page<ArchivedJob>>;
+  /**
+   * Put an archived job back as it was (its state, every field, its dependency edges) and remove
+   * it from the archive, in one transaction, with the audit entry. One thing changes: its
+   * finishedAt (and updatedAt) become `now`, so retention measures it from the restore and doesn't
+   * take it again at the next pass. NotFoundError if this tenant has no archived job with the id.
+   * ConflictError, changing nothing, if a job with the same id exists, a job of its queue has its
+   * unique key (in any state), a job of its flow has its flow key, or its flow has no jobs left
+   * and its result (verdict) was deleted (restoring it could record a second one). Records no events.
+   */
+  restoreArchivedJob(id: string, now: number, audit?: AuditInput): Promise<Job>;
+  /**
+   * Dead jobs of `queue` that match `filter`, after `after` in replay order (all if undefined): how
+   * many, and the first `sample` ids. Changes nothing (a replay's dry run).
+   */
+  findDeadJobs(queue: string, filter: ReplayFilter, after: RetentionKey | undefined, sample: number): Promise<{ matched: number; jobIds: string[] }>;
+  /**
+   * One batch of a replay, in one transaction: the first `limit` dead jobs of `queue` matching
+   * `filter` after `after`, in replay order (when they died: (finishedAt, id)), each retried as retryJob would (attempts reset,
+   * dead state cleared, id, payload and history kept; the dependents its death cancelled come
+   * back). Each job under its own savepoint: one that retry refuses (its unique key is held, a
+   * dependency is gone or failed) is skipped with the reason and stays dead; at the tenant's job
+   * quota the batch stops there. A job that is no longer dead when its turn comes is left alone.
+   * Batches of one queue never run at the same time (SQLite: the write lock; PostgreSQL: an
+   * advisory lock per tenant and queue), so no job is replayed twice.
+   */
+  replayDeadJobs(params: ReplayParams): Promise<ReplayBatch>;
+  /**
+   * Dead jobs of `queue` matching `filter` after `after` (death order): how many a purge would
+   * delete (`matched`), and how many it would keep because an unfinished job depends on them.
+   */
+  countPurgeable(queue: string, filter: ReplayFilter, after: RetentionKey | undefined): Promise<{ matched: number; kept: number }>;
+  /**
+   * A confirmed purge, in one transaction: all or nothing. Counts, under the queue's purge lock,
+   * what would be deleted (countPurgeable's matched: dead jobs of `queue` matching `filter`, but
+   * not those an unfinished job depends on); refuses with a ConflictError, deleting nothing, if
+   * it isn't exactly `expect`, or is more than `max`. Then deletes them (with their history) and
+   * checks it deleted exactly that many: if one changed meanwhile (retried, replayed), it throws a
+   * ConflictError and nothing is deleted. Purges of one queue never run at the same time, nor with
+   * a retention pass on it (SQLite: the write lock; PostgreSQL: an advisory lock per tenant and
+   * queue, which a pass only tries, and then leaves the queue for its next run).
+   */
+  purgeDeadJobs(params: PurgeParams): Promise<PurgeDone>;
+  /** Archived jobs of `queue` (archived before `archivedBefore`, if given) after `after` (oldest archived first). */
+  countArchive(queue: string, archivedBefore: number | undefined, after: RetentionKey | undefined): Promise<number>;
+  /** purgeDeadJobs for the archive: the entries archived before `archivedBefore` (all if not given), all or nothing. */
+  purgeArchive(params: ArchivePurgeParams): Promise<PurgeDone>;
+  /**
+   * Put archived jobs (as listArchivedJobs gives them, e.g. read back from an export) into this
+   * tenant's archive, in one transaction. Each must be this tenant's (else a ValidationError,
+   * nothing written). One whose id is archived already (by any tenant) or is a live job of this
+   * tenant is skipped. `audit` is written in the same transaction, its details with `imported`,
+   * `skipped` and `queues` added.
+   */
+  importArchivedJobs(items: ArchivedJob[], audit?: AuditInput): Promise<{ imported: string[]; skipped: { jobId: string; reason: string }[] }>;
+  /**
+   * A queue's (or, without one, each queue's of this tenant) retention usage: jobs by state, the
+   * archive's size, and when the oldest finished (completed or cancelled) and the oldest dead job
+   * finished. Counted through the job and archive indexes; the oldest ones are one index seek each.
+   */
+  retentionUsage(queue: string | undefined): Promise<QueueRetentionUsage[]>;
 
   // schedules
   /** Throws a ConflictError if another schedule has the name (the unique constraint decides, so two creates at once can't both succeed). */
@@ -753,8 +929,24 @@ export interface SystemStore {
   /**
    * Deletes completed and cancelled jobs finished before `ts`, except those with a dependent that
    * is unfinished. Dead jobs are kept. Fair between tenants, like promoteDelayed.
+   *
+   * @deprecated The global rule only: it ignores queues' own retention limits. Conveyor's
+   * janitor uses deleteExpiredJobs.
    */
   deleteFinishedBefore(ts: number, limit: number): Promise<number>;
+  /**
+   * One retention pass (docs/retention.md): deletes finished jobs past their queue's limits (its
+   * QueueRetention, or `defaults` where it sets none), by age and by count, oldest first, except
+   * those with an unfinished dependent. Fair between tenants like promoteDelayed: each active
+   * tenant with jobs to delete gets tenantShare(limit, n) of them. Safe to run from several
+   * processes at once: a job is deleted, and counted, by one pass only. Also deletes flow verdicts
+   * whose flow has no jobs left, once older than defaults.completedMaxAgeMs (when that is set).
+   *
+   * In a queue with archive on, each job is copied into the archive (with its reason) in the same
+   * transaction that deletes it: it is live or archived, never both and never neither. A job whose
+   * id is already in the archive (the store was given ids that repeat) is left live.
+   */
+  deleteExpiredJobs(now: number, defaults: RetentionDefaults, limit: number): Promise<RetentionResult>;
   /**
    * Safety net: settle up to `limit` blocked jobs whose parents no longer keep them blocked.
    * The transitions above already do this, so in normal operation it finds nothing.

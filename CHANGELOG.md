@@ -33,6 +33,123 @@ Fairness (schema versions 13-17, both backends; see docs/fairness.md and docs/up
   PostgreSQL, claims of a rate-limited, grouped, group-limited or aging queue take its lock
   exclusively, so they run one at a time per queue. Upgrading rebuilds the claim index of `jobs`
   (migration 14); rollback scripts to version 12 are in `scripts/rollback/`.
+Retention, verified (full suite on SQLite and PGlite, store and race suites on a PostgreSQL server,
+mutation checks; docs/retention.md):
+- A purge refused because the count changed now says `purge refused: ... nothing was deleted`,
+  like every other purge refusal (it said `purge not confirmed:`).
+- New tests (PostgreSQL server):
+  - a cleanup pass skips a job another transaction holds (`SKIP LOCKED`) rather than waiting for it.
+    Removing that from the pass failed no test before.
+  - a confirmed purge whose job another transaction holds refuses, deleting nothing. That path was
+    untested.
+- Docs fixed where they no longer matched the code:
+  - the janitor and dead-job wording in docs/architecture.md;
+  - the `--status` example in docs/upgrading.md (this release: 15);
+  - the README's `CONVEYOR_RETENTION_MS` row;
+  - how a pass shares its batch within a tenant;
+  - the `--older-than` / confirm timing, and what `--limit` means for purge vs replay.
+
+Retention, usable and measured (docs/retention.md is now the operator guide, linked from the README):
+- **Purge is all or nothing:** a confirmed purge (dead jobs, or the archive) runs in one transaction
+  and deletes exactly the confirmed jobs, or nothing. It is refused with a `ConflictError` if the
+  count changed, if a job changed meanwhile, or if it is more than `max` (default 1000, at most
+  10000; narrow the filter to purge more).
+  - Batches, cursor and `remaining` are gone from purges.
+  - `PurgeResult` is `{ dryRun, matched, kept, deleted, limit }`; the store's `purgeDeadJobs` and
+    `purgeArchive` return `{ deleted, kept }`.
+  - One `job.purge` or `archive.purge` entry per purge, in its transaction.
+- **New settings:** `CONVEYOR_RETENTION_BATCH` (1000) and `CONVEYOR_RETENTION_INTERVAL_MS` (60000)
+  size each process's cleanup pass.
+- **PostgreSQL fix:** the "no unfinished dependent" check of cleanup and purges could not be
+  planned well without statistics (right after a bulk load). It walked every unfinished job of the
+  tenant per candidate: about 10 to 16 s for a pass of 1000 beside 2000 waiting jobs. It is now
+  written so it can only be planned from the job's own dependency edges.
+- **CLI:**
+  - every retention command has `--help`;
+  - `replay` exits 1 when it stops at the job quota;
+  - `archive` says how many it listed, and `archive-export` to stdout reports its count on stderr;
+  - `--limit` on replay and purges is checked against 10000.
+- **Bench:** `npm run bench:retention` (SQLite, PGlite, or a PostgreSQL server).
+- **Upgrade guide:** the retention migrations, what is slow, what to run first, and a rollback.
+
+Retention under concurrency (docs/retention.md):
+- **Purge confirmation:** it now holds for the whole call. Every batch re-checks `confirm` minus
+  what was deleted so far, and that it deleted exactly what it examined, or stops with a
+  `ConflictError` saying how many it had deleted. Before, a purge racing a cleanup pass on
+  PostgreSQL could report success having deleted fewer jobs than confirmed.
+- **Cleanup vs purge:** a cleanup pass leaves a queue that is being purged to its next run (it
+  tries the queue's purge lock). Archive purges take the same lock as dead-job purges.
+- **Audit entries** of replay, purge, archive purge and import are written per batch, in the batch's
+  transaction, linked by `details.call`. `TenantStore.appendAudit` is gone. Batch params take an
+  optional `audit`.
+- **Tests:** the retention tests are a shared contract (`retention-contract.ts`) run on every
+  backend, with their races in `retention-races.test.ts`.
+
+Retention's trail, quotas, usage and metrics (schema version 15; docs/retention.md):
+- **Audit:** new actions `retention.cleanup` (one summary per tenant a cleanup pass touched),
+  `job.replay`, `job.purge`, `archive.purge` and `archive.import` (one per call; none for dry
+  runs). `job.restore` now has details. Migration 15 adds `audit_log.details` (JSON, null for
+  other actions); `AuditEntry.details` and `AuditInput.details` are new. The API's audit view is
+  unchanged. `replayDeadJobs`, `purgeDeadJobs`, `purgeArchive` and `importArchivedJobs` take an
+  `actor`.
+- **Quotas:** a restore is refused with `QuotaExceededError` while the tenant is at
+  `maxUnfinishedJobs`.
+- **Usage:** `Conveyor.retentionUsage(queue?)` and `conveyor retention-usage`.
+- **Metrics:** `conveyor_jobs_deleted_total`, `conveyor_jobs_archived_total`,
+  `conveyor_jobs_replayed_total`, `conveyor_jobs_purged_total`, `conveyor_archive_purged_total`,
+  `conveyor_jobs_restored_total` (counters, by `state` or `outcome`) and the gauge
+  `conveyor_archive_jobs` (by `state`).
+- **Store:** `TenantStore.appendAudit` and `TenantStore.retentionUsage` are new.
+- **Replay's savepoints:** they moved out of the tenant views into the transaction layer
+  (`SqliteConnection.savepoint`, and helpers beside the PostgreSQL store).
+
+Purge, archive export and import, and the command line for retention (docs/retention.md):
+- `Conveyor.purgeDeadJobs(queue, options)` uses replay's filters; `Conveyor.purgeArchive(queue,
+  { archivedBefore })`. Without `confirm` they only count; a real run must confirm exactly that
+  count. They work in bounded calls with a cursor, and never delete a job an unfinished job
+  depends on.
+- `Conveyor.importArchivedJobs` reads an export back into the same tenant's archive.
+- CLI: `retention`, `retention-set`, `archive`, `archive-restore`, `archive-export`,
+  `archive-import`, `archive-purge`, `replay`, `purge`.
+- The replay dry run now does the real run in a transaction it rolls back, and reports what it
+  would replay and skip (`ReplayResult` has one shape for both; `wouldExamine` and `jobIds` are
+  gone).
+- New `TenantStore` methods: `countPurgeable`, `purgeDeadJobs`, `countArchive`, `purgeArchive`,
+  `importArchivedJobs`. `listArchivedJobs` takes `archivedBefore`.
+
+Replaying dead jobs: `Conveyor.replayDeadJobs(queue, options)` (docs/retention.md).
+- Filters: error text, min attempts, died before/after, job ids.
+- `dryRun`; `max` per call with a cursor to continue; `ratePerSecond`.
+- Each job is retried as `retry()` does. One that retry refuses (unique key held, dependency gone)
+  is skipped with the reason; the call stops at the job quota.
+- Replays of a queue take turns, so no job is replayed twice.
+- Store: `TenantStore.findDeadJobs` and `TenantStore.replayDeadJobs`; no API or CLI yet.
+
+Restoring an archived job now gives it a fresh finish time, so the next retention pass doesn't
+take it again. `restoreArchivedJob` takes `now` (breaking for `Store` implementations). Restoring
+a flow job is refused with a `ConflictError` when a job has its flow key, or when its flow has no
+jobs left and its result was deleted.
+
+The job archive (schema version 14, both backends; docs/retention.md). A queue with
+`archive: true` (new in `QueueRetention`, default off) has each job that retention deletes copied
+into `job_archive` first, in the same transaction: the whole job, its dependency edges, when, and
+why (`age` or `count`). `deleteExpiredJobs` now returns `{ deleted, archived }`. New `TenantStore`
+methods `listArchivedJobs` (newest first, limit and cursor) and `restoreArchivedJob` (refused
+while a job has the id or the unique key), and `Conveyor.listArchivedJobs` /
+`Conveyor.restoreArchivedJob`, audited as the new action `job.restore`; no API or CLI yet. Not
+archived: job history. `job_archive` is not exported or imported yet.
+
+Per-queue retention (schema version 13, both backends; docs/retention.md). A queue can set a max
+age and a max count for its completed, cancelled and dead jobs. Unset falls back to
+`CONVEYOR_RETENTION_MS`; dead jobs are still kept by default. The settings are `QueueRetention`,
+read and changed with `Conveyor.queueRetention` and `Conveyor.updateQueueRetention` (audited as
+`queue.update`); there is no API or CLI for them yet. They are not part of `QueueSettings`, so
+queue responses are unchanged. The janitor now calls the new
+`SystemStore.deleteExpiredJobs(now, defaults, limit)`: one bounded, tenant-fair pass that is safe
+from several processes. `CONVEYOR_RETENTION_MS=0` still turns the janitor off, queues' own limits
+included. `deleteFinishedBefore` is deprecated and unchanged. `TenantStore` gains `getQueueRetention`
+and `updateQueueRetention` (breaking for `Store` implementations). Migration 13 adds six nullable
+columns to `queues` and the index `idx_jobs_retention`.
 
 Tenants (schema version 11, both backends): every job, dependency edge, queue setting, schedule,
 webhook, flow verdict and API token belongs to a tenant; existing rows are the `default` tenant's.

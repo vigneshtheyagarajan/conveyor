@@ -188,6 +188,7 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
         "event_sequence",
         "events",
         "flow_events",
+        "job_archive",
         "job_dependencies",
         "job_events",
         "job_groups",

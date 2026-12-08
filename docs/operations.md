@@ -237,7 +237,9 @@ variable.
 | `CONVEYOR_HEARTBEAT_MS` | `10000` | worker | lease renewal interval |
 | `CONVEYOR_REAPER_INTERVAL_MS` | `5000` | serve, worker | how often expired leases are reaped |
 | `CONVEYOR_SCHEDULER_INTERVAL_MS` | `1000` | serve | cron schedule check |
-| `CONVEYOR_RETENTION_MS` | 7 days | serve, worker | finished jobs kept this long (dead jobs always kept); `0`: keep all |
+| `CONVEYOR_RETENTION_MS` | 7 days | serve, worker | finished jobs kept this long, unless a queue sets its own (dead jobs kept by default); `0`: retention off. See docs/retention.md |
+| `CONVEYOR_RETENTION_BATCH` | 1000 | serve, worker | jobs one cleanup pass deletes or archives at most (one transaction) |
+| `CONVEYOR_RETENTION_INTERVAL_MS` | 60000 | serve, worker | how often each process runs a cleanup pass |
 | `CONVEYOR_MAX_PAYLOAD_BYTES` | `262144` | all | largest job payload |
 | `CONVEYOR_EVENT_RETENTION_MS` | 7 days | serve, worker | processed events kept this long; `0`: keep (the row cap still applies) |
 | `CONVEYOR_EVENT_MAX_ROWS` | `1000000` | serve, worker | row cap on processed events; `0`: none |

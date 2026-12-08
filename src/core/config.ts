@@ -19,8 +19,19 @@ export interface ConveyorConfig {
   /** First retry delay of a failed webhook delivery; each retry waits twice as long (with jitter), up to webhookRetryMaxMs. */
   webhookRetryBaseMs: number;
   webhookRetryMaxMs: number;
-  /** Completed and cancelled jobs older than this are deleted by the janitor (dead jobs are kept). 0 disables. */
+  /**
+   * Completed and cancelled jobs older than this are deleted by the janitor (dead jobs are kept). A
+   * queue's own limits (QueueRetention, docs/retention.md) take precedence. 0 turns the janitor off,
+   * queues' own limits included.
+   */
   retentionMs: number;
+  /**
+   * Jobs one retention pass deletes (or archives) at most, fair between tenants (docs/retention.md:
+   * sizing). A pass is one transaction: on SQLite it holds the database's write lock that long.
+   */
+  retentionBatchSize: number;
+  /** How often each process (serve, worker) runs a retention pass. */
+  retentionIntervalMs: number;
   /**
    * Events older than this are deleted from the event log once every consumer has processed
    * them (never before). 0: processed events are kept (the row cap still applies).
@@ -126,6 +137,8 @@ export const DEFAULT_CONFIG: ConveyorConfig = {
   webhookRetryBaseMs: 2_000,
   webhookRetryMaxMs: 300_000,
   retentionMs: 7 * 24 * 60 * 60 * 1000,
+  retentionBatchSize: 1000,
+  retentionIntervalMs: 60_000,
   eventRetentionMs: 7 * 24 * 60 * 60 * 1000,
   eventMaxRows: 1_000_000,
   eventPollMs: 250,
@@ -173,6 +186,8 @@ const NUMBER_SETTINGS: { key: NumericKey; env: string; min: number; max: number 
   { key: "webhookRetryMaxMs", env: "CONVEYOR_WEBHOOK_RETRY_MAX_MS", min: 1, max: MAX_TIMER_MS },
   // 0 disables retention.
   { key: "retentionMs", env: "CONVEYOR_RETENTION_MS", min: 0, max: Number.MAX_SAFE_INTEGER },
+  { key: "retentionBatchSize", env: "CONVEYOR_RETENTION_BATCH", min: 1, max: 100_000 },
+  { key: "retentionIntervalMs", env: "CONVEYOR_RETENTION_INTERVAL_MS", min: 1_000, max: MAX_TIMER_MS },
   // 0 keeps the audit log forever.
   { key: "auditRetentionMs", env: "CONVEYOR_AUDIT_RETENTION_MS", min: 0, max: Number.MAX_SAFE_INTEGER },
   { key: "eventRetentionMs", env: "CONVEYOR_EVENT_RETENTION_MS", min: 0, max: Number.MAX_SAFE_INTEGER },

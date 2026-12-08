@@ -1,4 +1,4 @@
-// The rollback scripts of the fairness migrations (scripts/rollback/17-to-12.*.sql, docs/upgrading.md
+// The rollback scripts of the retention and fairness migrations (scripts/rollback/20-to-17 and 17-to-12.*.sql, docs/upgrading.md
 // "Rolling back"): a database at version 17, with fairness data in every new table and column, rolled
 // back has exactly the schema of a fresh version 12 database, keeps its jobs and queues, and migrates
 // forward to 17 again. On SQLite, PGlite and (with CONVEYOR_TEST_DATABASE_URL) a real server.
@@ -20,8 +20,12 @@ import { createPGlite, pgliteDb } from "../pglite-db.js";
 import { TEST_DATABASE_URL } from "../store-specs.js";
 import { T } from "./store-contract.js";
 
-const SQLITE_SCRIPT = readFileSync(new URL("../../scripts/rollback/17-to-12.sqlite.sql", import.meta.url), "utf8");
-const PG_SCRIPT = readFileSync(new URL("../../scripts/rollback/17-to-12.postgres.sql", import.meta.url), "utf8");
+const SQLITE_SCRIPT =
+  readFileSync(new URL("../../scripts/rollback/20-to-17.sqlite.sql", import.meta.url), "utf8") +
+  readFileSync(new URL("../../scripts/rollback/17-to-12.sqlite.sql", import.meta.url), "utf8");
+const PG_SCRIPT =
+  readFileSync(new URL("../../scripts/rollback/20-to-17.postgres.sql", import.meta.url), "utf8") +
+  readFileSync(new URL("../../scripts/rollback/17-to-12.postgres.sql", import.meta.url), "utf8");
 
 /** Migrate with only the migrations up to version 12, as the release before the fairness work would. */
 async function atVersion12<R>(fn: () => Promise<R>): Promise<R> {

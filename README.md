@@ -42,6 +42,10 @@ Running it in production (what `serve` and workers each do, the event log's rete
 warnings, webhook delivery states, metrics across processes, every setting):
 **[docs/operations.md](docs/operations.md)**.
 
+How long finished jobs are kept, per queue; the archive and restoring from it; replaying and
+purging dead jobs; their audit entries, metrics and sizing:
+**[docs/retention.md](docs/retention.md)**.
+
 ## Embedding
 
 ```ts
@@ -228,6 +232,21 @@ retry is refused with 409 naming the missing job (and `retry-dead` reports it as
 
 Retention (`CONVEYOR_RETENTION_MS`) never deletes a finished job while a job that depends on it
 is unfinished; once all its dependents have finished, normal retention applies.
+
+A queue can have its own retention (`conveyor.updateQueueRetention(queue, { completedMaxAgeMs,
+cancelledMaxAgeMs, deadMaxAgeMs, completedMaxCount, cancelledMaxCount, deadMaxCount })`). Unset
+(`null`) falls back to `CONVEYOR_RETENTION_MS`, or for dead jobs to keeping them. `0` keeps them
+regardless of age. The same rule about dependents applies. `CONVEYOR_RETENTION_MS=0` turns all
+retention off, queues' own limits included. With `archive: true`, a queue's jobs are copied into an
+archive in the same transaction that deletes them: list them with `conveyor.listArchivedJobs(queue)`
+and put one back with `conveyor.restoreArchivedJob(id)`. Dead jobs can be replayed in bulk with
+`conveyor.replayDeadJobs(queue, { errorContains, minAttempts, diedBefore, diedAfter, jobIds, dryRun,
+max, ratePerSecond, cursor })`, and purged with `conveyor.purgeDeadJobs(queue, { ...filters, confirm })`
+(without `confirm` it only counts; a confirmed purge deletes exactly those, in one transaction, or
+nothing). The CLI has `retention`, `retention-set`, `retention-usage`, `archive`, `archive-restore`,
+`archive-export`, `archive-import`, `archive-purge`, `replay` and `purge` (`conveyor <command> --help`
+for each). The operator guide is [docs/retention.md](docs/retention.md). None of this is in the HTTP
+API yet.
 
 ### Metrics
 
@@ -590,7 +609,9 @@ Environment variables (see `.env.example`):
 | `CONVEYOR_WEBHOOK_TIMEOUT_MS` | `5000` |
 | `CONVEYOR_WEBHOOK_MAX_ATTEMPTS` | `5`. Attempts per webhook delivery; then it is `failed` (see [Webhook delivery](#webhook-delivery)) |
 | `CONVEYOR_WEBHOOK_RETRY_BASE_MS` / `CONVEYOR_WEBHOOK_RETRY_MAX_MS` | `2000` / `300000`. A failed webhook attempt is retried after the base delay, doubling each time (with jitter), up to the maximum |
-| `CONVEYOR_RETENTION_MS` | 7 days. Completed and cancelled jobs older than this are deleted, unless a job that depends on them is unfinished; dead jobs are kept. `0` keeps everything |
+| `CONVEYOR_RETENTION_MS` | 7 days. Completed and cancelled jobs older than this are deleted, unless a job that depends on them is unfinished or their queue sets its own limits; dead jobs are kept unless their queue sets a limit. `0` turns retention off, queues' own limits included (docs/retention.md) |
+| `CONVEYOR_RETENTION_BATCH` | `1000`. Jobs one cleanup pass deletes (or archives) at most, in one transaction (docs/retention.md: sizing) |
+| `CONVEYOR_RETENTION_INTERVAL_MS` | `60000`. How often each `serve` and `worker` runs a cleanup pass |
 | `CONVEYOR_EVENT_RETENTION_MS` | 7 days. Events in the event log older than this are deleted once every event consumer has processed them (never before). `0` keeps processed events (the row cap still applies) |
 | `CONVEYOR_EVENT_MAX_ROWS` | `1000000`. Above this many events, processed ones are deleted oldest first even within the retention window; unprocessed events are never deleted (a warning and the `conveyor_event_log_over_cap` gauge report them). `0`: no cap |
 | `CONVEYOR_EVENT_POLL_MS` | `250`. PostgreSQL only: how often the event sequencer looks for new events when nothing nudged it |

@@ -10,7 +10,11 @@ import type {
   Job,
   JobEvent,
   JobState,
+  ArchivedJob,
+  ArchiveReason,
+  QueueRetention,
   QueueSettings,
+  RetainedState,
   Schedule,
   Scope,
   SystemToken,
@@ -23,14 +27,15 @@ import type {
   GroupStatus,
   Page,
 } from "../core/types.js";
-import { UNFINISHED_STATES } from "../core/types.js";
+import { RETAINED_STATES, UNFINISHED_STATES, type AuditActor, type AuditInput } from "../core/types.js";
+import { labelledSamples, METRICS, type FoldedMetric, type MetricSample } from "../metrics/fold.js";
 import type { DomainEvent, JobDomainEvent } from "../core/events.js";
 import type { BackoffStrategy } from "../util/backoff.js";
 import { safeParse, type Json } from "../util/json.js";
 import { storedErrorText, withoutNul } from "../util/text.js";
 import { QUOTA_NAMES, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus } from "../core/tenant.js";
 import { MAX_CLAIM_QUEUES } from "../util/validate.js";
-import type { ClaimParams, ClaimStats, Credential, EventConsumer, JobTransition, NewFlow, QueuePatch, SchedulePatch, StoredEvent } from "./store.js";
+import type { ClaimParams, ClaimStats, Credential, EventConsumer, JobTransition, NewFlow, QueuePatch, QueueRetentionPatch, RetentionDefaults, SchedulePatch, StoredEvent } from "./store.js";
 
 /** Largest page listJobs and listDependentJobs return. */
 export const MAX_PAGE = 500;
@@ -506,6 +511,298 @@ export function patchedKeys(patch: QueuePatch): (keyof QueuePatch)[] {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Queue retention (docs/retention.md)
+
+/** The column of each retention limit, in the order migration 13 adds them. */
+export const RETENTION_COLUMNS: Record<keyof QueueRetention, string> = {
+  completedMaxAgeMs: "completed_max_age_ms",
+  cancelledMaxAgeMs: "cancelled_max_age_ms",
+  deadMaxAgeMs: "dead_max_age_ms",
+  completedMaxCount: "completed_max_count",
+  cancelledMaxCount: "cancelled_max_count",
+  deadMaxCount: "dead_max_count",
+  archive: "archive",
+};
+
+/** The limits among the retention settings (all but archive): numbers, or null to fall back. */
+const RETENTION_LIMITS = ["completedMaxAgeMs", "cancelledMaxAgeMs", "deadMaxAgeMs", "completedMaxCount", "cancelledMaxCount", "deadMaxCount"] as const;
+
+/** A queue's retention when it sets none: everything falls back, nothing is archived. */
+export function noRetention(): QueueRetention {
+  return { completedMaxAgeMs: null, cancelledMaxAgeMs: null, deadMaxAgeMs: null, completedMaxCount: null, cancelledMaxCount: null, deadMaxCount: null, archive: false };
+}
+
+/** The retention limits of a queues row (or of no row). */
+export function toQueueRetention(r: Row | undefined): QueueRetention {
+  const out = noRetention();
+  if (!r) return out;
+  for (const key of RETENTION_LIMITS) out[key] = nn(r[RETENTION_COLUMNS[key]]);
+  // 0/1 on both backends; null (no queues row, in a LEFT JOIN) is off.
+  out.archive = r.archive !== null && r.archive !== undefined && flag(r.archive);
+  return out;
+}
+
+/** A retention setting as stored: the limit, or archive as 0/1. */
+export function retentionColumnValue(r: QueueRetention, key: keyof QueueRetention): number | null {
+  return key === "archive" ? (r.archive ? 1 : 0) : r[key];
+}
+
+/** The patched limits that are set (undefined means "leave it"; null is a value: fall back). */
+export function retentionPatchedKeys(patch: QueueRetentionPatch): (keyof QueueRetention)[] {
+  return (Object.keys(RETENTION_COLUMNS) as (keyof QueueRetention)[]).filter((k) => patch[k] !== undefined);
+}
+
+/** `current` with `patch` applied, checked. Throws a ValidationError. */
+export function mergeQueueRetention(current: QueueRetention, patch: QueueRetentionPatch): QueueRetention {
+  for (const key of Object.keys(patch)) {
+    if (!(key in RETENTION_COLUMNS)) throw new ValidationError(`unknown retention setting ${key}`);
+  }
+  const next = { ...current, ...Object.fromEntries(retentionPatchedKeys(patch).map((k) => [k, patch[k]])) } as QueueRetention;
+  if (typeof next.archive !== "boolean") throw new ValidationError("archive must be true or false");
+  for (const state of RETAINED_STATES) {
+    const age = next[`${state}MaxAgeMs`];
+    if (age !== null && (!Number.isSafeInteger(age) || age < 0)) throw new ValidationError(`${state}MaxAgeMs must be a non-negative integer or null`);
+    const count = next[`${state}MaxCount`];
+    if (count !== null && (!Number.isSafeInteger(count) || count < 1)) throw new ValidationError(`${state}MaxCount must be a positive integer or null`);
+  }
+  return next;
+}
+
+/** The limits that apply to a queue's jobs in `state`: its own, or the default age. maxAgeMs 0: no age limit. */
+export function retentionLimits(state: RetainedState, q: QueueRetention, defaults: RetentionDefaults): { maxAgeMs: number; maxCount: number | null } {
+  return { maxAgeMs: q[`${state}MaxAgeMs`] ?? defaults[`${state}MaxAgeMs`], maxCount: q[`${state}MaxCount`] };
+}
+
+/** A position in a group's order: jobs go oldest first, by (finished_at, id). */
+export interface RetentionKey {
+  finishedAt: number;
+  id: string;
+}
+
+/**
+ * The bound below which a group's jobs are past their limits: a job goes if (finished_at, id) <
+ * bound. The later of the age bound (now - maxAgeMs, '': every id is above '', so it is
+ * finished_at < now - maxAgeMs) and `nth`, the maxCount-th newest job (undefined: the group has
+ * no more than maxCount). Undefined: nothing is past a limit.
+ */
+export function retentionBound(now: number, limits: { maxAgeMs: number; maxCount: number | null }, nth: RetentionKey | undefined): RetentionKey | undefined {
+  const byAge = limits.maxAgeMs > 0 ? { finishedAt: now - limits.maxAgeMs, id: "" } : undefined;
+  const byCount = limits.maxCount !== null ? nth : undefined;
+  if (!byAge) return byCount;
+  if (!byCount) return byAge;
+  if (byAge.finishedAt !== byCount.finishedAt) return byAge.finishedAt > byCount.finishedAt ? byAge : byCount;
+  return byCount; // the same time: a real id is above ''
+}
+
+// ---------------------------------------------------------------------------------------------
+// The job archive (docs/retention.md)
+
+/** The columns of a job row, in the jobs table and the same ones in job_archive. */
+export const JOB_ROW_COLUMNS =
+  "id, queue, name, payload, state, priority, attempts, max_attempts, backoff, timeout_ms, run_at, created_at, updated_at, started_at, finished_at, " +
+  "worker_id, lease_token, lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key, terminated_by, tenant_id, traceparent";
+
+/** JOB_ROW_COLUMNS plus the job's group: what the job archive keeps and a restore puts back. */
+export const ARCHIVED_JOB_COLUMNS = `${JOB_ROW_COLUMNS}, group_key`;
+
+/** A job's values in ARCHIVED_JOB_COLUMNS order. */
+export function archivedJobValues(job: Job, tenant: TenantId): (string | number | null)[] {
+  return [...jobRowValues(job, tenant), job.group ?? ""];
+}
+
+/** Why the pass deletes a job: past the age limit (checked first), or else beyond the count. */
+export function archiveReason(now: number, limits: { maxAgeMs: number }, finishedAt: number): ArchiveReason {
+  return limits.maxAgeMs > 0 && finishedAt < now - limits.maxAgeMs ? "age" : "count";
+}
+
+export function toArchivedJob(r: Row): ArchivedJob {
+  const deps = safeParse<unknown>(s(r.dependencies), []);
+  return {
+    job: toJob(r),
+    dependencies: Array.isArray(deps) ? (deps as ArchivedJob["dependencies"]) : [],
+    archivedAt: n(r.archived_at),
+    reason: s(r.archive_reason) as ArchiveReason,
+  };
+}
+
+/** A position (time, id) as a cursor: "time:id" (an archive page: archivedAt; a replay: finishedAt). */
+export function keyCursor(cursor: string | undefined): RetentionKey | undefined {
+  if (cursor === undefined) return undefined;
+  const m = /^(-?\d{1,16}):(.+)$/s.exec(cursor);
+  if (!m) throw new ValidationError("invalid cursor");
+  return { finishedAt: Number(m[1]), id: m[2]! };
+}
+
+export const keyCursorOf = (k: RetentionKey) => `${k.finishedAt}:${k.id}`;
+
+/** A page of the archive ends at (archivedAt, id). */
+export function archiveCursor(cursor: string | undefined): { archivedAt: number; id: string } | undefined {
+  const k = keyCursor(cursor);
+  return k && { archivedAt: k.finishedAt, id: k.id };
+}
+
+export const archiveCursorOf = (a: ArchivedJob) => keyCursorOf({ finishedAt: a.archivedAt, id: a.job.id });
+
+/** A job's values in JOB_ROW_COLUMNS order, as both stores store them (PostgresStore's jobValues writes the same). */
+export function jobRowValues(job: Job, tenant: TenantId): (string | number | null)[] {
+  return [
+    job.id,
+    job.queue,
+    job.name,
+    JSON.stringify(job.payload ?? null),
+    job.state,
+    job.priority,
+    job.attempts,
+    job.maxAttempts,
+    job.backoff ? JSON.stringify(job.backoff) : null,
+    job.timeoutMs,
+    job.runAt,
+    job.createdAt,
+    job.updatedAt,
+    job.startedAt,
+    job.finishedAt,
+    job.workerId,
+    job.leaseToken,
+    job.leaseExpiresAt,
+    job.progress,
+    job.result === null || job.result === undefined ? null : JSON.stringify(job.result),
+    job.lastError,
+    job.uniqueKey,
+    job.scheduleId,
+    job.flowId ?? null,
+    job.flowKey ?? null,
+    job.terminatedBy ?? null,
+    tenant,
+    job.traceparent ?? null,
+  ];
+}
+
+/**
+ * An archived job as read back from an export line: checked to be one (the shape
+ * listArchivedJobs gives, of `tenant`), or a ValidationError saying what is wrong.
+ */
+export function checkArchivedJob(value: unknown, tenant: TenantId): ArchivedJob {
+  const bad = (why: string): never => {
+    throw new ValidationError(`not an archived job: ${why}`);
+  };
+  if (typeof value !== "object" || value === null) bad("not an object");
+  const a = value as Record<string, unknown>;
+  const job = a.job as Record<string, unknown> | undefined;
+  if (typeof job !== "object" || job === null) bad("no job");
+  const j = job as Record<string, unknown>;
+  for (const k of ["id", "queue", "name"]) if (typeof j[k] !== "string" || (j[k] as string).length === 0) bad(`job.${k} must be a non-empty string`);
+  if (j.tenantId !== tenant) bad(`job ${String(j.id)} belongs to tenant ${String(j.tenantId)}, not ${tenant}`);
+  if (!(RETAINED_STATES as readonly unknown[]).includes(j.state)) bad(`job ${String(j.id)}: state must be completed, cancelled or dead`);
+  for (const k of ["priority", "attempts", "maxAttempts", "timeoutMs", "runAt", "createdAt", "updatedAt", "progress"]) {
+    if (typeof j[k] !== "number" || !Number.isFinite(j[k])) bad(`job ${String(j.id)}: ${k} must be a number`);
+  }
+  for (const k of ["startedAt", "finishedAt", "leaseExpiresAt"]) if (j[k] !== null && typeof j[k] !== "number") bad(`job ${String(j.id)}: ${k} must be a number or null`);
+  for (const k of ["workerId", "leaseToken", "lastError", "uniqueKey", "scheduleId", "flowId", "flowKey", "terminatedBy", "traceparent"]) {
+    if (j[k] !== null && j[k] !== undefined && typeof j[k] !== "string") bad(`job ${String(j.id)}: ${k} must be a string or null`);
+  }
+  if (!Array.isArray(a.dependencies) || a.dependencies.some((d) => typeof d?.parentId !== "string" || !["fail", "ignore", "continue"].includes(d?.onFailure))) {
+    bad(`job ${String(j.id)}: dependencies must be a list of { parentId, onFailure }`);
+  }
+  if (typeof a.archivedAt !== "number" || !Number.isSafeInteger(a.archivedAt)) bad(`job ${String(j.id)}: archivedAt must be a time in ms`);
+  if (a.reason !== "age" && a.reason !== "count") bad(`job ${String(j.id)}: reason must be age or count`);
+  checkStorable(j as unknown as Job);
+  const loaded = { ...(j as unknown as Job), payload: (j.payload ?? null) as Json, result: (j.result ?? null) as Json, backoff: (j.backoff as Job["backoff"]) ?? null };
+  return { job: loaded, dependencies: a.dependencies as ArchivedJob["dependencies"], archivedAt: a.archivedAt as number, reason: a.reason as ArchiveReason };
+}
+
+/** Who wrote an entry the system made on its own (a retention pass): no token, no request. */
+export const RETENTION_ACTOR: AuditActor = { kind: "system", tokenId: null, requestId: null };
+
+/** What a retention pass did in one tenant: jobs deleted without a copy, and archived, by state, and where. */
+export class CleanupTally {
+  deleted: Record<RetainedState, number> = { completed: 0, cancelled: 0, dead: 0 };
+  archived: Record<RetainedState, number> = { completed: 0, cancelled: 0, dead: 0 };
+  queues = new Set<string>();
+
+  add(queue: string, state: RetainedState, archived: boolean): void {
+    (archived ? this.archived : this.deleted)[state]++;
+    this.queues.add(queue);
+  }
+
+  get empty(): boolean {
+    return this.queues.size === 0;
+  }
+
+  /** The pass's audit entry for the tenant (retention.cleanup): at most one per pass. */
+  audit(at: number): AuditInput {
+    const queues = [...this.queues].sort();
+    return {
+      actor: RETENTION_ACTOR,
+      action: "retention.cleanup",
+      targetId: queues.length === 1 ? queues[0]! : "*",
+      at,
+      details: { deleted: { ...this.deleted }, archived: { ...this.archived }, queues: queues.slice(0, 50), queueCount: queues.length },
+    };
+  }
+
+  /** Its metric increments: the counters, and the archive gauge. */
+  samples(tenant: TenantId): MetricSample[] {
+    return [
+      ...labelledSamples(METRICS.deleted, tenant, "state", this.deleted),
+      ...labelledSamples(METRICS.archived, tenant, "state", this.archived),
+      ...labelledSamples(METRICS.archiveSize, tenant, "state", this.archived),
+    ];
+  }
+}
+
+/** Jobs leaving the archive (restored, purged): `m` counted up, and the archive gauge down, by state. */
+export function archiveOutSamples(m: FoldedMetric, tenant: TenantId, byState: Record<string, number>): MetricSample[] {
+  return [...labelledSamples(m, tenant, "state", byState), ...labelledSamples(METRICS.archiveSize, tenant, "state", Object.fromEntries(Object.entries(byState).map(([k, v]) => [k, -v])))];
+}
+
+/** A replay's or purge's filter as its audit entry records it: ids counted (and the first 20 listed), error text cut at 200 characters. */
+export function auditedFilter(f: { errorContains?: string; minAttempts?: number; diedBefore?: number; diedAfter?: number; jobIds?: string[] }): Json {
+  const out: Record<string, Json> = {};
+  if (f.errorContains !== undefined) out.errorContains = f.errorContains.slice(0, 200);
+  if (f.minAttempts !== undefined) out.minAttempts = f.minAttempts;
+  if (f.diedBefore !== undefined) out.diedBefore = f.diedBefore;
+  if (f.diedAfter !== undefined) out.diedAfter = f.diedAfter;
+  if (f.jobIds !== undefined) (out.jobIdCount = f.jobIds.length), (out.jobIds = f.jobIds.slice(0, 20));
+  return out;
+}
+
+/**
+ * A batch's audit entry with what it did merged into the details (BatchAudit), or none: no entry
+ * asked for, or a batch that examined nothing and isn't the one every call must leave.
+ */
+export function batchEntry(b: { audit?: AuditInput; auditIfEmpty?: boolean }, examined: number, did: Record<string, Json>): AuditInput | undefined {
+  if (!b.audit || (examined === 0 && !b.auditIfEmpty)) return undefined;
+  return { ...b.audit, details: { ...((b.audit.details ?? {}) as Record<string, Json>), ...did } };
+}
+
+/** A purge that couldn't delete all it counted: something changed them meanwhile (it deleted nothing). */
+export const purgeChanged = (expected: number, deleted: number) =>
+  `purge refused: ${expected} were to be deleted, but only ${deleted} could be (others changed meanwhile); nothing was deleted, run it again without confirm`;
+
+/** The most one purge may delete (its max can't be set higher). */
+export const MAX_PURGE = 10_000;
+
+/** A purge matching more than its limit. */
+export const purgeTooLarge = (matched: number, max: number) =>
+  `purge refused: ${matched} match, more than the ${max} one purge may delete; nothing was deleted. Narrow the filter (died before, error text, job ids) or raise the limit (at most ${MAX_PURGE})`;
+
+/** A purge's confirmation that no longer holds. */
+export const purgeCountChanged = (expected: number, actual: number) =>
+  `purge refused: ${actual} match now, not the ${expected} confirmed; nothing was deleted. Run it again without confirm to see what it would delete`;
+
+/** Why importArchivedJobs skips a job. */
+export const IMPORT_SKIP = { archived: "already in the archive", live: "a live job has its id" } as const;
+
+/** restoreArchivedJob's refusals. */
+export const archivedJobNotFound = (id: string) => `archived job ${id} not found`;
+export const restoreIdTaken = (id: string) => `archived job ${id} can't be restored: a job with this id exists`;
+export const restoreKeyTaken = (id: string, other: string, queue: string, key: string) =>
+  `archived job ${id} can't be restored: job ${other} in queue ${queue} has its unique key ${key}`;
+export const restoreFlowKeyTaken = (id: string, flowId: string, key: string | null, other?: string) =>
+  `archived job ${id} can't be restored: ${other ? `job ${other}` : "another job"} of flow ${flowId} has its flow key ${key}`;
+export const restoreFlowGone = (id: string, flowId: string) => `archived job ${id} can't be restored: its flow ${flowId} has finished and its result was deleted`;
+
+// ---------------------------------------------------------------------------------------------
 // Error texts
 
 export const dependencyNotFound = (parentId: string) => `dependency ${parentId} not found`;
@@ -919,6 +1216,7 @@ export function toAuditEntry(r: Row): AuditEntry {
     at: n(r.at),
     requestId: sn(r.request_id),
     ...(r.changes ? { changes: safeParse<AuditChanges>(r.changes as string, {}) } : {}),
+    details: r.details === null || r.details === undefined ? null : safeParse<Json>(s(r.details), null),
   };
 }
 
