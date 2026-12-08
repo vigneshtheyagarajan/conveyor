@@ -72,6 +72,16 @@ describe("events", () => {
     await b.cancelFlow(doomed.id); // flow.failed
     const schedule = await new Scheduler(b).create({ name: "s", queue: "q", jobName: "x", cron: "* * * * *" });
     await new Scheduler(b).trigger(schedule.id); // schedule.fired
+    await b.createBatch({ name: "ok", jobs: [{ queue: "bq", name: "x" }], callback: { queue: "bcb", name: "done" } });
+    let batchLease = (await broker.claim(["bq"], "w"))!;
+    await broker.complete(batchLease.job.id, batchLease.token, null); // batch.completed (and its callback's job.enqueued)
+    await b.createBatch({ name: "bad", jobs: [{ queue: "bq", name: "x", maxAttempts: 1 }] });
+    batchLease = (await broker.claim(["bq"], "w"))!;
+    await broker.fail(batchLease.job.id, batchLease.token, "boom"); // batch.failed
+    const off = await b.createBatch({ name: "off", open: true, jobs: [{ queue: "bq", name: "x" }] });
+    await b.cancel(off.jobs[0]!.id);
+    await b.closeBatch(off.batch.id); // batch.cancelled
+    await b.retryBatch(off.batch.id); // batch.retried
 
     expect([...seen.keys()].sort()).toEqual([...ALL_EVENTS].sort());
     for (const [event, calls] of seen) for (const args of calls) expect(eventTenant(event, args as never), event).toBe(B);

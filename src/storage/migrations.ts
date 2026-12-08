@@ -493,6 +493,55 @@ export const MIGRATIONS: string[] = [
   -- Only the old way of delivering verdicts looked for undelivered ones.
   DROP INDEX idx_flow_events_pending;
   `,
+  // 13 - batches
+  //
+  // A batch is jobs submitted as one unit. Its per-state counts are moved by the store in the same
+  // transaction as every change of one of its jobs (see batchMovesFor in shared.ts), so reading a
+  // batch reads this one row, never its jobs; a count that would go below zero is refused (CHECK),
+  // which turns a bookkeeping mistake into a rolled-back transaction instead of a wrong count.
+  // closed_at: when jobs could no longer be added; finished_at: when it last finished;
+  // cancelled_at: when it was cancelled as a whole, since it last started running. callback:
+  // the job to enqueue each time it finishes (JSON: queue, name, data, maxAttempts, backoff), or
+  // NULL. A job's batch never changes, and is of the job's own tenant (triggers, like
+  // job_dependencies').
+  `
+  CREATE TABLE batches (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    metadata TEXT NOT NULL DEFAULT 'null',
+    state TEXT NOT NULL CHECK (state IN ('open', 'running', 'completed', 'failed', 'cancelled')),
+    jobs_blocked INTEGER NOT NULL DEFAULT 0 CHECK (jobs_blocked >= 0),
+    jobs_delayed INTEGER NOT NULL DEFAULT 0 CHECK (jobs_delayed >= 0),
+    jobs_waiting INTEGER NOT NULL DEFAULT 0 CHECK (jobs_waiting >= 0),
+    jobs_active INTEGER NOT NULL DEFAULT 0 CHECK (jobs_active >= 0),
+    jobs_completed INTEGER NOT NULL DEFAULT 0 CHECK (jobs_completed >= 0),
+    jobs_dead INTEGER NOT NULL DEFAULT 0 CHECK (jobs_dead >= 0),
+    jobs_cancelled INTEGER NOT NULL DEFAULT 0 CHECK (jobs_cancelled >= 0),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    closed_at INTEGER,
+    finished_at INTEGER,
+    cancelled_at INTEGER,
+    callback TEXT,
+    tenant_id TEXT NOT NULL CHECK (tenant_id <> '')
+  );
+  CREATE INDEX idx_batches_tenant ON batches (tenant_id, id);
+  CREATE TRIGGER batches_tenant_immutable BEFORE UPDATE OF tenant_id ON batches WHEN NEW.tenant_id IS NOT OLD.tenant_id
+    BEGIN SELECT RAISE(ABORT, 'batches.tenant_id can not change'); END;
+  ALTER TABLE jobs ADD COLUMN batch_id TEXT REFERENCES batches(id);
+  CREATE INDEX idx_jobs_batch ON jobs (tenant_id, batch_id, id) WHERE batch_id IS NOT NULL;
+  CREATE TRIGGER jobs_batch_same_tenant BEFORE INSERT ON jobs
+    WHEN NEW.batch_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM batches WHERE id = NEW.batch_id AND tenant_id = NEW.tenant_id)
+    BEGIN SELECT RAISE(ABORT, 'jobs: a job and its batch must be of the same tenant'); END;
+  CREATE TRIGGER jobs_batch_immutable BEFORE UPDATE OF batch_id ON jobs WHEN NEW.batch_id IS NOT OLD.batch_id
+    BEGIN SELECT RAISE(ABORT, 'jobs.batch_id can not change'); END;
+  -- The batch quotas (NULL: the deployment's default), and the open batches they count, by index.
+  ALTER TABLE tenants ADD COLUMN max_open_batches INTEGER CHECK (max_open_batches >= 0);
+  ALTER TABLE tenants ADD COLUMN max_jobs_per_batch INTEGER CHECK (max_jobs_per_batch >= 0);
+  CREATE INDEX idx_batches_unfinished ON batches (tenant_id) WHERE state IN ('open', 'running');
+  -- Retention finds a tenant's finished batches by when they finished.
+  CREATE INDEX idx_batches_finished ON batches (tenant_id, finished_at, id) WHERE state IN ('completed', 'failed', 'cancelled');
+  `,
 ];
 
 const NAMES = [
@@ -508,6 +557,7 @@ const NAMES = [
   "token expiry and rotation, webhook secret rotation",
   "tenants",
   "event log",
+  "batches",
 ];
 
 /** MIGRATIONS as the runner takes them, read at call time (tests append to MIGRATIONS). */

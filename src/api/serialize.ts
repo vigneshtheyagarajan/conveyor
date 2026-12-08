@@ -1,4 +1,4 @@
-import type { ApiToken, AuditEntry, Flow, Job, LinkedJob, Schedule, Webhook, WebhookDelivery } from "../core/types.js";
+import type { ApiToken, AuditEntry, Batch, Flow, Job, LinkedJob, Schedule, Webhook, WebhookDelivery } from "../core/types.js";
 import type { Tenant } from "../core/tenant.js";
 
 const iso = (ms: number | null) => (ms == null ? null : new Date(ms).toISOString());
@@ -29,6 +29,29 @@ export function jobView(j: Job) {
     workerId: j.workerId,
     leaseExpiresAt: iso(j.leaseExpiresAt),
     traceparent: j.traceparent,
+    // Only for a job in a batch: every other job is shown as it always was.
+    ...(j.batchId !== null ? { batchId: j.batchId } : {}),
+  };
+}
+
+/**
+ * A batch: its state and per-state counts (stored, never counted from its jobs), its callback
+ * (queue, name and data; attempts and backoff are internal), and its times.
+ */
+export function batchView(b: Batch) {
+  return {
+    id: b.id,
+    name: b.name,
+    metadata: b.metadata,
+    state: b.state,
+    counts: b.counts,
+    total: b.total,
+    callback: b.callback && { queue: b.callback.queue, name: b.callback.name, data: b.callback.data },
+    createdAt: iso(b.createdAt),
+    updatedAt: iso(b.updatedAt),
+    closedAt: iso(b.closedAt),
+    finishedAt: iso(b.finishedAt),
+    cancelledAt: iso(b.cancelledAt),
   };
 }
 

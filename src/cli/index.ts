@@ -4,19 +4,20 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Broker } from "../broker/broker.js";
 import { Maintenance } from "../broker/maintenance.js";
-import { loadConfig } from "../core/config.js";
+import { loadConfig, quotaDefaults } from "../core/config.js";
 import { Conveyor } from "../core/conveyor.js";
 import { createLogger } from "../core/logger.js";
-import { JOB_STATES, type FailurePolicy, type Flow, type FlowRequest, type JobState, type Scope } from "../core/types.js";
+import { BATCH_STATES, JOB_STATES, type Batch, type BatchState, type FailurePolicy, type Flow, type FlowRequest, type JobState, type Scope } from "../core/types.js";
 import { createRuntime } from "../runtime.js";
 import { Scheduler } from "../scheduler/scheduler.js";
 import { chooseStore, createStore } from "../storage/create-store.js";
 import type { PostgresStore } from "../storage/postgres/postgres-store.js";
 import { exportSqlite, ImportMismatch, importPostgres, type ImportReport } from "../storage/transfer.js";
 import { SqliteStore } from "../storage/sqlite-store.js";
+import type { Store } from "../storage/store.js";
 import { createSystemToken, createToken, revokeToken, rotateToken } from "../api/auth.js";
 import { NotFoundError, ValidationError } from "../core/errors.js";
-import { DEFAULT_TENANT, tenantId, type TenantId, type TenantQuotas } from "../core/tenant.js";
+import { DEFAULT_TENANT, DEFAULTED_QUOTAS, effectiveQuotas, tenantId, type DefaultedQuota, type QuotaDefaults, type TenantId, type TenantQuotas, type TenantUsage } from "../core/tenant.js";
 import { AUDIT_ACTIONS, type AuditAction, type AuditActor, type AuditInput } from "../core/types.js";
 import { HandlerRegistry } from "../worker/handlers.js";
 import { Worker } from "../worker/worker.js";
@@ -36,6 +37,7 @@ Server
 Jobs
   enqueue <queue> <name> [--payload json] [--delay ms] [--priority n] [--unique key]
           [--depends-on id,id] [--on-failure fail|ignore|continue] [--traceparent value]
+          [--batch id]                  add the job to an open batch
   jobs [--queue q] [--state s] [--limit n]
   job <id>                              show a job and its history
   cancel <id>
@@ -45,6 +47,15 @@ Flows
   flow-submit <file.json>               submit a flow ({"jobs": [...]}); - reads stdin
   flow <id>                             show a flow's status and jobs
   flow-cancel <id>                      cancel a flow's unfinished jobs
+
+Batches
+  batch-create [--name n] [--metadata json] [--callback-queue q --callback-name n [--callback-data json]]
+                                        create an open batch (add jobs with enqueue --batch)
+  batch-show <id>                       show a batch's state and counts
+  batch-list [--state s] [--limit n]    list batches, newest first
+  batch-close <id>                      close a batch: no more jobs; it finishes when they have
+  batch-cancel <id>                     cancel every unfinished job of a batch at once
+  batch-retry <id>                      retry every dead or cancelled job of a batch at once
 
 Moving to PostgreSQL
   export [--out file]                   write the SQLite database (--db / CONVEYOR_DB) to a file
@@ -72,6 +83,8 @@ Tenants (every job, queue, schedule, webhook and token belongs to one; existing 
   tenants suspend <id> | tenants resume <id>    a suspended tenant's tokens get 403
   tenants quota <id> [--max-jobs n] [--max-schedules n] [--max-webhooks n] [--max-tokens n]
                      [--max-enqueue-rate n]    limits (a number, or unlimited); unset: unlimited
+                     [--max-open-batches n] [--max-jobs-per-batch n]
+                                               (a number, or default: the deployment's)
   tenants usage <id>                          counts against the quotas
 
 Audit log
@@ -104,10 +117,19 @@ error). CONVEYOR_DATABASE_SCHEMA picks the schema (default conveyor).
   --json          machine-readable output
 `;
 
+/** Options of main() for code (and tests) that call it in-process. */
+export interface MainOptions {
+  /**
+   * Work on this store instead of the one the configuration selects (tests run the commands on
+   * PGlite this way). The caller owns it: it is not closed.
+   */
+  store?: Store;
+}
+
 /** Run the CLI. Returns the process exit code; errors are reported on stderr. */
-export async function main(argv: string[]): Promise<number> {
+export async function main(argv: string[], options: MainOptions = {}): Promise<number> {
   try {
-    return await run(argv);
+    return await run(argv, options);
   } catch (err) {
     process.stderr.write(`error: ${err instanceof Error ? err.message : String(err)}\n`);
     if (err instanceof UsageError) process.stderr.write("run `conveyor --help` for usage\n");
@@ -115,7 +137,7 @@ export async function main(argv: string[]): Promise<number> {
   }
 }
 
-async function run(argv: string[]): Promise<number> {
+async function run(argv: string[], options: MainOptions = {}): Promise<number> {
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
@@ -161,7 +183,14 @@ async function run(argv: string[]): Promise<number> {
       "max-webhooks": { type: "string" },
       "max-tokens": { type: "string" },
       "max-enqueue-rate": { type: "string" },
+      "max-open-batches": { type: "string" },
+      "max-jobs-per-batch": { type: "string" },
       action: { type: "string" },
+      batch: { type: "string" },
+      metadata: { type: "string" },
+      "callback-queue": { type: "string" },
+      "callback-name": { type: "string" },
+      "callback-data": { type: "string" },
     },
   });
 
@@ -214,7 +243,14 @@ async function run(argv: string[]): Promise<number> {
   if (command === "migrate" && (values.status || values["dry-run"])) return migrateReport(config, { dbPathGiven, dryRun: values["dry-run"]!, json, logger });
   if (command === "export") return exportCommand(config, { dbPathGiven, out: values.out });
   if (command === "import") return importCommand(config, { file: args[0], verifyOnly: values["verify-only"]!, json, logger });
-  const { store, choice } = await createStore(config, { dbPathGiven, env: process.env, logger });
+  const given = options.store;
+  const { store, choice } = given
+    ? { store: given, choice: { backend: given instanceof SqliteStore ? ("sqlite" as const) : ("postgres" as const), location: "(the given store)", warnings: [] } }
+    : await createStore(config, { dbPathGiven, env: process.env, logger });
+  // A given store is the caller's: closing it is left to them.
+  const closeStore = async () => {
+    if (!given) await store.close();
+  };
   const conveyor = new Conveyor({ store, config, logger, tenant });
   try {
     // `conveyor migrate` migrates whatever CONVEYOR_AUTO_MIGRATE says: that is what it is for.
@@ -224,7 +260,7 @@ async function run(argv: string[]): Promise<number> {
     // audit reads a tenant's log as the system does: a suspended tenant's too.
     if (!systemWide && command !== "audit") await store.assertTenant(tenant);
   } catch (err) {
-    await store.close();
+    await closeStore();
     throw err;
   }
   const num = (flag: keyof typeof values, opts?: { min?: number }) => int(values[flag] as string | undefined, `--${flag}`, opts);
@@ -274,8 +310,67 @@ async function run(argv: string[]): Promise<number> {
             .map((jobId) => ({ jobId, onFailure: (values["on-failure"] ?? "fail") as FailurePolicy })),
           // W3C trace context for the job; an invalid value is ignored (the job has none).
           ...(values.traceparent !== undefined ? { traceparent: values.traceparent } : {}),
+          ...(values.batch !== undefined ? { batchId: values.batch } : {}),
         });
-        print(json ? job : `enqueued ${job.id} (${job.state})`, json);
+        print(json ? job : `enqueued ${job.id} (${job.state})${job.batchId ? ` in batch ${job.batchId}` : ""}`, json);
+        return 0;
+      }
+
+      case "batch-create": {
+        const parse = (flag: string, raw: string | undefined) => {
+          if (raw === undefined) return undefined;
+          try {
+            return JSON.parse(raw) as never;
+          } catch (err) {
+            throw new UsageError(`--${flag} must be JSON: ${(err as Error).message}`);
+          }
+        };
+        const cbQueue = values["callback-queue"];
+        const cbName = values["callback-name"];
+        if ((cbQueue === undefined) !== (cbName === undefined)) throw new UsageError("--callback-queue and --callback-name go together");
+        if (values["callback-data"] !== undefined && cbQueue === undefined) throw new UsageError("--callback-data needs --callback-queue and --callback-name");
+        const { batch } = await conveyor.createBatch({
+          ...(values.name !== undefined ? { name: values.name } : {}),
+          ...(values.metadata !== undefined ? { metadata: parse("metadata", values.metadata) } : {}),
+          ...(cbQueue !== undefined ? { callback: { queue: cbQueue, name: cbName!, data: parse("callback-data", values["callback-data"]) } } : {}),
+        }, CLI_ACTOR);
+        print(json ? batch : `batch ${batch.id} (${batch.state})`, json);
+        return 0;
+      }
+
+      case "batch-show": {
+        const batch = await conveyor.getBatch(need(args[0], "batch id"));
+        print(json ? batch : `batch ${batch.id}${batch.name ? ` "${batch.name}"` : ""} (${batch.state}), ${batch.total} job${batch.total === 1 ? "" : "s"}\n${batchTable(batch)}`, json);
+        return 0;
+      }
+
+      case "batch-list": {
+        if (values.state !== undefined && !BATCH_STATES.includes(values.state as BatchState)) {
+          throw new UsageError(`--state must be one of ${BATCH_STATES.join(", ")}; got "${values.state}"`);
+        }
+        const page = await conveyor.listBatches({ state: values.state as BatchState | undefined, limit: num("limit", { min: 1 }) ?? 20 });
+        print(json ? page : table(page.items as never, ["id", "name", "state", "total", "createdAt", "finishedAt"]), json);
+        return 0;
+      }
+
+      case "batch-close": {
+        const batch = await conveyor.closeBatch(need(args[0], "batch id"), CLI_ACTOR);
+        print(json ? batch : `closed batch ${batch.id} (${batch.state})`, json);
+        return 0;
+      }
+
+      case "batch-cancel": {
+        const id = need(args[0], "batch id");
+        const before = await conveyor.getBatch(id);
+        const batch = await conveyor.cancelBatch(id, CLI_ACTOR);
+        const n = batch.counts.cancelled - before.counts.cancelled;
+        print(json ? batch : `cancelled batch ${batch.id}: ${n} job${n === 1 ? "" : "s"} cancelled`, json);
+        return 0;
+      }
+
+      case "batch-retry": {
+        const batch = await conveyor.retryBatch(need(args[0], "batch id"), CLI_ACTOR);
+        print(json ? batch : `retried batch ${batch.id} (${batch.state})`, json);
         return 0;
       }
 
@@ -540,7 +635,11 @@ async function run(argv: string[]): Promise<number> {
           const tenant = await store.getTenant(id);
           if (!tenant) throw new NotFoundError(`tenant ${id} not found`);
           const usage = await store.tenantUsage(id, now);
-          print(json ? { tenant: id, quotas: tenant.quotas, usage } : table(usageRows(tenant.quotas, usage), ["quota", "used", "limit"]), json);
+          const defaults = quotaDefaults(config);
+          print(
+            json ? { tenant: id, quotas: tenant.quotas, limits: effectiveQuotas(tenant.quotas, defaults), usage } : table(usageRows(tenant.quotas, usage, defaults), ["quota", "used", "limit"]),
+            json,
+          );
           return 0;
         }
         throw new UsageError(`unknown tenants command ${sub}: use list, create, suspend, resume, quota or usage`);
@@ -576,7 +675,7 @@ async function run(argv: string[]): Promise<number> {
         throw new UsageError(`unknown command ${command}`);
     }
   } finally {
-    await store.close();
+    await closeStore();
   }
 }
 
@@ -593,25 +692,35 @@ function quotaOptions(values: Record<string, unknown>): Partial<TenantQuotas> {
     ["max-webhooks", "maxWebhooks"],
     ["max-tokens", "maxTokens"],
     ["max-enqueue-rate", "maxEnqueuePerMinute"],
+    ["max-open-batches", "maxOpenBatches"],
+    ["max-jobs-per-batch", "maxJobsPerBatch"],
   ];
   const out: Partial<TenantQuotas> = {};
   for (const [flag, key] of flags) {
     const raw = values[flag] as string | undefined;
     if (raw === undefined) continue;
-    out[key] = raw.trim() === "unlimited" ? null : int(raw, `--${flag}`, { min: 0 })!;
+    // The batch quotas have a deployment default instead of "unlimited": `default` clears the tenant's own.
+    const defaulted = (DEFAULTED_QUOTAS as string[]).includes(key);
+    const none = defaulted ? "default" : "unlimited";
+    if (defaulted && raw.trim() === "unlimited") throw new UsageError(`--${flag} takes a number, or default (the deployment's: CONVEYOR_DEFAULT_${flag.toUpperCase().replaceAll("-", "_")})`);
+    out[key] = raw.trim() === none ? null : int(raw, `--${flag}`, { min: 0 })!;
   }
   return out;
 }
 
 /** A tenant's usage against its quotas, as table rows. */
-function usageRows(q: TenantQuotas, u: { unfinishedJobs: number; schedules: number; webhooks: number; tokens: number; enqueuesLastMinute: number }) {
+function usageRows(q: TenantQuotas, u: TenantUsage, defaults: QuotaDefaults = {}) {
   const limit = (v: number | null) => (v === null ? "unlimited" : v);
+  // A batch quota the tenant doesn't set: the deployment's default, marked as such.
+  const defaulted = (name: DefaultedQuota) => (q[name] !== null ? q[name] : defaults[name] == null ? "unlimited" : `${defaults[name]} (default)`);
   return [
     { quota: "unfinished jobs", used: u.unfinishedJobs, limit: limit(q.maxUnfinishedJobs) },
     { quota: "schedules", used: u.schedules, limit: limit(q.maxSchedules) },
     { quota: "webhooks", used: u.webhooks, limit: limit(q.maxWebhooks) },
     { quota: "tokens", used: u.tokens, limit: limit(q.maxTokens) },
     { quota: "enqueues in the last minute", used: u.enqueuesLastMinute, limit: limit(q.maxEnqueuePerMinute) },
+    { quota: "open batches", used: u.openBatches, limit: defaulted("maxOpenBatches") },
+    { quota: "jobs in the largest open batch", used: u.largestOpenBatch, limit: defaulted("maxJobsPerBatch") },
   ];
 }
 
@@ -702,7 +811,7 @@ async function importCommand(
   try {
     let report: ImportReport;
     try {
-      report = await importPostgres(store as PostgresStore, input, { verifyOnly: opts.verifyOnly });
+      report = await importPostgres(store as PostgresStore, input, { verifyOnly: opts.verifyOnly, quotaDefaults: quotaDefaults(config) });
     } catch (err) {
       if (!(err instanceof ImportMismatch)) throw err;
       report = err.report;
@@ -739,6 +848,11 @@ function describeStatus(m: { status: string; checksum: string | null; expected: 
 }
 
 /** A flow's jobs, with dependencies shown by key (or id, for jobs outside the flow). */
+/** A batch's counts by state, as a table (only the states it has jobs in). */
+function batchTable(batch: Batch): string {
+  return table(JOB_STATES.filter((st) => batch.counts[st] > 0).map((st) => ({ state: st, jobs: batch.counts[st] })) as never, ["state", "jobs"]);
+}
+
 function flowTable(flow: Flow): string {
   const keyOf = new Map(flow.jobs.map((j) => [j.id, j.flowKey]));
   const rows = flow.jobs.map((j) => ({

@@ -1,6 +1,7 @@
 import { checkSchemaName } from "../storage/postgres/db.js";
 import { MAX_TIMER_MS } from "../util/limits.js";
 import type { LogLevel } from "./logger.js";
+import type { QuotaDefaults } from "./tenant.js";
 
 export interface ConveyorConfig {
   dbPath: string;
@@ -80,6 +81,14 @@ export interface ConveyorConfig {
   databaseListen: boolean;
   /** The largest result a job may complete with (bytes of JSON). */
   maxResultBytes: number;
+  /** The most jobs one call may create in a batch (createBatch with its jobs, or one addToBatch). */
+  batchMaxJobs: number;
+  /** The most jobs one whole-batch cancel or retry may change; a batch with more is refused, unchanged. */
+  batchOperationMaxJobs: number;
+  /** The maxOpenBatches quota of a tenant that sets none of its own; 0: unlimited. */
+  defaultMaxOpenBatches: number;
+  /** The maxJobsPerBatch quota of a tenant that sets none of its own; 0: unlimited. */
+  defaultMaxJobsPerBatch: number;
   /**
    * DEVELOPMENT ONLY: serve the API without authentication. Refused unless `host` is a loopback
    * address, and Host and Origin checks still apply. Authentication is otherwise always on, even
@@ -144,6 +153,10 @@ export const DEFAULT_CONFIG: ConveyorConfig = {
   autoMigrate: true,
   databaseListen: true,
   maxResultBytes: 256 * 1024,
+  batchMaxJobs: 10_000,
+  batchOperationMaxJobs: 10_000,
+  defaultMaxOpenBatches: 1000,
+  defaultMaxJobsPerBatch: 100_000,
   insecureDisableAuth: false,
   allowedHosts: [],
   webhookAllowPrivate: false,
@@ -190,6 +203,12 @@ const NUMBER_SETTINGS: { key: NumericKey; env: string; min: number; max: number 
   { key: "databaseStatementTimeoutMs", env: "CONVEYOR_DATABASE_STATEMENT_TIMEOUT_MS", min: 0, max: MAX_TIMER_MS },
   { key: "databaseIdleInTransactionTimeoutMs", env: "CONVEYOR_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS", min: 0, max: MAX_TIMER_MS },
   { key: "maxResultBytes", env: "CONVEYOR_MAX_RESULT_BYTES", min: 1, max: Number.MAX_SAFE_INTEGER },
+  // Each call is one transaction: 100,000 jobs is already a long one on PostgreSQL.
+  { key: "batchMaxJobs", env: "CONVEYOR_BATCH_MAX_JOBS", min: 1, max: 100_000 },
+  { key: "batchOperationMaxJobs", env: "CONVEYOR_BATCH_OPERATION_MAX_JOBS", min: 1, max: 100_000 },
+  // 0: unlimited (a tenant's own quota, set in its settings, overrides either way).
+  { key: "defaultMaxOpenBatches", env: "CONVEYOR_DEFAULT_MAX_OPEN_BATCHES", min: 0, max: Number.MAX_SAFE_INTEGER },
+  { key: "defaultMaxJobsPerBatch", env: "CONVEYOR_DEFAULT_MAX_JOBS_PER_BATCH", min: 0, max: Number.MAX_SAFE_INTEGER },
   { key: "httpHeadersTimeoutMs", env: "CONVEYOR_HTTP_HEADERS_TIMEOUT_MS", min: 1, max: MAX_TIMER_MS },
   { key: "httpRequestTimeoutMs", env: "CONVEYOR_HTTP_REQUEST_TIMEOUT_MS", min: 1, max: MAX_TIMER_MS },
   { key: "httpKeepAliveTimeoutMs", env: "CONVEYOR_HTTP_KEEP_ALIVE_TIMEOUT_MS", min: 1, max: MAX_TIMER_MS },
@@ -312,6 +331,14 @@ function schemaEnv(raw: string): string {
   } catch (err) {
     throw new Error(`CONVEYOR_DATABASE_SCHEMA: ${(err as Error).message}`);
   }
+}
+
+/** The defaults of the batch quotas (TenantQuotas.maxOpenBatches, maxJobsPerBatch) this configuration sets: 0 is none (unlimited). */
+export function quotaDefaults(config: Pick<ConveyorConfig, "defaultMaxOpenBatches" | "defaultMaxJobsPerBatch">): QuotaDefaults {
+  return {
+    maxOpenBatches: config.defaultMaxOpenBatches > 0 ? config.defaultMaxOpenBatches : null,
+    maxJobsPerBatch: config.defaultMaxJobsPerBatch > 0 ? config.defaultMaxJobsPerBatch : null,
+  };
 }
 
 export function loadConfig(

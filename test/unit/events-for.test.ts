@@ -3,10 +3,10 @@
 // stores' use of it (inside their transactions) is checked by test/integration/outbox-contract.ts.
 import { describe, expect, it } from "vitest";
 import { ValidationError } from "../../src/core/errors.js";
-import { busArgs, type DomainEvent } from "../../src/core/events.js";
-import type { FlowOutcome, Job, JobState } from "../../src/core/types.js";
+import { busArgs, domainEventTenant, type DomainEvent } from "../../src/core/events.js";
+import type { Batch, FlowOutcome, Job, JobState } from "../../src/core/types.js";
 import { DEFAULT_TENANT } from "../../src/core/tenant.js";
-import { defaultQueue, eventRow, eventsFor, jobSnapshot, mergeQueueSettings, type Transition } from "../../src/storage/shared.js";
+import { BATCH_EVENTS, batchCallbackJob, batchFinishEvents, defaultQueue, eventRow, eventsFor, jobSnapshot, mergeQueueSettings, type Transition } from "../../src/storage/shared.js";
 import type { JobTransition } from "../../src/storage/store.js";
 
 const T = 1_000_000;
@@ -41,6 +41,7 @@ function job(id: string, over: Partial<Job> = {}): Job {
     flowKey: null,
     terminatedBy: null,
     traceparent: null,
+    batchId: null,
     ...over,
   };
 }
@@ -217,8 +218,86 @@ describe("eventsFor", () => {
       "reconcile",
       "schedule-fire",
       "queue-update",
+      "batch-closed",
+      "cancel-batch",
+      "retry-batch",
     ];
-    expect(new Set(kinds).size).toBe(14);
+    expect(new Set(kinds).size).toBe(17);
+  });
+});
+
+describe("batches in the log", () => {
+  const batch = (over: Partial<Batch> = {}): Batch => ({
+    tenantId: DEFAULT_TENANT,
+    id: "b1",
+    name: "import",
+    metadata: { secret: "metadata" },
+    state: "failed",
+    callback: { queue: "done", name: "cb", data: { to: "ops" }, maxAttempts: 4, backoff: null },
+    counts: { blocked: 0, delayed: 0, waiting: 0, active: 0, completed: 2, dead: 1, cancelled: 0 },
+    total: 3,
+    createdAt: T,
+    updatedAt: T + 5,
+    closedAt: T,
+    finishedAt: T + 5,
+    cancelledAt: null,
+    ...over,
+  });
+
+  it("a job event's job has batchId only when the job is in a batch: every other job's data is as it was", () => {
+    const plain = JSON.parse(eventRow({ type: "job.completed", job: job("a"), from: "active", cause: null, at: T }).data);
+    expect(plain.job).not.toHaveProperty("batchId");
+    const batched = JSON.parse(eventRow({ type: "job.completed", job: job("a", { batchId: "b1" }), from: "active", cause: null, at: T }).data);
+    expect(batched.job.batchId).toBe("b1");
+    expect({ ...batched.job, batchId: undefined }).toEqual({ ...plain.job, batchId: undefined });
+  });
+
+  it("a finish: the batch's event (its id, name, outcome, final counts and callback job; never its metadata), then the callback's job.enqueued", () => {
+    const b = batch();
+    const cb = batchCallbackJob(b, "failed", "cb-1", T + 5);
+    expect(cb).toMatchObject({ id: "cb-1", queue: "done", name: "cb", payload: { to: "ops", batchId: "b1", outcome: "failed" }, state: "waiting", maxAttempts: 4, runAt: T + 5, batchId: null });
+    const events = batchFinishEvents(b, cb, T + 5);
+    expect(events.map((e) => e.type)).toEqual(["batch.failed", "job.enqueued"]);
+    const finish = { tenantId: DEFAULT_TENANT, batchId: "b1", name: "import", outcome: "failed", counts: b.counts, total: 3, createdAt: T, callbackJobId: "cb-1", at: T + 5 };
+    expect(busArgs(events[0]!)).toEqual([finish]);
+    expect(domainEventTenant(events[0]!)).toBe(DEFAULT_TENANT);
+    const row = eventRow(events[0]!);
+    expect(row).toMatchObject({ type: "batch.failed", jobId: null, queue: null, flowId: null, orderKey: "batch:b1", traceparent: null, at: T + 5 });
+    const { tenantId: _t, ...data } = finish;
+    expect(JSON.parse(row.data)).toEqual(data);
+    expect(row.data).not.toContain("metadata");
+    // Without a callback: the event alone, naming none.
+    expect(batchFinishEvents(batch({ state: "completed", callback: null }), null, T).map((e) => [e.type, "batch" in e ? e.batch.callbackJobId : "-"])).toEqual([["batch.completed", null]]);
+    expect(BATCH_EVENTS).toEqual({ completed: "batch.completed", failed: "batch.failed", cancelled: "batch.cancelled" });
+  });
+
+  it("a whole-batch cancel: each job's job.cancelled, then its dependents'; the finish is the store's. A whole-batch retry: each job as retryJob records it, then one batch.retried", () => {
+    const b = batch({ state: "running", cancelledAt: T });
+    const cancelled = eventsFor({
+      kind: "cancel-batch",
+      batch: b,
+      jobs: [dep(job("a", { state: "cancelled", batchId: "b1" }), "active", null), dep(job("b", { state: "cancelled", batchId: "b1" }), "waiting", null)],
+      dependents: [dep(job("c", { state: "cancelled" }), "blocked", "a")],
+      flowOutcomes: [],
+      at: T,
+    });
+    expect(cancelled.map((e) => [e.type, "job" in e ? e.job.id : null])).toEqual([
+      ["job.cancelled", "a"],
+      ["job.cancelled", "b"],
+      ["job.cancelled", "c"],
+    ]);
+    const retried = eventsFor({ kind: "retry-batch", batch: b, retried: [{ job: job("a", { batchId: "b1" }), from: "dead", dependents: [dep(job("c", { state: "blocked" }), "cancelled", "a")] }], at: T });
+    expect(retried.map((e) => e.type)).toEqual(["job.enqueued", "job.enqueued", "batch.retried"]);
+    const last = retried.at(-1)!;
+    expect(busArgs(last)).toEqual([{ tenantId: DEFAULT_TENANT, batchId: "b1", name: "import", retried: 1, at: T }]);
+    expect(domainEventTenant(last)).toBe(DEFAULT_TENANT);
+    const row = eventRow(last);
+    expect(row).toMatchObject({ type: "batch.retried", jobId: null, queue: null, flowId: null, orderKey: "batch:b1" });
+    expect(JSON.parse(row.data)).toEqual({ batchId: "b1", name: "import", retried: 1, at: T });
+  });
+
+  it("a close records nothing of its own: what it decides is the store's (recordEvents settles the batch)", () => {
+    expect(eventsFor({ kind: "batch-closed", batch: batch({ state: "running" }), at: T })).toEqual([]);
   });
 });
 

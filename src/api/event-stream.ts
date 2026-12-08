@@ -30,7 +30,7 @@ import { ALL_EVENTS } from "../core/events.js";
 import type { Logger } from "../core/logger.js";
 import type { TenantId } from "../core/tenant.js";
 import type { Job } from "../core/types.js";
-import { eventMatches, isFlowEvent, loadFlows, type EventFilter } from "../events/filter.js";
+import { eventBatchId, eventMatches, isFlowEvent, loadFlows, type EventFilter } from "../events/filter.js";
 import type { StoredEvent, TenantStore } from "../storage/store.js";
 import { NAME_PATTERN } from "../util/validate.js";
 import { tenantOf, type HandlerResult, type RequestContext } from "./router.js";
@@ -80,9 +80,24 @@ interface Stream {
 /** Event types a stream can ask for: every recorded one (job.progress isn't recorded). */
 const STREAM_EVENTS: readonly string[] = ALL_EVENTS.filter((e) => e !== "job.progress");
 
-/** The event as the stream sends it (`data`): the stored event, its uid as `id`. */
+/**
+ * The event as the stream sends it (`data`): the stored event, its uid as `id`; with `batchId` for
+ * an event about a batch or one of its jobs (and only then, so every other event is as it was).
+ */
 export function streamEventData(e: StoredEvent) {
-  return { id: e.uid, position: e.position, type: e.type, at: e.at, jobId: e.jobId, queue: e.queue, flowId: e.flowId, traceparent: e.traceparent, data: e.data };
+  const batchId = eventBatchId(e);
+  return {
+    id: e.uid,
+    position: e.position,
+    type: e.type,
+    at: e.at,
+    jobId: e.jobId,
+    queue: e.queue,
+    flowId: e.flowId,
+    ...(batchId !== null ? { batchId } : {}),
+    traceparent: e.traceparent,
+    data: e.data,
+  };
 }
 
 /** The streams of one process, and its tail. */
@@ -327,7 +342,7 @@ export class EventStreams {
   }
 }
 
-/** `types` (comma list: "*", event types, or prefixes ending in "*") and `queue` (comma list). */
+/** `types` (comma list: "*", event types, or prefixes ending in "*"), `queue` (comma list) and `batch` (a batch id). */
 function parseFilter(query: URLSearchParams): EventFilter {
   const list = (name: string) =>
     (query.get(name) ?? "")
@@ -342,7 +357,10 @@ function parseFilter(query: URLSearchParams): EventFilter {
   }
   const queues = list("queue");
   for (const q of queues) if (!NAME_PATTERN.test(q)) throw new ValidationError(`invalid queue name ${q}`);
-  return { events: events.length > 0 ? events : ["*"], queues };
+  // One batch: its own events and its jobs'. (A batch id that doesn't exist, or another tenant's, matches nothing.)
+  const batch = query.get("batch");
+  if (batch !== null && (batch.trim() === "" || batch.length > 256)) throw new ValidationError("batch must be a batch id");
+  return { events: events.length > 0 ? events : ["*"], queues, ...(batch !== null ? { batchId: batch } : {}) };
 }
 
 /** Last-Event-Id (sent by EventSource when it reconnects) wins over ?after. */

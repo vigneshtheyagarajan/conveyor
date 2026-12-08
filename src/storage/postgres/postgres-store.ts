@@ -30,6 +30,16 @@
 //   scheduler waits, then finds the slot moved on.
 // - Queue settings (updateQueue): the queue's advisory lock exclusively, then its row FOR UPDATE;
 //   only the patched columns are written.
+// - Batches: a transition moves its jobs' batches' counts in recordEvents, as the transaction's
+//   last writes before its events: one relative UPDATE per batch, in (tenant, batch id) order,
+//   which takes the batch row's lock until commit. Transactions moving one batch queue on that
+//   lock, and each adds to the counts the one before it committed (READ COMMITTED re-reads the row
+//   after the wait), so no move is lost; the finish is decided on the row the transaction holds,
+//   so it is made once. A batch is locked after every job row, and batches in id order, so batch
+//   locks can't be part of a deadlock. addBatchJobs checks that the batch is open under the same
+//   lock, after inserting its jobs (a close that committed first wins). cancelBatch locks the
+//   batch's unfinished jobs first (FOR UPDATE, in id order), then the batch. retryBatch is the one
+//   exception: it locks the batch first (see it), then each job as retryJob does.
 // - Events: every change writes its events through its own transaction's client (recordEvents
 //   refuses anything else), after the rows it changed, each with its tenant's id. Positions are
 //   given after commit, by sequenceEvents, one round at a time under an advisory lock (see its
@@ -44,10 +54,13 @@
 // rolls the transaction back and Db.transaction runs it again.
 import { createHash, randomUUID } from "node:crypto";
 import { ConflictError, NotFoundError, ValidationError } from "../../core/errors.js";
-import { domainEventTenant, type RecordedEvent } from "../../core/events.js";
+import { domainEventTenant, type DomainEvent, type RecordedEvent } from "../../core/events.js";
 import { capQueues, type MetricSample } from "../../metrics/fold.js";
 import type {
   ApiToken,
+  Batch,
+  BatchOutcome,
+  BatchState,
   Dependency,
   DependencyEdge,
   FailurePolicy,
@@ -69,10 +82,22 @@ import type {
   AuditEntry,
   AuditInput,
 } from "../../core/types.js";
-import { UNFINISHED_STATES } from "../../core/types.js";
+import { BATCH_STATES, FINISHED_BATCH_STATES, UNFINISHED_STATES } from "../../core/types.js";
 import type { Json } from "../../util/json.js";
+import { jobId } from "../../util/ids.js";
 import { isDone, migrationStatus, runMigrations, type Migration, type MigrationState, type MigrationStatus } from "../migrate.js";
 import {
+  nothingToRetry,
+  batchJobRefused,
+  batchOperationTooLarge,
+  batchCallbackJob,
+  batchFinishEvents,
+  callbackHistory,
+  batchMovesFor,
+  checkBatchJobs,
+  checkUnbatched,
+  nextBatchState,
+  toBatch,
   checkClaim,
   checkFlow,
   checkStorable,
@@ -125,6 +150,14 @@ import {
 } from "../shared.js";
 import {
   emptyCounts,
+  type BatchInsertResult,
+  type BatchTransition,
+  type BatchCancellation,
+  type BatchAddOptions,
+  type BatchOperation,
+  type BatchRetry,
+  type NewBatch,
+  type Recorded,
   type ClaimDeliveriesParams,
   type ClaimParams,
   type ClaimResult,
@@ -157,10 +190,11 @@ import {
   type TenantDelivery,
   type TenantStore,
   type TransitionResult,
+  tenantShare,
   webhookConsumer,
   Credential,
 } from "../store.js";
-import { DEFAULT_TENANT, isTenantId, NO_QUOTAS, QUOTA_NAMES, type NewTenant, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus, type TenantUsage } from "../../core/tenant.js";
+import { DEFAULT_TENANT, effectiveQuotas, isTenantId, NO_QUOTAS, QUOTA_NAMES, type NewTenant, type QuotaDefaults, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus, type TenantUsage } from "../../core/tenant.js";
 import { TenantGate } from "../tenant-gate.js";
 import { checkSchemaName, isOpenTransaction, quoteIdent, sqlState, type Db, type Listener, type Queryable, type Row } from "./db.js";
 import { PG_MIGRATIONS, PG_SCHEMA_MIGRATIONS, withSchema } from "./migrations.js";
@@ -228,7 +262,7 @@ const JOB_COLUMNS = [
   "id", "queue", "name", "payload", "state", "priority", "attempts", "max_attempts", "backoff", "timeout_ms",
   "run_at", "created_at", "updated_at", "started_at", "finished_at", "worker_id", "lease_token",
   "lease_expires_at", "progress", "result", "last_error", "unique_key", "schedule_id", "flow_id", "flow_key",
-  "terminated_by", "tenant_id", "traceparent",
+  "terminated_by", "tenant_id", "traceparent", "batch_id",
 ] as const; // prettier-ignore
 
 function jobValues(job: Unscoped<Job>, tenantId: TenantId): unknown[] {
@@ -261,6 +295,7 @@ function jobValues(job: Unscoped<Job>, tenantId: TenantId): unknown[] {
     job.terminatedBy ?? null,
     tenantId,
     job.traceparent ?? null,
+    job.batchId ?? null,
   ];
 }
 
@@ -301,7 +336,8 @@ type Tables = Record<
   | "log"
   | "sequence"
   | "consumers"
-  | "metrics",
+  | "metrics"
+  | "batches",
   string
 >;
 
@@ -355,6 +391,7 @@ export class PostgresStore implements SystemStore {
       sequence: `${q}.event_sequence`,
       consumers: `${q}.event_consumers`,
       metrics: `${q}.metric_samples`,
+      batches: `${q}.batches`,
     };
     this.ctx = { db: this.db, schema: this.schema, channel: this.channel, t: this.t, state: { localSequencers: 0 } };
     this.log = new PgEventLog(this.ctx);
@@ -388,7 +425,7 @@ export class PostgresStore implements SystemStore {
     checkQuotas(quotas);
     try {
       await this.db.transaction(async (tx) => {
-        await tx.query(`INSERT INTO ${this.t.tenants} (id, name, status, created_at, updated_at, ${QUOTA_SELECT}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, [
+        await tx.query(`INSERT INTO ${this.t.tenants} (id, name, status, created_at, updated_at, ${QUOTA_SELECT}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`, [
           t.id,
           t.name,
           t.status,
@@ -430,8 +467,10 @@ export class PostgresStore implements SystemStore {
                   ${QUOTA_COLUMNS.maxWebhooks} = CASE WHEN $6 THEN $7::bigint ELSE ${QUOTA_COLUMNS.maxWebhooks} END,
                   ${QUOTA_COLUMNS.maxTokens} = CASE WHEN $8 THEN $9::bigint ELSE ${QUOTA_COLUMNS.maxTokens} END,
                   ${QUOTA_COLUMNS.maxEnqueuePerMinute} = CASE WHEN $10 THEN $11::bigint ELSE ${QUOTA_COLUMNS.maxEnqueuePerMinute} END,
-                  updated_at = $12
-            WHERE id = $13 RETURNING *`,
+                  ${QUOTA_COLUMNS.maxOpenBatches} = CASE WHEN $12 THEN $13::bigint ELSE ${QUOTA_COLUMNS.maxOpenBatches} END,
+                  ${QUOTA_COLUMNS.maxJobsPerBatch} = CASE WHEN $14 THEN $15::bigint ELSE ${QUOTA_COLUMNS.maxJobsPerBatch} END,
+                  updated_at = $16
+            WHERE id = $17 RETURNING *`,
           [patch.status ?? null, ...QUOTA_NAMES.flatMap((q) => [q in quotas, quotas[q] ?? null]), now, id],
         )
       ).rows[0];
@@ -724,9 +763,12 @@ export class PostgresStore implements SystemStore {
    * (one statement would check against what it saw when it started, and delete the job anyway).
    */
   async deleteFinishedBefore(ts: number, limit: number): Promise<number> {
+    // A job of an unfinished (open or running) batch is kept, however old: checked when picked and
+    // again by the delete (which sees a batch reopened by a retry that committed meanwhile).
     const noUnfinishedDependent = `NOT EXISTS (SELECT 1 FROM ${this.t.deps} d JOIN ${this.t.jobs} c ON c.id = d.child_id AND c.tenant_id = d.tenant_id
-                                                WHERE d.parent_id = j.id AND d.tenant_id = j.tenant_id AND c.state IN (${UNFINISHED_SQL}))`;
-    return this.db.transaction(async (tx) => {
+                                                WHERE d.parent_id = j.id AND d.tenant_id = j.tenant_id AND c.state IN (${UNFINISHED_SQL}))
+                                   AND NOT EXISTS (SELECT 1 FROM ${this.t.batches} b WHERE b.id = j.batch_id AND b.tenant_id = j.tenant_id AND b.state IN ('open', 'running'))`;
+    const deleted = await this.db.transaction(async (tx) => {
       // Fair between tenants, like promoteDelayed: each active tenant with expired jobs gets its share.
       const ids = (
         await tx.query<{ id: string }>(
@@ -752,6 +794,14 @@ export class PostgresStore implements SystemStore {
       );
       return deleted;
     });
+    // Finished batches with no job left (after the deletes above): each active tenant that has
+    // some, through its own view (every statement of it bound to the tenant), a fair share each,
+    // each tenant in a transaction of its own.
+    const due: TenantId[] = [];
+    for (const t of await this.listTenants()) if (t.status === "active" && (await this.view(t.id).hasFinishedBatchesBefore(ts))) due.push(t.id);
+    const share = tenantShare(limit, due.length);
+    for (const id of due) await this.view(id).deleteFinishedBatchesBefore(ts, share);
+    return deleted;
   }
 
   async findDueSchedules(now: number, limit: number): Promise<Schedule[]> {
@@ -1042,13 +1092,24 @@ class PgEventLog {
    */
   async recordEvents(tx: Queryable, t: Transition, tail: Tail = {}): Promise<RecordedEvent[]> {
     if (!isOpenTransaction(tx)) throw new EventOutsideTransactionError();
-    const events = eventsFor(t);
+    // The batches' counts move with the jobs, before the events: one place for every transition,
+    // and the transaction's last locks (see the header). Nothing at all for jobs of no batch. A
+    // batch this finishes adds its event and its callback job's, after the transition's own.
+    const finishes: DomainEvent[] = [];
+    for (const m of batchMovesFor(t)) finishes.push(...(await this.moveBatch(tx, m.tenantId, m.batchId, m.delta, m.at)));
+    // A close, or a cancel, may finish a batch no job move settled (none had to move): settled here.
+    // (After moves that finished it, its state is no longer the one read: the update matches nothing.)
+    if (t.kind === "batch-closed" || t.kind === "cancel-batch") finishes.push(...(await this.settleBatch(tx, t.batch.tenantId, t.batch, t.at)).events);
+    const events = [...eventsFor(t), ...finishes];
     const history = tail.history ?? [];
     // Unless this process runs a sequencer of its own (which its own commits nudge in-process),
     // a nudge to sequencers elsewhere: NOTIFY, delivered when this transaction commits.
     // PostgreSQL wakes every listening connection for each notifying commit, so processes that
-    // sequence their own events don't send it. The queues' wake-ups are sent either way.
-    const notify = [...new Set(tail.wake ?? [])];
+    // sequence their own events don't send it. The queues' wake-ups are sent either way, and so
+    // are those of callback jobs a finish enqueued.
+    const wake = [...(tail.wake ?? [])];
+    for (const e of finishes) if (e.type === "job.enqueued") wake.push(wakePayload(e.job.tenantId, e.job.queue));
+    const notify = [...new Set(wake)];
     if (events.length > 0 && this.ctx.state.localSequencers === 0) notify.push(EVENTS_NUDGE);
     if (events.length === 0 && history.length === 0 && notify.length === 0) return [];
 
@@ -1092,6 +1153,72 @@ class PgEventLog {
     const res = await tx.query<{ id: number | null; uid: string | null }>(sql, params);
     const ids = new Map(res.rows.filter((r) => r.uid !== null).map((r) => [r.uid!, Number(r.id)]));
     return events.map((e, i) => ({ ...e, id: ids.get(uids[i]!)!, tenantId: tenants[i]!, uid: uids[i]!, position: null, traceparent: rows[i]!.traceparent }));
+  }
+
+  /**
+   * Add a transition's moves to one batch's counts (relative, so that transactions queued on the
+   * row's lock each add to what the one before committed), then move the batch to the state they
+   * call for (settleBatch), on the row this transaction now holds.
+   */
+  private async moveBatch(tx: Queryable, tenant: TenantId, batchId: string, d: Record<JobState, number>, now: number): Promise<DomainEvent[]> {
+    const row = (
+      await tx.query(
+        `UPDATE ${this.t.batches} SET jobs_blocked = jobs_blocked + $1, jobs_delayed = jobs_delayed + $2, jobs_waiting = jobs_waiting + $3,
+                jobs_active = jobs_active + $4, jobs_completed = jobs_completed + $5, jobs_dead = jobs_dead + $6,
+                jobs_cancelled = jobs_cancelled + $7, updated_at = GREATEST(updated_at, $8)
+          WHERE tenant_id = $9 AND id = $10 RETURNING *`,
+        [d.blocked, d.delayed, d.waiting, d.active, d.completed, d.dead, d.cancelled, now, tenant, batchId],
+      )
+    ).rows[0];
+    // The job's foreign key makes this impossible; a count moved nowhere must not pass silently.
+    if (!row) throw new Error(`batch ${batchId} not found`);
+    return (await this.settleBatch(tx, tenant, toBatch(row), now)).events;
+  }
+
+  /**
+   * Move a batch to the state its counts call for (nextBatchState), if it isn't in it: finished
+   * once closed with no unfinished job, running again when a finished one's job is retried. The
+   * caller's transaction holds the row (it has just updated it, or, for a close, locked it), so
+   * the state it read is current; the update repeats it in its WHERE clause all the same. A finish
+   * inserts the callback job (if the batch has one) and returns the finish's events
+   * (batchFinishEvents): one finish, one event and one callback, in the finishing transaction.
+   */
+  private async settleBatch(tx: Queryable, tenant: TenantId, batch: Batch, now: number): Promise<{ batch: Batch; events: DomainEvent[] }> {
+    const next = nextBatchState(batch.state, batch.counts, batch.cancelledAt !== null);
+    if (next === undefined) return { batch, events: [] };
+    // Running again (a retry) forgets the cancel: the next finish is decided by the jobs.
+    const row = (
+      await tx.query(
+        `UPDATE ${this.t.batches} SET state = $1, finished_at = $2, cancelled_at = CASE WHEN $1 = 'running' THEN NULL ELSE cancelled_at END,
+                updated_at = GREATEST(updated_at, $3)
+          WHERE tenant_id = $4 AND id = $5 AND state = $6 RETURNING *`,
+        [next, next === "running" ? null : now, now, tenant, batch.id, batch.state],
+      )
+    ).rows[0];
+    if (!row) return { batch, events: [] };
+    const after = toBatch(row);
+    if (next === "running") return { batch: after, events: [] };
+    const callback = after.callback ? await this.insertCallbackJob(tx, tenant, batchCallbackJob(after, next as BatchOutcome, jobId(now), now)) : null;
+    return { batch: after, events: batchFinishEvents(after, callback, now) };
+  }
+
+  /** A batch's callback job (batchCallbackJob) and its history row, in the finishing transaction. No quota applies. */
+  private async insertCallbackJob(tx: Queryable, tenant: TenantId, job: Job): Promise<Job> {
+    const row = (
+      await tx.query(
+        `INSERT INTO ${this.t.jobs} (id, queue, name, payload, state, max_attempts, backoff, run_at, created_at, updated_at, tenant_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
+        [job.id, job.queue, job.name, JSON.stringify(job.payload), job.state, job.maxAttempts, job.backoff ? JSON.stringify(job.backoff) : null, job.runAt, job.createdAt, job.updatedAt, tenant],
+      )
+    ).rows[0]!;
+    await tx.query(`INSERT INTO ${this.t.events} (job_id, type, data, at) SELECT j.id, $1, $2, $3 FROM ${this.t.jobs} j WHERE j.id = $4 AND j.tenant_id = $5`, [
+      "enqueued",
+      JSON.stringify(callbackHistory(job)),
+      job.createdAt,
+      job.id,
+      tenant,
+    ]);
+    return toJob(row);
   }
 
   /**
@@ -1251,6 +1378,16 @@ class PgEventLog {
 }
 
 /** One tenant's view of a PostgresStore: every statement binds the tenant (see TenantStore). */
+/** A batch cancel whose update of its jobs failed: the jobs to try one by one, and the error. */
+class CancelRefused extends Error {
+  constructor(
+    readonly jobs: Job[],
+    override readonly cause: unknown,
+  ) {
+    super("a job of the batch refused to be cancelled");
+  }
+}
+
 class PostgresTenantStore implements TenantStore {
   private readonly db: Db;
   private readonly schema: string;
@@ -1320,6 +1457,7 @@ class PostgresTenantStore implements TenantStore {
 
   async insertJob(job: Unscoped<Job>): Promise<RecordedEvent[]> {
     checkStorable(job);
+    checkUnbatched([job]);
     return this.db.transaction(async (tx) => {
       const quotas = await this.quotaLock(tx, JOB_QUOTAS);
       if (job.uniqueKey !== null && UNFINISHED_STATES.includes(job.state)) await this.lockKey(tx, job.queue, job.uniqueKey);
@@ -1340,6 +1478,7 @@ class PostgresTenantStore implements TenantStore {
 
   async insertJobs(jobs: Unscoped<Job>[], events: NewJobEvent[], dependencies: DependencyEdge[] = [], options: InsertOptions = {}): Promise<InsertResult> {
     jobs.forEach(checkStorable);
+    checkUnbatched(jobs);
     return this.db.transaction(async (tx) => {
       const quotas = await this.quotaLock(tx, JOB_QUOTAS);
       const { stored, inserted, settled, wake } = await this.insertBatch(tx, jobs, events, dependencies, true);
@@ -1351,12 +1490,321 @@ class PostgresTenantStore implements TenantStore {
   async insertFlow(flow: NewFlow): Promise<InsertFlowResult> {
     checkFlow(flow);
     flow.jobs.forEach(checkStorable);
+    checkUnbatched(flow.jobs);
     return this.db.transaction(async (tx) => {
       const quotas = await this.quotaLock(tx, JOB_QUOTAS);
       const { inserted, settled, wake } = await this.insertBatch(tx, flow.jobs, flow.events, flow.dependencies, false);
       await this.enforce(tx, quotas, JOB_QUOTAS, latest(flow.jobs));
       return { settled, events: await this.recordEvents(tx, { kind: "insert", inserted, settled }, { wake: this.payloads(wake) }) };
     });
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Batches. Their counts and states move in recordEvents (PgEventLog.moveBatch), with the
+  // transitions of their jobs; here they are created, filled, closed and read.
+
+  async createBatch(b: NewBatch): Promise<BatchInsertResult> {
+    checkBatchJobs(b.id, b.jobs);
+    b.jobs.forEach(checkStorable);
+    return this.db.transaction(async (tx) => {
+      // The tenant's row first if it limits jobs or open batches (see quotaLock).
+      const quotas = await this.quotaLock(tx, [...JOB_QUOTAS, "maxOpenBatches"], b.quotaDefaults);
+      await tx.query(
+        `INSERT INTO ${this.t.batches} (id, name, metadata, state, created_at, updated_at, closed_at, callback, tenant_id) VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $8)`,
+        [b.id, b.name, JSON.stringify(b.metadata ?? null), b.open ? "open" : "running", b.createdAt, b.open ? null : b.createdAt, b.callback ? JSON.stringify(b.callback) : null, this.tenantId],
+      );
+      const res = await this.fillBatch(tx, quotas, b.id, b.jobs, b.events, b.dependencies ?? [], b.createdAt, false);
+      // One more batch not finished (unless it finished at once): counted with this one.
+      await this.enforce(tx, quotas, ["maxOpenBatches"], b.createdAt);
+      if (b.audit) await this.writeAudit(tx, b.audit);
+      return res;
+    });
+  }
+
+  async addBatchJobs(batchId: string, jobs: Unscoped<Job>[], events: NewJobEvent[], dependencies: DependencyEdge[] = [], options: BatchAddOptions = {}): Promise<BatchInsertResult> {
+    checkBatchJobs(batchId, jobs);
+    jobs.forEach(checkStorable);
+    return this.db.transaction(async (tx) => {
+      const quotas = await this.quotaLock(tx, JOB_QUOTAS, options.quotaDefaults);
+      // A look without a lock, to refuse early; the decision is made under the lock in fillBatch.
+      const before = (await tx.query<{ state: string }>(`SELECT state FROM ${this.t.batches} WHERE id = $1 AND tenant_id = $2`, [batchId, this.tenantId])).rows[0];
+      if (!before) throw new NotFoundError(`batch ${batchId} not found`);
+      if (before.state !== "open") throw new ConflictError(`batch ${batchId} is closed (${before.state}): jobs can only be added while it is open`);
+      return this.fillBatch(tx, quotas, batchId, jobs, events, dependencies, latest(jobs), true);
+    });
+  }
+
+  /**
+   * createBatch's and addBatchJobs' work, in their transaction: insert the jobs like insertJobs
+   * (their recorded insert moves the batch's counts, and settles it), and check the job quotas.
+   * Without jobs nothing moves the batch: it is settled as a close would (a closed empty batch
+   * finishes here, with its event and callback). With `mustBeOpen`, the batch is locked once the
+   * jobs are in (the batch last, as everywhere) and must still be open: a close that committed
+   * meanwhile makes this a ConflictError.
+   */
+  private async fillBatch(
+    tx: Queryable,
+    quotas: TenantQuotas,
+    batchId: string,
+    jobs: Unscoped<Job>[],
+    events: NewJobEvent[],
+    dependencies: DependencyEdge[],
+    now: number,
+    mustBeOpen: boolean,
+  ): Promise<BatchInsertResult> {
+    const { inserted, settled, wake } = await this.insertBatch(tx, jobs, events, dependencies, false);
+    if (jobs.length > 0) await this.enforce(tx, quotas, JOB_QUOTAS, latest(jobs));
+    if (mustBeOpen) {
+      const locked = (await tx.query<{ state: string }>(`SELECT state FROM ${this.t.batches} WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE`, [batchId, this.tenantId])).rows[0];
+      if (locked?.state !== "open") throw new ConflictError(`batch ${batchId} is closed (${locked?.state ?? "gone"}): jobs can only be added while it is open`);
+    }
+    const recorded =
+      jobs.length > 0
+        ? await this.recordEvents(tx, { kind: "insert", inserted, settled }, { wake: this.payloads(wake) })
+        : await this.recordEvents(tx, { kind: "batch-closed", batch: await this.batchRow(tx, batchId), at: now });
+    const batch = await this.batchRow(tx, batchId);
+    // Its total, with these jobs (counted by the moves, under the batch's lock, which this
+    // transaction holds: two adds at once can't both stay under the limit), against maxJobsPerBatch.
+    if (quotas.maxJobsPerBatch !== null) overQuota("maxJobsPerBatch", quotas.maxJobsPerBatch, batch.total);
+    const latestJob = new Map(settled.map((t) => [t.job.id, t.job]));
+    return { batch, jobs: inserted.map((j) => latestJob.get(j.id) ?? j), settled, events: recorded };
+  }
+
+  async closeBatch(batchId: string, now: number, audit?: AuditInput): Promise<(BatchTransition & Recorded) | undefined> {
+    return this.db.transaction(async (tx) => {
+      // The update locks the row: a job finishing at the same moment either committed its move
+      // first (and this sees it) or waits, and then finishes the batch itself.
+      const row = (
+        await tx.query(
+          `UPDATE ${this.t.batches} SET state = 'running', closed_at = $1, updated_at = GREATEST(updated_at, $1)
+            WHERE id = $2 AND tenant_id = $3 AND state = 'open' RETURNING *`,
+          [now, batchId, this.tenantId],
+        )
+      ).rows[0];
+      if (!row) return undefined;
+      if (audit) await this.writeAudit(tx, audit);
+      const events = await this.recordEvents(tx, { kind: "batch-closed", batch: toBatch(row), at: now });
+      const from: BatchTransition["from"] = "open";
+      return { batch: await this.batchRow(tx, batchId), from, events };
+    });
+  }
+
+  /**
+   * The batch's unfinished jobs are locked first, then the batch (the lock order of every
+   * transition: jobs, then their batch), so a job finishing at the same moment either committed
+   * first (its job is no longer unfinished, and is left alone; if it was the last, the batch has
+   * finished and the cancel is refused) or waits for the cancel and then finds its lease gone.
+   * Jobs added between the first look and the batch's lock are locked and cancelled too.
+   */
+  async cancelBatch(batchId: string, now: number, op: BatchOperation): Promise<BatchCancellation | undefined> {
+    try {
+      return await this.cancelBatchOnce(batchId, now, op);
+    } catch (err) {
+      if (!(err instanceof CancelRefused)) throw err;
+      throw await this.refusingJob(err.jobs, batchId, now, err.cause);
+    }
+  }
+
+  private async cancelBatchOnce(batchId: string, now: number, op: BatchOperation): Promise<BatchCancellation | undefined> {
+    return this.db.transaction(async (tx) => {
+      const look = (await tx.query<{ state: string }>(`SELECT state FROM ${this.t.batches} WHERE id = $1 AND tenant_id = $2`, [batchId, this.tenantId])).rows[0];
+      if (!look) return undefined;
+      const finished = (state: string) => new ConflictError(`batch ${batchId} has already finished (${state}): nothing to cancel`);
+      if ((FINISHED_BATCH_STATES as string[]).includes(look.state)) throw finished(look.state);
+      const unfinished = `SELECT * FROM ${this.t.jobs} WHERE tenant_id = $1 AND batch_id = $2 AND state IN (${UNFINISHED_SQL}) AND id <> ALL($3::text[]) ORDER BY id LIMIT $4 FOR UPDATE`;
+      const jobs = (await tx.query(unfinished, [this.tenantId, batchId, [], op.limit + 1])).rows.map(toJob);
+      if (jobs.length > op.limit) throw batchOperationTooLarge("cancel", batchId, op.limit);
+      // Marked cancelled (and closed) before its jobs move, so that their moves finish it as cancelled.
+      const marked = (
+        await tx.query(
+          `UPDATE ${this.t.batches} SET state = 'running', closed_at = COALESCE(closed_at, $1), cancelled_at = $1, updated_at = GREATEST(updated_at, $1)
+            WHERE id = $2 AND tenant_id = $3 AND state IN ('open', 'running') RETURNING *`,
+          [now, batchId, this.tenantId],
+        )
+      ).rows[0];
+      if (!marked) throw finished((await this.batchRow(tx, batchId)).state);
+      jobs.push(...(await tx.query(unfinished, [this.tenantId, batchId, jobs.map((j) => j.id), op.limit + 1 - jobs.length])).rows.map(toJob));
+      if (jobs.length > op.limit) throw batchOperationTooLarge("cancel", batchId, op.limit);
+      // Every job directly first (as cancelFlow), so that none is cancelled by another's cascade: all
+      // in one statement (this transaction holds their rows), so that a batch of any size costs the
+      // same number of statements. If a job refuses (its write fails), the whole cancel is rolled
+      // back, and cancelBatch tries the jobs one by one, in a transaction of its own, to name it.
+      const ids = jobs.map((j) => j.id);
+      let rows: Row[];
+      try {
+        rows = (
+          await tx.query(
+            `UPDATE ${this.t.jobs} SET state = 'cancelled', finished_at = $1, updated_at = $1, lease_token = NULL, lease_expires_at = NULL
+              WHERE tenant_id = $2 AND id = ANY($3::text[]) AND state IN (${UNFINISHED_SQL}) RETURNING *`,
+            [now, this.tenantId, ids],
+          )
+        ).rows;
+      } catch (err) {
+        if (sqlState(err) === "40001" || sqlState(err) === "40P01") throw err;
+        throw new CancelRefused(jobs, err);
+      }
+      const from = new Map(jobs.map((j) => [j.id, j.state]));
+      const updated = new Set(rows.map((r) => String(r.id)));
+      const missing = jobs.find((j) => !updated.has(j.id));
+      if (missing) throw batchJobRefused("cancelled", batchId, missing.id, new Error(`it is no longer ${missing.state}`));
+      const cancelled: JobTransition[] = rows
+        .map(toJob)
+        .sort((a, b) => (a.id < b.id ? -1 : 1))
+        .map((job) => ({ job, from: from.get(job.id)!, cause: null }));
+      const history: HistoryRow[] = cancelled.map((t) => ({ jobId: t.job.id, type: "cancelled", data: { previousState: t.from, batchId }, at: now }));
+      // Dependents, of those jobs that have any (one look for the whole batch), settled by their policies.
+      const parents = new Set(
+        (
+          await tx.query<{ parent_id: string }>(`SELECT DISTINCT parent_id FROM ${this.t.deps} WHERE tenant_id = $1 AND parent_id = ANY($2::text[])`, [this.tenantId, ids])
+        ).rows.map((r) => r.parent_id),
+      );
+      const dependents: JobTransition[] = [];
+      for (const t of cancelled) if (parents.has(t.job.id)) dependents.push(...(await this.settleDependents(tx, t.job.id, now)));
+      const flowOutcomes = await this.recordFlowOutcomes(tx, dependents.map((t) => t.job), now);
+      if (op.audit) await this.writeAudit(tx, op.audit);
+      const wake = await this.queuesToWake(tx, dependents.map((t) => t.job));
+      const events = await this.recordEvents(
+        tx,
+        { kind: "cancel-batch", batch: toBatch(marked), jobs: cancelled, dependents, flowOutcomes, at: now },
+        { history, wake: this.payloads(wake), checkTenant: this.tenantId },
+      );
+      return { batch: await this.batchRow(tx, batchId), jobs: cancelled, dependents, flowOutcomes, events };
+    });
+  }
+
+  /**
+   * The job of a batch cancel that refused (the cancel has been rolled back): each job's update,
+   * one by one, until one fails (its error, naming it), in a transaction that is always rolled
+   * back, whatever these changed. If none fails now, the cancel's own error.
+   */
+  private async refusingJob(jobs: Job[], batchId: string, now: number, err: unknown): Promise<Error> {
+    const found = await this.db
+      .transaction(async (tx) => {
+        for (const job of jobs) {
+          try {
+            await tx.query(
+              `UPDATE ${this.t.jobs} SET state = 'cancelled', finished_at = $1, updated_at = $1, lease_token = NULL, lease_expires_at = NULL
+                WHERE id = $2 AND state = $3 AND tenant_id = $4`,
+              [now, job.id, job.state, this.tenantId],
+            );
+          } catch (e) {
+            throw new CancelRefused([job], e);
+          }
+        }
+        throw new CancelRefused([], err);
+      })
+      .catch((e: unknown) => e);
+    if (found instanceof CancelRefused) return found.jobs[0] ? batchJobRefused("cancelled", batchId, found.jobs[0].id, found.cause) : (err as Error);
+    return found as Error;
+  }
+
+  /**
+   * The batch is locked first, then each job through retryOne (which locks it, after its
+   * dependencies). Unlike the other transitions (batch last): the jobs to retry are picked from
+   * what the batch holds, and a cancel that committed after an unlocked pick would leave jobs it
+   * cancelled out of the retry, a state no order of the two gives (found by
+   * batch-quota-races.test.ts). Locked, a retry and a cancel of one batch run one after the other.
+   * A retry can then deadlock with a job of the same batch completing while it is a dependency of
+   * a dead one; PostgreSQL detects it and Db.transaction runs the retry again.
+   */
+  async retryBatch(batchId: string, now: number, op: BatchOperation): Promise<BatchRetry | undefined> {
+    return this.db.transaction(async (tx) => {
+      const quotas = await this.quotaLock(tx, ["maxUnfinishedJobs"]);
+      const look = (await tx.query(`SELECT * FROM ${this.t.batches} WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE`, [batchId, this.tenantId])).rows[0];
+      if (!look) return undefined;
+      const ids = (
+        await tx.query<{ id: string }>(
+          `SELECT id FROM ${this.t.jobs} WHERE tenant_id = $1 AND batch_id = $2 AND state IN ('dead', 'cancelled') ORDER BY id LIMIT $3`,
+          [this.tenantId, batchId, op.limit + 1],
+        )
+      ).rows.map((r) => r.id);
+      if (ids.length === 0) throw new ConflictError(nothingToRetry(toBatch(look)));
+      if (ids.length > op.limit) throw batchOperationTooLarge("retry", batchId, op.limit);
+      // In id order: a job's dependencies in the batch come back before it (they were created first).
+      const retried: Extract<Transition, { kind: "retry-batch" }>["retried"] = [];
+      for (const id of ids) {
+        let changed: Changed | undefined;
+        try {
+          changed = await this.retryOne(tx, id, now);
+        } catch (err) {
+          throw batchJobRefused("retried", batchId, id, err);
+        }
+        // Undefined: no longer dead or cancelled (an earlier job's retry brought it back, or another call did).
+        if (changed) retried.push({ job: changed.job, from: changed.from, dependents: changed.dependents });
+      }
+      await this.enforce(tx, quotas, ["maxUnfinishedJobs"], now);
+      if (op.audit) await this.writeAudit(tx, op.audit);
+      const wake = await this.queuesToWake(tx, retried.flatMap((r) => [r.job, ...r.dependents.map((d) => d.job)]));
+      const events = await this.recordEvents(tx, { kind: "retry-batch", batch: toBatch(look), retried, at: now }, { wake: this.payloads(wake) });
+      return {
+        batch: await this.batchRow(tx, batchId),
+        jobs: retried.map((r) => ({ job: r.job, from: r.from, cause: null })),
+        dependents: retried.flatMap((r) => r.dependents),
+        events,
+      };
+    });
+  }
+
+  /** Whether this tenant has a finished batch finished before `ts` (retention; see deleteFinishedBatchesBefore). */
+  async hasFinishedBatchesBefore(ts: number): Promise<boolean> {
+    return (
+      (await this.db.query(`SELECT 1 FROM ${this.t.batches} WHERE tenant_id = $1 AND state IN ('completed', 'failed', 'cancelled') AND finished_at < $2 LIMIT 1`, [this.tenantId, ts]))
+        .rowCount > 0
+    );
+  }
+
+  /**
+   * Retention of this tenant's batches: at most `limit` finished batches finished before `ts` with
+   * no job left pointing to them, oldest first, picked and locked once (a locking CTE, SKIP LOCKED),
+   * the conditions repeated by the delete. No job can join a finished batch, so none can come to
+   * point at one while it goes.
+   */
+  async deleteFinishedBatchesBefore(ts: number, limit: number): Promise<number> {
+    return this.db.transaction(
+      async (tx) =>
+        (
+          await tx.query(
+            `WITH picked AS (
+               SELECT b.id FROM ${this.t.batches} b
+                WHERE b.tenant_id = $1 AND b.state IN ('completed', 'failed', 'cancelled') AND b.finished_at < $2
+                  AND NOT EXISTS (SELECT 1 FROM ${this.t.jobs} j WHERE j.tenant_id = b.tenant_id AND j.batch_id = b.id)
+                ORDER BY b.finished_at, b.id LIMIT $3 FOR UPDATE OF b SKIP LOCKED)
+             DELETE FROM ${this.t.batches} b USING picked
+              WHERE b.id = picked.id AND b.tenant_id = $1 AND b.state IN ('completed', 'failed', 'cancelled')
+                AND NOT EXISTS (SELECT 1 FROM ${this.t.jobs} j WHERE j.tenant_id = b.tenant_id AND j.batch_id = b.id)`,
+            [this.tenantId, ts, limit],
+          )
+        ).rowCount,
+    );
+  }
+
+  async countBatches(): Promise<Record<BatchState, number>> {
+    const counts = Object.fromEntries(BATCH_STATES.map((st) => [st, 0])) as Record<BatchState, number>;
+    const rows = (await this.db.query<{ state: BatchState; n: number }>(`SELECT state, count(*)::int AS n FROM ${this.t.batches} WHERE tenant_id = $1 GROUP BY state`, [this.tenantId])).rows;
+    for (const r of rows) counts[r.state] = Number(r.n);
+    return counts;
+  }
+
+  /** The batch as this transaction sees it (it must exist). */
+  private async batchRow(tx: Queryable, batchId: string): Promise<Batch> {
+    return toBatch((await tx.query(`SELECT * FROM ${this.t.batches} WHERE id = $1 AND tenant_id = $2`, [batchId, this.tenantId])).rows[0]!);
+  }
+
+  async getBatch(batchId: string): Promise<Batch | undefined> {
+    const row = (await this.db.query(`SELECT * FROM ${this.t.batches} WHERE id = $1 AND tenant_id = $2`, [batchId, this.tenantId])).rows[0];
+    return row ? toBatch(row) : undefined;
+  }
+
+  async listBatches(page: { cursor?: string; limit?: number; state?: BatchState }): Promise<Page<Batch>> {
+    const limit = Math.min(Math.max(page.limit ?? 50, 1), MAX_PAGE);
+    const rows = (
+      await this.db.query(
+        `SELECT * FROM ${this.t.batches} WHERE tenant_id = $1 AND ($2::text IS NULL OR id < $2) AND ($4::text IS NULL OR state = $4) ORDER BY id DESC LIMIT $3`,
+        [this.tenantId, page.cursor ?? null, limit + 1, page.state ?? null],
+      )
+    ).rows;
+    const items = rows.slice(0, limit).map(toBatch);
+    return { items, nextCursor: rows.length > limit ? items[items.length - 1]!.id : null };
   }
 
   /**
@@ -1524,6 +1972,7 @@ class PostgresTenantStore implements TenantStore {
     if (filter.state) add("state", "=", filter.state);
     if (filter.name) add("name", "=", filter.name);
     if (filter.scheduleId) add("schedule_id", "=", filter.scheduleId);
+    if (filter.batchId) add("batch_id", "=", filter.batchId);
     if (filter.cursor) add("id", "<", filter.cursor);
     const limit = Math.min(Math.max(filter.limit ?? 50, 1), MAX_PAGE);
     params.push(limit + 1);
@@ -1772,35 +2221,8 @@ class PostgresTenantStore implements TenantStore {
         return await this.db.transaction(async (tx) => {
           // The tenant's row before anything else, if it has a job quota (see quotaLock).
           const quotas = await this.quotaLock(tx, ["maxUnfinishedJobs"]);
-          // Parents first, then the job: the lock order of every transaction (a completing
-          // dependency updates itself, then locks its dependents). Locking the job first and its
-          // dependencies second deadlocked against a dependency completing at the same moment.
-          // Locked FOR SHARE, like an insert's: a dependency finishing at the same time is either
-          // seen finished here or waits, and then settles this job (blocked again) itself. (The
-          // edges never change, so reading them before locking the job is safe.)
-          const parents = await this.parentRows(tx, id, true);
-          const before = await this.lockedJob(tx, id);
-          if (!before || !FAILED_STATES.includes(before.state)) return undefined;
-          // A job never runs without a dependency it was created with.
-          const missing = parents.filter((p) => p.state === null).map((p) => p.id);
-          if (missing.length > 0) throw new ConflictError(retryMissingDependencies(id, missing));
-          const failed = parents.find((p) => p.onFailure === "fail" && FAILED_STATES.includes(p.state!));
-          if (failed) throw new ConflictError(retryFailedDependency(failed));
-          // Coming back would make it unfinished again: not while another unfinished job has its key.
-          if (before.uniqueKey !== null) await this.lockKey(tx, before.queue, before.uniqueKey);
-          const holder = before.uniqueKey === null ? undefined : await this.holderOfKey(tx, before.queue, before.uniqueKey);
-          if (holder) throw new ConflictError(retryKeyHeld(id, holder.id, before.uniqueKey!));
-          const state: JobState = parents.some((p) => UNFINISHED_STATES.includes(p.state!)) ? "blocked" : "waiting";
-          const row = (
-            await tx.query(
-              `UPDATE ${this.t.jobs} SET state = $1, run_at = $2, updated_at = $2, finished_at = NULL, worker_id = NULL,
-                      lease_token = NULL, lease_expires_at = NULL, attempts = 0, terminated_by = NULL
-                WHERE id = $3 AND tenant_id = $4 RETURNING *`,
-              [state, now, id, this.tenantId],
-            )
-          ).rows[0]!;
-          await this.insertEvent(tx, id, "retried", { previousState: before.state, state }, now);
-          const changed = await this.transitioned(tx, toJob(row), before.state, await this.reviveDependents(tx, id, now));
+          const changed = await this.retryOne(tx, id, now);
+          if (!changed) return undefined;
           // A retried job (and the dependents it revives) is unfinished again: it counts.
           await this.enforce(tx, quotas, ["maxUnfinishedJobs"], now);
           return this.withEvents(tx, changed, { kind: "retry", ...changed, at: now });
@@ -1810,6 +2232,42 @@ class PostgresTenantStore implements TenantStore {
         if (!keyTaken || attempt >= 3) throw err;
       }
     }
+  }
+
+  /**
+   * retryJob's change, in the caller's transaction (retryJob's, or retryBatch's for each job):
+   * undefined if the job isn't dead or cancelled; a ConflictError if it can't come back.
+   */
+  private async retryOne(tx: Queryable, id: string, now: number): Promise<Changed | undefined> {
+    // Parents first, then the job: the lock order of every transaction (a completing
+    // dependency updates itself, then locks its dependents). Locking the job first and its
+    // dependencies second deadlocked against a dependency completing at the same moment.
+    // Locked FOR SHARE, like an insert's: a dependency finishing at the same time is either
+    // seen finished here or waits, and then settles this job (blocked again) itself. (The
+    // edges never change, so reading them before locking the job is safe.)
+    const parents = await this.parentRows(tx, id, true);
+    const before = await this.lockedJob(tx, id);
+    if (!before || !FAILED_STATES.includes(before.state)) return undefined;
+    // A job never runs without a dependency it was created with.
+    const missing = parents.filter((p) => p.state === null).map((p) => p.id);
+    if (missing.length > 0) throw new ConflictError(retryMissingDependencies(id, missing));
+    const failed = parents.find((p) => p.onFailure === "fail" && FAILED_STATES.includes(p.state!));
+    if (failed) throw new ConflictError(retryFailedDependency(failed));
+    // Coming back would make it unfinished again: not while another unfinished job has its key.
+    if (before.uniqueKey !== null) await this.lockKey(tx, before.queue, before.uniqueKey);
+    const holder = before.uniqueKey === null ? undefined : await this.holderOfKey(tx, before.queue, before.uniqueKey);
+    if (holder) throw new ConflictError(retryKeyHeld(id, holder.id, before.uniqueKey!));
+    const state: JobState = parents.some((p) => UNFINISHED_STATES.includes(p.state!)) ? "blocked" : "waiting";
+    const row = (
+      await tx.query(
+        `UPDATE ${this.t.jobs} SET state = $1, run_at = $2, updated_at = $2, finished_at = NULL, worker_id = NULL,
+                lease_token = NULL, lease_expires_at = NULL, attempts = 0, terminated_by = NULL
+          WHERE id = $3 AND tenant_id = $4 RETURNING *`,
+        [state, now, id, this.tenantId],
+      )
+    ).rows[0]!;
+    await this.insertEvent(tx, id, "retried", { previousState: before.state, state }, now);
+    return this.transitioned(tx, toJob(row), before.state, await this.reviveDependents(tx, id, now));
   }
 
   /** Hand the job back untouched: it keeps its place, and the claim's attempt is returned. */
@@ -2529,6 +2987,7 @@ class PostgresTenantStore implements TenantStore {
    */
   async fireSchedule(p: FireScheduleParams): Promise<FireResult> {
     checkStorable(p.job);
+    checkUnbatched([p.job]);
     return this.db.transaction(async (tx) => {
       const quotas = await this.quotaLock(tx, JOB_QUOTAS);
       const row = (
@@ -2592,12 +3051,12 @@ class PostgresTenantStore implements TenantStore {
    * committed rows, so they can't both take the last slot. Without a quota set nothing is locked.
    * First, so that it is always the first lock taken (no deadlock with the other row locks).
    */
-  private async quotaLock(tx: Queryable, names: QuotaName[]): Promise<TenantQuotas> {
+  private async quotaLock(tx: Queryable, names: QuotaName[], defaults?: QuotaDefaults): Promise<TenantQuotas> {
     const row = (await tx.query(`SELECT ${QUOTA_SELECT} FROM ${this.t.tenants} WHERE id = $1`, [this.tenantId])).rows[0];
-    const q = row ? toQuotas(row) : NO_QUOTAS;
+    const q = effectiveQuotas(row ? toQuotas(row) : NO_QUOTAS, defaults);
     if (limitedQuotas(q, names).length === 0) return q;
     const locked = (await tx.query(`SELECT ${QUOTA_SELECT} FROM ${this.t.tenants} WHERE id = $1 FOR UPDATE`, [this.tenantId])).rows[0];
-    return locked ? toQuotas(locked) : NO_QUOTAS;
+    return effectiveQuotas(locked ? toQuotas(locked) : NO_QUOTAS, defaults);
   }
 
   /** Fail the transaction (QuotaExceededError) if the tenant is now over one of `names`, its own writes counted. */
@@ -2634,6 +3093,21 @@ class PostgresTenantStore implements TenantStore {
         return n((await q.query<{ n: number }>(`SELECT count(*)::int AS n FROM (SELECT 1 FROM ${this.t.schedules} WHERE tenant_id = $1 LIMIT $2) c`, [this.tenantId, cap])).rows);
       case "maxWebhooks":
         return n((await q.query<{ n: number }>(`SELECT count(*)::int AS n FROM (SELECT 1 FROM ${this.t.webhooks} WHERE tenant_id = $1 LIMIT $2) c`, [this.tenantId, cap])).rows);
+      case "maxOpenBatches":
+        return n(
+          (await q.query<{ n: number }>(`SELECT count(*)::int AS n FROM (SELECT 1 FROM ${this.t.batches} WHERE tenant_id = $1 AND state IN ('open', 'running') LIMIT $2) c`, [this.tenantId, cap])).rows,
+        );
+      case "maxJobsPerBatch":
+        // Per batch: here, the largest open one (its own total is checked when jobs are added: fillBatch).
+        return n(
+          (
+            await q.query<{ n: number }>(
+              `SELECT COALESCE(max(jobs_blocked + jobs_delayed + jobs_waiting + jobs_active + jobs_completed + jobs_dead + jobs_cancelled), 0)::bigint AS n
+                 FROM ${this.t.batches} WHERE tenant_id = $1 AND state IN ('open', 'running')`,
+              [this.tenantId],
+            )
+          ).rows,
+        );
       case "maxTokens":
         return n(
           (
@@ -2653,6 +3127,8 @@ class PostgresTenantStore implements TenantStore {
       webhooks: await this.count(this.db, "maxWebhooks", now),
       tokens: await this.count(this.db, "maxTokens", now),
       enqueuesLastMinute: await this.count(this.db, "maxEnqueuePerMinute", now),
+      openBatches: await this.count(this.db, "maxOpenBatches", now),
+      largestOpenBatch: await this.count(this.db, "maxJobsPerBatch", now),
     };
   }
 

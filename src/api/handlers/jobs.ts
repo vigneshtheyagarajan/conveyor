@@ -34,6 +34,8 @@ export function parseEnqueue(raw: unknown): EnqueueRequest {
     backoff,
     // Checked by Conveyor: ids or {jobId, onFailure}.
     dependsOn: (o.dependsOn ?? undefined) as DependencyInput[] | undefined,
+    // Joins that batch (POST /v1/jobs only; Conveyor refuses it anywhere else).
+    ...(o.batchId !== undefined ? { batchId: str(o, "batchId", { required: true, max: 256 })! } : {}),
   };
 }
 

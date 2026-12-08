@@ -7,8 +7,10 @@ import type { StoredEvent, TenantStore } from "../storage/store.js";
 export interface EventFilter {
   /** Event types: "*" for all, an exact type ("job.completed"), or a prefix ending in "*" ("job.*"). */
   events: string[];
-  /** Queues; empty: every queue. A flow verdict matches if any of the flow's jobs is in one. */
+  /** Queues; empty: every queue. A flow verdict matches if any of the flow's jobs is in one; a batch's finish never does. */
   queues: string[];
+  /** Only this batch's events and its jobs' (the event stream's `batch`); absent: any. */
+  batchId?: string;
 }
 
 /** Thrown by eventMatches for a flow event whose jobs weren't loaded (see loadFlows). */
@@ -20,6 +22,23 @@ export class MissingFlow extends Error {
 }
 
 export const isFlowEvent = (type: string) => type === "flow.completed" || type === "flow.failed";
+
+/**
+ * A batch's finish or whole-batch retry. It has no queue (a batch's jobs may be in any number of queues, and reading
+ * them would scan the batch): a filter with queues doesn't match it.
+ */
+export const isBatchEvent = (type: string) => type === "batch.completed" || type === "batch.failed" || type === "batch.cancelled" || type === "batch.retried";
+
+/**
+ * The batch an event is about: a batch event's own, or (a job event) its job's batch; null for
+ * anything else. (A batch's callback job is not one of its jobs: its events have none.)
+ */
+export function eventBatchId(e: StoredEvent): string | null {
+  const data = e.data as { batchId?: unknown; job?: { batchId?: unknown } } | null;
+  if (isBatchEvent(e.type)) return typeof data?.batchId === "string" ? data.batchId : null;
+  const fromJob = data?.job?.batchId;
+  return typeof fromJob === "string" ? fromJob : null;
+}
 
 /** Whether `type` is one of `patterns` ("*", exact, or a prefix ending in "*"). */
 export function typeMatches(patterns: string[], type: string): boolean {
@@ -33,6 +52,7 @@ export function typeMatches(patterns: string[], type: string): boolean {
  */
 export function eventMatches(filter: EventFilter, e: StoredEvent, flows: Map<string, Job[]>): boolean {
   if (!typeMatches(filter.events, e.type)) return false;
+  if (filter.batchId !== undefined && eventBatchId(e) !== filter.batchId) return false;
   if (filter.queues.length === 0) return true;
   if (isFlowEvent(e.type)) {
     const jobs = flows.get(e.flowId!);

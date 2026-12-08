@@ -16,7 +16,9 @@ import { CursorCodec } from "./cursor.js";
 import { EventStreams } from "./event-stream.js";
 import { registerScheduleRoutes, registerTokenRoutes, registerWebhookRoutes } from "./handlers/admin.js";
 import { registerTenantRoutes } from "./handlers/tenants.js";
+import { quotaDefaults } from "../core/config.js";
 import { registerFlowRoutes } from "./handlers/flows.js";
+import { registerBatchRoutes } from "./handlers/batches.js";
 import { registerJobRoutes } from "./handlers/jobs.js";
 import { registerQueueRoutes } from "./handlers/queues.js";
 import { registerWorkerRoutes } from "./handlers/workers.js";
@@ -102,12 +104,13 @@ export class ApiServer {
     }
     registerJobRoutes(this.router);
     registerFlowRoutes(this.router);
+    registerBatchRoutes(this.router);
     registerQueueRoutes(this.router);
     registerWorkerRoutes(this.router);
     registerScheduleRoutes(this.router);
     registerWebhookRoutes(this.router);
     registerTokenRoutes(this.router);
-    registerTenantRoutes(this.router, conveyor.system, conveyor.clock, this.cursors);
+    registerTenantRoutes(this.router, conveyor.system, conveyor.clock, this.cursors, quotaDefaults(conveyor.config));
     this.streams = opts.streams ?? new EventStreams(conveyor);
     // The tenant's event log as Server-Sent Events (src/api/event-stream.ts).
     this.router.get("/v1/events", (ctx) => this.streams.handle(ctx), "jobs:read");

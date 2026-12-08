@@ -80,7 +80,8 @@ CONVEYOR_DATABASE_URL=postgres://... conveyor import conveyor.jsonl
 ```
 
 What moves: jobs in every state (blocked ones too) with their history, dependencies and flows,
-flow verdicts, queues, schedules, webhooks, webhook deliveries and API tokens. Ids, timestamps,
+flow verdicts, batches (their counts, state and callback, and each job's batch), queues, schedules,
+webhooks, webhook deliveries and API tokens. Ids, timestamps,
 attempts, unique keys, leases and schedules' next run times are kept exactly; new history
 entries are numbered after the highest imported one. A flow that was half done carries on where
 it was, and a schedule fires its next slot.
@@ -96,6 +97,12 @@ How it checks itself:
   content with the export's (computed from the source while exporting). It prints the comparison
   and exits 1, rolling back, on any difference. `conveyor import <file> --verify-only` compares
   again later, changing nothing.
+- Before committing it also checks the batches: each batch's counts against its jobs in the file
+  (exactly for unfinished and dead jobs; a finished batch may count more completed and cancelled
+  jobs than remain, as retention removed them), and each tenant's open batches against its batch
+  quotas (its own, or this deployment's `CONVEYOR_DEFAULT_MAX_OPEN_BATCHES` /
+  `CONVEYOR_DEFAULT_MAX_JOBS_PER_BATCH`). Either problem refuses the file, naming the batch or
+  tenant, and nothing is imported (exit 1).
 - Both steps stream: memory stays nearly flat however big the database is (see Benchmarks).
 
 **Stop the workers first.** A job that was active when exported keeps its lease on PostgreSQL.
@@ -108,7 +115,7 @@ were.
 **Rows PostgreSQL can't store fail loudly.** SQLite accepts values PostgreSQL doesn't: times with a
 fraction of a millisecond (written by releases before times were rounded), text containing NUL
 characters (error messages, before they were cleaned). The import stops at the first such row,
-naming the table and the rows of the batch, and rolls back. Fix those rows in the SQLite database
+naming the table and the rows it was inserting, and rolls back. Fix those rows in the SQLite database
 (round the times, replace the NULs) and export again.
 
 ## Wake-ups: LISTEN/NOTIFY

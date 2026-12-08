@@ -2,7 +2,7 @@
 // gets 403 on every tenant route), a tenant's usage against its quotas, and the audit log.
 // System tokens themselves are created by the CLI only.
 import { NotFoundError, ValidationError } from "../../core/errors.js";
-import { isTenantId, QUOTA_NAMES, tenantId, type Tenant, type TenantId, type TenantQuotas, type TenantStatus } from "../../core/tenant.js";
+import { DEFAULTED_QUOTAS, effectiveQuotas, isTenantId, QUOTA_NAMES, tenantId, type DefaultedQuota, type QuotaDefaults, type Tenant, type TenantId, type TenantQuotas, type TenantStatus } from "../../core/tenant.js";
 import type { AuditInput, Scope } from "../../core/types.js";
 import type { SystemStore } from "../../storage/store.js";
 import type { Clock } from "../../util/clock.js";
@@ -28,17 +28,23 @@ function parseQuotas(raw: unknown): Partial<TenantQuotas> {
   const out: Partial<TenantQuotas> = {};
   for (const [k, v] of Object.entries(o)) {
     if (!QUOTA_NAMES.includes(k as keyof TenantQuotas)) throw new ValidationError(`unknown quota ${k}; use ${QUOTA_NAMES.join(", ")}`);
-    if (v !== null && !(typeof v === "number" && Number.isSafeInteger(v) && v >= 0)) throw new ValidationError(`quotas.${k} must be a whole number from 0, or null (unlimited)`);
+    if (v !== null && !(typeof v === "number" && Number.isSafeInteger(v) && v >= 0)) {
+      throw new ValidationError(`quotas.${k} must be a whole number from 0, or null (${DEFAULTED_QUOTAS.includes(k as DefaultedQuota) ? "the default" : "unlimited"})`);
+    }
     out[k as keyof TenantQuotas] = v as number | null;
   }
   return out;
 }
 
-function usageView(tenant: Tenant, usage: Awaited<ReturnType<SystemStore["tenantUsage"]>>) {
-  return { tenantId: tenant.id, quotas: tenant.quotas, usage };
+/**
+ * A tenant's usage: its own quotas (null: unlimited, or for the batch quotas the deployment's
+ * default), the limits that apply (its own, or the default), and its counts against them.
+ */
+function usageView(tenant: Tenant, usage: Awaited<ReturnType<SystemStore["tenantUsage"]>>, defaults: QuotaDefaults) {
+  return { tenantId: tenant.id, quotas: tenant.quotas, limits: effectiveQuotas(tenant.quotas, defaults), usage };
 }
 
-export function registerTenantRoutes(router: Router, system: SystemStore, clock: Clock, cursors: CursorCodec): void {
+export function registerTenantRoutes(router: Router, system: SystemStore, clock: Clock, cursors: CursorCodec, defaults: QuotaDefaults = {}): void {
   const get = async (id: TenantId) => {
     const t = await system.getTenant(id);
     if (!t) throw new NotFoundError(`tenant ${id} not found`);
@@ -108,7 +114,7 @@ export function registerTenantRoutes(router: Router, system: SystemStore, clock:
     "/v1/tenants/:id/usage",
     async ({ params }) => {
       const tenant = await get(pathTenant(params.id));
-      return { body: usageView(tenant, await system.tenantUsage(tenant.id, clock.now())) };
+      return { body: usageView(tenant, await system.tenantUsage(tenant.id, clock.now()), defaults) };
     },
     "system",
   );
@@ -118,7 +124,7 @@ export function registerTenantRoutes(router: Router, system: SystemStore, clock:
     "/v1/usage",
     async (ctx) => {
       const { id, conveyor } = tenantOf(ctx);
-      return { body: usageView(await get(id), await conveyor.store.usage(clock.now())) };
+      return { body: usageView(await get(id), await conveyor.store.usage(clock.now()), defaults) };
     },
     "jobs:read",
   );

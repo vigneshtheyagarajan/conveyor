@@ -374,6 +374,130 @@ transition record a second verdict.
 - Results have no size limit yet (`maxResultBytes` is a follow-up). A job with many large
   dependency results loads them all in `ctx.dependencies()`; over HTTP they are paged.
 
+## Batches
+
+A batch is jobs submitted as one unit (`createBatch`, `addToBatch`, `closeBatch`). Its jobs are
+ordinary jobs with `batch_id` set; everything about them (claims, retries, dependencies) works as
+for any job. What is new is the `batches` row: name, metadata, state, one count column per job
+state, its callback, and when it was created, closed, finished and cancelled.
+
+**States.** `open` (jobs can be added) → `running` (closed; some job unfinished) → `completed`,
+`failed` or `cancelled` (closed, nothing unfinished; see "What the outcome means" below). A batch
+created with its jobs starts `running`; an empty one closed finishes at once. A retry (of one job,
+or of the batch) takes a finished batch back to `running`; it finishes again later.
+
+**Where the counts live, and why they can't drift.** The counts are on the batch's row, so
+reading a batch is one row, whatever its size. They are moved in the same transaction as every
+change of one of its jobs, from one place: every store method that changes jobs already describes
+the change as a `Transition` for `recordEvents` (the event log). `recordEvents` first applies
+`batchMovesFor(transition)` (shared.ts, pure): for each batch touched, how many jobs left and
+entered each state. So a transition that records its events moves its batches, a new transition
+can't forget to, and one that is rolled back (its events failed, say) moves nothing. Each count
+has `CHECK (>= 0)`: a bookkeeping mistake fails the transaction instead of storing a wrong number.
+Retention deletes finished jobs but not their counts, so the counts always add up to every job
+ever added.
+
+**Many workers finishing jobs at once.** The counts are moved with a relative `UPDATE ... SET
+jobs_completed = jobs_completed + 1` on the batch row. SQLite has one writer, so nothing
+interleaves. On PostgreSQL the update takes the row's lock until commit: transactions moving the
+same batch queue on it, and under READ COMMITTED each one, after waiting, applies its change to
+the row the previous one committed, so no move is lost. The batch row is the last thing a
+transition locks (the moves are applied in `recordEvents`, just before the events), and several
+batches are locked in id order, so batch locks can't take part in a deadlock. The price is that
+transitions of one batch's jobs serialize on that row for the end of their transaction (the
+update, the events insert and the commit).
+
+**Finishing exactly once.** A closed batch (`running`) finishes when its last unfinished job
+finishes, with the outcome below; an empty one finishes when it is closed. The decision (`nextBatchState`) is made on the counts
+the transaction's own update just returned, while it holds the row, and written with
+`... WHERE state = 'running'`. Of transactions finishing a batch's last jobs at once, only the
+last to take the lock sees no unfinished job left; a close racing the last job is serialized on
+the same row. An open batch never finishes (`addToBatch` checks it is open under the same lock,
+after inserting its jobs, so an add and a close at once are ordered too). Retrying a job of a
+finished batch makes it `running` again; it finishes again when that job has.
+
+**The finish's event and callback.** The transaction that finishes a batch (the job transition
+whose moves leave nothing unfinished, or the close) writes, right after its own events, exactly
+one event for that finish, `batch.completed`, `batch.failed` or `batch.cancelled`, with the
+batch's id, name, outcome and final counts. If the batch has a callback, the same transaction
+inserts the callback job (waiting; its payload the callback's data with `batchId` and `outcome`;
+not one of the batch's jobs, and no quota refuses it) and its `job.enqueued`, and the event names
+it (`callbackJobId`). All of it comes from the one decision made on the locked row, so a finish
+has one event and one callback job, and a rolled-back transaction has neither. A batch reopened
+by a retry records nothing; when it finishes again, that is a new finish with its own event and
+callback job. Batch events are keyed `batch:<id>` in the log (a webhook gets a batch's finishes
+in order) and have no queue: a webhook or stream filtered by queue doesn't get them.
+`test/integration/batch-races.test.ts` races the last finishers, a close and reopening across
+connections on a PostgreSQL server.
+
+**Whole-batch cancel and retry.** `cancelBatch` is one transaction: it marks the batch cancelled
+(`cancelled_at`; an open batch is closed), cancels every unfinished job directly, in one statement
+(a running one loses its lease, as with `cancelJob`: its worker finds out at its next heartbeat;
+if a job's write fails, the cancel is rolled back and the jobs are tried one by one, in a
+transaction that is always rolled back, to name it: nothing is changed), writes
+their history in one statement, settles the dependents outside the batch of those that have any
+(one look for the whole batch), and writes the audit entry. The jobs' moves then finish the batch
+through the usual path, so its one event is the `batch.cancelled` of that finish (with its
+callback job). On PostgreSQL it locks the batch's unfinished jobs first, then the batch (the order
+of every transition), so a job finishing at the same moment either commits first and is left as it
+finished, or waits and finds its lease gone. `retryBatch` is one transaction too: each dead or
+cancelled job, in id order, goes through the same step as `retryJob` (back to waiting, or blocked
+on an unfinished dependency; dependents it cancelled come back with it), then the audit entry and
+one `batch.retried` event; a finished batch runs again (its cancel forgotten) and finishes again
+later with a new event. Either refuses, changing nothing, a batch with more jobs to change than
+`batchOperationMaxJobs`, and a job that refuses (a ConflictError naming it); a cancel refuses a
+finished batch, a retry one with nothing to retry.
+
+**What the outcome means.** A finished batch is `cancelled` if it was cancelled as a whole since it
+last started running, whatever its jobs did: a job that died before the cancel is counted as dead
+in the event's counts, but the batch is `cancelled`, not `failed`, because the cancel is what
+ended it. Without a batch cancel, it is `failed` if a job died, `cancelled` if a job was cancelled
+on its own (and none died), and `completed` otherwise.
+
+**Retention.** The retention sweep (`deleteFinishedBefore`) leaves every job of an unfinished
+batch alone, checked when the jobs are picked and again by the delete, which sees a batch a retry
+reopened meanwhile. A finished batch's removable jobs go like any other; its row stays while any
+job points to it (the foreign key requires it too), and goes in the same pass, after its last jobs
+(its own transaction), once it finished before the cutoff: each active tenant with such batches, a
+fair share each, through the tenant's own view (every statement bound to the tenant, which the SQL
+audit checks), picked with `SKIP LOCKED` on PostgreSQL. No job can join a finished batch, so none
+can come to point at a batch while it goes. Nothing else goes with it, and nothing is recorded
+(the `conveyor_batches` gauge reads the table at each scrape). A
+removed job stays counted, in the state it was removed in: a batch whose cancelled jobs were
+removed can be retried only for what is left, and finishes, after that, as `cancelled` at best.
+
+**Bounded work.** Reading a batch is one row, whatever its size, and the calls that touch a whole
+batch send a number of statements that doesn't grow with it. `test/integration/batch-bounded.test.ts`
+counts the statements the store sends (each statement SQLite runs; each query PostgreSQL is sent)
+for a batch of 50 and of 5000 jobs:
+
+| One call | SQLite, 50 jobs | SQLite, 5000 jobs | PostgreSQL (PGlite), 50 | PostgreSQL (PGlite), 5000 |
+| --- | ---: | ---: | ---: | ---: |
+| complete the last job (the finish, its event and callback job included) | 13 | 13 | 7 | 7 |
+| cancel the batch (every unfinished job) | 15 | 15 | 12 | 12 |
+| read the batch and a page of 50 of its jobs | 2 | 2 | 2 | 2 |
+
+(The work inside the statements does grow with the batch, of course: a cancel of 5000 jobs
+updates 5000 rows. Before cancel was made set-based, it sent 263 and 25013 statements on SQLite,
+110 and 10010 on PostgreSQL. A whole-batch retry still retries job by job, as `retryJob` does, so
+it sends statements in proportion to the jobs it retries; `batchOperationMaxJobs` bounds it.)
+
+**Export and import.** `conveyor export` (from SQLite) / `import` (into PostgreSQL) carry the batch
+rows (counts, state, callback, times), every job's `batch_id`, and the tenants' batch quotas. Before
+the import commits (and with `--verify-only`) it checks
+each batch's counts against its jobs in the file (unfinished and dead jobs exactly; a finished
+batch may count more completed and cancelled jobs than the file has, as retention removed them)
+and each tenant's open batches against its batch quotas, with the importing deployment's defaults:
+a file over them is refused (`ImportRefused`: the command prints the reason and exits 1), and
+nothing is imported, rather than leaving a tenant over its limits.
+
+**Locks of a whole-batch retry.** Every transition locks a batch last; `retryBatch` locks it first
+on PostgreSQL. It picks the jobs to retry from the batch, and picked without the batch's lock, a
+cancel committing meanwhile left the jobs it cancelled out of the retry (a state no order of the
+two gives; `batch-quota-races.test.ts` found it). The price: a retry can deadlock with a job of the
+same batch that completes while it is a dependency of a dead one; PostgreSQL breaks the deadlock
+and the retry runs again.
+
 ## Webhook delivery
 
 `WebhookDispatcher` (`src/webhooks/dispatcher.ts`) runs in `serve` only: only it needs network

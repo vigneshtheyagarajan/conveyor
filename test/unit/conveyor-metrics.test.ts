@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Conveyor } from "../../src/core/conveyor.js";
-import type { Job, QueueCounts, QueueSettings } from "../../src/core/types.js";
+import type { BatchState, Job, QueueCounts, QueueSettings } from "../../src/core/types.js";
 import { conveyorMetrics } from "../../src/metrics/conveyor-metrics.js";
 import { foldEvents, type MetricSample } from "../../src/metrics/fold.js";
 import type { MetricsFolder } from "../../src/metrics/folder.js";
@@ -13,8 +13,9 @@ const noEvents: EventLogStats = { rows: 0, unsequenced: 0, oldestUnsequencedAt: 
  * A conveyor whose store answers the scrape's reads. The folded metrics come from `samples` (what
  * the stores keep in metric_samples); the folder is a stub that counts its calls.
  */
-function fakeConveyor(queues: Record<string, Partial<QueueCounts>>, log: EventLogStats = noEvents, eventMaxRows = 1_000_000, samples: MetricSample[] = []) {
+function fakeConveyor(queues: Record<string, Partial<QueueCounts>>, log: EventLogStats = noEvents, eventMaxRows = 1_000_000, samples: MetricSample[] = [], batches: Partial<Record<BatchState, number>> = {}) {
   const store = {
+    countBatches: async () => ({ open: 0, running: 0, completed: 0, failed: 0, cancelled: 0, ...batches }),
     listQueues: async () => Object.keys(queues).map((name) => ({ name }) as QueueSettings),
     countJobs: async (q: string) => ({ ...emptyCounts(), ...queues[q] }),
     eventLogStats: async () => log,
@@ -130,6 +131,43 @@ describe("conveyorMetrics", () => {
     const text = await scrape([ev("flow.completed"), ev("flow.failed"), ev("flow.failed")]);
     expect(line(text, 'conveyor_flows_finished_total{event="flow.completed"}')).toBe('conveyor_flows_finished_total{event="flow.completed"} 1');
     expect(line(text, 'conveyor_flows_finished_total{event="flow.failed"}')).toBe('conveyor_flows_finished_total{event="flow.failed"} 2');
+  });
+
+  it("reports batches by state from the store at scrape time (conveyor_batches), every state, labelled by state only", async () => {
+    const f = fakeConveyor({}, noEvents, 1_000_000, [], { open: 2, running: 5, failed: 1 });
+    const text = await conveyorMetrics(f.conveyor, { folder: f.folder }).render();
+    expect(text.split("\n").filter((l) => l.startsWith("conveyor_batches{")).sort()).toEqual([
+      'conveyor_batches{state="cancelled"} 0',
+      'conveyor_batches{state="completed"} 0',
+      'conveyor_batches{state="failed"} 1',
+      'conveyor_batches{state="open"} 2',
+      'conveyor_batches{state="running"} 5',
+    ]);
+  });
+
+  it("counts finished batches by outcome, and observes their duration (creation to finish): no batch id or name among the labels", async () => {
+    const finish = (outcome: string, createdAt: number, at: number): StoredEvent => ({
+      ...ev("job.enqueued"),
+      type: `batch.${outcome}`,
+      jobId: null,
+      queue: null,
+      orderKey: "batch:b",
+      data: { batchId: `secret-batch-id-${outcome}`, name: "secret name", outcome, counts: {}, total: 1, createdAt, callbackJobId: null, at } as never,
+      at,
+    });
+    const text = await scrape([finish("completed", 0, 30_000), finish("completed", 0, 5_000), finish("failed", 0, 7_200_000), finish("cancelled", 1000, 1500)]);
+    expect(line(text, 'conveyor_batches_finished_total{outcome="completed"}')).toBe('conveyor_batches_finished_total{outcome="completed"} 2');
+    expect(line(text, 'conveyor_batches_finished_total{outcome="failed"}')).toBe('conveyor_batches_finished_total{outcome="failed"} 1');
+    expect(line(text, 'conveyor_batches_finished_total{outcome="cancelled"}')).toBe('conveyor_batches_finished_total{outcome="cancelled"} 1');
+    // 30 s and 5 s under 60, 0.5 s under 1, two hours under 14400.
+    expect(line(text, 'conveyor_batch_duration_seconds_bucket{le="1"}')).toBe('conveyor_batch_duration_seconds_bucket{le="1"} 1');
+    expect(line(text, 'conveyor_batch_duration_seconds_bucket{le="60"}')).toBe('conveyor_batch_duration_seconds_bucket{le="60"} 3');
+    expect(line(text, 'conveyor_batch_duration_seconds_bucket{le="14400"}')).toBe('conveyor_batch_duration_seconds_bucket{le="14400"} 4');
+    expect(line(text, "conveyor_batch_duration_seconds_count")).toBe("conveyor_batch_duration_seconds_count 4");
+    expect(line(text, "conveyor_batch_duration_seconds_sum")).toBe("conveyor_batch_duration_seconds_sum 7235.5");
+    expect(text).not.toContain("secret");
+    // A batch's retry is not a finish.
+    expect(await scrape([{ ...finish("completed", 0, 1), type: "batch.retried" }])).not.toMatch(/^conveyor_batches_finished_total\{/m);
   });
 
   it("declares each metric once", async () => {

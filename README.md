@@ -10,6 +10,7 @@ TypeScript and backed by SQLite.
 - **Recurring jobs**: cron expressions with IANA timezones and an overlap policy.
 - **Unique jobs**: `uniqueKey` stops the same job being queued twice.
 - **Job dependencies and flows**: a job can wait for other jobs, and a whole graph of jobs can be submitted at once; failures and cancellations propagate by policy.
+- **Batches**: many jobs submitted as one unit, with per-state counts, one `batch.completed` / `batch.failed` / `batch.cancelled` event per finish, an optional callback job, whole-batch cancel and retry, and per-tenant quotas (see [Batches](#batches)).
 - **Queue controls**: pause and resume, global concurrency limits, token-bucket rate limits (per process, see below).
 - **Webhooks**: job lifecycle events, signed with HMAC-SHA256, with delivery history.
 - **HTTP API** with scoped API tokens, including a worker protocol so workers can be written in any language.
@@ -218,6 +219,49 @@ flow's events if any of the flow's jobs is in one of them. The body's `data` has
 `id`, `reason`, `jobId`, `at`, `status`, `counts` and `jobs` (`id`, `key`, `queue`, `name`,
 `state`).
 
+### Batches
+
+A batch is jobs submitted as one unit. Create one with its jobs (`POST /v1/batches` with `jobs`:
+closed at once), or open (no `jobs`, or `"open": true`) and add jobs with `POST /v1/jobs` and a
+`batchId` (`conveyor enqueue ... --batch <id>`), then close it (`POST /v1/batches/:id/close`). A
+closed batch finishes when its last job has: `batch.completed`, `batch.failed` (a job is dead) or
+`batch.cancelled`, exactly once per finish, with an optional callback job
+(`"callback": {"queue": ..., "name": ..., "data": {...}}`, its payload `data` plus `batchId` and
+`outcome`). `GET /v1/batches/:id` shows its state and per-state counts (stored: one row, however
+many jobs). `POST /v1/batches/:id/cancel` cancels every unfinished job at once (the batch ends
+`cancelled`, even if a job had died); `POST /v1/batches/:id/retry` retries every dead or cancelled
+job at once (the batch runs again, and finishes again with a new event). Batch jobs can't have a
+`uniqueKey`. Limits: `CONVEYOR_BATCH_MAX_JOBS` jobs per create or add, `CONVEYOR_BATCH_OPERATION_MAX_JOBS`
+jobs per cancel or retry (more: 400, nothing changed). A closed batch refuses new jobs with 409; a
+batch that doesn't exist, or is another tenant's, is 404.
+
+A batch's `state` is `open` (jobs can join), `running` (closed, some job unfinished), then
+`completed`, `failed` or `cancelled`; a retry takes a finished batch back to `running`. Its counts
+are kept on the batch, moved in the same transaction as every change of one of its jobs. Quotas
+per tenant (`maxOpenBatches`, `maxJobsPerBatch`) are under [Tenants](#tenants). `conveyor export` /
+`import` carry batches; the import refuses, importing nothing, a file whose batch counts don't
+match its jobs or that would put a tenant over its batch quotas.
+
+```sh
+curl -s localhost:7420/v1/batches -H 'content-type: application/json' \
+  -d '{"name": "import", "jobs": [{"queue": "rows", "name": "row", "payload": {"n": 1}}], "callback": {"queue": "reports", "name": "import-done"}}'
+```
+
+From the CLI (every command takes `--json`; `conveyor --help` lists them):
+
+```sh
+conveyor batch-create --name import --callback-queue reports --callback-name import-done   # batch 01k... (open)
+conveyor enqueue rows row --payload '{"n": 1}' --batch 01k...                             # enqueued 01k... (waiting) in batch 01k...
+conveyor batch-close 01k...        # closed batch 01k... (running)
+conveyor batch-show 01k...         # batch 01k... "import" (running), 1 job, and its counts by state
+conveyor batch-list --state running --limit 20
+conveyor batch-cancel 01k...       # cancelled batch 01k...: 1 job cancelled
+conveyor batch-retry 01k...        # retried batch 01k... (running)
+```
+
+A missing batch is `error: batch <id> not found`; adding to a closed one is
+`error: batch <id> is closed (running): jobs can only be added while it is open` (exit code 1).
+
 ### Retries and retention
 
 Retrying a failed dependency brings back, blocked, the dependents its failure cancelled. A job
@@ -226,6 +270,15 @@ retry is refused with 409 naming the missing job (and `retry-dead` reports it as
 
 Retention (`CONVEYOR_RETENTION_MS`) never deletes a finished job while a job that depends on it
 is unfinished; once all its dependents have finished, normal retention applies.
+
+Batches: retention never deletes a job of an unfinished (open or running) batch, however old.
+Once a batch has finished, its completed and cancelled jobs go like any other (dead ones are
+kept); the batch's counts and outcome don't change, since they are stored on the batch, and its
+jobs list shows what is left. A finished batch itself is deleted after the same retention period,
+once no job points to it (so never while a dead job of it is kept), in the same bounded passes,
+recording no event (the `conveyor_batches` gauge drops it at the next scrape). Retrying a batch
+retries what is left; with nothing left, it is refused and says the jobs were removed by retention.
+A batch's callback job is an ordinary job and follows the normal rules.
 
 ### Metrics
 
@@ -299,18 +352,27 @@ set:
 | `maxSchedules` | schedules | a schedule is created |
 | `maxWebhooks` | webhooks | a webhook is created |
 | `maxTokens` | tokens not revoked and not expired | a token is created (a rotation replaces one and isn't counted) |
+| `maxOpenBatches` | batches open or running | a batch is created (a batch that finishes at once, or is reopened by a retry, isn't refused) |
+| `maxJobsPerBatch` | jobs ever added to one batch (not its callback job, which is never refused) | a batch is created with jobs, or a job joins one |
+
+The two batch quotas have a deployment default, used while a tenant sets none of its own (`null`
+there means "the default", not unlimited): `CONVEYOR_DEFAULT_MAX_OPEN_BATCHES` (1000) and
+`CONVEYOR_DEFAULT_MAX_JOBS_PER_BATCH` (100000), `0` for unlimited. A tenant's own value overrides
+it (`conveyor tenants quota <id> --max-open-batches n`, or `default` to clear it).
 
 A write that would go past a quota is refused with `429`, nothing of it stored:
 `{"error": {"code": "quota_exceeded", "message": "...", "quota": "maxUnfinishedJobs", "limit": 100}}`.
 The check is made in the same transaction as the write, after it, so two writes at once can't
 both take the last slot. A schedule whose run would go past a job quota skips that run (and logs
 it) and fires again at its next slot. `GET /v1/usage` returns the caller's tenant's quotas and its
-counts against them (`unfinishedJobs`, `schedules`, `webhooks`, `tokens`, `enqueuesLastMinute`),
-and `GET /v1/tenants/:id/usage` the same for any tenant, for system tokens.
+counts against them (`unfinishedJobs`, `schedules`, `webhooks`, `tokens`, `enqueuesLastMinute`,
+`openBatches`, `largestOpenBatch`), with `limits`: the quotas that apply (the batch quotas'
+defaults filled in); `GET /v1/tenants/:id/usage` the same for any tenant, for system tokens.
 
 **Audit log.** Token create, rotate and revoke; tenant create, suspend, resume and quota changes;
 webhook create, secret rotation and delete; schedule create, update and delete; queue pause,
-resume and settings changes are recorded with who made them (the token's id, never its secret,
+resume and settings changes; batch create, close, cancel and retry (a job joining a batch isn't
+an entry of its own) are recorded with who made them (the token's id, never its secret,
 or `cli`), the tenant, the action, the target's id, the time and the request's `x-request-id`. Each
 entry is written in the same transaction as its change, so a change that fails or doesn't happen
 leaves none. No secrets, signatures or payloads are logged. `GET /v1/audit` lists the log newest
@@ -365,6 +427,13 @@ anything else is replaced by a generated id.
 | POST | `/v1/flows` | jobs:write |
 | GET | `/v1/flows/:id` | jobs:read |
 | POST | `/v1/flows/:id/cancel` | jobs:write |
+| POST | `/v1/batches` | jobs:write |
+| GET | `/v1/batches?state=&cursor=&limit=` | jobs:read |
+| GET | `/v1/batches/:id` | jobs:read |
+| GET | `/v1/batches/:id/jobs?cursor=&limit=` | jobs:read |
+| POST | `/v1/batches/:id/close` | jobs:write |
+| POST | `/v1/batches/:id/cancel` | jobs:write |
+| POST | `/v1/batches/:id/retry` | jobs:write |
 | POST | `/v1/jobs/:id/cancel` | jobs:write |
 | POST | `/v1/jobs/:id/retry` | jobs:write |
 | GET | `/v1/queues` | jobs:read |
@@ -406,8 +475,11 @@ creating a schedule with the same name at once get one 201 and one 409.
 ### Webhook signatures
 
 Webhooks can subscribe to `job.enqueued`, `job.completed`, `job.failed`,
-`job.retrying`, `job.dead`, `job.cancelled`, `flow.completed` and `flow.failed`, or `*` for
-all of them.
+`job.retrying`, `job.dead`, `job.cancelled`, `flow.completed`, `flow.failed`,
+`batch.completed`, `batch.failed`, `batch.cancelled` and `batch.retried`, or `*` for all of them. A job event's
+`data` has `batchId` when the job is in a batch (and only then). A batch event's `data` is the
+batch's `id`, `name`, `outcome`, final `counts` and `total`, the `callbackJobId` it enqueued (or
+null) and `finishedAt`; a webhook limited to some queues doesn't get batch events.
 
 Each delivery carries `conveyor-signature: t=<unix>,v1=<hex>`, where `v1` is the lowercase hex
 HMAC-SHA256 of `"<t>.<raw body>"` using the webhook secret. Verify it with
@@ -442,8 +514,9 @@ receivers, set `CONVEYOR_WEBHOOK_ALLOW_PRIVATE=true`.
 
 `GET /v1/events` streams the event log as Server-Sent Events: each message's `id` is the event's
 position in the log, `event` its type (every recorded event: `job.*`, `queue.*`,
-`schedule.fired`, `flow.*`; not `job.progress`), and `data` the event as stored (JSON: `id`,
-`position`, `type`, `at`, `jobId`, `queue`, `flowId`, `traceparent`, `data`). Authenticate with the
+`schedule.fired`, `flow.*`, `batch.*`; not `job.progress`), and `data` the event as stored (JSON:
+`id`, `position`, `type`, `at`, `jobId`, `queue`, `flowId`, `batchId` (only for an event about a
+batch or one of its jobs), `traceparent`, `data`). Authenticate with the
 `Authorization` header (tokens in URLs aren't accepted), so use a fetch-based SSE client rather
 than the browser's `EventSource`:
 
@@ -461,8 +534,9 @@ const res = await fetch("http://127.0.0.1:7420/v1/events?types=job.*&queue=email
   `{"after": <yours>, "oldestPosition": <first one left>}`, then carries on from there. Any `serve`
   can serve the stream: positions are the same everywhere.
 - **Filters.** `types`: a comma list of event types, prefixes ending in `*` (`job.*`) or `*`;
-  `queue`: a comma list of queues (a flow verdict matches if one of the flow's jobs is in one). They
-  mean what a webhook's event types and queues mean.
+  `queue`: a comma list of queues (a flow verdict matches if one of the flow's jobs is in one; a
+  batch event never does). They mean what a webhook's event types and queues mean. `batch`: one
+  batch id: that batch's own events and its jobs' (not its callback job's, which is in no batch).
 - **Heartbeats.** A comment line every `CONVEYOR_STREAM_HEARTBEAT_MS` (15 s). It also carries the
   position the stream has looked at as its `id`, so a client whose filters matched nothing for a
   while doesn't rescan those events when it reconnects.
@@ -505,6 +579,9 @@ Each scrape first folds what is new, so they are up to date when scraped.
 | --- | --- | --- |
 | `conveyor_jobs_enqueued_total`, `_completed_total`, `_failed_total`, `_dead_total`, `_reaped_total`, `_cancelled_by_dependency_total` | counter | by `queue` (failed counts attempts; a retry counts as enqueued again) |
 | `conveyor_flows_finished_total` | counter | by `event` (`flow.completed`, `flow.failed`) |
+| `conveyor_batches_finished_total` | counter | by `outcome` (`completed`, `failed`, `cancelled`); each finish of a retried batch counts |
+| `conveyor_batch_duration_seconds` | histogram | from a batch's creation to its finish (no labels: never a batch's id or name) |
+| `conveyor_batches` | gauge | batches by `state`, read at scrape time |
 | `conveyor_job_wait_seconds` | histogram | from when a job was due (its enqueue, or the run time it was given) to its start, by `queue` |
 | `conveyor_job_duration_seconds` | histogram | from a job's start to its completion, by `queue` |
 | `conveyor_job_blocked_seconds` | histogram | time blocked on dependencies before release, by `queue` |
@@ -539,7 +616,11 @@ trace.
 conveyor migrate | serve | worker
 conveyor enqueue <queue> <name> [--payload json] [--delay ms] [--priority n] [--unique key]
                  [--depends-on id,id] [--on-failure fail|ignore|continue] [--traceparent value]
+                 [--batch id]
 conveyor flow-submit <file.json | -> | flow <id> | flow-cancel <id>
+conveyor batch-create [--name n] [--metadata json] [--callback-queue q --callback-name n [--callback-data json]]
+conveyor batch-show <id> | batch-list [--state s] [--limit n]
+conveyor batch-close <id> | batch-cancel <id> | batch-retry <id>
 conveyor jobs [--queue q] [--state s] | job <id> | cancel <id> | retry <id>
 conveyor queues | pause <q> | resume <q> | queue-set <q> [...] | dlq <q> [--retry]
 conveyor schedules | schedule-add <name> --queue q --job j --cron "expr" [--tz zone] | schedule-rm <id>
@@ -584,6 +665,10 @@ Environment variables (see `.env.example`):
 | `CONVEYOR_METRICS_MAX_QUEUES` | `100`. Queues that get their own `queue` label in the folded metrics; later ones are counted as `queue="other"` (see [Metrics and tracing](#metrics-and-tracing)) |
 | `CONVEYOR_MAX_PAYLOAD_BYTES` | `262144` |
 | `CONVEYOR_MAX_RESULT_BYTES` | `262144`: the largest result a job may complete with |
+| `CONVEYOR_BATCH_MAX_JOBS` | `10000`: the most jobs one call may create in a batch (`createBatch` with its jobs, or one `addToBatch`); at most 100000 |
+| `CONVEYOR_BATCH_OPERATION_MAX_JOBS` | `10000`: the most jobs one `cancelBatch` or `retryBatch` may change; a batch with more is refused, unchanged; at most 100000 |
+| `CONVEYOR_DEFAULT_MAX_OPEN_BATCHES` | `1000`: a tenant's `maxOpenBatches` quota unless it sets its own; `0`: unlimited |
+| `CONVEYOR_DEFAULT_MAX_JOBS_PER_BATCH` | `100000`: a tenant's `maxJobsPerBatch` quota unless it sets its own; `0`: unlimited |
 | `CONVEYOR_INSECURE_DISABLE_AUTH` | `false`. Development only: no API authentication. Refused unless `CONVEYOR_HOST` is a loopback address |
 | `CONVEYOR_AUDIT_RETENTION_MS` | `7776000000` (90 days). How long audit log entries are kept; `0` keeps them forever |
 | `CONVEYOR_CURSOR_SECRET` | unset: a key per server process. Key (32+ characters) that list cursors are signed with; set it when several servers share a database |

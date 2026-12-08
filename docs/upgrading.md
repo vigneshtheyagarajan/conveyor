@@ -1,6 +1,6 @@
-# Upgrading to schema version 12 (tenants, the event log)
+# Upgrading to schema version 13 (tenants, the event log, batches)
 
-This release moves the schema from version 9 (the last released one) to 12. It does this in three
+This release moves the schema from version 9 (the last released one) to 13. It does this in four
 migrations, on both SQLite and PostgreSQL:
 
 | Version | Name | What it does |
@@ -8,6 +8,7 @@ migrations, on both SQLite and PostgreSQL:
 | 10 | token expiry and rotation, webhook secret rotation | adds `api_tokens.expires_at` and `replaced_by`, and `webhooks.previous_secret` and `previous_secret_expires_at` (all empty for existing rows) |
 | 11 | tenants | adds the `tenants` table with one row, `default`; gives `jobs`, `job_dependencies`, `queues`, `schedules`, `webhooks`, `flow_events` and `api_tokens` a `tenant_id`, set to `default` on every existing row; adds `system_tokens` and `audit_log` (both empty) and `audit_retention`; adds guards (triggers) against changing a row's tenant, an empty tenant, a dependency edge across tenants, and updating or deleting audit entries other than by retention; rebuilds the job indexes with the tenant first; adds the quota and usage indexes |
 | 12 | the event log | adds `events` (every change of a job, flow, queue or schedule, with its tenant: never empty, never changed), `event_sequence`, `event_consumers` (keyed by tenant and name) and `metric_samples` (per tenant); adds `jobs.traceparent` and the webhook delivery columns that make deliveries leased and fenced; and copies the flow verdicts no dispatcher had delivered into the log (as events of their flow's tenant), marks them dispatched and drops the index that found them. An existing webhook gets its consumer from the first dispatcher that runs, starting at the oldest event |
+| 13 | batches | adds `batches` (a batch's name, metadata, state, per-state job counts, callback and when it was cancelled, with its tenant: never empty, never changed) and `jobs.batch_id` (empty for existing jobs), the tenants' batch quotas (`max_open_batches`, `max_jobs_per_batch`: empty, so the deployment's defaults apply), with guards (triggers) against a job joining another tenant's batch or changing batch, a check that no count goes below zero, and indexes of a batch's jobs, of open batches and of finished batches. On PostgreSQL the foreign key from `jobs` is added without scanning existing rows (they all have no batch) |
 
 `test/integration/upgrade.test.ts` runs this upgrade on SQLite, PGlite and a PostgreSQL server,
 from a database the old release wrote.
@@ -47,8 +48,8 @@ hardening) are in the changelog, and affect every deployment.
 3. See what will run, with the new release, without changing anything:
 
    ```bash
-   conveyor migrate --status     # version 9, this release 11; pending: 10 and 11, with their checksums
-   conveyor migrate --dry-run    # the SQL of migrations 10 and 11
+   conveyor migrate --status     # version 9, this release 13; pending: 10 to 13, with their checksums
+   conveyor migrate --dry-run    # the SQL of migrations 10 to 13
    ```
 
 4. Migrate: `conveyor migrate`, or let the first process do it (`CONVEYOR_AUTO_MIGRATE`, on by
@@ -97,3 +98,44 @@ Migration 12 (the event log) is checked the same way:
 
 A database migrated by a development build of the event log made before it was rebased onto tenants
 has a migration 10 (the event log) recorded, which is a different migration here: recreate it.
+
+## Migration 13 (batches)
+
+What it does, on both backends, in one transaction:
+
+- creates `batches`: id, name, metadata, state (`open`, `running`, `completed`, `failed`,
+  `cancelled`), one count per job state (each `>= 0`, checked), created/updated/closed/finished/
+  cancelled times, the callback (JSON, or NULL) and the tenant (never empty, never changed);
+- adds `jobs.batch_id` (NULL for every existing job) with a foreign key to `batches` (on
+  PostgreSQL added `NOT VALID`: every existing row has NULL, so there is nothing to check, and the
+  table isn't scanned under the migration's lock), and triggers refusing a job that joins another
+  tenant's batch or changes batch;
+- adds the tenants' `max_open_batches` and `max_jobs_per_batch` (NULL: the deployment's defaults,
+  `CONVEYOR_DEFAULT_MAX_OPEN_BATCHES` and `CONVEYOR_DEFAULT_MAX_JOBS_PER_BATCH`);
+- adds the indexes of a batch's jobs, of open batches (quotas) and of finished batches (retention).
+
+Nothing existing changes: no job is in a batch, and no batch exists until one is created. The
+creation of the index of a batch's jobs reads the whole `jobs` table once (it is partial, so it is
+small), while the migration holds its lock: expect a short pause on a large database.
+
+**Databases migrated with an earlier build of 13.** Migration 13 changed during development (the
+callback, the cancel time, the quota columns, the indexes). A database that applied an earlier
+build has a different migration 13 recorded, and every process of this release refuses it, with
+"migration 13 (batches) was changed after it was applied"; `conveyor migrate --status` shows it as
+`CHANGED`. These are development databases only. Recreate them as for migration 11 above (SQLite:
+delete the file, or restore a copy from before migration 13, and migrate; PostgreSQL:
+`DROP SCHEMA ... CASCADE`, or restore a dump, and migrate). Exporting one doesn't help: its tables
+don't match this release's.
+
+| Backend | Migration 13 checksum (this release) |
+| --- | --- |
+| SQLite | `129b8b62d7d6fa726c3b88e9fe6c78213a22e0c2bbbadeac1f7e0534b3822ba7` |
+| PostgreSQL | `020c3fc9c21f05b723183b070231e84a8bc548d3fc69e823074a4d02ba82339e` |
+
+**Rolling back.** Migrations have no down step. An older release refuses a database at a newer
+schema version (it names both versions, and changes nothing), so after migrating to 13 the way
+back is the backup taken before it (step 1 of the procedure): restore it, and start the older
+release. Anything written since (jobs, batches, events) is lost with it. Removing migration 13 by
+hand is not supported: its row in `schema_migrations` and the objects it created go together, and
+a database with one and not the other is refused.
+

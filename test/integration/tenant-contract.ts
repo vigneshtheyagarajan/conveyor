@@ -32,7 +32,7 @@ import { makeDelivery, makeJob, makeQueue, makeSchedule, makeToken, makeWebhook,
 
 export const A = tenantId("acme");
 export const B = tenantId("bravo");
-const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "events", "event_consumers", "metric_samples"];
+const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "events", "event_consumers", "metric_samples", "batches"];
 
 type MethodName = Exclude<keyof TenantStore, "tenantId">;
 
@@ -84,6 +84,16 @@ async function seed(store: Store, tenant: TenantId, p: "a" | "b"): Promise<void>
   await v.insertWebhook(makeWebhook({ tenantId: tenant, id: `${p}-hook` }));
   await v.insertDelivery(makeDelivery(`${p}-hook`, { id: `${p}-delivery` }));
   await v.insertToken(makeToken({ tenantId: tenant, id: `${p}-token`, name: "ops", hash: `${p}-hash` }));
+  // An open batch with one job (the same name in both tenants).
+  await v.createBatch({
+    id: `${p}-batch`,
+    name: "import",
+    metadata: { p },
+    open: true,
+    createdAt: T,
+    jobs: [job({ id: `${p}-bjob`, queue: "batched", batchId: `${p}-batch` })],
+    events: [],
+  });
 }
 
 /** An audit entry as the API would write it (a tenant admin's token). */
@@ -128,6 +138,25 @@ const CASES: Record<MethodName, (b: TenantStore) => Promise<unknown>> = {
   releaseLease: (b) => b.releaseLease("a-active", "a-lease", T + 5),
   // flow verdicts
   getFlowOutcome: (b) => b.getFlowOutcome("a-vflow"),
+  // batches (A's is open, with a job)
+  createBatch: (b) =>
+    b.createBatch({
+      id: "b-batch2",
+      name: "import",
+      metadata: null,
+      open: false,
+      createdAt: T + 5,
+      jobs: [makeJob({ tenantId: B, id: "b-bnew", state: "blocked", batchId: "b-batch2" })],
+      events: [],
+      dependencies: [{ childId: "b-bnew", parentId: "a-bjob", onFailure: "fail" }],
+    }),
+  addBatchJobs: (b) => b.addBatchJobs("a-batch", [makeJob({ tenantId: B, id: "b-bnew", batchId: "a-batch" })], []),
+  closeBatch: (b) => b.closeBatch("a-batch", T + 5),
+  cancelBatch: (b) => b.cancelBatch("a-batch", T + 5, { limit: 100, audit: audit("batch.cancel", "a-batch") }),
+  retryBatch: (b) => b.retryBatch("a-batch", T + 5, { limit: 100, audit: audit("batch.retry", "a-batch") }),
+  getBatch: (b) => b.getBatch("a-batch"),
+  listBatches: (b) => b.listBatches({ limit: 500 }),
+  countBatches: (b) => b.countBatches(),
   // history
   appendJobEvent: (b) => b.appendJobEvent("a-parent", "note", null, T + 5),
   listJobEvents: (b) => b.listJobEvents("a-parent"),
@@ -302,6 +331,21 @@ export function describeTenantContract(spec: StoreSpec): void {
       expect((await b.queueSettings("emails")).concurrency).toBe(0);
       expect((await a.listJobs({})).items.every((j) => j.tenantId === A)).toBe(true);
       expect((await b.listJobs({})).items.every((j) => j.tenantId === B)).toBe(true);
+    });
+
+    it("a batch's finish, its event and its callback job are its own tenant's: the other sees none of them", async () => {
+      const { store, a, b, brokerA } = await twoTenants();
+      const made = await a.createBatch({ name: "import", jobs: [{ queue: "emails", name: "x" }], callback: { queue: "after", name: "notify" } });
+      await b.createBatch({ name: "import", jobs: [{ queue: "emails", name: "x" }], callback: { queue: "after", name: "notify" } });
+      const lease = (await brokerA.claim(["emails"], "wa"))!;
+      await brokerA.complete(lease.job.id, lease.token, null);
+      await store.sequenceEvents(10_000);
+      const finishes = async (c: typeof a) => (await c.store.listEvents()).filter((e) => e.type.startsWith("batch.")).map((e) => [e.tenantId, (e.data as { batchId: string }).batchId]);
+      expect(await finishes(a)).toEqual([[A, made.batch.id]]);
+      expect(await finishes(b)).toEqual([]);
+      expect((await a.listJobs({ queue: "after" })).items.map((j) => [j.tenantId, j.payload])).toEqual([[A, { batchId: made.batch.id, outcome: "completed" }]]);
+      expect((await b.listJobs({ queue: "after" })).items).toEqual([]);
+      expect((await b.listBatches()).items.map((x) => x.state)).toEqual(["running"]);
     });
 
     it("a claim never returns the other tenant's job, even when theirs is older or of higher priority", async () => {

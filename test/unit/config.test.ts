@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_CONFIG, loadConfig, redactUrl, validateConfig } from "../../src/core/config.js";
+import { DEFAULT_CONFIG, loadConfig, quotaDefaults, redactUrl, validateConfig } from "../../src/core/config.js";
 import { Conveyor } from "../../src/core/conveyor.js";
 import { SqliteStore } from "../../src/storage/sqlite-store.js";
 
@@ -41,6 +41,10 @@ describe("loadConfig", () => {
       autoMigrate: true,
       databaseListen: true,
       maxResultBytes: 262_144,
+      batchMaxJobs: 10_000,
+      batchOperationMaxJobs: 10_000,
+      defaultMaxOpenBatches: 1000,
+      defaultMaxJobsPerBatch: 100_000,
       insecureDisableAuth: false,
       allowedHosts: [],
       webhookAllowPrivate: false,
@@ -87,6 +91,10 @@ describe("loadConfig", () => {
       CONVEYOR_AUTO_MIGRATE: "false",
       CONVEYOR_DATABASE_LISTEN: "false",
       CONVEYOR_MAX_RESULT_BYTES: "2048",
+      CONVEYOR_BATCH_MAX_JOBS: "500",
+      CONVEYOR_BATCH_OPERATION_MAX_JOBS: "250",
+      CONVEYOR_DEFAULT_MAX_OPEN_BATCHES: "0",
+      CONVEYOR_DEFAULT_MAX_JOBS_PER_BATCH: "500",
       CONVEYOR_ALLOWED_HOSTS: "queue.internal, Conveyor.Example.com",
       CONVEYOR_WEBHOOK_ALLOW_PRIVATE: "true",
       CONVEYOR_WEBHOOK_REQUIRE_HTTPS: "1",
@@ -129,6 +137,10 @@ describe("loadConfig", () => {
       autoMigrate: false,
       databaseListen: false,
       maxResultBytes: 2048,
+      batchMaxJobs: 500,
+      batchOperationMaxJobs: 250,
+      defaultMaxOpenBatches: 0,
+      defaultMaxJobsPerBatch: 500,
       insecureDisableAuth: false,
       allowedHosts: ["queue.internal", "Conveyor.Example.com"],
       webhookAllowPrivate: true,
@@ -201,6 +213,10 @@ describe("loadConfig", () => {
     ["CONVEYOR_RETENTION_MS", "1.5", "a non-negative integer"],
     ["CONVEYOR_MAX_PAYLOAD_BYTES", "0", "a positive integer"],
     ["CONVEYOR_MAX_PAYLOAD_BYTES", "99999999999999999999", "a positive integer"],
+    ["CONVEYOR_BATCH_MAX_JOBS", "0", "an integer from 1 to 100000"],
+    ["CONVEYOR_BATCH_MAX_JOBS", "100001", "an integer from 1 to 100000"],
+    ["CONVEYOR_BATCH_OPERATION_MAX_JOBS", "0", "an integer from 1 to 100000"],
+    ["CONVEYOR_BATCH_OPERATION_MAX_JOBS", "100001", "an integer from 1 to 100000"],
   ])("rejects %s=%j", (key, raw, what) => {
     expect(() => loadConfig({ [key]: raw })).toThrow(`${key} must be ${what}, got ${raw}`);
   });
@@ -289,5 +305,13 @@ describe("loadConfig", () => {
   // Regression (was KB-6): an empty CONVEYOR_LOG_LEVEL stopped the process from starting.
   it("treats an empty CONVEYOR_LOG_LEVEL as unset", () => {
     expect(loadConfig({ CONVEYOR_LOG_LEVEL: "" }).logLevel).toBe("info");
+  });
+});
+
+describe("quotaDefaults", () => {
+  it("the deployment's batch quota defaults, 0 meaning unlimited (null)", () => {
+    expect(quotaDefaults(DEFAULT_CONFIG)).toEqual({ maxOpenBatches: 1000, maxJobsPerBatch: 100000 });
+    expect(quotaDefaults({ defaultMaxOpenBatches: 0, defaultMaxJobsPerBatch: 0 })).toEqual({ maxOpenBatches: null, maxJobsPerBatch: null });
+    expect(quotaDefaults({ defaultMaxOpenBatches: 3, defaultMaxJobsPerBatch: 0 })).toEqual({ maxOpenBatches: 3, maxJobsPerBatch: null });
   });
 });

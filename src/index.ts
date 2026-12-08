@@ -9,12 +9,15 @@ export * from "./core/types.js";
 export { Broker, type Lease, type FailOptions } from "./broker/broker.js";
 export { Maintenance, type EventLogCheck } from "./broker/maintenance.js";
 export type {
+  BatchInsertResult,
+  BatchTransition,
   ConsumeResult,
   ConsumerWrites,
   EventConsumer,
   EventLogStats,
   FlowCancellation,
   JobTransition,
+  NewBatch,
   NewFlow,
   PruneResult,
   Store,

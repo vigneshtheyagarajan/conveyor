@@ -1,5 +1,8 @@
 import type {
   ApiToken,
+  Batch,
+  BatchCallback,
+  BatchState,
   Dependency,
   DependencyEdge,
   Job,
@@ -22,7 +25,7 @@ import type {
 import { JOB_STATES, type Unscoped } from "../core/types.js";
 import type { RecordedEvent } from "../core/events.js";
 import type { MetricSample } from "../metrics/fold.js";
-import type { NewTenant, Tenant, TenantId, TenantQuotas, TenantStatus, TenantUsage } from "../core/tenant.js";
+import type { NewTenant, QuotaDefaults, Tenant, TenantId, TenantQuotas, TenantStatus, TenantUsage } from "../core/tenant.js";
 import type { MigrationStatus } from "./migrate.js";
 import type { Json } from "../util/json.js";
 
@@ -159,6 +162,79 @@ export interface InsertFlowResult extends Recorded {
   settled: JobTransition[];
 }
 
+/**
+ * A batch to create (createBatch), with the jobs created with it. Every job has `batchId` = `id`
+ * and no unique key; they are inserted like insertJobs' (their history and dependency edges too).
+ */
+export interface NewBatch {
+  id: string;
+  name: string;
+  metadata: Json;
+  /** Keep it open, so that addBatchJobs can add jobs until closeBatch. False: closed at once (running). */
+  open: boolean;
+  /** The job to enqueue each time it finishes (see BatchCallback); null or absent for none. */
+  callback?: BatchCallback | null;
+  createdAt: number;
+  /** The deployment's defaults of the batch quotas, for a tenant that sets none of its own. */
+  quotaDefaults?: QuotaDefaults;
+  /** Written in the same transaction. */
+  audit?: AuditInput;
+  jobs: Unscoped<Job>[];
+  events: NewJobEvent[];
+  dependencies?: DependencyEdge[];
+}
+
+/** What createBatch or addBatchJobs stored. */
+export interface BatchInsertResult extends Recorded {
+  /** The batch as the transaction left it (its counts include the new jobs). */
+  batch: Batch;
+  /** The jobs inserted, as they are now (a job settled at once is returned settled). */
+  jobs: Job[];
+  /** Jobs with dependencies that were settled in the same transaction. */
+  settled: JobTransition[];
+}
+
+/** Options of addBatchJobs. */
+export interface BatchAddOptions {
+  /** The deployment's defaults of the batch quotas (see NewBatch). */
+  quotaDefaults?: QuotaDefaults;
+}
+
+/** Options of a whole-batch cancel or retry. */
+export interface BatchOperation {
+  /** The most jobs it may change (cancel or retry) itself; more, and it is refused, changing nothing. */
+  limit: number;
+  /** Written in the same transaction. */
+  audit?: AuditInput;
+}
+
+/** What cancelBatch changed. */
+export interface BatchCancellation extends Recorded {
+  /** The batch as the transaction left it: finished, as cancelled. */
+  batch: Batch;
+  /** Its jobs that were unfinished, now cancelled. */
+  jobs: JobTransition[];
+  /** Jobs outside it that depend on them, settled by their policies. */
+  dependents: JobTransition[];
+  flowOutcomes: FlowOutcome[];
+}
+
+/** What retryBatch changed. */
+export interface BatchRetry extends Recorded {
+  /** The batch as the transaction left it (running again, unless it was still open). */
+  batch: Batch;
+  /** Its dead and cancelled jobs, now waiting (or blocked, on an unfinished dependency). */
+  jobs: JobTransition[];
+  /** Jobs brought back with them (cancelled because of them), as retryJob does. */
+  dependents: JobTransition[];
+}
+
+/** A batch's state change made by a call (closeBatch). */
+export interface BatchTransition {
+  batch: Batch;
+  from: BatchState;
+}
+
 /** Options of insertJobs. */
 export interface InsertOptions {
   /**
@@ -212,7 +288,7 @@ export interface StoredEvent {
  * (tables, columns, constraints) in every backend, so a migration that changes it is added to each
  * backend's list in the same change, and this number goes up by one. `migrate()` returns it.
  */
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 /** A reader of the event log that keeps its place in the log (its cursor) in the database. */
 export interface EventConsumer {
@@ -433,6 +509,57 @@ export interface TenantStore {
   retryJob(id: string, now: number): Promise<TransitionResult | undefined>;
   /** active (holding `leaseToken`) -> waiting without counting the claim: attempts goes down by one (not below 0). */
   releaseLease(id: string, leaseToken: string, now: number): Promise<TransitionResult | undefined>;
+
+  // Batches. A batch's counts and state are changed by the transitions of its jobs, in their own
+  // transactions (recordEvents applies batchMovesFor, see shared.ts): the methods here only
+  // create, fill, close and read batches. The transaction that finishes a batch (a job's
+  // transition, or a close) also records its event (batch.completed, batch.failed or
+  // batch.cancelled, once per finish) and inserts its callback job, and returns both in `events`.
+
+  /**
+   * Insert a batch and its jobs (their history and dependency edges) in one transaction: either
+   * everything is stored or nothing is. Throws a ValidationError, storing nothing, if a job isn't
+   * the batch's or has a unique key; dependencies are checked as in insertJobs. A batch that is
+   * not open starts `running` (or finishes at once: it has no unfinished job).
+   */
+  createBatch(batch: NewBatch): Promise<BatchInsertResult>;
+  /**
+   * Add jobs to an open batch, in one transaction, like createBatch's. NotFoundError if there is
+   * no such batch; ConflictError, storing nothing, if it is no longer open (a close that commits
+   * first wins; one that commits later sees these jobs).
+   */
+  addBatchJobs(batchId: string, jobs: Unscoped<Job>[], events: NewJobEvent[], dependencies?: DependencyEdge[], options?: BatchAddOptions): Promise<BatchInsertResult>;
+  /**
+   * open -> running: no more jobs can be added. A batch with no unfinished job finishes at once
+   * (an empty one as completed), with its event and callback job in `events`. Undefined, changing
+   * nothing, if there is no such batch or it is not open (the caller tells the two apart).
+   */
+  closeBatch(batchId: string, now: number, audit?: AuditInput): Promise<(BatchTransition & Recorded) | undefined>;
+  /** This tenant's batches by state (rows of batches, never jobs), for the metrics' gauges. */
+  countBatches(): Promise<Record<BatchState, number>>;
+  /**
+   * Cancel a batch as a whole, in one transaction: mark it cancelled (closing it, if open), cancel
+   * every unfinished job of it (active ones lose their lease, as with cancelJob: their workers find
+   * out at their next heartbeat), settle their dependents outside it, write `audit`, and finish the
+   * batch as cancelled through the usual path (its batch.cancelled event and callback job).
+   * Undefined if there is no such batch. Refused, changing nothing: a batch that has finished
+   * (ConflictError); more than `limit` jobs to cancel (ValidationError); a job that refuses (its
+   * update finds it changed, or fails: a ConflictError naming it).
+   */
+  cancelBatch(batchId: string, now: number, op: BatchOperation): Promise<BatchCancellation | undefined>;
+  /**
+   * Retry a batch as a whole, in one transaction: each of its dead and cancelled jobs, in id order,
+   * as retryJob would (back to waiting, or blocked; dependents it cancelled brought back), then
+   * `audit` and one batch.retried event. A finished batch runs again (its cancel forgotten) and
+   * finishes again later. Undefined if there is no such batch. Refused, changing nothing: no dead
+   * or cancelled job (ConflictError); more than `limit` (ValidationError); a job retryJob would
+   * refuse (a ConflictError naming it).
+   */
+  retryBatch(batchId: string, now: number, op: BatchOperation): Promise<BatchRetry | undefined>;
+  /** One row: the counts are stored, never computed from the jobs. */
+  getBatch(batchId: string): Promise<Batch | undefined>;
+  /** This tenant's batches, newest first (by id), paged like listJobs; only those in `state` if given. */
+  listBatches(page: { cursor?: string; limit?: number; state?: BatchState }): Promise<Page<Batch>>;
 
   // Flow verdicts. Every transition that finishes a flow job (or cancels a flow) records the
   // flow's verdict, if it decides one, in its own transaction. The primary key on the flow id
@@ -709,7 +836,11 @@ export interface SystemStore {
   promoteDelayed(now: number, limit: number): Promise<PromoteResult>;
   /**
    * Deletes completed and cancelled jobs finished before `ts`, except those with a dependent that
-   * is unfinished. Dead jobs are kept. Fair between tenants, like promoteDelayed.
+   * is unfinished, and those of an unfinished (open or running) batch. Dead jobs are kept. Then
+   * deletes finished batches finished before `ts` that have no job left (nothing else goes with
+   * them; their jobs' removal never changed their counts or outcome). Fair between tenants, like
+   * promoteDelayed, each a share of `limit` for jobs and again for batches. Records no event.
+   * Returns the number of jobs deleted.
    */
   deleteFinishedBefore(ts: number, limit: number): Promise<number>;
   /**
