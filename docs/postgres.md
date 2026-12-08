@@ -137,7 +137,9 @@ uses transaction-scoped advisory locks and `SET LOCAL`, and no named prepared st
 
 ## Trade-offs
 
-- **Rate limits are per process**, as on SQLite: a rate limit of N per interval is N per process.
+- **Rate limits, group limits and aging hold across every process** (docs/fairness.md). A claim
+  on a queue that uses them, or that has grouped jobs waiting, takes that queue's advisory lock
+  exclusively: such claims run one at a time.
   Metrics and webhooks come from the event log, so they see every process's changes; every `serve`
   shows the same job metrics (don't `sum()` them across serves).
 - **Clocks must be in sync.** Lease expiry, run times and schedule slots compare times taken by

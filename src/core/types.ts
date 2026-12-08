@@ -145,6 +145,11 @@ export interface Job {
    * invalid one) was. Its events, its worker's log lines and its webhook deliveries carry the trace.
    */
   traceparent: string | null;
+  /**
+   * The job's group within its queue (a customer, a source...), if it has one; absent if not.
+   * Claims take a queue's ready jobs in turns across its groups (docs/fairness.md).
+   */
+  group?: string;
 }
 
 export interface EnqueueOptions {
@@ -164,6 +169,11 @@ export interface EnqueueOptions {
   dependsOn?: DependencyInput[];
   /** W3C trace context to keep on the job. An invalid value is ignored (the job has none). */
   traceparent?: string;
+  /**
+   * The job's group within its queue, up to MAX_GROUP_LENGTH characters; "" or absent means none.
+   * Scoped to the tenant and the queue, like everything else the job has.
+   */
+  group?: string;
 }
 
 export interface EnqueueRequest extends EnqueueOptions {
@@ -198,6 +208,33 @@ export interface QueueSettings {
   defaultMaxAttempts: number;
   createdAt: number;
   updatedAt: number;
+  /**
+   * Limits each group of the queue has on its own (docs/fairness.md); present only when set,
+   * like a job's group. At most groupConcurrency jobs of one group active at once, and at most
+   * groupRateLimitMax claims of one group per groupRateLimitIntervalMs. Jobs without a group are
+   * held to the queue's own limits only.
+   */
+  groupConcurrency?: number;
+  groupRateLimitMax?: number;
+  groupRateLimitIntervalMs?: number;
+  /**
+   * Priority aging (docs/fairness.md); present only when set. A job ready for at least this long
+   * counts as the highest priority in its group, and such jobs go oldest first.
+   */
+  agingMs?: number;
+}
+
+/** One group of a queue, as listGroups shows it. */
+export interface GroupStatus {
+  group: string;
+  /** Its jobs waiting, and active (running). */
+  waiting: number;
+  running: number;
+  /** Whether a claim would pass the group over right now: at its concurrency limit, or out of rate-limit tokens. */
+  atConcurrencyLimit: boolean;
+  atRateLimit: boolean;
+  /** When a claim last took one of its jobs in its turn; null if never. */
+  lastServedAt: number | null;
 }
 
 export type QueueCounts = Record<JobState, number>;
@@ -365,7 +402,12 @@ export interface AuditInput {
   /** The changed thing's id (token, tenant, webhook, schedule id, or queue name). */
   targetId: string;
   at: number;
+  /** queue.update: each setting it changed, with its old and new value (null: unset). */
+  changes?: AuditChanges;
 }
+
+/** The settings a change changed, each with its old and new value (null: unset). */
+export type AuditChanges = Record<string, { from: number | boolean | null; to: number | boolean | null }>;
 
 /** One audit log row. */
 export interface AuditEntry {
@@ -376,6 +418,8 @@ export interface AuditEntry {
   targetId: string;
   at: number;
   requestId: string | null;
+  /** queue.update entries: the settings it changed, old and new (absent on every other entry). */
+  changes?: AuditChanges;
 }
 
 /** Code using the library directly, with no token (the default actor). */

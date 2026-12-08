@@ -2,8 +2,8 @@ import { wholeDelay, type Conveyor } from "../core/conveyor.js";
 import { LeaseLostError, NotFoundError, UnrecoverableError, ValidationError } from "../core/errors.js";
 import { MAX_TIMER_MS } from "../util/limits.js";
 import type { Job } from "../core/types.js";
-import type { ClaimResult } from "../storage/store.js";
-import { LocalRateLimiter, type RateLimiter } from "../ratelimit/limiter.js";
+import type { ClaimParams, ClaimResult } from "../storage/store.js";
+import type { RateLimiter } from "../ratelimit/limiter.js";
 import { backoffDelay, DEFAULT_BACKOFF } from "../util/backoff.js";
 import { leaseToken } from "../util/ids.js";
 import type { Json } from "../util/json.js";
@@ -24,6 +24,10 @@ export interface FailOptions {
 }
 
 export interface BrokerOptions {
+  /**
+   * @deprecated Queue rate limits are enforced by the store, across every process sharing the
+   * database (docs/fairness.md). A limiter given here is applied as well, in this process only.
+   */
   rateLimiter?: RateLimiter;
   leaseMs?: number;
   random?: () => number;
@@ -31,7 +35,8 @@ export interface BrokerOptions {
 
 // Lease protocol between the store and workers
 export class Broker {
-  readonly rateLimiter: RateLimiter;
+  /** @deprecated An extra per-process limit, if one was given (see BrokerOptions.rateLimiter). */
+  readonly rateLimiter: RateLimiter | undefined;
   readonly leaseMs: number;
   private random: () => number;
 
@@ -39,7 +44,7 @@ export class Broker {
     readonly conveyor: Conveyor,
     opts: BrokerOptions = {},
   ) {
-    this.rateLimiter = opts.rateLimiter ?? new LocalRateLimiter(conveyor.clock);
+    this.rateLimiter = opts.rateLimiter;
     this.leaseMs = opts.leaseMs ?? conveyor.config.leaseMs;
     if (!Number.isInteger(this.leaseMs) || this.leaseMs < 1 || this.leaseMs > MAX_TIMER_MS) {
       throw new Error(`leaseMs must be an integer from 1 to ${MAX_TIMER_MS}, got ${this.leaseMs}`);
@@ -60,9 +65,10 @@ export class Broker {
    * at its concurrency limit, is decided by the store in one atomic step, so this is safe with
    * any number of concurrent claims in this process and in other processes.
    *
-   * Rate limits are per process (see LocalRateLimiter). A token is reserved in every rate-limited
-   * queue before the claim and queues without one are left out, so a queue that is out of tokens
-   * doesn't block the others. Tokens of queues that did not supply the job are given back.
+   * Rate limits are part of that step too: the store takes a token from the bucket of the queue
+   * that supplies the job, in the claim's own transaction, and leaves out queues that are out of
+   * tokens, so they don't block the others. The buckets are in the database, shared by every
+   * process (docs/fairness.md).
    */
   async claim(queues: string[], workerId: string): Promise<Lease | undefined> {
     checkWorkerId(workerId);
@@ -70,24 +76,35 @@ export class Broker {
     const now = this.clock.now();
     const token = leaseToken();
     const expiresAt = now + this.leaseMs;
+    const params: ClaimParams = { queues: names, workerId, leaseToken: token, leaseExpiresAt: expiresAt, now };
+    const claimed = this.rateLimiter ? await this.claimWithLocalLimit(this.rateLimiter, params) : await this.store.claimNext(params);
+    if (!claimed) return undefined;
+    this.conveyor.publish(claimed.events);
+    return { job: claimed.job, token, expiresAt };
+  }
+
+  /**
+   * A claim with an extra per-process limit (deprecated; BrokerOptions.rateLimiter): a token is
+   * reserved in each of its rate-limited queues before the claim, queues without one are left
+   * out, and the tokens of queues that did not supply the job are given back.
+   */
+  private async claimWithLocalLimit(limiter: RateLimiter, params: ClaimParams): Promise<ClaimResult | undefined> {
     const reserved: string[] = [];
     const exclude: string[] = [];
     let claimed: ClaimResult | undefined;
     try {
-      for (const name of names) {
+      for (const name of params.queues) {
         // Take the token as soon as the settings are read, so parallel claims in this process
         // can't both count on the last one.
-        if (await this.rateLimiter.acquire(this.conveyor.tenant, await this.conveyor.queueSettings(name))) reserved.push(name);
+        if (await limiter.acquire(this.conveyor.tenant, await this.conveyor.queueSettings(name))) reserved.push(name);
         else exclude.push(name);
       }
-      if (exclude.length === names.length) return undefined;
-      claimed = await this.store.claimNext({ queues: names, workerId, leaseToken: token, leaseExpiresAt: expiresAt, now, exclude });
+      if (exclude.length === params.queues.length) return undefined;
+      claimed = await this.store.claimNext({ ...params, exclude });
     } finally {
-      for (const name of reserved) if (name !== claimed?.job.queue) await this.rateLimiter.release(this.conveyor.tenant, name);
+      for (const name of reserved) if (name !== claimed?.job.queue) await limiter.release(this.conveyor.tenant, name);
     }
-    if (!claimed) return undefined;
-    this.conveyor.publish(claimed.events);
-    return { job: claimed.job, token, expiresAt };
+    return claimed;
   }
 
   /**

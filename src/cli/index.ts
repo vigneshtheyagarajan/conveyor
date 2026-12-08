@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { createReadStream, createWriteStream, existsSync, fchmodSync, openSync, readFileSync, realpathSync, type WriteStream } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, fchmodSync, openSync, readFileSync, realpathSync, writeFileSync, type WriteStream } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Broker } from "../broker/broker.js";
@@ -7,7 +7,8 @@ import { Maintenance } from "../broker/maintenance.js";
 import { loadConfig } from "../core/config.js";
 import { Conveyor } from "../core/conveyor.js";
 import { createLogger } from "../core/logger.js";
-import { JOB_STATES, type FailurePolicy, type Flow, type FlowRequest, type JobState, type Scope } from "../core/types.js";
+import { JOB_STATES, type FailurePolicy, type Flow, type FlowRequest, type JobState, type QueueSettings, type Scope } from "../core/types.js";
+import type { QueueSettingsImportResult } from "../core/queue-settings-transfer.js";
 import { createRuntime } from "../runtime.js";
 import { Scheduler } from "../scheduler/scheduler.js";
 import { chooseStore, createStore } from "../storage/create-store.js";
@@ -36,6 +37,7 @@ Server
 Jobs
   enqueue <queue> <name> [--payload json] [--delay ms] [--priority n] [--unique key]
           [--depends-on id,id] [--on-failure fail|ignore|continue] [--traceparent value]
+          [--group name]                takes turns with the queue's other groups
   jobs [--queue q] [--state s] [--limit n]
   job <id>                              show a job and its history
   cancel <id>
@@ -57,6 +59,20 @@ Queues
   queues                                list queues with counts
   pause <queue> | resume <queue>
   queue-set <queue> [--concurrency n] [--rate-max n] [--rate-interval ms] [--max-attempts n]
+            [--group-concurrency n] [--group-rate-max n] [--group-rate-interval ms]
+            [--aging duration]
+                                        limits; per group: each group of the queue on its
+                                        own (0 clears a limit); --aging 10m: a job ready that
+                                        long counts as the highest priority in its group
+                                        (0 or none: off)
+  groups <queue> [--limit n] [--cursor c]
+                                        a queue's groups: waiting, running, at a limit, last
+                                        served (--cursor: the nextCursor of --json)
+  queues-export [--out file]            the tenant's fairness settings (rate limits, per-group
+                                        limits, aging) as JSON: configuration, no runtime state
+  queues-import <file|->                apply such a file to the tenant's queues, all or nothing
+  (conveyor <command> --help: more on queue-set, groups, queues-export and queues-import;
+   docs/fairness.md: the operator's guide)
   dlq <queue> [--retry]                 list (or retry) dead jobs
 
 Schedules
@@ -104,6 +120,71 @@ error). CONVEYOR_DATABASE_SCHEMA picks the schema (default conveyor).
   --json          machine-readable output
 `;
 
+/** More on the fairness commands: `conveyor <command> --help`. */
+const COMMAND_HELP: Record<string, string> = {
+  "queue-set": `conveyor queue-set <queue> [settings]   change a queue's settings (only those given)
+
+  --concurrency n            jobs of the queue running at once, across all processes (0: no limit)
+  --rate-max n               claims per --rate-interval, across all processes (0: no limit)
+  --rate-interval ms         the rate limit's window; required with --rate-max
+  --max-attempts n           default attempts for new jobs (1 or more)
+  --group-concurrency n      jobs of one group running at once, for each group (0: no limit)
+  --group-rate-max n         claims of one group per --group-rate-interval, for each group (0: no limit)
+  --group-rate-interval ms   the group rate limit's window; required with --group-rate-max
+  --aging duration           a job ready this long (30s, 10m, 2h, 1d) counts as the highest
+                             priority in its group; 0 or none turns aging off
+  --tenant id                the tenant (default: default)
+  --json                     only the settings, as JSON
+
+Prints what changed (stderr) and the queue's settings (stdout, JSON). A setting left unset is
+absent from the settings. Refused values exit 1 and change nothing. Recorded in the audit log
+(queue.update, with old and new values). See docs/fairness.md.
+`,
+  groups: `conveyor groups <queue> [--limit n] [--cursor c] [--tenant id] [--json]
+
+A queue's groups (jobs without a group are not one here), by name: each with its jobs waiting and
+running, whether it is at its group concurrency or rate limit now, and when it was last served.
+--limit: at most 500 (default 50). A longer list prints the --cursor of the next page (with --json:
+nextCursor). Exits 1 if the tenant is suspended or doesn't exist. See docs/fairness.md.
+`,
+  "queues-export": `conveyor queues-export [--out file] [--tenant id]
+
+The tenant's fairness settings as JSON (format conveyor-queue-settings, version 1): for each of its
+queues, rateLimitMax, rateLimitIntervalMs, groupConcurrency, groupRateLimitMax,
+groupRateLimitIntervalMs and agingMs (0: unset). Configuration only: no token bucket, group turn
+or running count. Without --out, to stdout. See docs/fairness.md, "Moving settings".
+`,
+  "queues-import": `conveyor queues-import <file|-> [--tenant id] [--json]
+
+Apply a queues-export file to the tenant's queues (the same tenant or another). The file is checked
+first, with the API's rules: an unknown field, an invalid value or a queue listed twice is refused
+with a message naming it, exit 1, and nothing changes. Then every queue is written in one
+transaction (all of them, or none), with one queue.update audit entry each (old and new values).
+Prints, for each queue,
+what changed and which settings it overwrote. Queues not in the file are left alone; a setting
+missing from a queue in the file is left as it is. See docs/fairness.md, "Moving settings".
+`,
+};
+
+/** One line on what a queue-set changed: "queue q: agingMs unset → 600000, ..." */
+function settingsChange(queue: string, before: QueueSettings, after: QueueSettings, keys: (keyof QueueSettings)[]): string {
+  const show = (v: unknown) => (v === undefined || v === null || v === 0 ? "unset" : String(v));
+  const changed = keys.filter((k) => show(before[k]) !== show(after[k])).map((k) => `${k} ${show(before[k])} → ${show(after[k])}`);
+  return changed.length === 0 ? `queue ${queue}: no change` : `queue ${queue}: ${changed.join(", ")}`;
+}
+
+/** queues-import's result for a person: each queue's changes, what was overwritten, then a total. */
+function importSummary(r: QueueSettingsImportResult): string {
+  const show = (v: unknown) => (v === null ? "unset" : String(v));
+  const lines = r.queues.map((q) => {
+    const changes = Object.entries(q.changes).map(([k, c]) => `${k} ${show(c.from)} → ${show(c.to)}${q.overwrote.includes(k as never) ? " (overwrote)" : ""}`);
+    return `${q.name}: ${q.created ? "created, " : ""}${changes.length === 0 ? "no change" : changes.join(", ")}`;
+  });
+  const overwritten = r.queues.reduce((n, q) => n + q.overwrote.length, 0);
+  lines.push(`imported the settings of ${r.queues.length} queue${r.queues.length === 1 ? "" : "s"} into tenant ${r.tenant}; ${overwritten} setting${overwritten === 1 ? "" : "s"} overwritten`);
+  return lines.join("\n");
+}
+
 /** Run the CLI. Returns the process exit code; errors are reported on stderr. */
 export async function main(argv: string[]): Promise<number> {
   try {
@@ -139,6 +220,12 @@ async function run(argv: string[]): Promise<number> {
       "rate-max": { type: "string" },
       "rate-interval": { type: "string" },
       "max-attempts": { type: "string" },
+      group: { type: "string" },
+      cursor: { type: "string" },
+      "group-concurrency": { type: "string" },
+      "group-rate-max": { type: "string" },
+      "group-rate-interval": { type: "string" },
+      aging: { type: "string" },
       retry: { type: "boolean", default: false },
       status: { type: "boolean", default: false },
       out: { type: "string" },
@@ -167,7 +254,7 @@ async function run(argv: string[]): Promise<number> {
 
   const [command, ...args] = positionals;
   if (values.help) {
-    process.stdout.write(HELP);
+    process.stdout.write(command && COMMAND_HELP[command] ? COMMAND_HELP[command] : HELP);
     return 0;
   }
   if (!command) {
@@ -274,8 +361,9 @@ async function run(argv: string[]): Promise<number> {
             .map((jobId) => ({ jobId, onFailure: (values["on-failure"] ?? "fail") as FailurePolicy })),
           // W3C trace context for the job; an invalid value is ignored (the job has none).
           ...(values.traceparent !== undefined ? { traceparent: values.traceparent } : {}),
+          ...(values.group !== undefined ? { group: values.group } : {}),
         });
-        print(json ? job : `enqueued ${job.id} (${job.state})`, json);
+        print(json ? job : `enqueued ${job.id} (${job.state}${job.group !== undefined ? `, group ${job.group}` : ""})`, json);
         return 0;
       }
 
@@ -368,9 +456,61 @@ async function run(argv: string[]): Promise<number> {
             rateLimitMax: num("rate-max", { min: 0 }),
             rateLimitIntervalMs: num("rate-interval", { min: 0 }),
             defaultMaxAttempts: num("max-attempts", { min: 1 }),
+            groupConcurrency: num("group-concurrency", { min: 0 }),
+            groupRateLimitMax: num("group-rate-max", { min: 0 }),
+            groupRateLimitIntervalMs: num("group-rate-interval", { min: 0 }),
+            // A duration (30s, 10m, 2h, 1d); 0 or none turns aging off.
+            agingMs: values.aging === undefined ? undefined : ["0", "none"].includes(values.aging.trim()) ? 0 : duration(values.aging, "--aging"),
           }).filter(([, v]) => v !== undefined),
         );
-        print(await conveyor.updateQueue(need(args[0], "queue"), patch, CLI_ACTOR), json);
+        const queue = need(args[0], "queue");
+        if (Object.keys(patch).length === 0) {
+          throw new UsageError(
+            "queue-set needs at least one setting: --concurrency, --rate-max, --rate-interval, --max-attempts, --group-concurrency, --group-rate-max, --group-rate-interval or --aging (conveyor queue-set --help)",
+          );
+        }
+        const before = await conveyor.queueSettings(queue);
+        const after = await conveyor.updateQueue(queue, patch, CLI_ACTOR);
+        // What changed, for a person (stderr); the settings themselves on stdout, as always.
+        if (!json) process.stderr.write(`${settingsChange(queue, before, after, Object.keys(patch) as (keyof QueueSettings)[])}\n`);
+        print(after, json);
+        return 0;
+      }
+
+      case "groups": {
+        const queue = need(args[0], "queue");
+        const page = await conveyor.listGroups(queue, { cursor: values.cursor, limit: num("limit", { min: 1 }) ?? 50 });
+        if (json) print(page, true);
+        else {
+          print(table(page.items as never, ["group", "waiting", "running", "atConcurrencyLimit", "atRateLimit", "lastServedAt"]), false);
+          if (page.nextCursor !== null) {
+            const tenantFlag = values.tenant !== undefined ? ` --tenant ${shellWord(values.tenant)}` : "";
+            print(`more: conveyor groups ${shellWord(queue)} --cursor ${shellWord(page.nextCursor)}${tenantFlag}`, false);
+          }
+        }
+        return 0;
+      }
+
+      case "queues-export": {
+        const doc = await conveyor.exportQueueSettings();
+        const text = `${JSON.stringify(doc, null, 2)}\n`;
+        if (values.out) {
+          writeFileSync(values.out, text);
+          process.stderr.write(`exported the settings of ${doc.queues.length} queue${doc.queues.length === 1 ? "" : "s"} of tenant ${doc.tenant} to ${values.out}\n`);
+        } else process.stdout.write(text);
+        return 0;
+      }
+
+      case "queues-import": {
+        const file = need(args[0], "settings file");
+        let doc: unknown;
+        try {
+          doc = JSON.parse(file === "-" ? readFileSync(0, "utf8") : readFileSync(file, "utf8"));
+        } catch (err) {
+          throw new UsageError(`could not read settings from ${file}: ${(err as Error).message}`);
+        }
+        const result = await conveyor.importQueueSettings(doc, CLI_ACTOR);
+        print(json ? result : importSummary(result), json);
         return 0;
       }
 
@@ -486,8 +626,17 @@ async function run(argv: string[]): Promise<number> {
           action: e.action,
           target: e.targetId,
           requestId: e.requestId,
+          // queue.update entries: which settings changed, old and new (null: unset).
+          ...(e.changes ? { changes: e.changes } : {}),
         }));
-        print(json ? rows : table(rows, ["id", "at", "actor", "tokenId", "action", "target", "requestId"]), json);
+        // The text table shows the changes column only when a row has some, as `field from->to`.
+        const showChanges = rows.some((r) => r.changes);
+        const textRows = rows.map((r) => ({
+          ...r,
+          changes: r.changes ? Object.entries(r.changes).map(([k, c]) => `${k} ${c.from ?? "unset"}->${c.to ?? "unset"}`).join(", ") : undefined,
+        }));
+        const columns = ["id", "at", "actor", "tokenId", "action", "target", "requestId", ...(showChanges ? ["changes"] : [])];
+        print(json ? rows : table(textRows, columns), json);
         return 0;
       }
 
@@ -815,4 +964,9 @@ function isEntryPoint(): boolean {
 
 if (isEntryPoint()) {
   void main(process.argv.slice(2)).then((code) => process.exit(code));
+}
+
+/** A word as a POSIX shell would read it back: as is when it's plain, else single-quoted. */
+function shellWord(word: string): string {
+  return /^[A-Za-z0-9_.:@%+=,\/-]+$/.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`;
 }

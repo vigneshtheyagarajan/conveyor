@@ -529,8 +529,8 @@ const iso = (ms: number) => new Date(ms).toISOString();
 
 /**
  * The JSON a receiver gets: the event's stable id (its uid), type, position in the log and time,
- * and what happened. A job event shows the job as the event recorded it; a flow verdict shows the
- * verdict and the flow's jobs as they were when it was fanned out.
+ * and what happened. A job event shows the job as the event recorded it (its group only if it has
+ * one); a flow verdict shows the verdict and the flow's jobs as they were when it was fanned out.
  */
 export function deliveryBody(e: StoredEvent, flows: Map<string, Job[]>): string {
   const base = { id: e.uid, event: e.type, position: e.position, createdAt: iso(e.at) };
@@ -553,7 +553,17 @@ export function deliveryBody(e: StoredEvent, flows: Map<string, Job[]>): string 
   const { job } = e.data as unknown as { job: Job };
   return JSON.stringify({
     ...base,
-    data: { id: job.id, queue: job.queue, name: job.name, state: job.state, attempts: job.attempts, result: job.result ?? null, lastError: job.lastError },
+    data: {
+      id: job.id,
+      queue: job.queue,
+      name: job.name,
+      state: job.state,
+      attempts: job.attempts,
+      result: job.result ?? null,
+      lastError: job.lastError,
+      // Only when the job has one (docs/fairness.md), as on the job itself.
+      ...(job.group !== undefined ? { group: job.group } : {}),
+    },
   });
 }
 

@@ -71,6 +71,8 @@ async function seed(store: Store, tenant: TenantId, p: "a" | "b"): Promise<void>
   await v.insertJob(job({ id: `${p}-active`, queue: "work", state: "active", leaseToken: `${p}-lease`, leaseExpiresAt: T + 1000, attempts: 1, workerId: "w", startedAt: T }));
   await v.insertJob(job({ id: `${p}-dead`, queue: "work", state: "dead", attempts: 3, maxAttempts: 3, finishedAt: T, lastError: "boom" }));
   await v.insertJob(job({ id: `${p}-delayed`, queue: "work", state: "delayed", runAt: T + 60_000 }));
+  // A group of the same name in both tenants, in a queue of its own.
+  await v.insertJob(job({ id: `${p}-grouped`, queue: "grouped", group: "acme" }));
   await v.insertFlow({
     id: `${p}-flow`,
     jobs: [job({ id: `${p}-f1`, queue: "flows", flowId: `${p}-flow`, flowKey: "one" }), job({ id: `${p}-f2`, queue: "flows", state: "blocked", flowId: `${p}-flow`, flowKey: "two" })],
@@ -113,6 +115,7 @@ const CASES: Record<MethodName, (b: TenantStore) => Promise<unknown>> = {
   listDependentJobs: (b) => b.listDependentJobs("a-parent", {}),
   listJobs: (b) => b.listJobs({ limit: 500 }),
   countJobs: (b) => b.countJobs("emails"),
+  listGroups: (b) => b.listGroups("grouped", { now: T + 5 }),
   countActive: (b) => b.countActive("work"),
   oldestWaiting: (b) => b.oldestWaiting("emails"),
   claimNext: (b) => b.claimNext({ queues: ["emails"], workerId: "wb", leaseToken: "tb", leaseExpiresAt: T + 1000, now: T + 5 }),
@@ -134,6 +137,7 @@ const CASES: Record<MethodName, (b: TenantStore) => Promise<unknown>> = {
   // queues (A has "emails" too)
   getQueue: (b) => b.getQueue("emails"),
   updateQueue: async (b) => (await b.updateQueue("emails", { paused: true }, T + 5)).after,
+  updateQueues: (b) => b.updateQueues([{ name: "emails", patch: { agingMs: 1000 } }, { name: "audited", patch: { groupConcurrency: 2 } }], T + 5),
   listQueues: (b) => b.listQueues(),
   // schedules
   insertSchedule: (b) => b.insertSchedule(makeSchedule({ tenantId: B, id: "b-s3", name: "only-a" })),

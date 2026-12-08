@@ -29,7 +29,7 @@
 | `src/broker/maintenance.ts` | Reaper (expired leases), promoter (delayed → waiting), janitor (deletes old completed and cancelled jobs; dead jobs are kept), reconcile sweep (blocked jobs whose dependencies settled) |
 | `src/worker/` | In-process worker, handler registry, worker-thread runner |
 | `src/scheduler/` | Cron parser and the scheduler that turns schedules into jobs |
-| `src/ratelimit/` | Token bucket and per-queue limiter (in memory, per process) |
+| `src/ratelimit/` | An in-memory token bucket and per-queue limiter: an optional extra, per-process limit a `Broker` can be given (deprecated). Queue rate limits, groups, group limits and aging are in the store's claim: [fairness.md](fairness.md) |
 | `src/webhooks/` | Delivery of job events and flow verdicts to HTTP endpoints, signing |
 | `src/api/` | Router, auth, HTTP server and route handlers |
 | `src/metrics/` | Prometheus-format metrics: the registry, metrics folded from the event log (`fold.ts`, `folder.ts`), gauges |
@@ -212,11 +212,13 @@ transaction and returns at once if nothing is claimable, so idle workers don't
 queue up for the lock. That first look is only a hint; the decision is made
 again inside the transaction.
 
-Rate limits are enforced per process, before the claim: `Broker.claim()`
-takes a token from each requested queue's in-memory bucket, leaves out queues
-that have none (so they don't block the other queues), and gives back the
-tokens of queues that did not supply the job. With several processes, each
-has its own buckets.
+Rate limits are enforced by the claim itself, across every process: a
+queue's token bucket is a row of `rate_limit_buckets`, read and written in the
+claim's transaction, and only the queue that supplies the job pays a token. A
+queue out of tokens is left out, so it doesn't hold up the other queues of the
+claim. The claim also takes a queue's job groups in turns, applies per-group
+limits and priority aging; the rules, the settings and what they cost are in
+[fairness.md](fairness.md).
 Blocked jobs and the dependents of a finishing job are settled in the same transaction (see
 [Dependencies](#dependencies)).
 
@@ -675,9 +677,9 @@ reconcile sweep, due schedules, verdicts and deliveries are still taken oldest f
 `forTenant(id)` returns the one `Conveyor` for that tenant, sharing the system store, clock, events
 and config. A `Worker` belongs to its broker's tenant (`worker.tenantId`, also in its status and
 log lines): it claims only that tenant's jobs, and wakes only for that tenant's queues (in process
-through the events; across processes through the `<tenant>:<queue>` payload). The rate limiter is
-keyed by tenant and queue (`acquire(tenantId, queue)`), so two tenants' queues of the same name
-have separate buckets. Every event names its tenant (jobs, flows, schedules and webhooks carry
+through the events; across processes through the `<tenant>:<queue>` payload). Rate-limit buckets,
+group turns and per-group buckets are keyed by tenant, queue (and group), so two tenants' queues
+and groups of the same name share nothing. Every event names its tenant (jobs, flows, schedules and webhooks carry
 `tenantId`; `queue.paused`/`queue.resumed` and `schedule.fired` have it as an argument;
 `eventTenant(event, args)` reads it), and `events.forTenant(id)` is a view that delivers only that
 tenant's events (the in-process listeners and the metrics' gauges use it; the webhook dispatcher
@@ -695,7 +697,7 @@ server maps to `403` (`tenant_unavailable`), as it does when a suspension lands 
 under way (the store's gate). Routes declare a tenant scope or `"system"`: a system token is
 `403` on every tenant route, and a tenant token (even `admin`) is `403` on a system route. The
 server then gives the handler the token's tenant's services (`TenantServices`: its `Conveyor`, a
-`Broker` sharing the server's rate limiter, a `Scheduler`, and `WebhookDispatcher.forTenant`), made
+`Broker`, a `Scheduler`, and `WebhookDispatcher.forTenant`), made
 once per tenant. The handlers use nothing else, so another tenant's id is missing the way an id
 that doesn't exist is: the same status and body, from the same code path (the store answers "not
 found" for both). System tokens are created only by the CLI (`tokens create --system`); no route
@@ -912,9 +914,6 @@ finishes.
 
 ### Not enforced across processes
 
-- **Rate limits are per process.** Each process has its own in-memory token buckets, so N
-  processes can together claim up to N times `rateLimitMax` per interval. A limited queue does
-  not block the other queues in the same claim.
 - **Wake-ups from other processes need PostgreSQL.** `job.enqueued` and `queue.resumed` are
   in-process events. With SQLite, a worker notices work that appears through another process (for
   example `conveyor enqueue`, or the API of a separate `serve`) only by polling, within `pollMs` to

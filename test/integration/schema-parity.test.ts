@@ -184,7 +184,7 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
     // and never changes (a trigger, like the rows' above); a consumer's may be empty (a system
     // consumer: the metrics folder); folded samples are per tenant (never empty).
     const EVENT_TABLES = ["event_consumers", "events", "metric_samples"];
-    const WITH_TENANT = [...TENANT_TABLES, "audit_log", ...EVENT_TABLES].sort();
+    const WITH_TENANT = [...TENANT_TABLES, "audit_log", ...EVENT_TABLES, "rate_limit_buckets", "job_groups"].sort();
     const NOT_EMPTY = WITH_TENANT.filter((t) => t !== "event_consumers");
     const APPEND_ONLY = "audit_log: audit_log_append_only";
     // The other guards, the same on both: the audit log's deletes only by retention (and its

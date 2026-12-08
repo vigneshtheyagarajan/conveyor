@@ -19,6 +19,9 @@ import type {
   AuditAction,
   AuditActorKind,
   AuditEntry,
+  AuditChanges,
+  GroupStatus,
+  Page,
 } from "../core/types.js";
 import { UNFINISHED_STATES } from "../core/types.js";
 import type { DomainEvent, JobDomainEvent } from "../core/events.js";
@@ -27,7 +30,7 @@ import { safeParse, type Json } from "../util/json.js";
 import { storedErrorText, withoutNul } from "../util/text.js";
 import { QUOTA_NAMES, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus } from "../core/tenant.js";
 import { MAX_CLAIM_QUEUES } from "../util/validate.js";
-import type { ClaimParams, Credential, EventConsumer, JobTransition, NewFlow, QueuePatch, SchedulePatch, StoredEvent } from "./store.js";
+import type { ClaimParams, ClaimStats, Credential, EventConsumer, JobTransition, NewFlow, QueuePatch, SchedulePatch, StoredEvent } from "./store.js";
 
 /** Largest page listJobs and listDependentJobs return. */
 export const MAX_PAGE = 500;
@@ -103,8 +106,39 @@ export function dependencyFailedError(failed: Pick<ParentState, "id" | "state" |
  * Throws a ValidationError for a job no backend can store. Conveyor refuses these requests
  * first; this keeps every store consistent for callers that use one directly.
  */
-export function checkStorable(job: Pick<Job, "id" | "uniqueKey">): void {
+export function checkStorable(job: Pick<Job, "id" | "uniqueKey" | "group">): void {
   if (job.uniqueKey?.includes("\0")) throw new ValidationError(`job ${job.id}: uniqueKey must not contain NUL characters`);
+  if (job.group?.includes("\0")) throw new ValidationError(`job ${job.id}: group must not contain NUL characters`);
+}
+
+/**
+ * A job a claim could lease, from one of its queues (see claimNext); whether it is a group's turn;
+ * and whether it is aged (priority aging: ready for at least its queue's agingMs).
+ */
+export interface ClaimCandidate {
+  id: string;
+  priority: number;
+  runAt: number;
+  inTurn: boolean;
+  aged?: boolean;
+}
+
+/**
+ * The candidate a claim leases: an aged one first (it counts as the highest priority), the oldest
+ * of those (run_at, then id); otherwise the best by the claim order (priority, then run_at, then
+ * id, as the claim index sorts them). Ids are compared by code unit: they are ASCII, so this is
+ * the databases' byte order.
+ */
+export function bestCandidate<C extends Pick<ClaimCandidate, "id" | "priority" | "runAt" | "aged">>(candidates: C[]): C | undefined {
+  let best: C | undefined;
+  const earlier = (c: C, b: C) => c.runAt < b.runAt || (c.runAt === b.runAt && c.id < b.id);
+  for (const c of candidates) {
+    if (!best) best = c;
+    else if (!!c.aged !== !!best.aged) {
+      if (c.aged) best = c;
+    } else if (c.aged ? earlier(c, best) : c.priority > best.priority || (c.priority === best.priority && earlier(c, best))) best = c;
+  }
+  return best;
 }
 
 /** Throws a ValidationError for a claim no backend can store (a worker id with NUL). */
@@ -185,7 +219,7 @@ interface Changed {
 export type Transition =
   /** Jobs inserted (insertJob, insertJobs, insertFlow), and those settled in the same transaction. */
   | { kind: "insert"; inserted: Job[]; settled: JobTransition[]; firedSchedule?: string }
-  | { kind: "claim"; job: Job; workerId: string; at: number }
+  | { kind: "claim"; job: Job; workerId: string; at: number; aged?: boolean }
   | ({ kind: "complete"; at: number } & Changed)
   /** Broker.fail with attempts left: the attempt failed and the job waits for its retry. */
   | { kind: "retry-scheduled"; job: Job; error: string; delayMs: number; at: number }
@@ -218,7 +252,7 @@ export function eventsFor(t: Transition): DomainEvent[] {
       return [...out, ...t.settled.flatMap((d) => dependentEvents([d], d.job.updatedAt))];
     }
     case "claim":
-      return [{ type: "job.claimed", job: t.job, from: "waiting", cause: null, workerId: t.workerId, at: t.at }];
+      return [{ type: "job.claimed", job: t.job, from: "waiting", cause: null, workerId: t.workerId, at: t.at, ...(t.aged ? { aged: true as const } : {}) }];
     case "complete":
       return [{ type: "job.completed", job: t.job, from: t.from, cause: null, at: t.at }, ...consequences(t, t.at)];
     case "retry-scheduled":
@@ -348,6 +382,8 @@ export function eventRow(e: DomainEvent): EventRow {
 function jobEventExtras(e: JobDomainEvent): Record<string, Json> {
   switch (e.type) {
     case "job.claimed":
+      // aged only when the claim took it because it had aged: a plain claim's event is as before.
+      return { workerId: e.workerId, ...(e.aged ? { aged: true } : {}) };
     case "job.released":
       return { workerId: e.workerId };
     case "job.failed":
@@ -417,7 +453,16 @@ export const QUEUE_COLUMNS: Record<keyof QueuePatch, string> = {
   rateLimitMax: "rate_limit_max",
   rateLimitIntervalMs: "rate_limit_interval_ms",
   defaultMaxAttempts: "default_max_attempts",
+  groupConcurrency: "group_concurrency",
+  groupRateLimitMax: "group_rate_limit_max",
+  groupRateLimitIntervalMs: "group_rate_limit_interval_ms",
+  agingMs: "aging_ms",
 };
+
+/** The per-group limits, each present only when set (0 = none). */
+export const GROUP_LIMITS = ["groupConcurrency", "groupRateLimitMax", "groupRateLimitIntervalMs"] as const;
+/** The settings present only when set (0 = none): the per-group limits and aging. */
+const OPTIONAL_SETTINGS = [...GROUP_LIMITS, "agingMs"] as const;
 
 /**
  * `current` with `patch` applied, checked. Called by updateQueue inside its transaction, with
@@ -434,6 +479,16 @@ export function mergeQueueSettings(current: QueueSettings, patch: QueuePatch, no
   // backend stores these in integer columns. 0 means "no limit" for the first three.
   for (const key of ["concurrency", "rateLimitMax", "rateLimitIntervalMs"] as const) {
     if (!Number.isSafeInteger(next[key]) || next[key] < 0) throw new ValidationError(`${key} must be a non-negative integer`);
+  }
+  // The per-group limits and aging: the same rules, and 0 clears one (it is then absent, like unset).
+  for (const key of OPTIONAL_SETTINGS) {
+    const v = next[key];
+    if (v === undefined) continue;
+    if (!Number.isSafeInteger(v) || v < 0) throw new ValidationError(`${key} must be a non-negative integer`);
+    if (v === 0) delete next[key];
+  }
+  if (next.groupRateLimitMax !== undefined && next.groupRateLimitIntervalMs === undefined) {
+    throw new ValidationError("groupRateLimitIntervalMs is required when groupRateLimitMax is set");
   }
   if (!Number.isSafeInteger(next.defaultMaxAttempts) || next.defaultMaxAttempts < 1) {
     throw new ValidationError("defaultMaxAttempts must be a positive integer");
@@ -514,6 +569,8 @@ export function toJob(r: Row): Job {
     flowKey: sn(r.flow_key),
     terminatedBy: sn(r.terminated_by),
     traceparent: sn(r.traceparent),
+    // Stored as '' when the job has none, and then absent, as before groups.
+    ...(r.group_key ? { group: s(r.group_key) } : {}),
   };
 }
 
@@ -558,8 +615,133 @@ export function toQueue(r: Row): QueueSettings {
     defaultMaxAttempts: n(r.default_max_attempts),
     createdAt: n(r.created_at),
     updatedAt: n(r.updated_at),
+    // Present only when set (0 = none), like a job's group.
+    ...(n(r.group_concurrency) > 0 ? { groupConcurrency: n(r.group_concurrency) } : {}),
+    ...(n(r.group_rate_limit_max) > 0 ? { groupRateLimitMax: n(r.group_rate_limit_max) } : {}),
+    ...(n(r.group_rate_limit_interval_ms) > 0 ? { groupRateLimitIntervalMs: n(r.group_rate_limit_interval_ms) } : {}),
+    ...(n(r.aging_ms) > 0 ? { agingMs: n(r.aging_ms) } : {}),
   };
 }
+
+/**
+ * The tokens in a token bucket at `now`: full if it was never used (tokens null), else refilled
+ * for the time since refilled_at (never negative, so a clock behind it adds nothing) at max per
+ * interval, capped at max. The same arithmetic as the queue buckets' SQL (BUCKET_TOKENS in each
+ * store); used for the groups' buckets (docs/fairness.md).
+ */
+export function bucketTokens(max: number, intervalMs: number, tokens: number | null, refilledAt: number | null, now: number): number {
+  if (tokens === null || refilledAt === null) return max;
+  return Math.min(max, tokens + (Math.max(0, now - refilledAt) * max) / intervalMs);
+}
+
+/** A queue's per-group limits, if it has any (undefined: none, and its claims are as without them). */
+export interface GroupLimits {
+  concurrency: number;
+  rateMax: number;
+  rateIntervalMs: number;
+}
+
+export function groupLimitsOf(q: Pick<QueueSettings, (typeof GROUP_LIMITS)[number]>): GroupLimits | undefined {
+  const concurrency = q.groupConcurrency ?? 0;
+  const rateMax = q.groupRateLimitIntervalMs ? (q.groupRateLimitMax ?? 0) : 0;
+  if (concurrency === 0 && rateMax === 0) return undefined;
+  return { concurrency, rateMax, rateIntervalMs: q.groupRateLimitIntervalMs ?? 0 };
+}
+
+/** A row of a grouped queue's groups in turn order (groupHeadsLimited), with what the limits need. */
+export interface GroupHeadRow {
+  id: string;
+  group: string;
+  priority: number;
+  runAt: number;
+  active: number;
+  tokens: number | null;
+  refilledAt: number | null;
+}
+
+/** Names in the databases' order: bytes of UTF-8 (SQLite's BINARY, PostgreSQL's "C"), not UTF-16 code units. */
+export function byteOrder(a: string, b: string): number {
+  return Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+}
+
+/**
+ * listGroups's page, from what it read: the groups to show (at most `limit`, in byte order; one
+ * more means there is a next page), their counts of waiting and active jobs, their job_groups
+ * rows, and the queue's group limits.
+ */
+export function groupPage(
+  keys: Iterable<string>,
+  limit: number,
+  counts: Row[],
+  rows: Row[],
+  limits: GroupLimits | undefined,
+  now: number,
+): Page<GroupStatus> {
+  const sorted = [...new Set(keys)].sort(byteOrder);
+  const shown = sorted.slice(0, limit);
+  const items = shown.map((group): GroupStatus => {
+    const count = (state: string) => n(counts.find((c) => s(c.group_key) === group && s(c.state) === state)?.n ?? 0);
+    const row = rows.find((r) => s(r.group_key) === group);
+    const running = count("active");
+    const tokens = limits && limits.rateMax > 0 ? bucketTokens(limits.rateMax, limits.rateIntervalMs, nn(row?.tokens), nn(row?.refilled_at), now) : undefined;
+    return {
+      group,
+      waiting: count("waiting"),
+      running,
+      atConcurrencyLimit: limits !== undefined && limits.concurrency > 0 && running >= limits.concurrency,
+      atRateLimit: tokens !== undefined && tokens < 1,
+      lastServedAt: nn(row?.served_at),
+    };
+  });
+  return { items, nextCursor: sorted.length > limit ? shown[shown.length - 1]! : null };
+}
+
+export function toGroupHead(r: Row): GroupHeadRow {
+  return { id: s(r.id), group: s(r.group_key), priority: n(r.priority), runAt: n(r.run_at), active: n(r.active), tokens: nn(r.tokens), refilledAt: nn(r.refilled_at) };
+}
+
+/**
+ * The first group in turn order that is not at a limit at `now`, and the tokens it has (for a
+ * group rate limit, to take one). Jobs without a group ('') are held to the queue's limits only.
+ * The limits of the groups it passes over are added to `skipped` (for the claim metrics).
+ */
+export function firstOpenGroup(rows: GroupHeadRow[], limits: GroupLimits, now: number, skipped?: ClaimSeen["skipped"]): { head: GroupHeadRow; tokens?: number } | undefined {
+  for (const head of rows) {
+    if (head.group === "") return { head };
+    if (limits.concurrency > 0 && head.active >= limits.concurrency) {
+      skipped?.add("concurrency");
+      continue;
+    }
+    if (limits.rateMax === 0) return { head };
+    const tokens = bucketTokens(limits.rateMax, limits.rateIntervalMs, head.tokens, head.refilledAt, now);
+    if (tokens >= 1) return { head, tokens };
+    skipped?.add("rate");
+  }
+  return undefined;
+}
+
+/**
+ * What one claim ran into, for the claim metrics (ClaimStats): a queue of it out of rate-limit
+ * tokens with jobs due, and the per-group limits of groups it passed over.
+ */
+export interface ClaimSeen {
+  throttled: boolean;
+  skipped: Set<"concurrency" | "rate">;
+}
+
+export const newClaimSeen = (): ClaimSeen => ({ throttled: false, skipped: new Set() });
+
+/** Count a finished claim of `tenant` in `stats` (in memory): throttled only if it got no job. */
+export function countClaim(stats: ClaimStats, tenant: TenantId, seen: ClaimSeen, leased: boolean): void {
+  const throttled = seen.throttled && !leased;
+  if (!throttled && seen.skipped.size === 0) return; // nothing to count: a plain claim touches nothing
+  let c = stats.get(tenant);
+  if (!c) stats.set(tenant, (c = { throttled: 0, groupSkipped: { concurrency: 0, rate: 0 } }));
+  if (throttled) c.throttled++;
+  for (const reason of seen.skipped) c.groupSkipped[reason]++;
+}
+
+export const newClaimStats = (): ClaimStats => new Map();
 
 /** The column of each schedule field that updateSchedule can change. */
 export const SCHEDULE_COLUMNS: Record<keyof SchedulePatch, string> = {
@@ -736,7 +918,24 @@ export function toAuditEntry(r: Row): AuditEntry {
     targetId: s(r.target_id),
     at: n(r.at),
     requestId: sn(r.request_id),
+    ...(r.changes ? { changes: safeParse<AuditChanges>(r.changes as string, {}) } : {}),
   };
+}
+
+/**
+ * What an updateQueue changed, for its queue.update audit entry: each patched setting whose value
+ * changed, with its old value (the defaults for a queue that had no settings yet) and its new one;
+ * null for a per-group limit or aging that is unset. Undefined if nothing changed.
+ */
+export function queueChanges(before: QueueSettings | undefined, after: QueueSettings, patch: QueuePatch): AuditChanges | undefined {
+  const from = before ?? defaultQueue(after.name, after.createdAt);
+  const changes: AuditChanges = {};
+  for (const key of patchedKeys(patch)) {
+    const was = from[key] ?? null;
+    const is = after[key] ?? null;
+    if (was !== is) changes[key] = { from: was, to: is };
+  }
+  return Object.keys(changes).length > 0 ? changes : undefined;
 }
 
 /** An audit cursor (an entry's id) as a number; ValidationError if it isn't one. */

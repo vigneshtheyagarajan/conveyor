@@ -24,6 +24,7 @@ const ROUTES: [method: string, pattern: string, scope: RouteScope | null][] = [
   ["POST", "/v1/jobs/:id/retry", "jobs:write"],
   ["GET", "/v1/queues", "jobs:read"],
   ["GET", "/v1/queues/:name", "jobs:read"],
+  ["GET", "/v1/queues/:name/groups", "jobs:read"],
   ["PUT", "/v1/queues/:name", "admin"],
   ["POST", "/v1/queues/:name/pause", "admin"],
   ["POST", "/v1/queues/:name/resume", "admin"],

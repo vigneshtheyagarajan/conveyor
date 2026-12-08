@@ -262,3 +262,14 @@ A bare `conveyor --help` peaks at 92 MB (Node and the TypeScript loader).
 Ten times the data costs about 20 MB more at peak (V8 lets its heap grow before collecting); the
 rows are never all in memory.
 
+
+## Fairness features
+
+```
+npm run bench:fairness -- [--sqlite-jobs 3000] [--pglite-jobs 600]
+```
+
+Claim throughput of one queue with 100 groups, with a per-group limit, and with priority aging,
+each against a plain queue, on SQLite and on PGlite (in process, one connection: not production
+PostgreSQL figures, only for comparing the scenarios). Results and what they mean: docs/fairness.md,
+"What it costs".

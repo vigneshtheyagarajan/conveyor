@@ -115,8 +115,9 @@ export class ApiServer {
 
   /**
    * A tenant's services: its Conveyor (sharing this server's store, clock and events), a broker
-   * sharing this server's rate limiter, a scheduler, and its view of the webhooks. Made once per
-   * tenant. The tenant comes from the request's token, and from nowhere else.
+   * (sharing this server's extra per-process rate limiter, if it has one), a scheduler, and its
+   * view of the webhooks. Made once per tenant. The tenant comes from the request's token, and
+   * from nowhere else.
    */
   private servicesFor(id: TenantId): TenantServices {
     let t = this.tenants.get(id);

@@ -10,6 +10,7 @@ import { claimQueues } from "../util/validate.js";
 import type { QueueWatch } from "../storage/store.js";
 import type { TenantId } from "../core/tenant.js";
 import type { HandlerRegistry, JobContext } from "./handlers.js";
+import { ClaimStatsFlusher } from "../metrics/claim-stats.js";
 
 export interface WorkerOptions {
   queues: string[];
@@ -77,6 +78,8 @@ export class Worker {
   private unsubscribe: (() => void)[] = [];
   private readonly opts: Required<Omit<WorkerOptions, "id">>;
   private processedCount = 0;
+  /** Writes what this process's claims ran into (throttled, groups passed over) every few seconds. */
+  private claimStats?: ClaimStatsFlusher;
   private failedCount = 0;
 
   constructor(
@@ -155,6 +158,10 @@ export class Worker {
     for (let i = 0; i < this.opts.concurrency; i++) {
       this.loops.push(this.loop(i));
     }
+    // The claim counts into the database every few seconds (no write per claim): every serve's
+    // /metrics then shows this process's claims too (docs/fairness.md).
+    this.claimStats = new ClaimStatsFlusher(this.broker.conveyor.system, this.logger);
+    this.claimStats.start();
     this.logger.info("worker started", { queues: this.opts.queues, concurrency: this.opts.concurrency });
   }
 
@@ -194,6 +201,7 @@ export class Worker {
       }
     }
     await Promise.all(this.loops);
+    await this.claimStats?.stop();
     this.state = "stopped";
     this.logger.info("worker stopped", { processed: this.processedCount });
   }

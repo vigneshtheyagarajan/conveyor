@@ -493,6 +493,68 @@ export const MIGRATIONS: string[] = [
   -- Only the old way of delivering verdicts looked for undelivered ones.
   DROP INDEX idx_flow_events_pending;
   `,
+  // 13 - cluster-wide rate limits (docs/fairness.md)
+  //
+  // A rate-limited queue's token bucket, shared by every process: claimNext reads it and takes a
+  // token in its own transaction. No row is a full bucket; the first claim that takes a token
+  // creates it. tokens is fractional and refills as it is read (never by a sweep), from the
+  // queue's current rate_limit_max and rate_limit_interval_ms. Runtime state, not settings: not
+  // exported, not audited, no events.
+  `
+  CREATE TABLE rate_limit_buckets (
+    queue TEXT NOT NULL,
+    tokens REAL NOT NULL,
+    refilled_at INTEGER NOT NULL,
+    tenant_id TEXT NOT NULL CHECK (tenant_id <> ''),
+    PRIMARY KEY (tenant_id, queue)
+  );
+  `,
+  // 14 - job groups and fair claiming (docs/fairness.md)
+  //
+  // group_key: the job's group within its queue ('' = none). The claim index gets it after state,
+  // so that within a queue each group's waiting jobs are in claim order: a claim on a queue
+  // without groups reads it with group_key = '' exactly as before, and a claim on a grouped queue
+  // finds each group's next job with one probe. job_groups: the order in which a queue's groups
+  // were served (turn, counting up per queue), written only by claims on grouped queues.
+  `
+  ALTER TABLE jobs ADD COLUMN group_key TEXT NOT NULL DEFAULT '';
+  DROP INDEX idx_jobs_claim;
+  CREATE INDEX idx_jobs_claim ON jobs (tenant_id, queue, state, group_key, priority DESC, run_at, id);
+  CREATE TABLE job_groups (
+    queue TEXT NOT NULL,
+    group_key TEXT NOT NULL,
+    turn INTEGER NOT NULL,
+    tenant_id TEXT NOT NULL CHECK (tenant_id <> ''),
+    PRIMARY KEY (tenant_id, queue, group_key)
+  );
+  CREATE INDEX idx_job_groups_turn ON job_groups (tenant_id, queue, turn);
+  `,
+  // 15 - per-group limits (docs/fairness.md)
+  //
+  // A queue's limits for each of its groups (0 = none): jobs of one group running at once, and a
+  // token bucket per group. The group's bucket is kept in its job_groups row, next to its turn
+  // (tokens and refilled_at NULL: a full bucket), with served_at, when it was last served. How
+  // many of a group's jobs are running is counted from the jobs (the claim index has state, then
+  // group_key), never kept.
+  `
+  ALTER TABLE queues ADD COLUMN group_concurrency INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE queues ADD COLUMN group_rate_limit_max INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE queues ADD COLUMN group_rate_limit_interval_ms INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE job_groups ADD COLUMN served_at INTEGER;
+  ALTER TABLE job_groups ADD COLUMN tokens REAL;
+  ALTER TABLE job_groups ADD COLUMN refilled_at INTEGER;
+  `,
+  // 16 - priority aging (docs/fairness.md): how long a job waits before it counts as the highest
+  // priority in its group (0 = off). No index: the claim finds aged jobs through the claim index.
+  `
+  ALTER TABLE queues ADD COLUMN aging_ms INTEGER NOT NULL DEFAULT 0;
+  `,
+  // 17 - what a queue.update changed, in its audit entry (JSON: each changed setting's old and new
+  // value, {"concurrency": {"from": 0, "to": 5}}; NULL for every other entry). Settings are not
+  // secrets: the audit log still holds ids and these values, never secrets or bodies.
+  `
+  ALTER TABLE audit_log ADD COLUMN changes TEXT;
+  `,
 ];
 
 const NAMES = [
@@ -508,6 +570,11 @@ const NAMES = [
   "token expiry and rotation, webhook secret rotation",
   "tenants",
   "event log",
+  "rate limit buckets",
+  "job groups",
+  "per-group limits",
+  "priority aging",
+  "audited queue changes",
 ];
 
 /** MIGRATIONS as the runner takes them, read at call time (tests append to MIGRATIONS). */

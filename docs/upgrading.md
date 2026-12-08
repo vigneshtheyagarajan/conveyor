@@ -1,3 +1,73 @@
+# Upgrading to schema version 17 (fair claiming: rate limits, groups, aging)
+
+This release adds five migrations after version 12, on both SQLite and PostgreSQL. What they are
+for, and every setting they store, is in [fairness.md](fairness.md).
+
+| Version | Name | What it does | On a large `jobs` table |
+| --- | --- | --- | --- |
+| 13 | rate limit buckets | adds `rate_limit_buckets` (one row per tenant and rate-limited queue; empty) | quick |
+| 14 | job groups | adds `jobs.group_key` (`''`: no group) and `job_groups` (the group turns; empty); rebuilds `idx_jobs_claim` with `group_key` in it | **slow**: the index is rebuilt from every job (PostgreSQL: every waiting job, after reading the table). SQLite: writes wait until it is done (readers go on). PostgreSQL: dropping the old index locks `jobs` for reads and writes until the migration commits |
+| 15 | per-group limits | adds `queues.group_concurrency`, `group_rate_limit_max`, `group_rate_limit_interval_ms` (0: none) and `job_groups.served_at`, `tokens`, `refilled_at`; PostgreSQL also builds `idx_jobs_group_active` (running grouped jobs only) | quick on SQLite; PostgreSQL reads the whole table once to build the (small) index, and writes to `jobs` wait meanwhile |
+| 16 | priority aging | adds `queues.aging_ms` (0: off) | quick |
+| 17 | audited queue changes | adds `audit_log.changes` (NULL on every existing entry) | quick |
+
+New columns get a constant default, so neither backend rewrites the table to add them (SQLite
+edits the schema; PostgreSQL 11 and later stores the default). Each migration runs in one
+transaction. Nothing changes for existing jobs and queues: every job has no group, no queue has
+a rate limit bucket, per-group limit or aging until one is set, and claims are as before.
+
+## Procedure
+
+1. **Back up** the database (the SQLite file, or `pg_dump -n <schema>`).
+2. **Stop every Conveyor process** (`serve` and every `worker`). A version 12 release refuses a
+   version 17 database ("newer than this version of Conveyor supports"), so old and new processes
+   can't run side by side anyway. An old process that is still running when the migration commits
+   would keep claiming without the new limits.
+3. See what will run: `conveyor migrate --status` (version 12, pending 13 to 17, with their
+   checksums, below) and `conveyor migrate --dry-run` (their SQL).
+4. Migrate explicitly, in a maintenance window sized for migration 14: `conveyor migrate`. (With
+   `CONVEYOR_AUTO_MIGRATE` on, the first process to start would do it, while the others wait.)
+   To size the window, time the index rebuild on a copy: it takes about as long as `REINDEX` of
+   `idx_jobs_claim`.
+5. Start the new release's processes. Set fairness settings as needed (`conveyor queue-set`, `PUT
+   /v1/queues/:name`, or `conveyor queues-import` from another database).
+
+| Migration | SQLite checksum | PostgreSQL checksum |
+| --- | --- | --- |
+| 13 | `5b6121b6725747760b83ea6721fb06a83e8c1bb537ebc8ce6e7f38099170e7d1` | `4174896cd5c7e6922809ca435a3edca3792e0db65c1ad562716229b48960b4ac` |
+| 14 | `4787f04fb38c839ec0dadd9d703fe1749b0ef6dee8a6dd17c42e59f92d15917c` | `78a0c01b1867d957497c507c06f4697df238ea204d3fe2be795df58a38cc473d` |
+| 15 | `77e8b17edb2a38275aa13d255e10a4b0293814652ba23a6d0de219d1186715c8` | `68d5fd432957ad3886777ffdbbfee3277637839291ccd6e654ced6d33701dc3e` |
+| 16 | `f9133ed7f38f0085dae3fee730c3e43e72b7907287456232534dc9e2e0911ebf` | `496c361b573e674884d3a1a7f5a709e82d0fcfb40d905efe25ecb4f08589a8ed` |
+| 17 | `7524b351172fdc17028a6dda0a033105e13328eef6eb8a5037fb24dd87999a9b` | `fe9f4cf8ebd7f677ff072aaceb4bf46667f1e039a8afd0b9974fed890e367a8d` |
+
+A whole-database export (`conveyor export`) is of one schema version: export a version 17 database
+to import it into a version 17 schema.
+
+## Rolling back
+
+To go back to the version 12 release after migrating (better: restore the backup from step 1, if
+nothing that matters happened since):
+
+1. Stop every Conveyor process, and back up the database as it is now.
+2. Run the rollback script of your backend, which undoes 17, 16, 15, 14 and 13 in one
+   transaction (all of it, or nothing) and records the database as version 12:
+   - SQLite: `sqlite3 conveyor.db < scripts/rollback/17-to-12.sqlite.sql`
+   - PostgreSQL: `sed 's/{{schema}}/conveyor/g' scripts/rollback/17-to-12.postgres.sql | psql "$CONVEYOR_DATABASE_URL"`
+     (with your schema's name; quoted, `"My-Schema"`, if it needs quotes).
+3. Start the version 12 release.
+
+What is lost: each job's group, every rate-limit bucket, per-group limit and aging setting, the
+group turns, the `changes` of `queue.update` audit entries, and the fairness metrics. Everything
+version 12 has is kept: jobs (their states, leases and history), queues (pause, concurrency, rate
+limit settings), schedules, webhooks, tokens, tenants, the rest of the audit log and the event log.
+On SQLite, dropping `jobs.group_key` rewrites the jobs table (as slow as migration 14); on
+PostgreSQL the columns are dropped at once, and `idx_jobs_claim` is rebuilt from the waiting jobs.
+
+`test/integration/rollback.test.ts` runs both scripts (SQLite, PGlite and a PostgreSQL server) on a
+version 17 database with data in every new table and column, checks that the schema then matches a
+fresh version 12 database exactly (tables, columns, indexes, constraints, triggers), that the jobs
+and queue settings are still there, and that `conveyor migrate` takes it to version 17 again.
+
 # Upgrading to schema version 12 (tenants, the event log)
 
 This release moves the schema from version 9 (the last released one) to 12. It does this in three

@@ -1,4 +1,4 @@
-import type { ApiToken, AuditEntry, Flow, Job, LinkedJob, Schedule, Webhook, WebhookDelivery } from "../core/types.js";
+import type { ApiToken, AuditEntry, Flow, GroupStatus, Job, LinkedJob, Schedule, Webhook, WebhookDelivery } from "../core/types.js";
 import type { Tenant } from "../core/tenant.js";
 
 const iso = (ms: number | null) => (ms == null ? null : new Date(ms).toISOString());
@@ -29,7 +29,14 @@ export function jobView(j: Job) {
     workerId: j.workerId,
     leaseExpiresAt: iso(j.leaseExpiresAt),
     traceparent: j.traceparent,
+    // Only when the job has one, as on the job itself.
+    ...(j.group !== undefined ? { group: j.group } : {}),
   };
+}
+
+/** One group of a queue (GET /v1/queues/:name/groups). */
+export function groupView(g: GroupStatus) {
+  return { ...g, lastServedAt: iso(g.lastServedAt) };
 }
 
 /** A job at the other end of a dependency edge. */
@@ -114,5 +121,5 @@ export function tenantView(t: Tenant) {
 
 /** An audit entry: ids only (token id, never a secret; no bodies). */
 export function auditView(e: AuditEntry) {
-  return { id: e.id, tenantId: e.tenantId, actor: e.actor, action: e.action, targetId: e.targetId, at: iso(e.at), requestId: e.requestId };
+  return { id: e.id, tenantId: e.tenantId, actor: e.actor, action: e.action, targetId: e.targetId, at: iso(e.at), requestId: e.requestId, ...(e.changes ? { changes: e.changes } : {}) };
 }

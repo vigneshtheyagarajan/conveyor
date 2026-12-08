@@ -10,7 +10,7 @@ TypeScript and backed by SQLite.
 - **Recurring jobs**: cron expressions with IANA timezones and an overlap policy.
 - **Unique jobs**: `uniqueKey` stops the same job being queued twice.
 - **Job dependencies and flows**: a job can wait for other jobs, and a whole graph of jobs can be submitted at once; failures and cancellations propagate by policy.
-- **Queue controls**: pause and resume, global concurrency limits, token-bucket rate limits (per process, see below).
+- **Queue controls**: pause and resume, concurrency limits and token-bucket rate limits that hold across all processes, job groups (a customer, a source) that take turns, each with its own concurrency and rate limit, and priority aging. Operators: **[docs/fairness.md](docs/fairness.md)** has the settings, the claim order, the metrics and what to check.
 - **Webhooks**: job lifecycle events, signed with HMAC-SHA256, with delivery history.
 - **HTTP API** with scoped API tokens, including a worker protocol so workers can be written in any language.
 - **Prometheus metrics**, structured JSON logs, and a `conveyor` command-line tool.
@@ -81,7 +81,8 @@ Jobs can depend on other jobs; see [Dependencies and flows](#dependencies-and-fl
 
 | Term | Meaning |
 | --- | --- |
-| Queue | A named stream of jobs. Created on first use; settings via `PUT /v1/queues/:name` (whole numbers: `concurrency`, `rateLimitMax` and `rateLimitIntervalMs` are 0 or more, `defaultMaxAttempts` 1 or more). A queue's `concurrency` limit holds across all processes sharing the database. Its rate limit (`rateLimitMax` per `rateLimitIntervalMs`) is enforced **per process**: each `serve` and `worker` process has its own token bucket, so N processes can together claim up to N times the configured rate. |
+| Queue | A named stream of jobs. Created on first use; settings via `PUT /v1/queues/:name` (whole numbers: `concurrency`, `rateLimitMax` and `rateLimitIntervalMs` are 0 or more, `defaultMaxAttempts` 1 or more). Its `concurrency` limit and its rate limit (`rateLimitMax` per `rateLimitIntervalMs`, a token bucket kept in the database) hold across all processes sharing the database. A throttled or full queue doesn't hold up the other queues of a claim. |
+| Group | An optional `group` of a job within its queue (a customer, a source). A queue's ready jobs are taken in turns across its groups, the group served longest ago first (jobs without a group are one more group); priority and order apply inside a group. Per-group limits, optional queue settings applied to each group on its own: `groupConcurrency` (jobs of one group running at once) and `groupRateLimitMax` per `groupRateLimitIntervalMs` (a token bucket per group). A group at a limit is passed over for the next one in turn; jobs without a group are held to the queue's limits only. Settings without a value are left out of responses. Priority aging, also a queue setting: with `agingMs` (CLI `queue-set --aging 10m`, `0` or `none` turns it off), a job ready for that long counts as the highest priority in its group, oldest first, so a steady stream of higher-priority jobs can't hold it back forever. `GET /v1/queues/:name/groups` lists a queue's groups, each with `waiting`, `running`, `atConcurrencyLimit`, `atRateLimit` and `lastServedAt` (`?limit=` up to 500 and `?cursor=`, like the other lists). See [docs/fairness.md](docs/fairness.md). |
 | Job | `{queue, name, payload}` plus options. `name` selects the handler. |
 | Lease | Time-limited claim on a job by one worker, extended by heartbeats. |
 | Dependency | A job that must finish before another can run. The waiting job is `blocked`. |
@@ -101,6 +102,7 @@ Delivery is **at-least-once**. Write idempotent handlers. See [docs/architecture
 | `timeoutMs` | `0` (none) | Per-attempt limit, at most 2147483647 ms (about 24.8 days, the longest a timer can wait). The handler's signal aborts; the failure is recorded, and the retry can start, only once the handler has stopped |
 | `uniqueKey` | – | 1-256 characters, no NUL. Return the existing job while one with this key is unfinished (in the same queue; enforced by the database, across processes). A dead or cancelled job can't be retried while a newer job holds its key. A `blocked` job holds its key too |
 | `dependsOn` | – | Job ids (or `{jobId, onFailure}`) that must finish first; at most 1000. The job is `blocked` until they have |
+| `group` | – (none) | At most 128 characters, no NUL; `""` means none. The job's group within its queue and tenant (see Group above). Shown on the job only when it has one |
 
 Times are whole milliseconds. `delayMs`, `runAt`, `timeoutMs`, the `backoff` settings and
 `retryInMs` (in `fail()`) are rounded to the nearest millisecond (`Math.round`, so .5 rounds up)
@@ -369,6 +371,7 @@ anything else is replaced by a generated id.
 | POST | `/v1/jobs/:id/retry` | jobs:write |
 | GET | `/v1/queues` | jobs:read |
 | GET | `/v1/queues/:name` | jobs:read |
+| GET | `/v1/queues/:name/groups` | jobs:read |
 | PUT | `/v1/queues/:name` | admin |
 | POST | `/v1/queues/:name/pause` · `/resume` | admin |
 | POST | `/v1/queues/:name/retry-dead` | jobs:write |
@@ -505,6 +508,7 @@ Each scrape first folds what is new, so they are up to date when scraped.
 | --- | --- | --- |
 | `conveyor_jobs_enqueued_total`, `_completed_total`, `_failed_total`, `_dead_total`, `_reaped_total`, `_cancelled_by_dependency_total` | counter | by `queue` (failed counts attempts; a retry counts as enqueued again) |
 | `conveyor_flows_finished_total` | counter | by `event` (`flow.completed`, `flow.failed`) |
+| `conveyor_jobs_claimed_aged_total` | counter | jobs claimed because they had aged (priority aging), no labels ([docs/fairness.md](docs/fairness.md)) |
 | `conveyor_job_wait_seconds` | histogram | from when a job was due (its enqueue, or the run time it was given) to its start, by `queue` |
 | `conveyor_job_duration_seconds` | histogram | from a job's start to its completion, by `queue` |
 | `conveyor_job_blocked_seconds` | histogram | time blocked on dependencies before release, by `queue` |
@@ -524,6 +528,13 @@ Gauges are read from the database at scrape time: `conveyor_queue_jobs{queue,sta
 `conveyor_webhook_attempts_total{outcome}` (attempts it made), `conveyor_event_streams`,
 `conveyor_event_stream_bytes_total` and `conveyor_event_streams_closed_slow_total`.
 
+Two claim counters cover every process that claims, workers included:
+`conveyor_claims_throttled_total` (claims that got no job because a queue was out of rate-limit
+tokens) and `conveyor_claims_group_skipped_total{reason}` (claims that passed over a group at its
+per-group `concurrency` or `rate` limit). Each process counts its claims in memory, so a claim
+costs no extra write, and adds the counts to the database every 10 seconds (and when it stops),
+so they can lag by up to 10 s (see [docs/fairness.md](docs/fairness.md)).
+
 **Trace context.** Give a job a W3C `traceparent` when enqueueing it: the `traceparent` header of
 `POST /v1/jobs`, `/v1/jobs/bulk` and `/v1/flows` (every job of the flow), `--traceparent` of
 `conveyor enqueue`, or `traceparent` in `enqueue()` / `enqueueFlow()`. An invalid value is ignored
@@ -539,9 +550,13 @@ trace.
 conveyor migrate | serve | worker
 conveyor enqueue <queue> <name> [--payload json] [--delay ms] [--priority n] [--unique key]
                  [--depends-on id,id] [--on-failure fail|ignore|continue] [--traceparent value]
+                 [--group name]
 conveyor flow-submit <file.json | -> | flow <id> | flow-cancel <id>
 conveyor jobs [--queue q] [--state s] | job <id> | cancel <id> | retry <id>
 conveyor queues | pause <q> | resume <q> | queue-set <q> [...] | dlq <q> [--retry]
+conveyor queue-set <q> [--group-concurrency n] [--group-rate-max n --group-rate-interval ms]   (0 clears)
+conveyor groups <q> [--limit n] [--cursor c]
+conveyor queues-export [--out file] | queues-import <file|->   (a tenant's fairness settings)
 conveyor schedules | schedule-add <name> --queue q --job j --cron "expr" [--tz zone] | schedule-rm <id>
 conveyor token-create <name> --scopes a,b [--expires-in 30d] | tokens | token-revoke <id>
 conveyor token-rotate <id> [--grace 1h] [--expires-in 30d]
@@ -625,8 +640,8 @@ Both backends pass the same store contract and keep the same guarantees (docs/ar
 "PostgreSQL"). **[docs/postgres.md](docs/postgres.md)** covers setup and every setting,
 migrations (`conveyor migrate --status`, `--dry-run`, `CONVEYOR_AUTO_MIGRATE`), moving a SQLite
 database over (`conveyor export` / `conveyor import`, and what happens to running jobs),
-LISTEN/NOTIFY wake-ups and PgBouncer, the trade-offs (lower throughput per worker; per-process rate
-limits; clock sync) and benchmark numbers.
+LISTEN/NOTIFY wake-ups and PgBouncer, the trade-offs (lower throughput per worker; clock sync) and
+benchmark numbers.
 
 ### Migrations (both backends)
 
