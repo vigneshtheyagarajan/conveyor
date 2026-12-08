@@ -125,8 +125,8 @@ describe.runIf(TEST_DATABASE_URL)(`concurrency-group races between connections o
       const later = <R>(fn: () => Promise<R>) => new Promise<void>((r) => setTimeout(r, Math.random() * 20)).then(fn);
       const inFlight = claimers.flatMap((store, i) => [later(() => claim(store, queue, `a${i}`)), later(() => claim(store, queue, `b${i}`))]);
       // The limit lands somewhere among them: with the jitter a claim takes some tens of ms, so
-      // some commit before it and some after (measured: the first commits after ~20-50 ms).
-      await new Promise((r) => setTimeout(r, 15 + Math.random() * 60));
+      // some commit before it and some after (claims commit within ~5-40 ms of starting; the limit lands in that window).
+      await new Promise((r) => setTimeout(r, 4 + Math.random() * 30));
       const set = await timed(() => setter!.setGroupLimit(queue, "g", 1, T));
       const activeAtSet = await active(setter!, queue, "g");
       const after = await Promise.all(claimers.map((store, i) => claim(store, queue, `c${i}`)));

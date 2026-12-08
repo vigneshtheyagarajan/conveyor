@@ -2719,8 +2719,9 @@ class PostgresTenantStore implements TenantStore {
                                ORDER BY j.group_key DESC LIMIT 1)
                         FROM unnest($1::text[]) WITH ORDINALITY AS g(queue, n) ORDER BY g.n) AS due,
                 ARRAY(SELECT q.name FROM ${this.t.queues} q WHERE q.tenant_id = $3 AND q.name = ANY($1::text[])
-                        AND (q.concurrency > 0 OR (${RATE_LIMITED}) OR q.group_concurrency > 0 OR q.group_rate_limit_max > 0 OR q.aging_ms > 0
-                             OR EXISTS (SELECT 1 FROM ${this.t.groupLimits} gl WHERE gl.tenant_id = q.tenant_id AND gl.queue = q.name))) AS limited,
+                        AND (q.concurrency > 0 OR (${RATE_LIMITED}) OR q.group_concurrency > 0 OR q.group_rate_limit_max > 0 OR q.aging_ms > 0)
+                      UNION
+                      SELECT gl.queue FROM ${this.t.groupLimits} gl WHERE gl.tenant_id = $3 AND gl.queue = ANY($1::text[])) AS limited,
                 ARRAY(SELECT q.name FROM ${this.t.queues} q WHERE q.tenant_id = $3 AND q.name = ANY($1::text[]) AND ${RATE_LIMITED}) AS rated`,
         [queues, p.now, this.tenantId, p.workerId],
       )
@@ -2759,11 +2760,15 @@ class PostgresTenantStore implements TenantStore {
           await tx.query<{ name: string; paused: boolean; keyed: boolean; concurrency: number; rated: boolean; active: number; group_concurrency: number; group_rate_limit_max: number; group_rate_limit_interval_ms: number; aging_ms: number }>(
             `SELECT q.name, q.paused, q.concurrency, (${RATE_LIMITED}) AS rated, q.group_concurrency, q.group_rate_limit_max, q.group_rate_limit_interval_ms, q.aging_ms,
                     (SELECT count(*) FROM ${this.t.jobs} j WHERE j.tenant_id = q.tenant_id AND j.queue = q.name AND j.state = 'active') AS active,
-                    EXISTS (SELECT 1 FROM ${this.t.groupLimits} gl WHERE gl.tenant_id = q.tenant_id AND gl.queue = q.name) AS keyed
+                    false AS keyed
                FROM ${this.t.queues} q WHERE q.tenant_id = $2 AND q.name = ANY($1::text[])`,
             [queues, this.tenantId],
           )
         ).rows;
+        // A queue with group limits needs no row of its own in the queues table: read them where they are.
+        const keyedQueues = new Set(
+          (await tx.query<{ queue: string }>(`SELECT DISTINCT queue FROM ${this.t.groupLimits} WHERE tenant_id = $2 AND queue = ANY($1::text[])`, [queues, this.tenantId])).rows.map((r) => r.queue),
+        );
         const limits = new Map<string, GroupLimits>();
         const aging = new Map<string, number>();
         for (const s of settings) {
@@ -2772,7 +2777,8 @@ class PostgresTenantStore implements TenantStore {
           if (Number(s.aging_ms) > 0) aging.set(s.name, Number(s.aging_ms));
         }
         // A limit set since the hint: its count or bucket is only safe under the exclusive lock. Start again.
-        const unprotected = settings.filter((s) => (s.concurrency > 0 || s.rated || s.keyed || limits.has(s.name) || aging.has(s.name)) && !exclusive.has(s.name)).map((s) => s.name);
+        const unprotected = settings.filter((s) => (s.concurrency > 0 || s.rated || limits.has(s.name) || aging.has(s.name)) && !exclusive.has(s.name)).map((s) => s.name);
+        for (const q of keyedQueues) if (!exclusive.has(q) && !unprotected.includes(q)) unprotected.push(q);
         if (unprotected.length > 0) return { again: unprotected };
         const closed = new Set(settings.filter((s) => s.paused || (s.concurrency > 0 && s.active >= s.concurrency)).map((s) => s.name));
         // The buckets of the rate-limited queues still open, read under their exclusive locks.
