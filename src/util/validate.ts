@@ -1,4 +1,5 @@
 import { ValidationError } from "../core/errors.js";
+import { MAX_FILTER_TAGS, MAX_TAG_LENGTH, MAX_TAGS, TAG_PATTERN } from "../core/types.js";
 
 type Obj = Record<string, unknown>;
 
@@ -68,6 +69,67 @@ export function claimQueues(queues: unknown): string[] {
     if (typeof q !== "string" || !NAME_PATTERN.test(q)) throw new ValidationError(`invalid queue name ${JSON.stringify(q)}`);
   }
   return [...new Set(queues as string[])];
+}
+
+/** One tag, checked: a string of 1-MAX_TAG_LENGTH characters matching TAG_PATTERN. */
+function checkTag(tag: unknown): string {
+  if (typeof tag !== "string") throw new ValidationError("tags must be an array of strings");
+  if (tag.length === 0 || tag.length > MAX_TAG_LENGTH) throw new ValidationError(`each tag must be 1-${MAX_TAG_LENGTH} characters, got ${tag.length}`);
+  if (!TAG_PATTERN.test(tag)) throw new ValidationError(`invalid tag ${JSON.stringify(tag)}: use A-Z a-z 0-9 _ . : -, starting with a letter or digit`);
+  return tag;
+}
+
+/** Each tag of `raw` checked, repeats dropped (the first is kept), at most `max` of them. */
+function distinctTags(raw: unknown, max: number, tooMany: string): string[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new ValidationError("tags must be an array of strings");
+  const tags: string[] = [];
+  for (const tag of raw) {
+    if (tags.includes(checkTag(tag))) continue;
+    tags.push(tag as string);
+    if (tags.length > max) throw new ValidationError(tooMany);
+  }
+  return tags;
+}
+
+/**
+ * A job's tags as stored: each one checked (1-MAX_TAG_LENGTH characters of TAG_PATTERN), repeats
+ * dropped (the first is kept, in the order given), at most MAX_TAGS. Undefined or null: no tags.
+ * Tags are matched exactly, so nothing is trimmed or case-folded. See docs/tags.md.
+ */
+export function jobTags(raw: unknown): string[] {
+  return distinctTags(raw, MAX_TAGS, `a job can have at most ${MAX_TAGS} tags`);
+}
+
+/**
+ * The tags of a job filter: checked like a job's (a tag no job can have is an error, not an empty
+ * result), repeats dropped, at most MAX_FILTER_TAGS. Undefined, null or empty: no tag condition.
+ */
+export function filterTags(raw: unknown): string[] {
+  return distinctTags(raw, MAX_FILTER_TAGS, `a tag filter can name at most ${MAX_FILTER_TAGS} tags`);
+}
+
+/**
+ * Tags given as a comma list (a query parameter, a CLI flag): undefined, null or "" means none
+ * given; otherwise every piece between commas is a tag, as it is. Nothing is trimmed and no empty
+ * piece is dropped, so `a, b` and `a,,b` are refused by the tag rules exactly as the same tags in
+ * a JSON array would be: every path accepts the same tags (docs/tags.md, "Abuse and limits").
+ */
+export function commaTags(raw: string | null | undefined): string[] | undefined {
+  return raw === undefined || raw === null || raw === "" ? undefined : raw.split(",");
+}
+
+/**
+ * A time given as ISO-8601 text (an HTTP filter, a CLI flag), as ms since the epoch; undefined,
+ * null: not given. Refused (ValidationError, naming `name`): text that doesn't start with a
+ * date, that Date.parse can't read, or a time before 1970.
+ */
+export function isoTime(raw: string | null | undefined, name: string): number | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  const ms = Date.parse(raw);
+  if (!/^\d{4}-\d\d-\d\d/.test(raw) || Number.isNaN(ms)) throw new ValidationError(`${name} must be an ISO-8601 timestamp`);
+  if (ms < 0) throw new ValidationError(`${name} must not be before 1970-01-01T00:00:00.000Z`);
+  return ms;
 }
 
 /**

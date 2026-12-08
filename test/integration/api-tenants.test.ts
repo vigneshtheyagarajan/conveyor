@@ -272,6 +272,49 @@ describe("another tenant's ids are exactly as missing as ids that don't exist", 
   }
 });
 
+describe("tags", () => {
+  it("the same tags in two tenants: each tenant's token lists, pages and schedules only its own jobs by them", async () => {
+    const mine: Record<string, string[]> = { acme: [], bravo: [] };
+    for (let i = 0; i < 3; i++) {
+      for (const t of ["acme", "bravo"]) mine[t]!.push((await api.req("POST", "/v1/jobs", { ...as(`${t}-admin`), body: { queue: "q", name: "x", tags: ["customer:1"] } })).body.id);
+    }
+    for (const t of ["acme", "bravo"]) {
+      const first = await api.req("GET", "/v1/jobs?tags=customer:1&limit=2", as(`${t}-admin`));
+      const second = await api.req("GET", `/v1/jobs?tags=customer:1&limit=2&cursor=${first.body.nextCursor}`, as(`${t}-admin`));
+      expect([...ids(first), ...ids(second)]).toEqual([...mine[t]!].reverse());
+    }
+    // Acme's cursor for this tag filter is refused for bravo's token.
+    const acme = await api.req("GET", "/v1/jobs?tags=customer:1&limit=1", as("acme-admin"));
+    expect(await api.req("GET", `/v1/jobs?tags=customer:1&limit=1&cursor=${acme.body.nextCursor}`, as("bravo-admin"))).toMatchObject({ status: 400, body: errorBody("validation_error", INVALID_CURSOR) });
+    // A schedule's tags tag its own tenant's jobs only.
+    const s = await api.req("POST", "/v1/schedules", { ...as("bravo-admin"), body: { name: "n", queue: "q", jobName: "r", cron: "* * * * *", tags: ["customer:1", "nightly"] } });
+    await api.req("POST", `/v1/schedules/${s.body.id}/trigger`, as("bravo-admin"));
+    expect(ids(await api.req("GET", "/v1/jobs?tags=nightly", as("acme-admin")))).toEqual([]);
+    expect(ids(await api.req("GET", "/v1/jobs?tags=nightly", as("bravo-admin")))).toHaveLength(1);
+  });
+});
+
+describe("bulk actions", () => {
+  it("a tenant's bulk preview and actions see and change only its own jobs; another tenant's cursor is refused", async () => {
+    for (const t of ["acme", "bravo"]) {
+      for (let i = 0; i < 3; i++) await api.req("POST", "/v1/jobs", { ...as(`${t}-admin`), body: { queue: "q", name: "x", tags: ["campaign:1"] } });
+    }
+    expect((await api.req("POST", "/v1/bulk/preview", { ...as("bravo-admin"), body: { tags: ["campaign:1"] } })).body).toMatchObject({ count: 3, more: false });
+    const first = await api.req("POST", "/v1/bulk/cancel", { ...as("bravo-admin"), body: { tags: ["campaign:1"], limit: 2 } });
+    expect(first.body).toMatchObject({ changed: 2, more: true });
+    expect(await api.req("POST", "/v1/bulk/cancel", { ...as("acme-admin"), body: { tags: ["campaign:1"], limit: 2, cursor: first.body.nextCursor } })).toMatchObject({
+      status: 400,
+      body: errorBody("validation_error", INVALID_CURSOR),
+    });
+    expect((await api.req("POST", "/v1/bulk/cancel", { ...as("bravo-admin"), body: { tags: ["campaign:1"], limit: 2, cursor: first.body.nextCursor } })).body).toMatchObject({ changed: 1, more: false });
+    const states = async (t: string) => ((await api.req("GET", "/v1/jobs", as(`${t}-admin`))).body.items as { state: string }[]).map((j) => j.state);
+    expect(await states("bravo")).toEqual(["cancelled", "cancelled", "cancelled"]);
+    expect(await states("acme")).toEqual(["waiting", "waiting", "waiting"]);
+    const audits = async (t: string) => ((await api.req("GET", "/v1/audit", as(`${t}-admin`))).body.items as { action: string }[]).filter((e) => e.action.startsWith("jobs.bulk_")).length;
+    expect([await audits("acme"), await audits("bravo")]).toEqual([0, 2]);
+  });
+});
+
 describe("cursors are opaque, and bound to the tenant and the query", () => {
   async function pages(t: TenantId) {
     for (let i = 0; i < 3; i++) {

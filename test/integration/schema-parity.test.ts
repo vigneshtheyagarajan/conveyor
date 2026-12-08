@@ -9,6 +9,7 @@ import { PG_MIGRATIONS } from "../../src/storage/postgres/migrations.js";
 import { PostgresStore } from "../../src/storage/postgres/postgres-store.js";
 import { SqliteStore } from "../../src/storage/sqlite-store.js";
 import { SCHEMA_VERSION } from "../../src/storage/store.js";
+import { MAX_TAGS } from "../../src/core/types.js";
 import { createPGlite, pgliteDb } from "../pglite-db.js";
 
 interface Column {
@@ -126,17 +127,28 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
   let sqlite: Schema;
   let postgres: Schema;
   let sqliteEventsSql: string;
+  /** The tag slot indexes (migration 14): name -> [partial, the indexed columns (null: an expression)]. */
+  let sqliteTagIndexes: Record<string, [boolean, (string | null)[]]>;
+  let pgTagIndexes: Record<string, string>;
 
   beforeAll(async () => {
     const s = new SqliteStore();
     expect(await s.migrate()).toBe(SCHEMA_VERSION);
     sqlite = sqliteSchema(s);
     sqliteEventsSql = String((s.db.prepare("SELECT sql FROM sqlite_master WHERE name = 'events'").get() as { sql: string }).sql);
+    sqliteTagIndexes = Object.fromEntries(
+      (s.db.prepare("PRAGMA index_list(jobs)").all() as { name: string; partial: number }[])
+        .filter((i) => i.name.startsWith("idx_jobs_tag_"))
+        .map((i) => [i.name, [i.partial === 1, (s.db.prepare(`PRAGMA index_info(${i.name})`).all() as { name: string | null }[]).map((c) => c.name)]]),
+    );
     await s.close();
     pg = await createPGlite();
     const p = (pgStore = new PostgresStore({ db: pgliteDb(pg, { shared: true }), schema: "parity" }));
     expect(await p.migrate()).toBe(SCHEMA_VERSION);
     postgres = await postgresSchema(p);
+    pgTagIndexes = Object.fromEntries(
+      (await p.db.query("SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = 'parity' AND indexname LIKE 'idx\\_jobs\\_tag\\_%'")).rows.map((r) => [String(r.indexname), String(r.indexdef)]),
+    );
   }, 120_000);
 
   afterAll(async () => {
@@ -174,6 +186,16 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
     expect(postgres.unique.filter((u) => u !== "events(position)")).toEqual(sqlite.unique);
     expect(sqliteEventsSql).toContain("CHECK (position = id)");
     expect(postgres.foreignKeys).toEqual(sqlite.foreignKeys);
+  });
+
+  it("has the same tag slot indexes (schema version 14): one per tag a job can have, (tenant_id, its k-th tag, id), only over jobs with a k-th tag", () => {
+    const names = Array.from({ length: MAX_TAGS }, (_, k) => `idx_jobs_tag_${k}`);
+    expect(Object.keys(sqliteTagIndexes).sort()).toEqual(names);
+    expect(Object.keys(pgTagIndexes).sort()).toEqual(names);
+    for (const [k, name] of names.entries()) {
+      expect(sqliteTagIndexes[name]).toEqual([true, ["tenant_id", null, "id"]]);
+      expect(pgTagIndexes[name]).toContain(`(tenant_id, (((tags)::json ->> ${k})), id) WHERE (((tags)::json ->> ${k}) IS NOT NULL)`);
+    }
   });
 
   describe("tenants (schema version 11)", () => {

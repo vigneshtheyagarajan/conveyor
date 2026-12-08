@@ -19,8 +19,8 @@ Not covered: `src/storage/transfer.ts` (`conveyor export` / `import`, an operato
 
 | Backend | tenant | parent | lock-key | control | exempt | gap | total |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| sqlite | 90 | 8 | 0 | 11 | 46 | 0 | 155 |
-| postgres | 94 | 10 | 4 | 2 | 51 | 0 | 161 |
+| sqlite | 94 | 9 | 0 | 15 | 46 | 0 | 164 |
+| postgres | 100 | 11 | 4 | 6 | 51 | 0 | 172 |
 
 Gaps: 0. Stale exemptions: 0. Stray SQL literals: 0.
 
@@ -28,8 +28,8 @@ Gaps: 0. Stale exemptions: 0. Stray SQL literals: 0.
 
 | Table | sqlite | postgres |
 |---|---|---|
-| `jobs` | tenant 42, parent 2, exempt 7 | tenant 43, parent 3, exempt 6 |
-| `job_dependencies` | tenant 7, exempt 2 | tenant 8, exempt 3 |
+| `jobs` | tenant 46, parent 3, exempt 7 | tenant 49, parent 4, exempt 6 |
+| `job_dependencies` | tenant 8, exempt 2 | tenant 11, exempt 3 |
 | `queues` | tenant 6 | tenant 8 |
 | `schedules` | tenant 9, exempt 1 | tenant 9, exempt 1 |
 | `webhooks` | tenant 6, parent 6, exempt 4 | tenant 6, parent 7, exempt 4 |
@@ -39,7 +39,7 @@ Gaps: 0. Stale exemptions: 0. Stray SQL literals: 0.
 | `events` | tenant 1, exempt 9 | tenant 2, exempt 8 |
 | `event_consumers` | tenant 8, exempt 3 | tenant 9, exempt 5 |
 | `metric_samples` | tenant 3, exempt 1 | tenant 2, exempt 2 |
-| `job_events` | parent 2 | parent 3 |
+| `job_events` | parent 3 | parent 4 |
 | `webhook_deliveries` | parent 6, exempt 5 | parent 7, exempt 4 |
 | `event_sequence` | exempt 1 | exempt 1 |
 | `tenants` | tenant 1, exempt 16 | tenant 2, exempt 16 |
@@ -58,6 +58,10 @@ Gaps: 0. Stale exemptions: 0. Stray SQL literals: 0.
 | `tx#1` | - | **control**: transaction control / connection setting | `BEGIN IMMEDIATE` |
 | `tx#2` | - | **control**: transaction control / connection setting | `COMMIT` |
 | `tx#3` | - | **control**: transaction control / connection setting | `ROLLBACK` |
+| `savepoint#1` | - | **control**: transaction control / connection setting | `SAVEPOINT conveyor_part` |
+| `savepoint#2` | - | **control**: transaction control / connection setting | `RELEASE conveyor_part` |
+| `savepoint#3` | - | **control**: transaction control / connection setting | `ROLLBACK TO conveyor_part` |
+| `savepoint#4` | - | **control**: transaction control / connection setting | `RELEASE conveyor_part` |
 | `writeEvents#1` | events | **exempt**: writes each event with the tenant it is about (domainEventTenant), in the change's transaction | `INSERT INTO events (id, position, uid, type, job_id, queue, flow_id, order_key, data, traceparent, at, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` |
 | `lastPosition#1` | events, event_sequence | **exempt**: the log's position counter: one global order for every tenant | `SELECT max(COALESCE((SELECT max(id) FROM events), 0), COALESCE((SELECT last_position FROM event_sequence WHERE id = 1), 0)) AS p` |
 | `listEvents#1` | events | **exempt**: no tenant given: every tenant's events, for the system consumers (the metrics folder), the sequencer's readers and the event stream's tail, which filter by tenant themselves | `SELECT * FROM events WHERE id > ? ORDER BY id LIMIT ?` |
@@ -97,7 +101,7 @@ Gaps: 0. Stale exemptions: 0. Stray SQL literals: 0.
 | `getTenant#1` | tenants | **exempt**: tenants registry | `SELECT * FROM tenants WHERE id = ?` |
 | `listTenants#1` | tenants | **exempt**: tenants registry | `SELECT * FROM tenants ORDER BY id` |
 | `updateTenant#1` | tenants | **exempt**: tenants registry: status and quotas, changed by system tokens and the CLI only | `UPDATE tenants SET status = COALESCE(?, status), ‹QUOTA_COLUMNS.maxUnfinishedJobs› = CASE WHEN ? THEN ? ELSE ‹QUOTA_COLUMNS.maxUnfinishedJobs› END, ‹QUOTA_COLUMNS.maxSchedules› = CASE WHEN ? THEN ? ELSE ‹QUOTA_COLUMNS.maxSchedules› END, ‹QUOTA_COLUMNS.maxWebhooks› = CASE WHEN ? THEN ? ELSE ‹QUOTA_COLUMNS.maxWebhooks› END, ‹QUOTA_COLUMNS.maxTokens› = CASE WHEN ? THEN ? ELSE ‹QUOTA_COLUMNS.maxTokens› END, ‹QUOTA_COLUMNS.maxEnqueuePerMinute› = CASE WHEN ? THEN ? ELSE ‹QUOTA_COLUMNS.maxEnqueuePerMinute› END, updated_at = ? WHERE id = ? RETURNING *` |
-| `writeAudit#1` | audit_log | **tenant**: tenant_id ← the tenant parameter (checked) | `INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id) VALUES (?, ?, ?, ?, ?, ?, ?)` |
+| `writeAudit#1` | audit_log | **tenant**: tenant_id ← the tenant parameter (checked) | `INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?)` |
 | `listAudit#1` | audit_log | **exempt**: audit log across tenants, for system tokens (optionally one tenant's) | `SELECT * FROM audit_log WHERE (? IS NULL OR tenant_id = ?) AND (? IS NULL OR action = ?) AND id < ? ORDER BY id DESC LIMIT ?` |
 | `deleteAuditBefore#1` | audit_retention | **exempt**: retention sweep of the audit log, across tenants, in small batches | `UPDATE audit_retention SET cutoff = MAX(cutoff, ?) WHERE id = 1` |
 | `deleteAuditBefore#2` | audit_log | **exempt**: retention sweep of the audit log, across tenants, in small batches | `DELETE FROM audit_log WHERE id IN (SELECT id FROM audit_log WHERE at < ? ORDER BY at, id LIMIT ?)` |
@@ -140,12 +144,13 @@ Gaps: 0. Stale exemptions: 0. Stray SQL literals: 0.
 | `cancelFlow#2` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'cancelled', finished_at = ?, updated_at = ?, lease_token = NULL, lease_expires_at = NULL WHERE id = ? AND state = ? AND tenant_id = ?` |
 | `listFlowJobs#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM jobs WHERE flow_id = ? AND tenant_id = ? ORDER BY id` |
 | `listFlowDependencies#1` | jobs, job_dependencies | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT d.child_id, d.parent_id, d.on_failure FROM job_dependencies d JOIN jobs c ON c.id = d.child_id AND c.tenant_id = d.tenant_id WHERE c.flow_id = ? AND d.tenant_id = ? ORDER BY d.child_id, d.parent_id` |
-| `insertJobRow#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO jobs (id, queue, name, payload, state, priority, attempts, max_attempts, backoff, timeout_ms, run_at, created_at, updated_at, started_at, finished_at, worker_id, lease_token, lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key, terminated_by, tenant_id, traceparent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` |
+| `insertJobRow#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO jobs (id, queue, name, payload, state, priority, attempts, max_attempts, backoff, timeout_ms, run_at, created_at, updated_at, started_at, finished_at, worker_id, lease_token, lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key, terminated_by, tenant_id, traceparent, tags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` |
 | `jobRow#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM jobs WHERE id = ? AND tenant_id = ?` |
 | `listDependencies#1` | job_dependencies | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT parent_id, on_failure FROM job_dependencies WHERE child_id = ? AND tenant_id = ? ORDER BY parent_id` |
 | `listDependencyJobs#1` | jobs, job_dependencies | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT d.on_failure AS edge_on_failure, p.* FROM job_dependencies d JOIN jobs p ON p.id = d.parent_id AND p.tenant_id = d.tenant_id WHERE d.child_id = ? AND d.tenant_id = ? AND (? IS NULL OR d.parent_id > ?) AND (? = 0 OR d.on_failure <> 'ignore' OR p.state NOT IN (‹sqlList(FAILED_STATES)›)) ORDER BY d.parent_id LIMIT ?` |
 | `listDependentJobs#1` | jobs, job_dependencies | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT d.on_failure AS edge_on_failure, c.* FROM job_dependencies d JOIN jobs c ON c.id = d.child_id AND c.tenant_id = d.tenant_id WHERE d.parent_id = ? AND d.tenant_id = ? AND (? IS NULL OR d.child_id < ?) ORDER BY d.child_id DESC LIMIT ?` |
-| `listJobs#1` | jobs | **tenant**: tenant_id ← this.tenantId (bound) | `SELECT * FROM jobs WHERE tenant_id = ? AND {? queue = ? } AND {? state = ? } AND {? name = ? } AND {? schedule_id = ? } AND {? id < ? } ORDER BY id DESC LIMIT ?` |
+| `matching#1` | jobs | **tenant**: tenant_id ← this.tenantId (bound) | `SELECT ‹columns› FROM jobs WHERE tenant_id = ? AND {? queue = ? } AND {? state = ? } AND {? state IN (‹states.map(() => "?").join(", ")›) } AND {? name = ? } AND {? schedule_id = ? } AND {? created_at >= ? } AND {? created_at < ? } AND {? id < ? } ORDER BY id DESC LIMIT ?` |
+| `matching#2` | jobs | **tenant**: tenant_id ← this.tenantId (bound) | `SELECT ‹columns› FROM jobs WHERE tenant_id = ? AND id IN ({? SELECT id FROM (SELECT id FROM jobs WHERE tenant_id = ? AND ‹tagSlot(arm.slot)› = ? ORDER BY id DESC LIMIT ?) } ORDER BY id DESC LIMIT ?) ORDER BY id DESC` |
 | `countJobs#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT state, COUNT(*) AS n FROM jobs WHERE tenant_id = ? AND queue = ? GROUP BY state` |
 | `countJobs#2` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT state, COUNT(*) AS n FROM jobs WHERE tenant_id = ? GROUP BY state` |
 | `activeIn#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT COUNT(*) AS n FROM jobs WHERE tenant_id = ? AND queue = ? AND state = 'active'` |
@@ -159,12 +164,16 @@ Gaps: 0. Stale exemptions: 0. Stray SQL literals: 0.
 | `scheduleRetry#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'delayed', run_at = ?, last_error = ?, updated_at = ?, worker_id = NULL, lease_token = NULL, lease_expires_at = NULL WHERE id = ? AND state = 'active' AND lease_token = ? AND tenant_id = ?` |
 | `markDead#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'dead', last_error = ?, finished_at = ?, updated_at = ?, lease_token = NULL, lease_expires_at = NULL WHERE id = ? AND state = 'active' AND lease_token = ? AND tenant_id = ?` |
 | `markDead#2` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT attempts FROM jobs WHERE id = ? AND tenant_id = ?` |
-| `cancelJob#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'cancelled', finished_at = ?, updated_at = ?, lease_token = NULL, lease_expires_at = NULL WHERE id = ? AND state = ? AND tenant_id = ?` |
-| `retryJob#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = ?, run_at = ?, updated_at = ?, finished_at = NULL, worker_id = NULL, lease_token = NULL, lease_expires_at = NULL, attempts = 0, terminated_by = NULL WHERE id = ? AND state = ? AND tenant_id = ?` |
+| `cancelFrom#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'cancelled', finished_at = ?, updated_at = ?, lease_token = NULL, lease_expires_at = NULL WHERE id = ? AND state = ? AND tenant_id = ?` |
+| `retryFrom#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = ?, run_at = ?, updated_at = ?, finished_at = NULL, worker_id = NULL, lease_token = NULL, lease_expires_at = NULL, attempts = 0, terminated_by = NULL WHERE id = ? AND state = ? AND tenant_id = ?` |
+| `bulkOne#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `DELETE FROM jobs WHERE id = ? AND tenant_id = ?` |
+| `hasUnfinishedDependents#1` | jobs, job_dependencies | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT 1 FROM job_dependencies d JOIN jobs c ON c.id = d.child_id AND c.tenant_id = d.tenant_id WHERE d.parent_id = ? AND d.tenant_id = ? AND c.state IN (‹sqlList(UNFINISHED_STATES)›) LIMIT 1` |
 | `reviveDependents#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT id FROM jobs WHERE terminated_by = ? AND state = 'cancelled' AND tenant_id = ? ORDER BY id` |
 | `reviveDependents#2` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'blocked', updated_at = ?, finished_at = NULL, terminated_by = NULL, last_error = NULL, attempts = 0 WHERE id = ? AND state = 'cancelled' AND tenant_id = ?` |
 | `expireLease#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'dead', last_error = ?, finished_at = ?, updated_at = ?, lease_token = NULL, lease_expires_at = NULL WHERE id = ? AND state = 'active' AND lease_token IS ? AND lease_expires_at = ? AND tenant_id = ?` |
 | `expireLease#2` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'delayed', run_at = ?, last_error = ?, updated_at = ?, worker_id = NULL, lease_token = NULL, lease_expires_at = NULL WHERE id = ? AND state = 'active' AND lease_token IS ? AND lease_expires_at = ? AND tenant_id = ?` |
+| `changeTags#1` | jobs, job_events | **parent**: via jobs: tenant_id ← this.tenantId (checked) | `SELECT count(*) AS n FROM (SELECT 1 FROM job_events e JOIN jobs j ON j.id = e.job_id AND j.tenant_id = ? WHERE e.job_id = ? AND e.type = 'tags_changed' LIMIT ?)` |
+| `changeTags#2` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET tags = ? WHERE id = ? AND tenant_id = ? RETURNING *` |
 | `releaseLease#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT worker_id FROM jobs WHERE id = ? AND state = 'active' AND lease_token = ? AND tenant_id = ?` |
 | `releaseLease#2` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'waiting', updated_at = ?, worker_id = NULL, lease_token = NULL, lease_expires_at = NULL, attempts = MAX(attempts - 1, 0) WHERE id = ? AND state = 'active' AND lease_token = ? AND tenant_id = ?` |
 | `recordFlowOutcomes#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT flow_id FROM jobs WHERE id = ? AND tenant_id = ?` |
@@ -185,7 +194,7 @@ Gaps: 0. Stale exemptions: 0. Stray SQL literals: 0.
 | `updateQueue#2` | queues | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)` |
 | `updateQueue#3` | queues | **tenant**: tenant_id ← this.tenantId (bound) | `UPDATE queues SET updated_at = ? WHERE name = ? AND tenant_id = ?` |
 | `listQueues#1` | jobs, queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT q.name, q.paused, q.concurrency, q.rate_limit_max, q.rate_limit_interval_ms, q.default_max_attempts, q.created_at, q.updated_at FROM queues q WHERE q.tenant_id = ? UNION ALL SELECT j.queue AS name, 0, 0, 0, 0, 3, MIN(j.created_at), MIN(j.created_at) FROM jobs j WHERE j.tenant_id = ? AND NOT EXISTS (SELECT 1 FROM queues q WHERE q.tenant_id = j.tenant_id AND q.name = j.queue) GROUP BY j.queue ORDER BY name` |
-| `insertScheduleRow#1` | schedules | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO schedules (id, name, queue, job_name, payload, cron, timezone, enabled, overlap, next_run_at, last_run_at, last_job_id, created_at, updated_at, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` |
+| `insertScheduleRow#1` | schedules | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO schedules (id, name, queue, job_name, payload, cron, timezone, enabled, overlap, next_run_at, last_run_at, last_job_id, created_at, updated_at, tenant_id, tags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` |
 | `updateSchedule#1` | schedules | **tenant**: tenant_id ← this.tenantId (bound) | `UPDATE schedules SET {? ‹SCHEDULE_COLUMNS[key]› = ? } WHERE id = ? AND tenant_id = ?` |
 | `fireSchedule#1` | schedules | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT overlap FROM schedules WHERE id = ? AND enabled = 1 AND next_run_at = ? AND cron = ? AND timezone = ? AND tenant_id = ?` |
 | `fireSchedule#2` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT 1 AS x FROM jobs WHERE schedule_id = ? AND tenant_id = ? AND state IN (‹sqlList(UNFINISHED_STATES)›) LIMIT 1` |
@@ -195,7 +204,7 @@ Gaps: 0. Stale exemptions: 0. Stray SQL literals: 0.
 | `listSchedules#1` | schedules | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM schedules WHERE tenant_id = ? ORDER BY name` |
 | `deleteSchedule#1` | schedules | **tenant**: tenant_id ← this.tenantId (checked) | `DELETE FROM schedules WHERE id = ? AND tenant_id = ?` |
 | `insertWebhook#1` | event_consumers | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO event_consumers (tenant_id, name, position, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id, name) DO NOTHING` |
-| `insertWebhookRow#1` | webhooks | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO webhooks (id, url, secret, events, queues, enabled, created_at, previous_secret, previous_secret_expires_at, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` |
+| `insertWebhookRow#1` | webhooks | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO webhooks (id, url, secret, events, queues, tags, tag_match, enabled, created_at, previous_secret, previous_secret_expires_at, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` |
 | `rotateWebhookSecretRow#1` | webhooks | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE webhooks SET previous_secret = CASE WHEN ? IS NULL THEN NULL ELSE secret END, previous_secret_expires_at = ?, secret = ? WHERE id = ? AND tenant_id = ? RETURNING *` |
 | `listWebhooks#1` | webhooks | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM webhooks WHERE tenant_id = ? ORDER BY created_at, id` |
 | `getWebhook#1` | webhooks | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM webhooks WHERE id = ? AND tenant_id = ?` |
@@ -218,7 +227,7 @@ Gaps: 0. Stale exemptions: 0. Stray SQL literals: 0.
 | `count#3` | schedules | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT count(*) AS n FROM (SELECT 1 FROM schedules WHERE tenant_id = ? LIMIT ?)` |
 | `count#4` | webhooks | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT count(*) AS n FROM (SELECT 1 FROM webhooks WHERE tenant_id = ? LIMIT ?)` |
 | `count#5` | api_tokens | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT count(*) AS n FROM (SELECT 1 FROM api_tokens WHERE tenant_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) LIMIT ?)` |
-| `writeAudit#1` | audit_log | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id) VALUES (?, ?, ?, ?, ?, ?, ?)` |
+| `writeAudit#1` | audit_log | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?)` |
 | `listAudit#1` | audit_log | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM audit_log WHERE tenant_id = ? AND id < ? ORDER BY id DESC LIMIT ?` |
 
 Helpers that pass their caller's SQL on (their callers' statements are listed above):
@@ -244,7 +253,7 @@ Helpers that pass their caller's SQL on (their callers' statements are listed ab
 | `getTenant#1` | tenants | **exempt**: tenants registry | `SELECT * FROM tenants WHERE id = $1` |
 | `listTenants#1` | tenants | **exempt**: tenants registry | `SELECT * FROM tenants ORDER BY id` |
 | `updateTenant#1` | tenants | **exempt**: tenants registry: status and quotas, changed by system tokens and the CLI only | `UPDATE tenants SET status = COALESCE($1, status), ‹QUOTA_COLUMNS.maxUnfinishedJobs› = CASE WHEN $2 THEN $3::bigint ELSE ‹QUOTA_COLUMNS.maxUnfinishedJobs› END, ‹QUOTA_COLUMNS.maxSchedules› = CASE WHEN $4 THEN $5::bigint ELSE ‹QUOTA_COLUMNS.maxSchedules› END, ‹QUOTA_COLUMNS.maxWebhooks› = CASE WHEN $6 THEN $7::bigint ELSE ‹QUOTA_COLUMNS.maxWebhooks› END, ‹QUOTA_COLUMNS.maxTokens› = CASE WHEN $8 THEN $9::bigint ELSE ‹QUOTA_COLUMNS.maxTokens› END, ‹QUOTA_COLUMNS.maxEnqueuePerMinute› = CASE WHEN $10 THEN $11::bigint ELSE ‹QUOTA_COLUMNS.maxEnqueuePerMinute› END, updated_at = $12 WHERE id = $13 RETURNING *` |
-| `writeAudit#1` | audit_log | **tenant**: tenant_id ← the tenant parameter (checked) | `INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id) VALUES ($1, $2, $3, $4, $5, $6, $7)` |
+| `writeAudit#1` | audit_log | **tenant**: tenant_id ← the tenant parameter (checked) | `INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id, details) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)` |
 | `listAudit#1` | audit_log | **exempt**: audit log across tenants, for system tokens (optionally one tenant's) | `SELECT * FROM audit_log WHERE ($1::text IS NULL OR tenant_id = $1) AND ($4::text IS NULL OR action = $4) AND id < $2 ORDER BY id DESC LIMIT $3` |
 | `deleteAuditBefore#1` | audit_retention | **exempt**: retention sweep of the audit log, across tenants, in small batches | `UPDATE audit_retention SET cutoff = GREATEST(cutoff, $1) WHERE id = 1` |
 | `deleteAuditBefore#2` | audit_log | **exempt**: retention sweep of the audit log, across tenants, in small batches | `DELETE FROM audit_log WHERE id IN (SELECT id FROM audit_log WHERE at < $1 ORDER BY at, id LIMIT $2)` |
@@ -310,22 +319,32 @@ Helpers that pass their caller's SQL on (their callers' statements are listed ab
 | `listMetricSamples#1` | metric_samples | **exempt**: no tenant given: every tenant's folded samples (each carries its tenant) | `SELECT tenant_id, name, queue, labels, le, value FROM metric_samples ORDER BY tenant_id, name, queue, labels, le` |
 | `listMetricSamples#2` | metric_samples | **tenant**: tenant_id ← the tenant parameter (checked) | `SELECT tenant_id, name, queue, labels, le, value FROM metric_samples WHERE tenant_id = $1 ORDER BY name, queue, labels, le` |
 
+### (module)
+
+| Statement | Tables | Tenant condition | SQL |
+|---|---|---|---|
+| `beginPart#1` | - | **control**: transaction control / connection setting | `SAVEPOINT conveyor_part` |
+| `endPart#1` | - | **control**: transaction control / connection setting | `RELEASE SAVEPOINT conveyor_part` |
+| `undoPart#1` | - | **control**: transaction control / connection setting | `ROLLBACK TO SAVEPOINT conveyor_part` |
+| `undoPart#2` | - | **control**: transaction control / connection setting | `RELEASE SAVEPOINT conveyor_part` |
+
 ### PostgresTenantStore
 
 | Statement | Tables | Tenant condition | SQL |
 |---|---|---|---|
 | `wake#1` | - | **lock-key**: no table; binds this.tenantId | `SELECT pg_notify($1, $2)` |
 | `queuesToWake#1` | queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT concurrency AS n FROM queues WHERE tenant_id = $1 AND name = $2` |
-| `insertJobRow#1` | jobs | **tenant**: tenant_id ← this.tenantId (bound) | `INSERT INTO jobs (id, queue, name, payload, state, priority, attempts, max_attempts, backoff, timeout_ms, run_at, created_at, updated_at, started_at, finished_at, worker_id, lease_token, lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key, terminated_by, tenant_id, traceparent) VALUES (‹placeholders(JOB_COLUMNS.length)›) ‹suffix›` |
+| `insertJobRow#1` | jobs | **tenant**: tenant_id ← this.tenantId (bound) | `INSERT INTO jobs (id, queue, name, payload, state, priority, attempts, max_attempts, backoff, timeout_ms, run_at, created_at, updated_at, started_at, finished_at, worker_id, lease_token, lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key, terminated_by, tenant_id, traceparent, tags) VALUES (‹placeholders(JOB_COLUMNS.length)›) ‹suffix›` |
 | `insertBatch#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT id, state FROM jobs WHERE id = ANY($1::text[]) AND tenant_id = $2 ORDER BY id FOR SHARE` |
 | `insertBatch#2` | job_dependencies | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO job_dependencies (child_id, parent_id, on_failure, tenant_id) VALUES ($1, $2, $3, $4)` |
-| `insertRowsWithHistory#1` | jobs | **tenant**: tenant_id ← this.tenantId (bound) | `INSERT INTO jobs (id, queue, name, payload, state, priority, attempts, max_attempts, backoff, timeout_ms, run_at, created_at, updated_at, started_at, finished_at, worker_id, lease_token, lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key, terminated_by, tenant_id, traceparent) VALUES ‹values.join(", ")›` |
-| `insertRowsWithHistory#2` | jobs | **tenant**: tenant_id ← this.tenantId (bound) | `WITH jobs_in AS (INSERT INTO jobs (id, queue, name, payload, state, priority, attempts, max_attempts, backoff, timeout_ms, run_at, created_at, updated_at, started_at, finished_at, worker_id, lease_token, lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key, terminated_by, tenant_id, traceparent) VALUES ‹values.join(", ")›) ‹this.log.historySql(history, params)›` |
+| `insertRowsWithHistory#1` | jobs | **tenant**: tenant_id ← this.tenantId (bound) | `INSERT INTO jobs (id, queue, name, payload, state, priority, attempts, max_attempts, backoff, timeout_ms, run_at, created_at, updated_at, started_at, finished_at, worker_id, lease_token, lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key, terminated_by, tenant_id, traceparent, tags) VALUES ‹values.join(", ")›` |
+| `insertRowsWithHistory#2` | jobs | **tenant**: tenant_id ← this.tenantId (bound) | `WITH jobs_in AS (INSERT INTO jobs (id, queue, name, payload, state, priority, attempts, max_attempts, backoff, timeout_ms, run_at, created_at, updated_at, started_at, finished_at, worker_id, lease_token, lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key, terminated_by, tenant_id, traceparent, tags) VALUES ‹values.join(", ")›) ‹this.log.historySql(history, params)›` |
 | `insertHistory#1` | job_events, jobs | **parent**: via jobs: history rows from PgEventLog.historySql, written only for jobs whose tenant_id = this.tenantId (the helper's tenant argument) | `‹this.log.historySql(history, params, this.tenantId)›` |
 | `lockKey#1` | - | **lock-key**: no table; binds this.tenantId | `SELECT pg_advisory_xact_lock(hashtext('conveyor:key'), hashtext($1 \|\| chr(1) \|\| $2 \|\| chr(1) \|\| $3 \|\| chr(1) \|\| $4))` |
 | `holderOfKey#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM jobs WHERE tenant_id = $1 AND queue = $2 AND unique_key = $3 AND state IN (‹UNFINISHED_STATES.map((s) => `'${s}'`).join(", ")›) ORDER BY id LIMIT 1` |
 | `jobRow#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM jobs WHERE id = $1 AND tenant_id = $2` |
-| `listJobs#1` | jobs | **tenant**: tenant_id ← this.tenantId (bound) | `SELECT * FROM jobs WHERE tenant_id = $1 AND {? ‹column› ‹op› $‹params.length› } ORDER BY id DESC LIMIT $‹params.length›` |
+| `matching#1` | jobs | **tenant**: tenant_id ← this.tenantId (bound) | `SELECT ‹columns› FROM jobs WHERE tenant_id = $1 AND {? ‹column› ‹op› $‹params.length› } AND {? state = ANY($‹params.length›::text[]) } ORDER BY id DESC LIMIT $‹params.length›` |
+| `matching#2` | jobs | **tenant**: tenant_id ← this.tenantId (bound) | `SELECT ‹columns› FROM jobs WHERE tenant_id = $1 AND id IN ({? SELECT id FROM (SELECT id FROM jobs WHERE tenant_id = $1 AND ‹pgTagSlot(arm.slot)› = ‹param(arm.tag)› ORDER BY id DESC LIMIT ‹param(limit)›) AS arm‹arms.length› } ORDER BY id DESC LIMIT ‹param(limit)›) ORDER BY id DESC` |
 | `countJobs#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT state, count(*) AS n FROM jobs WHERE tenant_id = $1 AND queue = $2 GROUP BY state` |
 | `countJobs#2` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT state, count(*) AS n FROM jobs WHERE tenant_id = $1 GROUP BY state` |
 | `countActive#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT count(*) AS n FROM jobs WHERE tenant_id = $1 AND queue = $2 AND state = 'active'` |
@@ -341,8 +360,14 @@ Helpers that pass their caller's SQL on (their callers' statements are listed ab
 | `markDead#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'dead', last_error = $1, finished_at = $2, updated_at = $2, lease_token = NULL, lease_expires_at = NULL WHERE id = $3 AND state = 'active' AND lease_token = $4 AND tenant_id = $5 RETURNING *, ‹this.queueConcurrencySql›` |
 | `expireLease#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'dead', last_error = $1, finished_at = $2, updated_at = $3, lease_token = NULL, lease_expires_at = NULL WHERE id = $4 AND state = 'active' AND lease_token IS NOT DISTINCT FROM $5::text AND lease_expires_at = $6 AND tenant_id = $7 RETURNING *` |
 | `expireLease#2` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'delayed', run_at = $1, last_error = $2, updated_at = $3, worker_id = NULL, lease_token = NULL, lease_expires_at = NULL WHERE id = $4 AND state = 'active' AND lease_token IS NOT DISTINCT FROM $5::text AND lease_expires_at = $6 AND tenant_id = $7 RETURNING *` |
-| `cancelJob#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'cancelled', finished_at = $1, updated_at = $1, lease_token = NULL, lease_expires_at = NULL WHERE id = $2 AND tenant_id = $3 RETURNING *` |
-| `retryJob#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = $1, run_at = $2, updated_at = $2, finished_at = NULL, worker_id = NULL, lease_token = NULL, lease_expires_at = NULL, attempts = 0, terminated_by = NULL WHERE id = $3 AND tenant_id = $4 RETURNING *` |
+| `cancelLocked#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'cancelled', finished_at = $1, updated_at = $1, lease_token = NULL, lease_expires_at = NULL WHERE id = $2 AND tenant_id = $3 RETURNING *` |
+| `changeTags#1` | jobs, job_events | **parent**: via jobs: tenant_id ← this.tenantId (checked) | `SELECT count(*)::int AS n FROM (SELECT 1 FROM job_events e JOIN jobs j ON j.id = e.job_id AND j.tenant_id = $2 WHERE e.job_id = $1 AND e.type = 'tags_changed' LIMIT $3) c` |
+| `changeTags#2` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET tags = $1 WHERE id = $2 AND tenant_id = $3 RETURNING *` |
+| `retryLocked#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = $1, run_at = $2, updated_at = $2, finished_at = NULL, worker_id = NULL, lease_token = NULL, lease_expires_at = NULL, attempts = 0, terminated_by = NULL WHERE id = $3 AND tenant_id = $4 RETURNING *` |
+| `lockBulkRows#1` | jobs, job_dependencies | **tenant**: tenant_id ← this.tenantId (checked) | `WITH RECURSIVE down(id, spreads) AS ( SELECT id, true FROM jobs WHERE id = ANY($1::text[]) AND tenant_id = $2 UNION SELECT c.id, c.state = 'blocked' FROM down JOIN job_dependencies d ON d.parent_id = down.id AND d.tenant_id = $2 JOIN jobs c ON c.id = d.child_id AND c.tenant_id = $2 WHERE down.spreads) SELECT j.* FROM jobs j WHERE j.tenant_id = $2 AND j.id IN (SELECT id FROM down) ORDER BY j.id FOR UPDATE OF j` |
+| `lockBulkRows#2` | jobs, job_dependencies | **tenant**: tenant_id ← this.tenantId (checked) | `WITH RECURSIVE down(id) AS ( SELECT id FROM jobs WHERE id = ANY($1::text[]) AND tenant_id = $2 UNION SELECT c.id FROM down JOIN jobs c ON c.terminated_by = down.id AND c.tenant_id = $2 AND c.state = 'cancelled') SELECT j.* FROM jobs j WHERE j.tenant_id = $2 AND (j.id IN (SELECT id FROM down) OR j.id IN (SELECT d.parent_id FROM job_dependencies d WHERE d.child_id = ANY($1::text[]) AND d.tenant_id = $2)) ORDER BY j.id FOR UPDATE OF j` |
+| `lockBulkRows#3` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM jobs WHERE id = ANY($1::text[]) AND tenant_id = $2 ORDER BY id FOR UPDATE` |
+| `bulkOne#1` | jobs, job_dependencies | **tenant**: tenant_id ← this.tenantId (checked) | `DELETE FROM jobs j WHERE j.id = $1 AND j.tenant_id = $2 AND NOT EXISTS (SELECT 1 FROM job_dependencies d JOIN jobs c ON c.id = d.child_id AND c.tenant_id = d.tenant_id WHERE d.parent_id = j.id AND d.tenant_id = $2 AND c.state IN (‹UNFINISHED_STATES.map((s) => `'${s}'`).join(", ")›)) RETURNING j.id` |
 | `releaseLease#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `WITH old AS (SELECT id, worker_id FROM jobs WHERE id = $2 AND state = 'active' AND lease_token = $3 AND tenant_id = $4 FOR UPDATE) UPDATE jobs j SET state = 'waiting', updated_at = $1, worker_id = NULL, lease_token = NULL, lease_expires_at = NULL, attempts = GREATEST(j.attempts - 1, 0) FROM old WHERE j.id = old.id AND j.state = 'active' AND j.lease_token = $3 AND j.tenant_id = $4 RETURNING j.*, old.worker_id AS released_by` |
 | `lockedJob#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM jobs WHERE id = $1 AND tenant_id = $2 FOR UPDATE` |
 | `reviveDependents#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM jobs WHERE terminated_by = $1 AND state = 'cancelled' AND tenant_id = $2 ORDER BY id FOR UPDATE` |
@@ -365,7 +390,7 @@ Helpers that pass their caller's SQL on (their callers' statements are listed ab
 | `updateQueue#2` | queues | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)` |
 | `updateQueue#3` | queues | **tenant**: tenant_id ← this.tenantId (bound) | `UPDATE queues SET updated_at = $‹keys.length›‹1› WHERE name = $‹keys.length›‹2› AND tenant_id = $‹keys.length›‹3›` |
 | `listQueues#1` | jobs, queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at FROM queues WHERE tenant_id = $1 UNION ALL SELECT j.queue, false, 0, 0, 0, 3, min(j.created_at), min(j.created_at) FROM jobs j WHERE j.tenant_id = $1 AND NOT EXISTS (SELECT 1 FROM queues q WHERE q.tenant_id = j.tenant_id AND q.name = j.queue) GROUP BY j.queue ORDER BY name` |
-| `insertWebhook#1` | webhooks | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO webhooks (id, url, secret, events, queues, enabled, created_at, previous_secret, previous_secret_expires_at, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)` |
+| `insertWebhook#1` | webhooks | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO webhooks (id, url, secret, events, queues, tags, tag_match, enabled, created_at, previous_secret, previous_secret_expires_at, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)` |
 | `insertWebhook#2` | event_consumers | **tenant**: tenant_id ← this.tenantId (bound) | `INSERT INTO event_consumers (tenant_id, name, position, updated_at) SELECT $1, $2, ‹this.log.lastPositionSql›, $3 ON CONFLICT (tenant_id, name) DO NOTHING` |
 | `rotateWebhookSecret#1` | webhooks | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE webhooks SET previous_secret = CASE WHEN $1::bigint IS NULL THEN NULL ELSE secret END, previous_secret_expires_at = $1, secret = $2 WHERE id = $3 AND tenant_id = $4 RETURNING *` |
 | `listWebhooks#1` | webhooks | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM webhooks WHERE tenant_id = $1 ORDER BY created_at, id` |
@@ -392,7 +417,7 @@ Helpers that pass their caller's SQL on (their callers' statements are listed ab
 | `listDependencies#1` | job_dependencies | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT parent_id, on_failure FROM job_dependencies WHERE child_id = $1 AND tenant_id = $2 ORDER BY parent_id` |
 | `listDependencyJobs#1` | jobs, job_dependencies | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT d.on_failure AS edge_on_failure, p.* FROM job_dependencies d JOIN jobs p ON p.id = d.parent_id AND p.tenant_id = d.tenant_id WHERE d.child_id = $1 AND d.tenant_id = $5 AND ($2::text IS NULL OR d.parent_id > $2) AND (NOT $3 OR d.on_failure <> 'ignore' OR p.state NOT IN ('dead', 'cancelled')) ORDER BY d.parent_id LIMIT $4` |
 | `listDependentJobs#1` | jobs, job_dependencies | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT d.on_failure AS edge_on_failure, c.* FROM job_dependencies d JOIN jobs c ON c.id = d.child_id AND c.tenant_id = d.tenant_id WHERE d.parent_id = $1 AND d.tenant_id = $4 AND ($2::text IS NULL OR d.child_id < $2) ORDER BY d.child_id DESC LIMIT $3` |
-| `insertScheduleRow#1` | schedules | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO schedules (id, name, queue, job_name, payload, cron, timezone, enabled, overlap, next_run_at, last_run_at, last_job_id, created_at, updated_at, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)` |
+| `insertScheduleRow#1` | schedules | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO schedules (id, name, queue, job_name, payload, cron, timezone, enabled, overlap, next_run_at, last_run_at, last_job_id, created_at, updated_at, tenant_id, tags) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)` |
 | `updateSchedule#1` | schedules | **tenant**: tenant_id ← this.tenantId (bound) | `UPDATE schedules SET {? ‹SCHEDULE_COLUMNS[key]› = $‹params.length› } WHERE id = $‹params.length - 1› AND tenant_id = $‹params.length›` |
 | `fireSchedule#1` | schedules | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT overlap FROM schedules WHERE id = $1 AND enabled AND next_run_at = $2 AND cron = $3 AND timezone = $4 AND tenant_id = $5 FOR UPDATE` |
 | `fireSchedule#2` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT 1 FROM jobs WHERE schedule_id = $1 AND tenant_id = $2 AND state IN (‹UNFINISHED_STATES.map((s) => `'${s}'`).join(", ")›) LIMIT 1` |
@@ -408,5 +433,5 @@ Helpers that pass their caller's SQL on (their callers' statements are listed ab
 | `count#3` | schedules | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT count(*)::int AS n FROM (SELECT 1 FROM schedules WHERE tenant_id = $1 LIMIT $2) c` |
 | `count#4` | webhooks | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT count(*)::int AS n FROM (SELECT 1 FROM webhooks WHERE tenant_id = $1 LIMIT $2) c` |
 | `count#5` | api_tokens | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT count(*)::int AS n FROM (SELECT 1 FROM api_tokens WHERE tenant_id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $2) LIMIT $3) c` |
-| `writeAudit#1` | audit_log | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id) VALUES ($1, $2, $3, $4, $5, $6, $7)` |
+| `writeAudit#1` | audit_log | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id, details) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)` |
 | `listAudit#1` | audit_log | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM audit_log WHERE tenant_id = $1 AND id < $2 ORDER BY id DESC LIMIT $3` |

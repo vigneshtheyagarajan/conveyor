@@ -1,4 +1,4 @@
-export { Conveyor, MAX_DELAY_MS, MAX_DEPENDENCIES, MAX_FLOW_JOBS, MAX_RUN_AT, MAX_TIMEOUT_MS, type ConveyorOptions } from "./core/conveyor.js";
+export { Conveyor, MAX_DELAY_MS, MAX_DEPENDENCIES, MAX_FLOW_JOBS, MAX_RUN_AT, MAX_TIMEOUT_MS, type BulkExecution, type ConveyorOptions } from "./core/conveyor.js";
 export { flowStatus, planFlow, type FlowPlan, type PlannedEdge } from "./core/flow.js";
 export { loadConfig, DEFAULT_CONFIG, type ConveyorConfig } from "./core/config.js";
 export * from "./core/errors.js";
@@ -9,6 +9,11 @@ export * from "./core/types.js";
 export { Broker, type Lease, type FailOptions } from "./broker/broker.js";
 export { Maintenance, type EventLogCheck } from "./broker/maintenance.js";
 export type {
+  ApplyBulkParams,
+  BulkApplyResult,
+  BulkCandidates,
+  BulkPreview,
+  TagChangeResult,
   ConsumeResult,
   ConsumerWrites,
   EventConsumer,

@@ -205,7 +205,7 @@ describe.each(backends)("upgrading from schema version 9 (the last release) on $
       expect((await cli(["migrate", ...b.cli.args], b.cli.env)).code).toBe(0);
     } else {
       const status = await old.migrationStatus();
-      expect({ version: status.version, pending: status.pending.map((m) => m.version) }).toEqual({ version: 9, pending: [10, 11, 12] });
+      expect({ version: status.version, pending: status.pending.map((m) => m.version) }).toEqual({ version: 9, pending: [10, 11, 12, 13, 14, 15, 16, 17] });
       expect(await old.migrate()).toBe(SCHEMA_VERSION);
     }
     if (b.name !== "PGlite") await old.close();
@@ -220,13 +220,18 @@ describe.each(backends)("upgrading from schema version 9 (the last release) on $
     vi.unstubAllEnvs();
   });
 
-  it("migrate --status and --dry-run show the three new steps before anything is changed", () => {
+  it("migrate --status and --dry-run show the eight new steps before anything is changed", () => {
     if (!b.cli) return; // PGlite has no CLI; its pending steps are checked in beforeAll
-    expect(statusOut).toContain("schema version 9, this release: 12");
-    expect(statusOut).toMatch(/pending:\n\s+10 {2}token expiry and rotation, webhook secret rotation\s+[0-9a-f]{64}\n\s+11 {2}tenants\s+[0-9a-f]{64}\n\s+12 {2}event log\s+[0-9a-f]{64}/);
+    expect(statusOut).toContain("schema version 9, this release: 17");
+    expect(statusOut).toMatch(/pending:\n\s+10 {2}token expiry and rotation, webhook secret rotation\s+[0-9a-f]{64}\n\s+11 {2}tenants\s+[0-9a-f]{64}\n\s+12 {2}event log\s+[0-9a-f]{64}\n\s+13 {2}job tags\s+[0-9a-f]{64}\n\s+14 {2}job tag indexes\s+[0-9a-f]{64}\n\s+15 {2}schedule tags\s+[0-9a-f]{64}\n\s+16 {2}audit details\s+[0-9a-f]{64}\n\s+17 {2}webhook tag filters\s+[0-9a-f]{64}/);
     expect(dryRunOut).toMatch(/-- migration 10 \(token expiry and rotation, webhook secret rotation\), sha256 [0-9a-f]{64}/);
     expect(dryRunOut).toMatch(/-- migration 11 \(tenants\), sha256 [0-9a-f]{64}/);
     expect(dryRunOut).toMatch(/-- migration 12 \(event log\), sha256 [0-9a-f]{64}/);
+    expect(dryRunOut).toMatch(/-- migration 13 \(job tags\), sha256 [0-9a-f]{64}/);
+    expect(dryRunOut).toMatch(/-- migration 14 \(job tag indexes\), sha256 [0-9a-f]{64}/);
+    expect(dryRunOut).toMatch(/-- migration 15 \(schedule tags\), sha256 [0-9a-f]{64}/);
+    expect(dryRunOut).toMatch(/-- migration 16 \(audit details\), sha256 [0-9a-f]{64}/);
+    expect(dryRunOut).toMatch(/-- migration 17 \(webhook tag filters\), sha256 [0-9a-f]{64}/);
     for (const step of ["CREATE TABLE", "tenants", "system_tokens", "audit_log", "tenant_id", "max_unfinished_jobs"]) expect(dryRunOut).toContain(step);
   });
 
@@ -270,6 +275,8 @@ describe.each(backends)("upgrading from schema version 9 (the last release) on $
     expect((await conveyor.getFlow("flow-1")).outcome?.event).toBe("flow.completed");
     clock.advance(60_000);
     expect(await new Scheduler(conveyor).tick()).toHaveLength(1);
+    // The old webhook has no tag filter: it is sent every event it was sent before.
+    expect(await conveyor.store.getWebhook("hook-1")).toMatchObject({ events: ["*"], queues: [], tags: [], tagMatch: "all" });
     // The pending delivery resumes, as the default tenant's.
     expect((await upgraded.findPendingDeliveries(10)).map((d) => [d.id, d.tenantId])).toEqual([["del-1", "default"]]);
     // No quota applies: enqueueing in bulk is as before.

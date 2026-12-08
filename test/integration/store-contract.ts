@@ -6,15 +6,20 @@
 // backend-specific test may pin one order.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { Broker } from "../../src/broker/broker.js";
-import { Conveyor, MAX_DELAY_MS, MAX_RUN_AT, MAX_TIMEOUT_MS } from "../../src/core/conveyor.js";
-import { ConflictError, ValidationError } from "../../src/core/errors.js";
-import type { ApiToken, EnqueueRequest, FailurePolicy, Job, JobState, QueueSettings, Schedule, Webhook, WebhookDelivery } from "../../src/core/types.js";
+import { Conveyor, MAX_DELAY_MS, MAX_RUN_AT, MAX_TIMEOUT_MS, type BulkExecution } from "../../src/core/conveyor.js";
+import { ConflictError, NotFoundError, QuotaExceededError, ValidationError } from "../../src/core/errors.js";
+import type { ApiToken, EnqueueRequest, FailurePolicy, Job, JobFilter, JobState, QueueSettings, Schedule, Webhook, WebhookDelivery } from "../../src/core/types.js";
 import { isVisibleToDependent } from "../../src/core/dependencies.js";
-import { FAILURE_POLICIES, JOB_STATES } from "../../src/core/types.js";
+import { BULK_ACTIONS, FAILURE_POLICIES, JOB_STATES, LIBRARY_ACTOR, MAX_BULK_BATCH, MAX_FILTER_TAGS, MAX_TAG_LENGTH, MAX_TAGS, PREVIEW_COUNT_CAP, UNFINISHED_STATES, type AuditAction, type BulkAction, type BulkFilter } from "../../src/core/types.js";
 import { SCHEMA_VERSION, type ClaimParams, type Store, type TenantStore } from "../../src/storage/store.js";
 import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 import { ManualClock } from "../../src/util/clock.js";
 import type { StoreHarness, StoreSpec } from "../store-specs.js";
+import type { SQLInputValue } from "node:sqlite";
+import { PostgresStore } from "../../src/storage/postgres/postgres-store.js";
+import { SqliteStore } from "../../src/storage/sqlite-store.js";
+import { raw } from "../raw-sql.js";
+import { Scheduler } from "../../src/scheduler/scheduler.js";
 
 export type { StoreHarness, StoreSpec } from "../store-specs.js";
 
@@ -53,6 +58,7 @@ export function makeJob(over: Partial<Job> = {}): Job {
     flowKey: null,
     terminatedBy: null,
     traceparent: null,
+    tags: [],
     ...over,
   };
 }
@@ -89,6 +95,7 @@ export function makeSchedule(over: Partial<Schedule> = {}): Schedule {
     lastJobId: null,
     createdAt: T,
     updatedAt: T,
+    tags: [],
     ...over,
   };
 }
@@ -102,6 +109,8 @@ export function makeWebhook(over: Partial<Webhook> = {}): Webhook {
     secret: "whsec_x",
     events: ["*"],
     queues: [],
+    tags: [],
+    tagMatch: "all",
     enabled: true,
     createdAt: T,
     previousSecret: null,
@@ -2424,5 +2433,963 @@ export function describeStoreContract(spec: StoreSpec): void {
         expect(emitted).toEqual(["disk\uFFFDfull"]);
       });
     });
+
+    // Job tags (docs/tags.md): what is stored, what is read back, what is refused.
+    describe("tags", () => {
+      const TOO_MANY = Array.from({ length: MAX_TAGS + 1 }, (_, i) => `t${i}`);
+      let conveyor: Conveyor;
+      let broker: Broker;
+      const enqueue = (over: Partial<EnqueueRequest> = {}) => conveyor.enqueue({ queue: "q", name: "x", ...over });
+
+      beforeEach(() => {
+        conveyor = new Conveyor({ store: system, clock: new ManualClock(T) });
+        broker = new Broker(conveyor, { random: () => 0.5 });
+      });
+
+      it("gives a job enqueued without tags none, on every read path: omitted, empty and null are the same", async () => {
+        const jobs = [await enqueue(), await enqueue({ tags: [] }), await enqueue({ tags: null as never })];
+        for (const job of jobs) {
+          expect(job.tags).toEqual([]);
+          expect(await get(job.id)).toEqual(job);
+        }
+        expect((await store.listJobs({})).items.map((j) => j.tags)).toEqual([[], [], []]);
+        const lease = (await broker.claim(["q"], "w"))!;
+        expect(lease.job.tags).toEqual([]);
+        expect((await broker.complete(lease.job.id, lease.token, null)).tags).toEqual([]);
+      });
+
+      it("keeps a repeated tag once, in the order first given (tags are case-sensitive), and accepts the limits", async () => {
+        expect((await enqueue({ tags: ["b", "a", "b", "A", "a"] })).tags).toEqual(["b", "a", "A"]);
+        const most = Array.from({ length: MAX_TAGS }, (_, i) => `${i}`.padEnd(MAX_TAG_LENGTH, "x"));
+        // MAX_TAGS counts distinct tags.
+        expect((await enqueue({ tags: [...most, ...most] })).tags).toEqual(most);
+        expect((await enqueue({ tags: ["customer:42", "Spring_Sale-2026.v2"] })).tags).toEqual(["customer:42", "Spring_Sale-2026.v2"]);
+      });
+
+      it("stores a job's tags and returns them wherever the job is read", async () => {
+        const tags = ["customer:42", "spring-sale", "Acme"];
+        const job = await enqueue({ tags });
+        expect(job.tags).toEqual(tags);
+        expect(await get(job.id)).toEqual(job);
+        expect(await conveyor.getJob(job.id)).toEqual(job);
+        expect((await store.listJobs({})).items).toEqual([job]);
+        const lease = (await broker.claim(["q"], "w"))!;
+        expect(lease.job).toMatchObject({ id: job.id, state: "active", tags });
+        expect((await broker.complete(job.id, lease.token, null)).tags).toEqual(tags);
+        expect((await get(job.id)).tags).toEqual(tags);
+        // As Conveyor left them: repeats dropped, the limits kept.
+        const deduped = await enqueue({ tags: ["b", "a", "b"] });
+        const most = Array.from({ length: MAX_TAGS }, (_, i) => `${i}`.padEnd(MAX_TAG_LENGTH, "x"));
+        const full = await enqueue({ tags: most });
+        for (const j of [deduped, full]) expect(await get(j.id)).toEqual(j);
+      });
+
+      it("stores the tags of jobs handed to the store directly, on every insert path", async () => {
+        const one = makeJob({ tags: ["customer:42", "spring-sale"] });
+        await store.insertJob(one);
+        const batch = [makeJob({ tags: ["b"] }), makeJob()];
+        await store.insertJobs(batch, []);
+        const flowJob = { ...makeJob({ tags: ["flow"] }), flowId: "f1", flowKey: "k" };
+        await store.insertFlow({ id: "f1", jobs: [flowJob], dependencies: [], events: [] });
+        const schedule = makeSchedule({ nextRunAt: T });
+        await store.insertSchedule(schedule);
+        const fired = makeJob({ tags: ["nightly"], scheduleId: schedule.id });
+        await store.fireSchedule({ scheduleId: schedule.id, slot: T, cron: schedule.cron, timezone: schedule.timezone, nextRunAt: T + 60_000, now: T, job: fired });
+        for (const j of [one, ...batch, flowJob, fired]) expect(await get(j.id)).toEqual(j);
+      });
+
+      it("keeps a job's tags through failure and retry; a taken unique key gives back its holder, with the holder's tags", async () => {
+        const first = await enqueue({ uniqueKey: "k", tags: ["first"], maxAttempts: 1 });
+        expect(await enqueue({ uniqueKey: "k", tags: ["second"] })).toEqual(first);
+        const lease = (await broker.claim(["q"], "w"))!;
+        expect(await broker.fail(first.id, lease.token, "boom")).toMatchObject({ state: "dead", tags: ["first"] });
+        expect(await conveyor.retry(first.id)).toMatchObject({ state: "waiting", tags: ["first"] });
+        expect((await get(first.id)).tags).toEqual(["first"]);
+      });
+
+      it("keeps each flow job's own tags", async () => {
+        const flow = await conveyor.enqueueFlow({
+          jobs: [
+            { key: "a", queue: "q", name: "x", tags: ["campaign:spring"] },
+            { key: "b", queue: "q", name: "x", dependsOn: ["a"] },
+          ],
+        });
+        expect(flow.jobs.map((j) => [j.flowKey, j.tags])).toEqual([
+          ["a", ["campaign:spring"]],
+          ["b", []],
+        ]);
+      });
+
+      it.each<[string, unknown, string]>([
+        ["a string instead of an array", "customer:42", "tags must be an array of strings"],
+        ["a tag that isn't a string", ["ok", 42], "tags must be an array of strings"],
+        ["an empty tag", [""], `each tag must be 1-${MAX_TAG_LENGTH} characters, got 0`],
+        ["a tag that is too long", ["x".repeat(MAX_TAG_LENGTH + 1)], `each tag must be 1-${MAX_TAG_LENGTH} characters, got ${MAX_TAG_LENGTH + 1}`],
+        ["a space", ["spring sale"], 'invalid tag "spring sale"'],
+        ["a comma", ["a,b"], 'invalid tag "a,b"'],
+        ["a leading dash", ["-x"], 'invalid tag "-x"'],
+        ["a trailing newline", ["a\n"], 'invalid tag "a\\n"'],
+        ["a NUL character", ["a\0b"], 'invalid tag "a\\u0000b"'],
+        ["a letter outside ASCII", ["café"], 'invalid tag "café"'],
+        ["more distinct tags than MAX_TAGS", TOO_MANY, `a job can have at most ${MAX_TAGS} tags`],
+      ])("rejects %s with a ValidationError, storing nothing, on every enqueue path", async (_label, tags, message) => {
+        const request = { queue: "q", name: "x", tags: tags as string[] };
+        await expect(conveyor.enqueue(request)).rejects.toThrow(ValidationError);
+        await expect(conveyor.enqueue(request)).rejects.toThrow(message);
+        await expect(conveyor.enqueueBulk([{ queue: "q", name: "ok" }, request])).rejects.toThrow(message);
+        await expect(conveyor.enqueueFlow({ jobs: [{ key: "a", queue: "q", name: "ok" }, { key: "b", ...request }] })).rejects.toThrow(`job b: ${message}`);
+        expect((await store.listJobs({})).items).toEqual([]);
+      });
+
+      describe("listJobs: tag filters and a time range", () => {
+        /** Insert a job with these tags (and more fields) and return it. Ids grow with each call. */
+        const tagged = async (tags: string[], over: Partial<Job> = {}) => (await insert(makeJob({ tags, ...over })))[0]!;
+        const ids = (jobs: Job[]) => jobs.map((j) => j.id);
+        /** Newest first, as listJobs returns them. */
+        const newest = (...jobs: Job[]) => ids(jobs).sort().reverse();
+        const list = async (filter: JobFilter) => ids((await store.listJobs(filter)).items);
+        /** Every page of a filter, following nextCursor, with `between` run after each page (given the ids seen so far). */
+        async function pages(filter: JobFilter, between: (page: number, seen: string[]) => Promise<void> = async () => {}): Promise<string[][]> {
+          const out: string[][] = [];
+          let cursor: string | undefined;
+          do {
+            const page = await store.listJobs({ ...filter, cursor });
+            out.push(ids(page.items));
+            cursor = page.nextCursor ?? undefined;
+            await between(out.length, out.flat());
+          } while (cursor && out.length < 100);
+          return out;
+        }
+
+        it("all (the default): only jobs with every tag, newest first, whatever the tags' order", async () => {
+          const x = await tagged(["x"]);
+          const xy = await tagged(["x", "y"]);
+          const yx = await tagged(["y", "x"]);
+          const y = await tagged(["y"]);
+          const late = await tagged(["a", "b", "c", "d", "e", "f", "g", "h", "y", "x"]);
+          await tagged([]);
+          expect(await list({ tags: ["x"] })).toEqual(newest(x, xy, yx, late));
+          expect(await list({ tags: ["x", "y"] })).toEqual(newest(xy, yx, late));
+          expect(await list({ tags: ["y", "x"], tagMatch: "all" })).toEqual(newest(xy, yx, late));
+          expect(await list({ tags: ["y"] })).toEqual(newest(xy, yx, y, late));
+          expect(await list({ tags: ["x", "nosuch"] })).toEqual([]);
+          expect(await list({ tags: ["nosuch"] })).toEqual([]);
+        });
+
+        it("any: jobs with at least one of the tags, each once, newest first", async () => {
+          const x = await tagged(["x"]);
+          const xy = await tagged(["x", "y"]);
+          const yx = await tagged(["y", "x"]);
+          const y = await tagged(["y"]);
+          const z = await tagged(["z"]);
+          await tagged([]);
+          expect(await list({ tags: ["x", "y"], tagMatch: "any" })).toEqual(newest(x, xy, yx, y));
+          expect(await list({ tags: ["y", "x"], tagMatch: "any" })).toEqual(newest(x, xy, yx, y));
+          expect(await list({ tags: ["nosuch", "z", "x"], tagMatch: "any" })).toEqual(newest(x, xy, yx, z));
+          expect(await list({ tags: ["x"], tagMatch: "any" })).toEqual(newest(x, xy, yx));
+          expect(await list({ tags: ["nosuch"], tagMatch: "any" })).toEqual([]);
+        });
+
+        it("finds a tag in any of a job's ten slots, in both modes", async () => {
+          const filler = Array.from({ length: MAX_TAGS }, (_, i) => `f${i}`);
+          const jobs: Job[] = [];
+          for (let k = 0; k < MAX_TAGS; k++) jobs.push(await tagged(filler.map((f, i) => (i === k ? "needle" : f))));
+          expect(await list({ tags: ["needle"] })).toEqual(newest(...jobs));
+          expect(await list({ tags: ["nosuch", "needle"], tagMatch: "any" })).toEqual(newest(...jobs));
+          // With another tag that every one of them has, in each mode.
+          expect(await list({ tags: ["needle", "f0"] })).toEqual(newest(...jobs.slice(1)));
+          expect(await list({ tags: ["f0", "needle"], tagMatch: "any" })).toEqual(newest(...jobs));
+        });
+
+        it("matches tags exactly: case-sensitive, no prefixes or parts of a tag", async () => {
+          const lower = await tagged(["acme"]);
+          const upper = await tagged(["Acme"]);
+          const prefixed = await tagged(["acme:1"]);
+          await tagged(["xacme"]);
+          const both = await tagged(["acme:1", "acme"]);
+          expect(await list({ tags: ["acme"] })).toEqual(newest(lower, both));
+          expect(await list({ tags: ["Acme"] })).toEqual(newest(upper));
+          expect(await list({ tags: ["acme", "acme:1"] })).toEqual(newest(both));
+          expect(await list({ tags: ["acme:1", "acme"], tagMatch: "any" })).toEqual(newest(lower, prefixed, both));
+          expect(await list({ tags: ["acm"] })).toEqual([]);
+        });
+
+        it("combines the tag filter with queue, state, name, schedule and the time range (from inclusive, before exclusive)", async () => {
+          const at = (n: number) => T + n * 10;
+          const a = await tagged(["t"], { queue: "q1", createdAt: at(1) });
+          const b = await tagged(["t"], { queue: "q2", createdAt: at(2) });
+          const c = await tagged(["t"], { queue: "q2", state: "delayed", createdAt: at(3) });
+          const d = await tagged(["t", "u"], { queue: "q2", createdAt: at(4), name: "special" });
+          const e = await tagged(["t"], { queue: "q2", createdAt: at(5), scheduleId: "s1" });
+          const onlyU = await tagged(["u"], { queue: "q2", createdAt: at(3) });
+          await tagged([], { queue: "q2", createdAt: at(3) });
+          expect(await list({ tags: ["t"], queue: "q2" })).toEqual(newest(b, c, d, e));
+          expect(await list({ tags: ["t"], state: "waiting" })).toEqual(newest(a, b, d, e));
+          expect(await list({ tags: ["t"], queue: "q2", state: "waiting" })).toEqual(newest(b, d, e));
+          expect(await list({ tags: ["t"], name: "special" })).toEqual(newest(d));
+          expect(await list({ tags: ["t"], scheduleId: "s1" })).toEqual(newest(e));
+          expect(await list({ tags: ["t"], createdFrom: at(2), createdBefore: at(4) })).toEqual(newest(b, c));
+          expect(await list({ tags: ["t"], createdFrom: at(4) })).toEqual(newest(d, e));
+          expect(await list({ tags: ["t"], createdBefore: at(2) })).toEqual(newest(a));
+          expect(await list({ tags: ["t"], queue: "q2", state: "waiting", createdFrom: at(2), createdBefore: at(5) })).toEqual(newest(b, d));
+          expect(await list({ tags: ["t", "u"], queue: "q2", createdFrom: at(3) })).toEqual(newest(d));
+          expect(await list({ tags: ["u", "t"], tagMatch: "any", queue: "q2", state: "waiting", createdFrom: at(3), createdBefore: at(5) })).toEqual(newest(d, onlyU));
+          // The time range without tags.
+          expect(await list({ createdFrom: at(2), createdBefore: at(3) })).toEqual(newest(b));
+          expect(await list({ queue: "q1", createdFrom: at(1), createdBefore: at(2) })).toEqual(newest(a));
+        });
+
+        it.each<[string, JobFilter]>([
+          ["all", { tags: ["t", "u"] }],
+          ["any", { tags: ["u", "t"], tagMatch: "any" }],
+          ["no tags", {}],
+        ])("pages through %s with a cursor: every job once, newest first", async (_label, filter) => {
+          const all: Job[] = [];
+          for (let i = 0; i < 23; i++) {
+            all.push(await tagged(i % 3 === 0 ? ["u"] : i % 3 === 1 ? ["t", "v"] : ["v", "u", "t"]));
+            all.push(await tagged(["v"]));
+          }
+          const matches = (j: Job) =>
+            !filter.tags ? true : filter.tagMatch === "any" ? filter.tags.some((t) => j.tags.includes(t)) : filter.tags.every((t) => j.tags.includes(t));
+          const expected = newest(...all.filter(matches));
+          const got = await pages({ ...filter, limit: 5 });
+          expect(got.flat()).toEqual(expected);
+          expect(got.map((p) => p.length)).toEqual([...Array(Math.floor(expected.length / 5)).fill(5), ...(expected.length % 5 ? [expected.length % 5] : [])]);
+        });
+
+        it.each<[string, JobFilter]>([
+          ["all", { tags: ["t", "u"] }],
+          ["any", { tags: ["u", "t"], tagMatch: "any" }],
+          ["all, waiting only", { tags: ["t"], state: "waiting" }],
+        ])("pages through %s while jobs are added, changed and deleted between pages: no job twice, none skipped that matched throughout", async (_label, filter) => {
+          const jobs: Job[] = [];
+          for (let i = 0; i < 20; i++) jobs.push(await tagged(i % 2 ? ["t", "u"] : ["u", "t", "w"]));
+          const byAge = newest(...jobs); // newest first: the order pages go in
+          const deleted = new Set<string>();
+          const changed = new Set<string>();
+          const added: string[] = [];
+          const got = await pages({ ...filter, limit: 4 }, async (page, seen) => {
+            if (page > 3) return;
+            // Newer jobs (their ids are above every cursor): on no later page.
+            for (let i = 0; i < 2; i++) added.push((await tagged(["t", "u"])).id);
+            // Of the jobs not reached yet, one is cancelled and deleted by retention (cancelled
+            // before the cutoff), one only cancelled (after it: kept, but no longer waiting); of
+            // those already seen, one is deleted.
+            const unseen = byAge.filter((id) => id < seen.at(-1)! && !deleted.has(id) && !changed.has(id));
+            const [gone, cancelled] = [unseen[1]!, unseen[2]!];
+            const earlier = seen.find((id) => !deleted.has(id) && !changed.has(id) && !added.includes(id))!;
+            for (const id of [gone, earlier]) {
+              await store.cancelJob(id, T - 100);
+              deleted.add(id);
+            }
+            await store.cancelJob(cancelled, T + 1000);
+            changed.add(cancelled);
+            expect(await system.deleteFinishedBefore(T, 100)).toBe(2);
+          });
+          const flat = got.flat();
+          expect(new Set(flat).size, "no job twice").toBe(flat.length);
+          expect([...flat].sort().reverse(), "newest first, page after page").toEqual(flat);
+          expect(flat.filter((id) => added.includes(id)), "added after the first page").toEqual([]);
+          const matchedThroughout = byAge.filter((id) => !deleted.has(id) && !(filter.state && changed.has(id)));
+          for (const id of matchedThroughout) expect(flat, `job ${id} skipped`).toContain(id);
+          // The rest: a deleted job only on a page read before it was deleted; a cancelled job only if the filter doesn't exclude it.
+          for (const id of flat.filter((i) => !matchedThroughout.includes(i))) expect(deleted.has(id) || !filter.state, `job ${id} returned`).toBe(true);
+        });
+
+        it.each<[string, Record<string, unknown>, string]>([
+          ["tags that aren't an array", { tags: "customer:42" }, "tags must be an array of strings"],
+          ["a tag that isn't a string", { tags: ["ok", 1] }, "tags must be an array of strings"],
+          ["an empty tag", { tags: [""] }, `each tag must be 1-${MAX_TAG_LENGTH} characters, got 0`],
+          ["a tag no job can have", { tags: ["spring sale"] }, 'invalid tag "spring sale": use A-Z a-z 0-9 _ . : -, starting with a letter or digit'],
+          ["more distinct tags than MAX_FILTER_TAGS", { tags: ["a", "b", "c", "d", "e", "f"], tagMatch: "any" }, `a tag filter can name at most ${MAX_FILTER_TAGS} tags`],
+          ["an unknown tagMatch", { tags: ["a"], tagMatch: "every" }, 'tagMatch must be "all" or "any"'],
+          ["a time that isn't a whole number of ms", { createdFrom: T + 0.5 }, "createdFrom must be a whole number of milliseconds since the epoch"],
+          ["a negative time", { createdBefore: -1 }, "createdBefore must be a whole number of milliseconds since the epoch"],
+          ["a time as a date string", { createdFrom: "2026-01-05" }, "createdFrom must be a whole number of milliseconds since the epoch"],
+          ["an empty time range", { createdFrom: T, createdBefore: T }, "createdFrom must be before createdBefore"],
+        ])("listJobs refuses %s with a ValidationError, through the store and Conveyor", async (_label, filter, message) => {
+          await tagged(["a"]);
+          for (const call of [() => store.listJobs(filter as JobFilter), () => conveyor.listJobs(filter as JobFilter)]) {
+            const err = await call().then(() => undefined, (e: unknown) => e);
+            expect(err).toBeInstanceOf(ValidationError);
+            expect((err as Error).message).toBe(message);
+          }
+        });
+
+        it("listJobs takes MAX_FILTER_TAGS distinct tags (repeats count once); an empty tag list is no tag condition", async () => {
+          const j = await tagged(["t4"]);
+          const untagged = await tagged([]);
+          const most = ["t0", "t1", "t2", "t3", "t4"];
+          expect(most).toHaveLength(MAX_FILTER_TAGS);
+          expect(await list({ tags: most, tagMatch: "any" })).toEqual([j.id]);
+          expect(await list({ tags: [...most, ...most], tagMatch: "any" })).toEqual([j.id]);
+          expect(await list({ tags: [] })).toEqual(newest(j, untagged));
+          expect(await list({ tags: [], tagMatch: "any" })).toEqual(newest(j, untagged));
+        });
+
+        it("reads the tag slots' indexes, newest first and cut at the page, instead of scanning the tenant's jobs", async () => {
+          const many = Array.from({ length: 400 }, () => makeJob({ tags: ["common"] }));
+          for (let i = 0; i < many.length; i += 100) await store.insertJobs(many.slice(i, i + 100), []);
+          await insert(makeJob({ tags: ["rare", "common"] }), makeJob({ tags: ["common", "rare"] }));
+          await raw(system, "ANALYZE {jobs}");
+          for (const filter of [{ tags: ["rare"] }, { tags: ["rare", "common"] }, { tags: ["common", "rare"], tagMatch: "any" as const }]) {
+            const { sql, params } = await captureSql(system, () => store.listJobs({ ...filter, limit: 10 }));
+            const plan = await explain(system, sql, params);
+            // Each slot's index is searched for the tag (not a scan of the tenant's jobs that
+            // tests each row's tags).
+            for (let k = 0; k < MAX_TAGS; k++) {
+              const slot =
+                spec.backend === "sqlite"
+                  ? new RegExp(`SEARCH jobs USING (COVERING )?INDEX idx_jobs_tag_${k} \\(tenant_id=\\? AND <expr>=\\?`)
+                  : new RegExp(`(Index Scan (Backward )?using|Bitmap Index Scan on) idx_jobs_tag_${k} `);
+              expect(plan, `slot ${k} of ${JSON.stringify(filter)}`).toMatch(slot);
+            }
+            if (spec.backend === "sqlite") {
+              // And the page's rows are read by id.
+              expect(plan).not.toMatch(/SCAN jobs\b/);
+            } else {
+              // Every condition on a slot is an index condition (rechecked on the rows of a bitmap
+              // scan), never a filter over rows read another way. (How the page's few rows are then
+              // read is the planner's choice: on a table this small, one pass over it can be cheaper
+              // than a lookup per id.)
+              expect(plan.split("\n").filter((l) => /->> \d+\) = /.test(l) && !/(Index|Recheck) Cond:/.test(l))).toEqual([]);
+            }
+          }
+          expect((await store.listJobs({ tags: ["rare"] })).items).toHaveLength(2);
+        });
+      });
+
+      describe("changing an existing job's tags", () => {
+        const AUDIT = (action: "job.tag" | "job.untag", targetId: string, at = T + 5) => ({ actor: { kind: "cli" as const, tokenId: null, requestId: null }, action, targetId, at });
+        const history = async (id: string) => (await store.listJobEvents(id)).map((e) => [e.type, e.data]);
+        const auditLog = async () => (await store.listAudit({ limit: 100 })).items.map((e) => [e.action, e.targetId, e.actor.kind]);
+        const ids = async (filter: JobFilter) => (await store.listJobs(filter)).items.map((j) => j.id);
+
+        it("adds and removes tags on a job in any state, touching nothing else (not its state, lease or updatedAt)", async () => {
+          const states: Partial<Job>[] = [
+            { state: "waiting" },
+            { state: "delayed", runAt: T + 60_000 },
+            { state: "blocked" },
+            { state: "active", leaseToken: "tok", leaseExpiresAt: T + 1000, workerId: "w", attempts: 1, startedAt: T },
+            { state: "completed", finishedAt: T, result: { ok: true } },
+            { state: "dead", finishedAt: T, lastError: "boom", attempts: 3 },
+            { state: "cancelled", finishedAt: T },
+          ];
+          for (const over of states) {
+            const [job] = await insert(makeJob({ ...over, tags: ["a"] }));
+            const added = await store.addJobTags(job!.id, ["b", "c", "b"], T + 5);
+            expect(added).toMatchObject({ job: { ...job, tags: ["a", "b", "c"] }, added: ["b", "c"], removed: [] });
+            const removed = await store.removeJobTags(job!.id, ["a", "c"], T + 6);
+            expect(removed).toMatchObject({ job: { ...job, tags: ["b"] }, added: [], removed: ["a", "c"] });
+            expect(await get(job!.id)).toEqual({ ...job, tags: ["b"] });
+          }
+        });
+
+        it("adding a tag the job has, or removing one it hasn't, changes nothing and records nothing", async () => {
+          const [job] = await insert(makeJob({ tags: ["a", "b"] }));
+          const before = await history(job!.id);
+          const again = await store.addJobTags(job!.id, ["b", "a"], T + 5, AUDIT("job.tag", job!.id));
+          expect(again).toEqual({ job, added: [], removed: [], events: [] });
+          expect(await store.removeJobTags(job!.id, ["x", "y"], T + 5, AUDIT("job.untag", job!.id))).toEqual({ job, added: [], removed: [], events: [] });
+          expect(await store.addJobTags(job!.id, [], T + 5)).toEqual({ job, added: [], removed: [], events: [] });
+          expect(await get(job!.id)).toEqual(job);
+          expect(await history(job!.id)).toEqual(before);
+          expect(await auditLog()).toEqual([]);
+        });
+
+        it("records a change: its history row, a job.tags_changed event and the audit entry (who, which job)", async () => {
+          const [job] = await insert(makeJob({ state: "completed", finishedAt: T, tags: ["a"] }));
+          const res = (await store.addJobTags(job!.id, ["b"], T + 5, AUDIT("job.tag", job!.id)))!;
+          expect(res.events.map((e) => [e.type, e.tenantId, (e as { added?: string[] }).added, (e as { removed?: string[] }).removed, e.at])).toEqual([
+            ["job.tags_changed", DEFAULT_TENANT, ["b"], [], T + 5],
+          ]);
+          await store.removeJobTags(job!.id, ["a"], T + 6, AUDIT("job.untag", job!.id, T + 6));
+          expect((await history(job!.id)).slice(-2)).toEqual([
+            ["tags_changed", { added: ["b"], removed: [] }],
+            ["tags_changed", { added: [], removed: ["a"] }],
+          ]);
+          expect(await auditLog()).toEqual([
+            ["job.untag", job!.id, "cli"],
+            ["job.tag", job!.id, "cli"],
+          ]);
+          await system.sequenceEvents(1000);
+          const logged = (await store.listEvents()).filter((e) => e.type === "job.tags_changed");
+          expect(logged.map((e) => [e.jobId, (e.data as { added: string[] }).added, (e.data as { removed: string[] }).removed, (e.data as unknown as { job: Job }).job.tags])).toEqual([
+            [job!.id, ["b"], [], ["a", "b"]],
+            [job!.id, [], ["a"], ["b"]],
+          ]);
+        });
+
+        it("a tag filter sees a change at once, whichever slot the tags move to", async () => {
+          const [j] = await insert(makeJob({ tags: ["a", "b", "c"] }));
+          const [other] = await insert(makeJob({ tags: ["b"] }));
+          expect(await ids({ tags: ["d"] })).toEqual([]);
+          await store.addJobTags(j!.id, ["d"], T + 5); // slot 3
+          expect(await ids({ tags: ["d"] })).toEqual([j!.id]);
+          await store.removeJobTags(j!.id, ["a"], T + 6); // b, c and d each move down a slot
+          expect(await ids({ tags: ["a"] })).toEqual([]);
+          expect(await ids({ tags: ["b"] })).toEqual([other!.id, j!.id]);
+          expect(await ids({ tags: ["d", "c", "b"] })).toEqual([j!.id]);
+          expect(await ids({ tags: ["a", "d"], tagMatch: "any" })).toEqual([j!.id]);
+          await store.removeJobTags(j!.id, ["b", "c", "d"], T + 7);
+          expect(await ids({ tags: ["b", "c", "d"], tagMatch: "any" })).toEqual([other!.id]);
+          expect((await get(j!.id)).tags).toEqual([]);
+        });
+
+        it("refuses tags that break the rules, or a result over MAX_TAGS, with a ValidationError, changing nothing", async () => {
+          const nine = Array.from({ length: MAX_TAGS - 1 }, (_, i) => `t${i}`);
+          const [job] = await insert(makeJob({ tags: nine }));
+          const before = await history(job!.id);
+          const refusals: [() => Promise<unknown>, string][] = [
+            [() => store.addJobTags(job!.id, ["bad tag"], T + 5), `job ${job!.id}: invalid tag "bad tag"`],
+            [() => store.removeJobTags(job!.id, [""], T + 5), `job ${job!.id}: each tag must be 1-${MAX_TAG_LENGTH} characters, got 0`],
+            [() => store.addJobTags(job!.id, "t9" as never, T + 5), `job ${job!.id}: tags must be an array of strings`],
+            [() => store.addJobTags(job!.id, Array.from({ length: MAX_TAGS + 1 }, (_, i) => `n${i}`), T + 5), `job ${job!.id}: a job can have at most ${MAX_TAGS} tags`],
+            [() => store.addJobTags(job!.id, ["x", "y"], T + 5), `job ${job!.id}: a job can have at most ${MAX_TAGS} tags (it has ${MAX_TAGS - 1}, and 2 would be added)`],
+          ];
+          for (const [attempt, message] of refusals) {
+            const err = await attempt().then(() => undefined, (e: unknown) => e);
+            expect(err).toBeInstanceOf(ValidationError);
+            expect((err as Error).message).toContain(message);
+          }
+          // Exactly MAX_TAGS is fine, and removing makes room in the same job.
+          expect((await store.addJobTags(job!.id, ["x"], T + 5))?.job.tags).toEqual([...nine, "x"]);
+          expect(await get(job!.id)).toMatchObject({ tags: [...nine, "x"] });
+          expect((await history(job!.id)).slice(before.length)).toEqual([["tags_changed", { added: ["x"], removed: [] }]]);
+        });
+
+        it("gives undefined for a job that doesn't exist (but refuses invalid tags even then)", async () => {
+          expect(await store.addJobTags("nope", ["a"], T)).toBeUndefined();
+          expect(await store.removeJobTags("nope", ["a"], T)).toBeUndefined();
+          await expect(store.addJobTags("nope", ["bad tag"], T)).rejects.toThrow(ValidationError);
+          expect(await auditLog()).toEqual([]);
+        });
+
+        it("leaves a blocked job's updatedAt alone, so its time blocked still counts from when it became blocked", async () => {
+          const [parent] = await insert(makeJob({ state: "active", leaseToken: "tok" }));
+          const kid = makeJob({ state: "blocked", updatedAt: T });
+          await store.insertJobs([kid], [], [{ childId: kid.id, parentId: parent!.id, onFailure: "fail" }]);
+          await store.addJobTags(kid.id, ["later"], T + 5000);
+          const done = await store.completeJob(parent!.id, "tok", null, T + 9000);
+          expect(done!.dependents).toMatchObject([{ job: { id: kid.id, state: "waiting", tags: ["later"] }, from: "blocked", blockedMs: 9000 }]);
+        });
+
+        it("concurrent changes of one job's tags: none is lost", async () => {
+          const [job] = await insert(makeJob({ tags: ["x", "keep"] }));
+          await Promise.all([
+            store.addJobTags(job!.id, ["a"], T + 1),
+            store.addJobTags(job!.id, ["b"], T + 2),
+            store.removeJobTags(job!.id, ["x"], T + 3),
+            store.addJobTags(job!.id, ["c", "a"], T + 4),
+          ]);
+          expect([...(await get(job!.id)).tags].sort()).toEqual(["a", "b", "c", "keep"]);
+          expect((await history(job!.id)).filter(([type]) => type === "tags_changed")).toHaveLength(4);
+        });
+
+        it("through Conveyor: addTags and removeTags publish the event, audit the actor, and refuse a missing job", async () => {
+          const job = await enqueue({ tags: ["a"] });
+          const seen: [string, string[], string[], string[]][] = [];
+          conveyor.events.on("job.tags_changed", (j, added, removed) => seen.push([j.id, j.tags, added, removed]));
+          expect((await conveyor.addTags(job.id, ["b", "a"])).tags).toEqual(["a", "b"]);
+          expect((await conveyor.addTags(job.id, ["b"])).tags).toEqual(["a", "b"]);
+          const actor = { kind: "tenant" as const, tokenId: "tok-1", requestId: "req-1" };
+          expect((await conveyor.removeTags(job.id, ["a", "zzz"], actor)).tags).toEqual(["b"]);
+          expect(seen).toEqual([
+            [job.id, ["a", "b"], ["b"], []],
+            [job.id, ["b"], [], ["a"]],
+          ]);
+          const audit = (await store.listAudit({ limit: 10 })).items;
+          expect(audit.map((e) => [e.action, e.targetId, e.actor, e.requestId])).toEqual([
+            ["job.untag", job.id, { kind: "tenant", tokenId: "tok-1" }, "req-1"],
+            ["job.tag", job.id, { kind: "library", tokenId: null }, null],
+          ]);
+          await expect(conveyor.addTags("nope", ["a"])).rejects.toThrow(new NotFoundError("job nope not found"));
+          await expect(conveyor.removeTags(job.id, ["no good"])).rejects.toThrow(ValidationError);
+        });
+      });
+
+      describe("tags on every path that creates a job", () => {
+        it("a schedule gives its jobs its tags: each fire and each manual run, and new tags after an update", async () => {
+          const scheduler = new Scheduler(conveyor);
+          const sched = await scheduler.create({ name: "nightly", queue: "q", jobName: "report", cron: "* * * * *", tags: ["nightly", "report", "nightly"] });
+          expect(sched.tags).toEqual(["nightly", "report"]);
+          expect((await scheduler.get(sched.id)).tags).toEqual(["nightly", "report"]);
+          const clock = conveyor.clock as ManualClock;
+          clock.advance(sched.nextRunAt - clock.now());
+          const [fired] = await scheduler.tick();
+          expect((await get(fired!)).tags).toEqual(["nightly", "report"]);
+          expect((await get(await scheduler.trigger(sched.id))).tags).toEqual(["nightly", "report"]);
+          await scheduler.update(sched.id, { tags: ["weekly"] });
+          expect((await scheduler.get(sched.id)).tags).toEqual(["weekly"]);
+          await scheduler.update(sched.id, { cron: "*/2 * * * *" }); // tags not given: kept
+          expect((await get(await scheduler.trigger(sched.id))).tags).toEqual(["weekly"]);
+          expect((await store.listJobs({ tags: ["nightly"] })).items).toHaveLength(2);
+          expect((await store.listJobs({ tags: ["weekly"] })).items).toHaveLength(1);
+          const untagged = await scheduler.create({ name: "plain", queue: "q", jobName: "x", cron: "* * * * *" });
+          expect(untagged.tags).toEqual([]);
+          expect((await get(await scheduler.trigger(untagged.id))).tags).toEqual([]);
+        });
+
+        it("a schedule's tags follow the job rules: refused by the Scheduler and by the store, changing nothing", async () => {
+          const scheduler = new Scheduler(conveyor);
+          await expect(scheduler.create({ name: "s", queue: "q", jobName: "x", cron: "* * * * *", tags: ["bad tag"] })).rejects.toThrow('invalid tag "bad tag"');
+          const ok = await scheduler.create({ name: "s", queue: "q", jobName: "x", cron: "* * * * *", tags: ["a"] });
+          await expect(scheduler.update(ok.id, { tags: Array.from({ length: MAX_TAGS + 1 }, (_, i) => `t${i}`) })).rejects.toThrow(`a job can have at most ${MAX_TAGS} tags`);
+          expect((await scheduler.get(ok.id)).tags).toEqual(["a"]);
+          await expect(store.insertSchedule(makeSchedule({ tags: ["a", "a"] }))).rejects.toThrow(/^schedule sched-\d+: tags must not repeat a tag$/);
+          await expect(store.updateSchedule(ok.id, { tags: ["no good"], updatedAt: T })).rejects.toThrow(`schedule ${ok.id}: invalid tag "no good"`);
+          expect((await store.getSchedule(ok.id))?.tags).toEqual(["a"]);
+          expect((await store.listSchedules()).map((x) => x.name)).toEqual(["s"]);
+        });
+
+        it("a batch gives each job its own tags, and stores none of them if one is invalid", async () => {
+          const jobs = await conveyor.enqueueBulk([
+            { queue: "q", name: "a", tags: ["customer:1"] },
+            { queue: "q", name: "b" },
+            { queue: "q", name: "c", tags: ["customer:2", "customer:1"] },
+          ]);
+          expect(jobs.map((j) => j.tags)).toEqual([["customer:1"], [], ["customer:2", "customer:1"]]);
+          for (const j of jobs) expect(await get(j.id)).toEqual(j);
+          expect((await store.listJobs({ tags: ["customer:1"] })).items.map((j) => j.name)).toEqual(["c", "a"]);
+          await expect(conveyor.enqueueBulk([{ queue: "q", name: "d", tags: ["ok"] }, { queue: "q", name: "e", tags: ["not ok"] }])).rejects.toThrow(ValidationError);
+          expect((await store.listJobs({ tags: ["ok"] })).items).toEqual([]);
+        });
+
+        it("retention leaves nothing of a deleted job's tags: no index entry in any slot, nothing a filter finds", async () => {
+          const ten = Array.from({ length: MAX_TAGS }, (_, i) => `s${i}`);
+          const gone = [makeJob({ state: "completed", finishedAt: T - 10, tags: ten }), makeJob({ state: "cancelled", finishedAt: T - 10, tags: ["s0", "x"] })];
+          const [kept] = await insert(makeJob({ tags: ["s0", "x"] }), ...gone);
+          // One more changed before it is deleted: its old and new tags must both be gone.
+          const [changed] = await insert(makeJob({ state: "completed", finishedAt: T - 10, tags: ["old"] }));
+          await store.addJobTags(changed!.id, ["new"], T - 5);
+          expect(await tagIndexEntries(system)).toEqual([4, 4, 1, 1, 1, 1, 1, 1, 1, 1]);
+          expect(await system.deleteFinishedBefore(T, 100)).toBe(3);
+          expect(await tagIndexEntries(system)).toEqual([1, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+          for (const tag of [...ten, "x", "old", "new"]) {
+            expect((await store.listJobs({ tags: [tag] })).items.map((j) => j.id), tag).toEqual(["s0", "x"].includes(tag) ? [kept!.id] : []);
+          }
+          expect((await store.listJobs({ tags: ["s9", "old", "new", "s0", "x"], tagMatch: "any" })).items.map((j) => j.id)).toEqual([kept!.id]);
+        });
+      });
+
+      describe("bulk actions", () => {
+        const ids = (jobs: { id: string }[]) => jobs.map((j) => j.id);
+        const newest = (...jobs: { id: string }[]) => ids(jobs).sort().reverse();
+        const bulkAudits = async () => (await store.listAudit({ limit: 100 })).items.filter((e) => e.action.startsWith("jobs.bulk_"));
+        const running = (over: Partial<Job> = {}) => makeJob({ state: "active", leaseToken: `tok-${seq}`, leaseExpiresAt: T + 60_000, workerId: "w", attempts: 1, startedAt: T, ...over });
+        /** Every batch of a bulk action until no more: the calls' results. */
+        async function drain(action: BulkAction, filter: BulkFilter, limit: number) {
+          const calls: BulkExecution[] = [];
+          let cursor: string | undefined;
+          do {
+            const res = await conveyor.bulk(action, filter, { limit, cursor });
+            calls.push(res);
+            cursor = res.cursor;
+            if (!res.more) break;
+          } while (calls.length < 100);
+          return calls;
+        }
+        const states = async (...jobs: Job[]) => Promise.all(jobs.map(async (j) => (await store.getJob(j.id))?.state ?? "deleted"));
+
+        it("preview counts the jobs a filter matches (those an action applies to), up to a cap, with the newest as a sample; it changes nothing", async () => {
+          const [w1, w2, active, done, dead, cancelled] = await insert(
+            makeJob({ tags: ["t"] }),
+            makeJob({ tags: ["t"], queue: "other" }),
+            running({ tags: ["t"] }),
+            makeJob({ tags: ["t"], state: "completed", finishedAt: T }),
+            makeJob({ tags: ["t"], state: "dead", finishedAt: T }),
+            makeJob({ tags: ["t"], state: "cancelled", finishedAt: T }),
+          );
+          await insert(makeJob({ tags: ["u"] }), makeJob());
+          const before = (await store.listJobs({ limit: 500 })).items;
+          const preview = await conveyor.previewBulk({ tags: ["t"] });
+          expect(preview).toMatchObject({ count: 6, more: false, cap: PREVIEW_COUNT_CAP });
+          expect(ids(preview.sample)).toEqual(newest(w1!, w2!, active!, done!, dead!, cancelled!));
+          expect((await conveyor.previewBulk({ tags: ["t"] }, { action: "cancel" })).count).toBe(3);
+          expect(ids((await conveyor.previewBulk({ tags: ["t"] }, { action: "retry", sample: 1 })).sample)).toEqual([cancelled!.id]);
+          expect((await conveyor.previewBulk({ tags: ["t"] }, { action: "delete" })).count).toBe(3);
+          expect((await conveyor.previewBulk({ tags: ["t"], state: "waiting" }, { action: "retry" })).count).toBe(0);
+          expect((await conveyor.previewBulk({ tags: ["t"], queue: "other" }, { action: "cancel" })).count).toBe(1);
+          // Past the cap: "more than" the cap, without counting the rest.
+          expect(await store.previewBulk(null, { tags: ["t"] }, { cap: 4, sample: 0 })).toEqual({ count: 4, more: true, sample: [] });
+          expect(await store.previewBulk("cancel", { tags: ["t"] }, { cap: 3, sample: 0 })).toEqual({ count: 3, more: false, sample: [] });
+          expect((await store.listJobs({ limit: 500 })).items).toEqual(before);
+          expect(await bulkAudits()).toEqual([]);
+        });
+
+        it.each<[string, (at: number) => BulkFilter]>([
+          ["queue", () => ({ queue: "pick" })],
+          ["state", () => ({ state: "delayed" })],
+          ["name", () => ({ name: "pick" })],
+          ["schedule", () => ({ scheduleId: "s-pick" })],
+          ["all tags", () => ({ tags: ["a", "b"] })],
+          ["any tag", () => ({ tags: ["b", "c"], tagMatch: "any" })],
+          ["time range", (at) => ({ createdFrom: at, createdBefore: at + 2 })],
+          ["several at once", (at) => ({ queue: "pick", tags: ["a"], createdFrom: at })],
+        ])("cancel acts on exactly the unfinished jobs listing finds with the filter: %s", async (_label, make) => {
+          const at = T + 100;
+          const jobs = await insert(
+            makeJob({ queue: "pick", tags: ["a", "b"], createdAt: at }),
+            makeJob({ name: "pick", state: "delayed", runAt: T + 60_000, tags: ["c"], createdAt: at + 1 }),
+            makeJob({ scheduleId: "s-pick", tags: ["a"], createdAt: at + 2 }),
+            makeJob({ queue: "pick", tags: ["a"], state: "completed", finishedAt: T, createdAt: at }),
+            running({ queue: "pick", tags: ["b"], createdAt: at - 1 }),
+            makeJob({ tags: ["z"], createdAt: at - 5 }),
+          );
+          const filter = make(at);
+          const expected = (await store.listJobs({ ...filter, limit: 500 })).items.filter((j) => UNFINISHED_STATES.includes(j.state)).map((j) => j.id);
+          expect(expected.length).toBeGreaterThan(0);
+          const res = await conveyor.bulk("cancel", filter);
+          expect(res).toMatchObject({ changed: expected.length, more: false, stoppedBy: null });
+          for (const j of jobs) {
+            const now = (await store.getJob(j!.id))!;
+            expect(now.state, j!.id).toBe(expected.includes(j!.id) ? "cancelled" : j!.state);
+          }
+        });
+
+        it("cancel: as a single cancel: a running job loses its lease, dependents follow their policies, keys and quota slots are freed, the same events", async () => {
+          await system.updateTenant(DEFAULT_TENANT, { quotas: { maxUnfinishedJobs: 4 } }, T);
+          const [parent, work] = await insert(makeJob({ tags: ["batch"], uniqueKey: "k1" }), running({ tags: ["batch"] }));
+          const kidFail = makeJob({ state: "blocked" });
+          const kidIgnore = makeJob({ state: "blocked" });
+          await store.insertJobs([kidFail, kidIgnore], [], [
+            { childId: kidFail.id, parentId: parent!.id, onFailure: "fail" },
+            { childId: kidIgnore.id, parentId: parent!.id, onFailure: "ignore" },
+          ]);
+          await expect(conveyor.enqueue({ queue: "q", name: "x" })).rejects.toThrow(QuotaExceededError);
+          const seen: string[] = [];
+          conveyor.events.onAny((event, ...args) => seen.push(`${event} ${(args[0] as Job).id}`));
+          const res = await conveyor.bulk("cancel", { tags: ["batch"] });
+          expect(res).toMatchObject({ changed: 2, dependents: 2, more: false });
+          expect(await states(parent!, work!, kidFail, kidIgnore)).toEqual(["cancelled", "cancelled", "cancelled", "waiting"]);
+          // The worker that held the lease can't complete the job any more.
+          expect(await store.completeJob(work!.id, work!.leaseToken!, null, T + 5)).toBeUndefined();
+          expect((await get(work!.id)).leaseToken).toBeNull();
+          // Newest first: the running job, then the parent with its dependents, as cancelJob records them.
+          expect(seen).toEqual([`job.cancelled ${work!.id}`, `job.cancelled ${parent!.id}`, `job.cancelled ${kidFail.id}`, `job.unblocked ${kidIgnore.id}`]);
+          expect((await store.listJobEvents(parent!.id)).at(-1)).toMatchObject({ type: "cancelled", data: { previousState: "waiting" } });
+          // The unique key is free again, and so are the quota's slots.
+          expect((await conveyor.enqueue({ queue: "q", name: "x", uniqueKey: "k1" })).id).not.toBe(parent!.id);
+          expect((await system.tenantUsage(DEFAULT_TENANT, T)).unfinishedJobs).toBe(2);
+        });
+
+        it("retry: dead and cancelled jobs only, as a single retry; refusals are skipped and counted; dependents come back", async () => {
+          // `dead` and `failedParent` die once their dependents exist (an edge to a dead job can't be made).
+          const [dead, cancelled, waiting, keyed, holder, failedParent] = await insert(
+            running({ tags: ["r"], attempts: 3 }),
+            makeJob({ tags: ["r"], state: "cancelled", finishedAt: T }),
+            makeJob({ tags: ["r"] }),
+            makeJob({ tags: ["r"], state: "dead", finishedAt: T, uniqueKey: "held" }),
+            makeJob({ uniqueKey: "held" }),
+            running(),
+          );
+          const blockedByFailed = makeJob({ tags: ["r"], state: "cancelled", finishedAt: T });
+          await store.insertJobs([blockedByFailed], [], [{ childId: blockedByFailed.id, parentId: failedParent!.id, onFailure: "fail" }]);
+          const revived = makeJob({ state: "cancelled", finishedAt: T, terminatedBy: dead!.id });
+          await store.insertJobs([revived], [], [{ childId: revived.id, parentId: dead!.id, onFailure: "fail" }]);
+          await store.markDead(dead!.id, dead!.leaseToken!, "boom", T);
+          await store.markDead(failedParent!.id, failedParent!.leaseToken!, "boom", T);
+          const res = await conveyor.bulk("retry", { tags: ["r"] });
+          expect(res).toMatchObject({ changed: 2, dependents: 1, skipped: { changed: 0, unique_key: 1, dependency: 1 }, more: false });
+          expect(await states(dead!, cancelled!, waiting!, keyed!, holder!, blockedByFailed, revived)).toEqual(["waiting", "waiting", "waiting", "dead", "waiting", "cancelled", "blocked"]);
+          expect(await get(dead!.id)).toMatchObject({ attempts: 0, finishedAt: null });
+        });
+
+        it("retry stops at the tenant's job quota: that retry is undone and the rest left for the next call", async () => {
+          await system.updateTenant(DEFAULT_TENANT, { quotas: { maxUnfinishedJobs: 2 } }, T);
+          const dead = await insert(...Array.from({ length: 4 }, () => makeJob({ tags: ["q"], state: "dead", finishedAt: T })));
+          await insert(makeJob());
+          const first = await conveyor.bulk("retry", { tags: ["q"] }, { limit: 10 });
+          expect(first).toMatchObject({ changed: 1, stoppedBy: "quota", more: true, cursor: newest(...dead)[0] });
+          expect((await system.tenantUsage(DEFAULT_TENANT, T)).unfinishedJobs).toBe(2);
+          await system.updateTenant(DEFAULT_TENANT, { quotas: { maxUnfinishedJobs: null } }, T);
+          const rest = await conveyor.bulk("retry", { tags: ["q"] }, { limit: 10, cursor: first.cursor });
+          expect(rest).toMatchObject({ changed: 3, stoppedBy: null, more: false });
+          expect(await states(...dead)).toEqual(["waiting", "waiting", "waiting", "waiting"]);
+        });
+
+        it("delete: finished jobs only, with their history; a job an unfinished job depends on is kept; with a rate quota, recent jobs are kept", async () => {
+          const [done, dead, cancelled, waiting, needed] = await insert(
+            makeJob({ tags: ["d"], state: "completed", finishedAt: T, createdAt: T - 120_000 }),
+            makeJob({ tags: ["d"], state: "dead", finishedAt: T, createdAt: T - 120_000 }),
+            makeJob({ tags: ["d"], state: "cancelled", finishedAt: T, createdAt: T - 120_000 }),
+            makeJob({ tags: ["d"] }),
+            makeJob({ tags: ["d"], state: "completed", finishedAt: T, createdAt: T - 120_000 }),
+          );
+          const kid = makeJob({ state: "blocked" });
+          await store.insertJobs([kid], [], [{ childId: kid.id, parentId: needed!.id, onFailure: "fail" }]);
+          await store.appendJobEvent(done!.id, "note", null, T);
+          const [recent] = await insert(makeJob({ tags: ["d"], state: "completed", finishedAt: T, createdAt: T - 1000 }));
+          await system.updateTenant(DEFAULT_TENANT, { quotas: { maxEnqueuePerMinute: 100 } }, T);
+          const res = await conveyor.bulk("delete", { tags: ["d"] });
+          expect(res).toMatchObject({ changed: 3, skipped: { dependents: 1, rate_window: 1, changed: 0 }, more: false });
+          // (The dependent was released at once, its dependency being done: unfinished, it keeps it.)
+          expect(await states(done!, dead!, cancelled!, waiting!, needed!, recent!, kid)).toEqual(["deleted", "deleted", "deleted", "waiting", "completed", "completed", "waiting"]);
+          expect(await store.listJobEvents(done!.id)).toEqual([]);
+          expect((await store.listJobs({ tags: ["d"] })).items.map((j) => j.id).sort()).toEqual(ids([waiting!, needed!, recent!]).sort());
+          // Without the rate quota, the recent one can go: usage (jobs made in the last minute) drops with it.
+          await system.updateTenant(DEFAULT_TENANT, { quotas: { maxEnqueuePerMinute: null } }, T);
+          const usage = (await system.tenantUsage(DEFAULT_TENANT, T)).enqueuesLastMinute;
+          expect(await conveyor.bulk("delete", { tags: ["d"], createdFrom: T - 60_000 })).toMatchObject({ changed: 1 });
+          expect((await system.tenantUsage(DEFAULT_TENANT, T)).enqueuesLastMinute).toBe(usage - 1);
+        });
+
+        it("acts on a job only if it is unchanged since it was matched; one that changed meanwhile is skipped (and left as it is)", async () => {
+          // (Claims take the highest priority first: `claimed`, then `reclaimed`.)
+          const [claimed, finished, cancelledElsewhere, untagged, reclaimed, beating, untouched] = await insert(
+            makeJob({ tags: ["c"], priority: 10 }),
+            running({ tags: ["c"] }),
+            makeJob({ tags: ["c"] }),
+            makeJob({ tags: ["c"] }),
+            makeJob({ tags: ["c"], priority: 5 }),
+            running({ tags: ["c"] }),
+            makeJob({ tags: ["c"] }),
+          );
+          const found = await store.bulkCandidates("cancel", { tags: ["c"] }, undefined, 100);
+          expect(found.jobs).toHaveLength(7);
+          // Meanwhile, elsewhere:
+          await store.updateQueue("q", { concurrency: 0 }, T);
+          const claim = (id: string, token: string) => store.claimNext({ queues: ["q"], workerId: "w2", leaseToken: token, leaseExpiresAt: T + 9000, now: T + 1 }).then((r) => expect(r?.job.id).toBe(id));
+          await claim(claimed!.id, "new-lease");
+          await store.completeJob(finished!.id, finished!.leaseToken!, null, T + 2);
+          await store.cancelJob(cancelledElsewhere!.id, T + 3);
+          await store.removeJobTags(untagged!.id, ["c"], T + 4);
+          await claim(reclaimed!.id, "lease-2");
+          await store.releaseLease(reclaimed!.id, "lease-2", T + 5); // waiting again, but not the same
+          await store.extendLease(beating!.id, beating!.leaseToken!, T + 99_000, T + 6); // a heartbeat: the same run
+          const res = await store.applyBulk({
+            action: "cancel",
+            filter: { tags: ["c"] },
+            candidates: found.jobs,
+            moreMatched: false,
+            cap: 100,
+            now: T + 10,
+            audit: { actor: LIBRARY_ACTOR, action: "jobs.bulk_cancel", targetId: "b1", at: T + 10 },
+          });
+          expect(res).toMatchObject({ changed: 2, dependents: 0, skipped: { changed: 5 }, processed: 7, more: false });
+          expect(await states(claimed!, finished!, cancelledElsewhere!, untagged!, reclaimed!, beating!, untouched!)).toEqual(["active", "completed", "cancelled", "waiting", "waiting", "cancelled", "cancelled"]);
+          expect((await get(claimed!.id)).leaseToken).toBe("new-lease");
+          expect((await get(cancelledElsewhere!.id)).finishedAt).toBe(T + 3);
+          expect(res.events.map((e) => [e.type, (e as { job: Job }).job.id])).toEqual([
+            ["job.cancelled", untouched!.id],
+            ["job.cancelled", beating!.id],
+          ]);
+        });
+
+        it("a retry or delete decided on a stale match is skipped too", async () => {
+          const [dead, done] = await insert(makeJob({ tags: ["s"], state: "dead", finishedAt: T }), makeJob({ tags: ["s"], state: "completed", finishedAt: T }));
+          const toRetry = await store.bulkCandidates("retry", { tags: ["s"] }, undefined, 10);
+          const toDelete = await store.bulkCandidates("delete", { tags: ["s"] }, undefined, 10);
+          await store.retryJob(dead!.id, T + 1);
+          const audit = (action: AuditAction) => ({ actor: LIBRARY_ACTOR, action, targetId: "b", at: T + 2 });
+          expect(await store.applyBulk({ action: "retry", filter: { tags: ["s"] }, candidates: toRetry.jobs, moreMatched: false, cap: 10, now: T + 2, audit: audit("jobs.bulk_retry") })).toMatchObject({ changed: 0, skipped: { changed: 1 } });
+          expect(await store.applyBulk({ action: "delete", filter: { tags: ["s"] }, candidates: toDelete.jobs, moreMatched: false, cap: 10, now: T + 2, audit: audit("jobs.bulk_delete") })).toMatchObject({ changed: 1, skipped: { changed: 1 } });
+          expect(await states(dead!, done!)).toEqual(["waiting", "deleted"]);
+          expect((await get(dead!.id)).attempts).toBe(0);
+        });
+
+        it("a job its batch changed earlier (as another's dependent) is decided on as it is then: skipped, never acted on twice", async () => {
+          // Ids needn't follow creation order (two processes in the same millisecond): here the
+          // dependent sorts before its dependency, so the batch (newest first) cancels the
+          // dependency first, which cancels the dependent, and then comes to the dependent.
+          const parent = makeJob({ id: "zz-parent", tags: ["order"] });
+          await insert(parent);
+          const kid = makeJob({ id: "aa-kid", state: "blocked", tags: ["order"] });
+          await store.insertJobs([kid], [], [{ childId: kid.id, parentId: parent.id, onFailure: "fail" }]);
+          const res = await conveyor.bulk("cancel", { tags: ["order"] });
+          expect(res).toMatchObject({ changed: 1, dependents: 1, skipped: { changed: 1 } });
+          expect((await store.listJobEvents(kid.id)).filter((e) => e.type === "cancelled")).toHaveLength(1);
+          expect(await get(kid.id)).toMatchObject({ state: "cancelled", terminatedBy: parent.id });
+        });
+
+        it("never acts on a candidate in a state the action doesn't apply to, whatever it is handed", async () => {
+          const [waiting, done] = await insert(makeJob({ tags: ["h"] }), makeJob({ tags: ["h"], state: "completed", finishedAt: T }));
+          const audit = (action: AuditAction) => ({ actor: LIBRARY_ACTOR, action, targetId: "b", at: T });
+          // Handed jobs bulkCandidates would never have matched for these actions.
+          expect(await store.applyBulk({ action: "delete", filter: { tags: ["h"] }, candidates: [waiting!], moreMatched: false, cap: 10, now: T, audit: audit("jobs.bulk_delete") })).toMatchObject({ changed: 0, skipped: { changed: 1 } });
+          expect(await store.applyBulk({ action: "cancel", filter: { tags: ["h"] }, candidates: [done!], moreMatched: false, cap: 10, now: T, audit: audit("jobs.bulk_cancel") })).toMatchObject({ changed: 0, skipped: { changed: 1 } });
+          expect(await store.applyBulk({ action: "retry", filter: { tags: ["h"] }, candidates: [done!, waiting!], moreMatched: false, cap: 10, now: T, audit: audit("jobs.bulk_retry") })).toMatchObject({ changed: 0, skipped: { changed: 2 } });
+          expect([(await get(waiting!.id)).state, (await get(done!.id)).state]).toEqual(["waiting", "completed"]);
+        });
+
+        it("changes at most `limit` jobs a call (dependents included), says whether more remain, and goes on from its cursor, each job once", async () => {
+          const jobs = await insert(...Array.from({ length: 7 }, () => makeJob({ tags: ["many"] })));
+          const calls = await drain("cancel", { tags: ["many"] }, 3);
+          expect(calls.map((c) => [c.changed, c.more])).toEqual([
+            [3, true],
+            [3, true],
+            [1, false],
+          ]);
+          expect(calls.at(-1)!.cursor).toBeUndefined();
+          expect(await states(...jobs)).toEqual(Array(7).fill("cancelled"));
+          // Dependents count: a parent with two dependents fills a batch of 2, and the next waits.
+          const [p1, p2] = await insert(makeJob({ tags: ["deps"] }), makeJob({ tags: ["deps"] }));
+          const kids = [makeJob({ state: "blocked" }), makeJob({ state: "blocked" })];
+          await store.insertJobs(kids, [], kids.map((k) => ({ childId: k.id, parentId: p2!.id, onFailure: "fail" as const })));
+          const first = await conveyor.bulk("cancel", { tags: ["deps"] }, { limit: 2 });
+          expect(first).toMatchObject({ changed: 1, dependents: 2, stoppedBy: "cap", more: true, cursor: p2!.id });
+          expect(await states(p1!)).toEqual(["waiting"]);
+          expect(await conveyor.bulk("cancel", { tags: ["deps"] }, { limit: 2, cursor: first.cursor })).toMatchObject({ changed: 1, more: false });
+        });
+
+        it("refuses a filter with no condition unless all: true, and a batch size out of range", async () => {
+          const [job] = await insert(makeJob({ state: "dead", finishedAt: T }));
+          for (const action of BULK_ACTIONS) {
+            await expect(conveyor.bulk(action, {})).rejects.toThrow(new ValidationError("a bulk action needs a filter (queue, state, name, scheduleId, tags or a time range); to act on every job, pass all: true"));
+            await expect(conveyor.bulk(action, { tags: [] })).rejects.toThrow(ValidationError);
+          }
+          await expect(conveyor.bulk("retry", { state: "dead" }, { limit: 0 })).rejects.toThrow(new ValidationError(`limit must be a whole number from 1 to ${MAX_BULK_BATCH}`));
+          await expect(conveyor.bulk("retry", { state: "dead" }, { limit: MAX_BULK_BATCH + 1 })).rejects.toThrow(ValidationError);
+          await expect(conveyor.bulk("retry", { tags: ["bad tag"] })).rejects.toThrow('invalid tag "bad tag"');
+          await expect(conveyor.bulk("archive" as BulkAction, { state: "dead" })).rejects.toThrow("action must be one of cancel, retry, delete");
+          expect(await states(job!)).toEqual(["dead"]);
+          expect(await bulkAudits()).toEqual([]);
+          expect(await conveyor.bulk("retry", {}, { all: true })).toMatchObject({ changed: 1 });
+        });
+
+        it("records one audit entry per call: who, the filter and the counts (even when nothing matched)", async () => {
+          await insert(makeJob({ tags: ["a"] }), makeJob({ tags: ["a"] }), makeJob({ tags: ["a"], state: "completed", finishedAt: T }));
+          const actor = { kind: "tenant" as const, tokenId: "tok-9", requestId: "req-9" };
+          const res = await conveyor.bulk("cancel", { tags: ["a"], queue: "q" }, { limit: 1 }, actor);
+          await conveyor.bulk("delete", { tags: ["nothing"] });
+          const [nothing, one] = await bulkAudits();
+          expect(one).toMatchObject({
+            action: "jobs.bulk_cancel",
+            targetId: res.id,
+            actor: { kind: "tenant", tokenId: "tok-9" },
+            requestId: "req-9",
+            details: { filter: { queue: "q", tags: ["a"], tagMatch: "all" }, all: false, limit: 1, cursor: null, matched: 1, changed: 1, dependents: 0, skipped: { changed: 0, unique_key: 0, dependency: 0, dependents: 0, rate_window: 0 }, processed: 1, stoppedBy: null, more: true },
+          });
+          expect(nothing).toMatchObject({ action: "jobs.bulk_delete", actor: { kind: "library", tokenId: null }, details: { filter: { tags: ["nothing"], tagMatch: "all" }, matched: 0, changed: 0, more: false } });
+        });
+
+        it("publishes on the bus exactly the events the log holds for the call", async () => {
+          const [p] = await insert(makeJob({ tags: ["e"] }), makeJob({ tags: ["e"], state: "dead", finishedAt: T }));
+          const kid = makeJob({ state: "blocked" });
+          await store.insertJobs([kid], [], [{ childId: kid.id, parentId: p!.id, onFailure: "fail" }]);
+          const bus: string[] = [];
+          conveyor.events.onAny((event, ...args) => bus.push(`${event} ${(args[0] as Job).id}`));
+          await system.sequenceEvents(1000);
+          const after = await system.lastEventPosition();
+          await conveyor.bulk("cancel", { tags: ["e"] });
+          await conveyor.bulk("retry", { tags: ["e"] });
+          await system.sequenceEvents(1000);
+          const log = (await store.listEvents({ after })).map((e) => `${e.type} ${e.jobId}`);
+          expect(bus).toEqual(log);
+          expect(bus.map((b) => b.split(" ")[0])).toEqual(["job.cancelled", "job.cancelled", "job.enqueued", "job.enqueued", "job.enqueued"]);
+        });
+      });
+
+      it("refuses, at the store, tags Conveyor would not have stored (invalid, repeated, too many) with a ValidationError, storing nothing", async () => {
+        const schedule = makeSchedule({ nextRunAt: T });
+        await store.insertSchedule(schedule);
+        const cases: [Job, string][] = [
+          [makeJob({ tags: ["a", "a"] }), "tags must not repeat a tag"],
+          [makeJob({ tags: ["bad tag"] }), 'invalid tag "bad tag"'],
+          [makeJob({ tags: TOO_MANY }), `a job can have at most ${MAX_TAGS} tags`],
+        ];
+        for (const [bad, message] of cases) {
+          const attempts: (() => Promise<unknown>)[] = [
+            () => store.insertJob(bad),
+            () => store.insertJobs([makeJob(), bad], []),
+            () => store.insertFlow({ id: "fn", jobs: [{ ...bad, flowId: "fn", flowKey: "k" }], dependencies: [], events: [] }),
+            () => store.fireSchedule({ scheduleId: schedule.id, slot: T, cron: schedule.cron, timezone: schedule.timezone, nextRunAt: T + 60_000, now: T, job: bad }),
+          ];
+          for (const attempt of attempts) {
+            const err = await attempt().then(() => undefined, (e: unknown) => e);
+            expect(err).toBeInstanceOf(ValidationError);
+            expect((err as Error).message).toContain(`job ${bad.id}: ${message}`);
+          }
+        }
+        expect((await store.listJobs({})).items).toEqual([]);
+        expect((await store.getSchedule(schedule.id))?.nextRunAt).toBe(T);
+      });
+    });
   });
+}
+
+/**
+ * The last statement `run` makes through the store's connection that has a tag filter's arms
+ * (SQL and parameters), captured by wrapping the connection for the call.
+ */
+async function captureSql(store: Store, run: () => Promise<unknown>): Promise<{ sql: string; params: unknown[] }> {
+  const seen: { sql: string; params: unknown[] }[] = [];
+  if (store instanceof SqliteStore) {
+    const db = store.db;
+    const prepare = db.prepare.bind(db);
+    const restore = unwrapLater(db, "prepare");
+    db.prepare = ((sql: string) => {
+      const stmt = prepare(sql);
+      const all = stmt.all.bind(stmt);
+      stmt.all = ((...params: SQLInputValue[]) => {
+        seen.push({ sql, params });
+        return all(...params);
+      }) as typeof stmt.all;
+      return stmt;
+    }) as typeof db.prepare;
+    try {
+      await run();
+    } finally {
+      restore();
+    }
+  } else if (store instanceof PostgresStore) {
+    const db = store.db;
+    const query = db.query.bind(db);
+    const restore = unwrapLater(db, "query");
+    db.query = ((sql: string, params?: unknown[]) => {
+      seen.push({ sql, params: params ?? [] });
+      return query(sql, params);
+    }) as typeof db.query;
+    try {
+      await run();
+    } finally {
+      restore();
+    }
+  }
+  const found = seen.filter((s) => s.sql.includes("UNION ALL")).at(-1);
+  if (!found) throw new Error("no tag filter statement was run");
+  return found;
+}
+
+/** A function that puts `obj[key]` back as it is now (an own property, or the prototype's). */
+function unwrapLater<T extends object>(obj: T, key: keyof T): () => void {
+  const own = Object.getOwnPropertyDescriptor(obj, key);
+  return () => {
+    if (own) Object.defineProperty(obj, key, own);
+    else delete obj[key];
+  };
+}
+
+/** The query plan of `sql` as text: SQLite's EXPLAIN QUERY PLAN, or PostgreSQL's EXPLAIN. */
+async function explain(store: Store, sql: string, params: unknown[]): Promise<string> {
+  if (store instanceof SqliteStore) return (store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...(params as SQLInputValue[])) as { detail: string }[]).map((r) => r.detail).join("\n");
+  if (store instanceof PostgresStore) return (await store.db.query(`EXPLAIN ${sql}`, params)).rows.map((r) => String(r["QUERY PLAN"])).join("\n");
+  throw new Error("EXPLAIN needs a SqliteStore or a PostgresStore");
+}
+
+/**
+ * The entries in each tag slot's index (idx_jobs_tag_0 ... 9), counted in the index itself.
+ * SQLite deletes an index entry with its row, so a count through the index is what it holds.
+ * PostgreSQL leaves a deleted row's entries for vacuum: the count is the one VACUUM records for
+ * each index after scanning it (it scans them when there are dead rows to clean up).
+ */
+async function tagIndexEntries(store: Store): Promise<number[]> {
+  const slots = Array.from({ length: MAX_TAGS }, (_, k) => k);
+  if (store instanceof SqliteStore) {
+    return slots.map((k) => Number((store.db.prepare(`SELECT count(*) AS n FROM jobs INDEXED BY idx_jobs_tag_${k} WHERE json_extract(tags, '$[${k}]') IS NOT NULL`).get() as { n: number }).n));
+  }
+  if (store instanceof PostgresStore) {
+    // A row to delete, so that VACUUM scans every index now (with no dead rows, it may not).
+    await store.db.query(`INSERT INTO "${store.schema}".jobs (id, queue, name, state, run_at, created_at, updated_at, tenant_id) VALUES ('zz-vacuum', 'q', 'x', 'waiting', 0, 0, 0, 'default')`);
+    await store.db.query(`DELETE FROM "${store.schema}".jobs WHERE id = 'zz-vacuum'`);
+    await store.db.query(`VACUUM (INDEX_CLEANUP ON) "${store.schema}".jobs`);
+    const rows = (
+      await store.db.query(
+        `SELECT c.relname, c.reltuples FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname LIKE 'idx\\_jobs\\_tag\\_%'`,
+        [store.schema],
+      )
+    ).rows;
+    return slots.map((k) => Number(rows.find((r) => r.relname === `idx_jobs_tag_${k}`)!.reltuples));
+  }
+  throw new Error("tagIndexEntries needs a SqliteStore or a PostgresStore");
 }

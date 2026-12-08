@@ -202,7 +202,7 @@ for (const spec of specs) {
       it("filters by event type and queue; a disabled webhook's cursor moves on without deliveries", async () => {
         const completedInEmails = await hook({ events: ["job.completed"], queues: ["emails"] });
         const all = await hook({ url: "https://example.test/all" });
-        await store.forTenant(DEFAULT_TENANT).insertWebhook({ id: "off", url: "https://example.test/off", secret: "s", events: ["*"], queues: [], enabled: false, createdAt: T, previousSecret: null, previousSecretExpiresAt: null });
+        await store.forTenant(DEFAULT_TENANT).insertWebhook({ id: "off", url: "https://example.test/off", secret: "s", events: ["*"], queues: [], tags: [], tagMatch: "all", enabled: false, createdAt: T, previousSecret: null, previousSecretExpiresAt: null });
         await completeJob("emails");
         await completeJob("other");
         await conveyor.pause("other"); // not a webhook event
@@ -221,6 +221,94 @@ for (const spec of specs) {
         expect((await store.listConsumers()).map((c) => c.position)).toEqual([last, last, last]);
         expect((await d.deliveries(completedInEmails.id)).length + (await d.deliveries(all.id)).length).toBe(5);
         expect(await d.deliveries("off")).toEqual([]);
+      });
+
+      describe("tags (docs/tags.md, \"Events, webhooks and the event stream\")", () => {
+        it("a job's tags are last in `data`, when it has any; a job without tags gets the body it always got", async () => {
+          await hook({ events: ["job.enqueued"] });
+          const tagged = await conveyor.enqueue({ queue: "q", name: "x", tags: ["customer:42", "vip"] });
+          const plain = await conveyor.enqueue({ queue: "q", name: "y" });
+          await pump();
+          const byId = Object.fromEntries(bodies().map((b) => [b.data.id, b.data]));
+          expect(byId[tagged.id]).toEqual({ id: tagged.id, queue: "q", name: "x", state: "waiting", attempts: 0, result: null, lastError: null, tags: ["customer:42", "vip"] });
+          expect(Object.keys(byId[tagged.id]!).at(-1)).toBe("tags");
+          expect(byId[plain.id]).toEqual({ id: plain.id, queue: "q", name: "y", state: "waiting", attempts: 0, result: null, lastError: null });
+        });
+
+        it("a webhook with a tag filter is sent only events of jobs with the tags (all, or any), matched as the job list matches them", async () => {
+          const all = await hook({ url: "https://example.test/all", tags: ["customer:42", "vip"] });
+          const any = await hook({ url: "https://example.test/any", tags: ["customer:42", "vip"], tagMatch: "any" });
+          const both = await conveyor.enqueue({ queue: "q", name: "both", tags: ["vip", "customer:42"] });
+          const one = await conveyor.enqueue({ queue: "q", name: "one", tags: ["customer:42"] });
+          await conveyor.enqueue({ queue: "q", name: "other", tags: ["customer:7"] });
+          await conveyor.enqueue({ queue: "q", name: "none" });
+          await conveyor.enqueue({ queue: "q", name: "case", tags: ["VIP"] });
+          await pump();
+          const names = (url: string) => bodies().filter((_b, i) => calls[i]!.url === url).map((b) => b.data.name);
+          expect(names("https://example.test/all")).toEqual(["both"]);
+          expect(names("https://example.test/any")).toEqual(["both", "one"]);
+          expect(all).toMatchObject({ tags: ["customer:42", "vip"], tagMatch: "all" });
+          expect(any).toMatchObject({ tags: ["customer:42", "vip"], tagMatch: "any" });
+          // Stored, and read back, as given.
+          expect((await d.list()).map((w) => [w.url, w.tags, w.tagMatch]).sort()).toEqual([
+            ["https://example.test/all", ["customer:42", "vip"], "all"],
+            ["https://example.test/any", ["customer:42", "vip"], "any"],
+          ]);
+          expect([both.id, one.id]).toHaveLength(2);
+        });
+
+        it("the tags an event recorded decide: a tag added or removed later changes which of the job's later events match, not the earlier ones", async () => {
+          await hook({ events: ["job.enqueued", "job.completed", "job.cancelled"], tags: ["campaign:a"] });
+          const kept = await conveyor.enqueue({ queue: "q", name: "kept", tags: ["campaign:a"] });
+          const later = await conveyor.enqueue({ queue: "q", name: "later" });
+          // Fanned out only after the changes: the events written before them still match as they did.
+          await conveyor.removeTags(kept.id, ["campaign:a"]);
+          await conveyor.addTags(later.id, ["campaign:a"]);
+          await conveyor.cancel(kept.id);
+          await conveyor.cancel(later.id);
+          await pump();
+          expect(bodies().map((b) => [b.event, b.data.name, b.data.tags ?? null])).toEqual([
+            ["job.enqueued", "kept", ["campaign:a"]],
+            ["job.cancelled", "later", ["campaign:a"]],
+          ]);
+        });
+
+        it("a flow verdict matches if one of the flow's jobs has the tags", async () => {
+          await hook({ url: "https://example.test/x", events: ["flow.completed"], tags: ["x"] });
+          await hook({ url: "https://example.test/z", events: ["flow.completed"], tags: ["z"] });
+          const flow = await conveyor.enqueueFlow({ jobs: [{ key: "a", queue: "a", name: "x", tags: ["x"] }, { key: "b", queue: "b", name: "y" }] });
+          for (const q of ["a", "b"]) {
+            const lease = (await broker.claim([q], "w"))!;
+            await broker.complete(lease.job.id, lease.token);
+          }
+          await pump();
+          expect(calls.map((c) => c.url)).toEqual(["https://example.test/x"]);
+          expect((bodies()[0]!.data as { jobs: unknown[] }).jobs).toEqual([
+            { id: flow.jobs[0]!.id, key: "a", queue: "a", name: "x", state: "completed", tags: ["x"] },
+            { id: flow.jobs[1]!.id, key: "b", queue: "b", name: "y", state: "completed" },
+          ]);
+        });
+
+        it.each<[string, Partial<WebhookInput>, RegExp]>([
+          ["too many tags", { tags: ["a", "b", "c", "d", "e", "f"] }, /a tag filter can name at most 5 tags/],
+          ["an invalid tag", { tags: ["no spaces"] }, /invalid tag "no spaces"/],
+          ["tags that aren't strings", { tags: [1] as unknown as string[] }, /tags must be an array of strings/],
+          ["an unknown tagMatch", { tags: ["a"], tagMatch: "most" as never }, /tagMatch must be "all" or "any"/],
+        ])("rejects %s", async (_label, patch, message) => {
+          await expect(hook(patch)).rejects.toThrow(message);
+          await expect(hook(patch)).rejects.toBeInstanceOf(ValidationError);
+          expect(await d.list()).toEqual([]);
+        });
+
+        it("a repeated tag counts once; the store refuses a webhook with tags the rules don't allow", async () => {
+          expect((await hook({ tags: ["a", "a", "b"] })).tags).toEqual(["a", "b"]);
+          const raw = { id: "raw", url: "https://example.test/raw", secret: "s", events: ["*"], queues: [], enabled: true, createdAt: T, previousSecret: null, previousSecretExpiresAt: null };
+          const view = store.forTenant(DEFAULT_TENANT);
+          await expect(view.insertWebhook({ ...raw, tags: ["a", "a"], tagMatch: "all" })).rejects.toThrow(/webhook raw: tags must not repeat a tag/);
+          await expect(view.insertWebhook({ ...raw, tags: ["bad tag"], tagMatch: "all" })).rejects.toThrow(ValidationError);
+          await expect(view.insertWebhook({ ...raw, tags: [], tagMatch: "most" as never })).rejects.toThrow(/tagMatch/);
+          expect((await d.list()).map((w) => w.id)).not.toContain("raw");
+        });
       });
 
       it("a failure while writing deliveries leaves the cursor where it was: the next pass makes each delivery once", async () => {
@@ -558,7 +646,7 @@ for (const spec of specs) {
       });
 
       it("a disabled or deleted webhook's deliveries aren't sent", async () => {
-        await store.forTenant(DEFAULT_TENANT).insertWebhook({ id: "off", url: "https://example.test/off", secret: "s", events: ["*"], queues: [], enabled: false, createdAt: T, previousSecret: null, previousSecretExpiresAt: null });
+        await store.forTenant(DEFAULT_TENANT).insertWebhook({ id: "off", url: "https://example.test/off", secret: "s", events: ["*"], queues: [], tags: [], tagMatch: "all", enabled: false, createdAt: T, previousSecret: null, previousSecretExpiresAt: null });
         await store.forTenant(DEFAULT_TENANT).insertDelivery({
           id: "d1",
           webhookId: "off",

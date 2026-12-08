@@ -177,7 +177,7 @@ describe("delivery", () => {
   it("refuses, at delivery, a stored webhook that points at a forbidden literal address (registered before the checks)", async () => {
     const target = await server();
     const { d, conveyor } = await dispatcher({ webhookAllowPrivate: false });
-    await conveyor.store.insertWebhook({ id: "old", url: `http://127.0.0.1:${target.port}/`, secret: SECRET, events: ["*"], queues: [], enabled: true, createdAt: 0, previousSecret: null, previousSecretExpiresAt: null });
+    await conveyor.store.insertWebhook({ id: "old", url: `http://127.0.0.1:${target.port}/`, secret: SECRET, events: ["*"], queues: [], tags: [], tagMatch: "all", enabled: true, createdAt: 0, previousSecret: null, previousSecretExpiresAt: null });
     await deliver(d, conveyor);
     expect(target.received).toEqual([]);
     expect((await d.deliveries("old"))[0]).toMatchObject({ status: "pending", lastError: "refused: address 127.0.0.1 is not allowed (loopback)" });

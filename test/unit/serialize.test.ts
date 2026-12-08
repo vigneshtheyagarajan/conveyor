@@ -35,6 +35,7 @@ const job: Job = {
   terminatedBy: null,
   scheduleId: null,
   traceparent: null,
+  tags: [],
 };
 
 describe("jobView", () => {
@@ -58,7 +59,7 @@ describe("jobView", () => {
       [
         "id", "queue", "name", "state", "payload", "priority", "attempts", "maxAttempts", "progress",
         "result", "lastError", "uniqueKey", "scheduleId", "timeoutMs", "runAt", "createdAt",
-        "startedAt", "finishedAt", "workerId", "leaseExpiresAt", "flowId", "flowKey", "terminatedBy", "traceparent",
+        "startedAt", "finishedAt", "workerId", "leaseExpiresAt", "flowId", "flowKey", "terminatedBy", "traceparent", "tags",
       ].sort(),
     );
   });
@@ -69,7 +70,7 @@ describe("scheduleView", () => {
     const s: Schedule = {
       tenantId: DEFAULT_TENANT,
       id: "s1", name: "nightly", queue: "q", jobName: "j", payload: null, cron: "0 0 * * *", timezone: "UTC",
-      enabled: true, overlap: "allow", nextRunAt: T, lastRunAt: null, lastJobId: null, createdAt: T, updatedAt: T,
+      enabled: true, overlap: "allow", nextRunAt: T, lastRunAt: null, lastJobId: null, createdAt: T, updatedAt: T, tags: ["report"],
     };
     const { tenantId: _tenant, ...columns } = s; // the API doesn't show tenants yet
     expect(scheduleView(s)).toEqual({ ...columns, nextRunAt: ISO, lastRunAt: null, createdAt: ISO, updatedAt: ISO });
@@ -77,10 +78,10 @@ describe("scheduleView", () => {
 });
 
 describe("webhookView", () => {
-  const w: Webhook = { tenantId: DEFAULT_TENANT, id: "w1", url: "https://x.test/h", secret: "whsec_x", events: ["*"], queues: [], enabled: true, createdAt: T, previousSecret: "whsec_old", previousSecretExpiresAt: null };
+  const w: Webhook = { tenantId: DEFAULT_TENANT, id: "w1", url: "https://x.test/h", secret: "whsec_x", events: ["*"], queues: [], tags: [], tagMatch: "all", enabled: true, createdAt: T, previousSecret: "whsec_old", previousSecretExpiresAt: null };
 
   it("hides the secret by default, and the previous secret always", () => {
-    expect(webhookView(w)).toEqual({ id: "w1", url: "https://x.test/h", events: ["*"], queues: [], enabled: true, createdAt: ISO, previousSecretExpiresAt: null });
+    expect(webhookView(w)).toEqual({ id: "w1", url: "https://x.test/h", events: ["*"], queues: [], tags: [], tagMatch: "all", enabled: true, createdAt: ISO, previousSecretExpiresAt: null });
     expect(JSON.stringify(webhookView(w, true))).not.toContain("whsec_old");
   });
 

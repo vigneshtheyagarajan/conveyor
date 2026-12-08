@@ -22,17 +22,21 @@
 //
 // Safety: a heartbeat comment every streamHeartbeatMs (with the stream's cursor as its id, so a
 // client whose filters matched nothing for a while doesn't rescan on reconnect); at most
-// streamMaxConnections streams per process (503 beyond); a stream whose client doesn't read (its
-// write buffer passes streamMaxBufferBytes) is closed; a disconnect frees everything at once.
+// streamMaxConnections streams per process (503 beyond), and streamMaxPerTenant of them for one
+// tenant (429 beyond); a stream whose client doesn't read (its write buffer passes
+// streamMaxBufferBytes) is closed; a stream whose tenant is suspended ends (checked through the
+// tenant gate at every round of the tail and every page of a catch-up); a disconnect frees
+// everything at once.
 import type { Conveyor } from "../core/conveyor.js";
-import { UnavailableError, ValidationError } from "../core/errors.js";
+import { LimitExceededError, TenantUnavailableError, UnavailableError, ValidationError } from "../core/errors.js";
 import { ALL_EVENTS } from "../core/events.js";
 import type { Logger } from "../core/logger.js";
 import type { TenantId } from "../core/tenant.js";
 import type { Job } from "../core/types.js";
 import { eventMatches, isFlowEvent, loadFlows, type EventFilter } from "../events/filter.js";
+import { checkTagFilter } from "../storage/shared.js";
 import type { StoredEvent, TenantStore } from "../storage/store.js";
-import { NAME_PATTERN } from "../util/validate.js";
+import { commaTags, NAME_PATTERN } from "../util/validate.js";
 import { tenantOf, type HandlerResult, type RequestContext } from "./router.js";
 
 export interface EventStreamsOptions {
@@ -125,6 +129,15 @@ export class EventStreams {
     if (this.streams.size >= config.streamMaxConnections) {
       throw new UnavailableError(`too many event streams (at most ${config.streamMaxConnections} per process); try again later`);
     }
+    // A tenant's share: one tenant can't take every stream of the process.
+    const mine = [...this.streams].filter((x) => x.tenantId === tenantId).length;
+    if (mine >= config.streamMaxPerTenant) {
+      throw new LimitExceededError(
+        "streamMaxPerTenant",
+        config.streamMaxPerTenant,
+        `too many event streams for tenant ${tenantId}: at most ${config.streamMaxPerTenant} open at once per process (CONVEYOR_STREAM_MAX_PER_TENANT); close one first`,
+      );
+    }
     let done!: () => void;
     const ended = new Promise<void>((r) => (done = r));
     const s: Stream = { res: ctx.res, tenantId, store, filter, cursor: 0, sentId: 0, live: false, closed: false, done };
@@ -172,10 +185,12 @@ export class EventStreams {
   private async catchUp(s: Stream): Promise<void> {
     try {
       for (;;) {
+        // The tenant is still active (cached, see storage/tenant-gate.ts): a suspended one's stream ends.
+        await this.conveyor.system.assertTenant(s.tenantId);
         // Every tenant's events (to see the log's holes), but only this stream's tenant's are sent (deliver).
         const events = await this.conveyor.system.listEvents({ after: s.cursor, limit: this.pageSize });
         if (s.closed) return;
-        const flows = s.filter.queues.length > 0 ? await loadFlows(s.store, events.filter((e) => e.tenantId === s.tenantId)) : new Map<string, Job[]>();
+        const flows = s.filter.queues.length > 0 || s.filter.tags.length > 0 ? await loadFlows(s.store, events.filter((e) => e.tenantId === s.tenantId)) : new Map<string, Job[]>();
         for (const e of events) {
           if (!this.deliver(s, e, flows)) return;
           if (s.res.writableNeedDrain) await this.drain(s);
@@ -193,7 +208,8 @@ export class EventStreams {
         }
       }
     } catch (err) {
-      this.logger.error("event stream failed", { err });
+      if (err instanceof TenantUnavailableError) this.logger.info("ending an event stream: its tenant is not active", { tenantId: s.tenantId, reason: err.reason });
+      else this.logger.error("event stream failed", { err });
       this.end(s);
     }
   }
@@ -263,10 +279,29 @@ export class EventStreams {
     this.streams.delete(s);
     this.stats.open = this.streams.size;
     if (abort) s.res.destroy();
-    else if (!s.res.writableEnded) s.res.end();
+    // Before the stream's headers (its setup failed): the request's error answer is still to come.
+    else if (s.res.headersSent && !s.res.writableEnded) s.res.end();
     s.drained?.();
     s.done();
     if (this.streams.size === 0) this.tailWake?.();
+  }
+
+  /**
+   * End the live streams of tenants that are no longer active (suspended, or gone): checked at
+   * every round of the tail, through the tenant gate's cache, so a suspension takes effect within
+   * its interval (at once when made through this process's store). The client's reconnect is
+   * then refused (403).
+   */
+  private async endSuspended(): Promise<void> {
+    for (const tenantId of new Set([...this.streams].filter((x) => x.live).map((x) => x.tenantId))) {
+      try {
+        await this.conveyor.system.assertTenant(tenantId);
+      } catch (err) {
+        if (!(err instanceof TenantUnavailableError)) throw err;
+        this.logger.info("ending event streams: their tenant is not active", { tenantId, reason: err.reason });
+        for (const x of [...this.streams]) if (x.tenantId === tenantId) this.end(x);
+      }
+    }
   }
 
   /** Whether a live stream of the tenant is open (events nobody is waiting for are not looked into). */
@@ -291,11 +326,12 @@ export class EventStreams {
     for (;;) {
       let full = false;
       try {
+        await this.endSuspended();
         const events = await system.listEvents({ after: this.tailCursor!, limit: this.pageSize });
         full = events.length === this.pageSize;
         const flows = new Map<string, Job[]>();
         for (const e of events) {
-          // A flow verdict's jobs, for queue filters (a verdict is one event per flow: cheap).
+          // A flow verdict's jobs, for queue and tag filters (a verdict is one event per flow: cheap).
           if (isFlowEvent(e.type) && e.flowId && !flows.has(e.flowId) && this.hasLive(e.tenantId)) flows.set(e.flowId, await system.forTenant(e.tenantId).listFlowJobs(e.flowId));
           for (const s of [...this.streams]) if (s.live) this.deliver(s, e, flows);
           this.tailCursor = e.position!;
@@ -327,7 +363,7 @@ export class EventStreams {
   }
 }
 
-/** `types` (comma list: "*", event types, or prefixes ending in "*") and `queue` (comma list). */
+/** `types` (comma list: "*", event types, or prefixes ending in "*"), `queue` (comma list), `tags` (comma list) and `tagMatch`. */
 function parseFilter(query: URLSearchParams): EventFilter {
   const list = (name: string) =>
     (query.get(name) ?? "")
@@ -342,7 +378,9 @@ function parseFilter(query: URLSearchParams): EventFilter {
   }
   const queues = list("queue");
   for (const q of queues) if (!NAME_PATTERN.test(q)) throw new ValidationError(`invalid queue name ${q}`);
-  return { events: events.length > 0 ? events : ["*"], queues };
+  // As GET /v1/jobs takes them: a comma list (each tag checked, at most MAX_FILTER_TAGS), and all or any.
+  const { tags, tagMatch } = checkTagFilter(commaTags(query.get("tags")), query.get("tagMatch") ?? undefined);
+  return { events: events.length > 0 ? events : ["*"], queues, tags, tagMatch };
 }
 
 /** Last-Event-Id (sent by EventSource when it reconnects) wins over ?after. */

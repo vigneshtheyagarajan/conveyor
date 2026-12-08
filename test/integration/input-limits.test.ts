@@ -1,5 +1,6 @@
 // Limits on what a caller can make Conveyor store or do in one request: the queues of a claim,
-// results and error text, schedule payloads, webhook registrations, and JSON that can't be stored.
+// results and error text, schedule payloads, webhook registrations, JSON that can't be stored, job
+// tags and tag filters (of job lists, webhooks and the event stream), and bulk actions.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConflictError, ValidationError } from "../../src/core/errors.js";
 import { Scheduler } from "../../src/scheduler/scheduler.js";
@@ -7,6 +8,13 @@ import { Scheduler } from "../../src/scheduler/scheduler.js";
 /** The documented limits (README, "Limits"). */
 const MAX_CLAIM_QUEUES = 100;
 const MAX_ERROR_BYTES = 8 * 1024;
+const MAX_TAGS = 10;
+const MAX_TAG_LENGTH = 64;
+const MAX_FILTER_TAGS = 5;
+const MAX_BULK_BATCH = 500;
+const DEFAULT_BULK_BATCH = 100;
+const MAX_PREVIEW_SAMPLE = 100;
+const PREVIEW_COUNT_CAP = 10_000;
 import { HandlerRegistry } from "../../src/worker/handlers.js";
 import { Worker } from "../../src/worker/worker.js";
 import { setup } from "../helpers.js";
@@ -178,5 +186,128 @@ describe("JSON that can't be stored", () => {
     const res = await api.req("POST", "/v1/jobs", { body: `{"queue":"q","name":"x","payload":${deep}}` });
     expect(res.status).toBe(400);
     expect(res.body.error.message).toBe("payload can't be stored as JSON: nested too deeply");
+  });
+});
+
+describe("job tags and tag filters (docs/tags.md)", () => {
+  const tags = (n: number, prefix = "t") => Array.from({ length: n }, (_, i) => `${prefix}${i}`);
+
+  it(`a job takes ${MAX_TAGS} tags of ${MAX_TAG_LENGTH} characters, and no more, checked by Conveyor and by the store`, async () => {
+    const { conveyor, store } = await setup();
+    const longest = tags(MAX_TAGS).map((t) => t.padEnd(MAX_TAG_LENGTH, "x"));
+    expect((await conveyor.enqueue({ queue: "q", name: "x", tags: longest })).tags).toEqual(longest);
+    await expect(conveyor.enqueue({ queue: "q", name: "x", tags: tags(MAX_TAGS + 1) })).rejects.toThrow(new ValidationError(`a job can have at most ${MAX_TAGS} tags`));
+    await expect(conveyor.enqueue({ queue: "q", name: "x", tags: ["x".repeat(MAX_TAG_LENGTH + 1)] })).rejects.toThrow(
+      new ValidationError(`each tag must be 1-${MAX_TAG_LENGTH} characters, got ${MAX_TAG_LENGTH + 1}`),
+    );
+    const [stored] = (await conveyor.listJobs({})).items;
+    await expect(store.forTenant(DEFAULT_TENANT).insertJob({ ...stored!, id: "direct", tags: tags(MAX_TAGS + 1) })).rejects.toThrow(`job direct: a job can have at most ${MAX_TAGS} tags`);
+    expect((await conveyor.listJobs({})).items).toHaveLength(1);
+  });
+
+  it(`a filter names at most ${MAX_FILTER_TAGS} distinct tags (repeats count once), checked by Conveyor and by the store`, async () => {
+    const { conveyor, store } = await setup();
+    await conveyor.enqueue({ queue: "q", name: "x", tags: ["t0"] });
+    expect((await conveyor.listJobs({ tags: tags(MAX_FILTER_TAGS), tagMatch: "any" })).items).toHaveLength(1);
+    expect((await conveyor.listJobs({ tags: [...tags(MAX_FILTER_TAGS), ...tags(MAX_FILTER_TAGS)], tagMatch: "any" })).items).toHaveLength(1);
+    const tooMany = new ValidationError(`a tag filter can name at most ${MAX_FILTER_TAGS} tags`);
+    await expect(conveyor.listJobs({ tags: tags(MAX_FILTER_TAGS + 1) })).rejects.toThrow(tooMany);
+    await expect(store.forTenant(DEFAULT_TENANT).listJobs({ tags: tags(MAX_FILTER_TAGS + 1), tagMatch: "any" })).rejects.toThrow(tooMany);
+  });
+
+  it(`a tag change keeps a job at ${MAX_TAGS} tags at most, checked by Conveyor and by the store; so does a schedule's tags`, async () => {
+    const { conveyor, store } = await setup();
+    const job = await conveyor.enqueue({ queue: "q", name: "x", tags: tags(MAX_TAGS - 1) });
+    await expect(conveyor.addTags(job.id, ["a", "b"])).rejects.toThrow(`job ${job.id}: a job can have at most ${MAX_TAGS} tags (it has ${MAX_TAGS - 1}, and 2 would be added)`);
+    await expect(store.forTenant(DEFAULT_TENANT).addJobTags(job.id, tags(MAX_TAGS + 1, "n"), 0)).rejects.toThrow(`job ${job.id}: a job can have at most ${MAX_TAGS} tags`);
+    expect((await conveyor.addTags(job.id, ["a"])).tags).toHaveLength(MAX_TAGS);
+    // Removing makes room, and a removal names at most MAX_TAGS tags too.
+    await expect(conveyor.removeTags(job.id, tags(MAX_TAGS + 1))).rejects.toThrow(`a job can have at most ${MAX_TAGS} tags`);
+    expect((await conveyor.removeTags(job.id, tags(MAX_TAGS))).tags).toEqual(["a"]);
+    const scheduler = new Scheduler(conveyor);
+    await expect(scheduler.create({ name: "s", queue: "q", jobName: "x", cron: "* * * * *", tags: tags(MAX_TAGS + 1) })).rejects.toThrow(new ValidationError(`a job can have at most ${MAX_TAGS} tags`));
+    expect((await scheduler.create({ name: "s", queue: "q", jobName: "x", cron: "* * * * *", tags: tags(MAX_TAGS) })).tags).toHaveLength(MAX_TAGS);
+  });
+
+  it("refuses huge input quickly, without repeating it in the error", async () => {
+    const { conveyor } = await setup();
+    // The inputs are built before the clock starts: only refusing them is timed.
+    const huge = "x".repeat(1_000_000);
+    const long = tags(1_000_000);
+    const job = await conveyor.enqueue({ queue: "q", name: "x" });
+    const started = Date.now();
+    await expect(conveyor.enqueue({ queue: "q", name: "x", tags: [huge] })).rejects.toThrow(new ValidationError(`each tag must be 1-${MAX_TAG_LENGTH} characters, got 1000000`));
+    await expect(conveyor.listJobs({ tags: [huge] })).rejects.toThrow(new ValidationError(`each tag must be 1-${MAX_TAG_LENGTH} characters, got 1000000`));
+    await expect(conveyor.addTags(job.id, [huge])).rejects.toThrow(new ValidationError(`job ${job.id}: each tag must be 1-${MAX_TAG_LENGTH} characters, got 1000000`));
+    await expect(conveyor.addTags(job.id, long)).rejects.toThrow(`a job can have at most ${MAX_TAGS} tags`);
+    await expect(new Scheduler(conveyor).create({ name: "s", queue: "q", jobName: "x", cron: "* * * * *", tags: long })).rejects.toThrow(`a job can have at most ${MAX_TAGS} tags`);
+    // A long list stops at the first tag over the limit.
+    await expect(conveyor.enqueue({ queue: "q", name: "x", tags: long })).rejects.toThrow(`a job can have at most ${MAX_TAGS} tags`);
+    await expect(conveyor.listJobs({ tags: long })).rejects.toThrow(`a tag filter can name at most ${MAX_FILTER_TAGS} tags`);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect((await conveyor.listJobs({})).items.map((j) => [j.id, j.tags])).toEqual([[job.id, []]]);
+  });
+});
+
+describe("tag filters of webhooks and the event stream (docs/tags.md, \"Events, webhooks and the event stream\")", () => {
+  const tags = (n: number) => Array.from({ length: n }, (_, i) => `t${i}`.padEnd(MAX_TAG_LENGTH, "x"));
+
+  it(`a webhook's tag filter names at most ${MAX_FILTER_TAGS} tags of ${MAX_TAG_LENGTH} characters; huge input is refused quickly, without repeating it`, async () => {
+    api = await startApi();
+    const hook = (body: Record<string, unknown>) => api!.req("POST", "/v1/webhooks", { body: { url: "https://example.test/hook", events: ["*"], ...body } });
+    const ok = await hook({ tags: tags(MAX_FILTER_TAGS) });
+    expect(ok.status).toBe(201);
+    expect(ok.body.tags).toEqual(tags(MAX_FILTER_TAGS));
+    const huge = "x".repeat(1_000_000);
+    const long = Array.from({ length: 50_000 }, (_, i) => `t${i}`); // (within the 1 MiB body limit)
+    const started = Date.now();
+    const tooMany = await hook({ tags: tags(MAX_FILTER_TAGS + 1) });
+    expect([tooMany.status, tooMany.body.error.message]).toEqual([400, `a tag filter can name at most ${MAX_FILTER_TAGS} tags`]);
+    const tooLong = await hook({ tags: [huge] });
+    expect([tooLong.status, tooLong.body.error.message]).toEqual([400, `each tag must be 1-${MAX_TAG_LENGTH} characters, got 1000000`]);
+    const longList = await hook({ tags: long });
+    expect([longList.status, longList.body.error.message]).toEqual([400, `a tag filter can name at most ${MAX_FILTER_TAGS} tags`]);
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect((await api.req("GET", "/v1/webhooks")).body.items).toHaveLength(1);
+  });
+
+  it(`GET /v1/events takes at most ${MAX_FILTER_TAGS} tags of ${MAX_TAG_LENGTH} characters (400 beyond), checked before the stream starts`, async () => {
+    api = await startApi();
+    for (const [query, message] of [
+      [`tags=${tags(MAX_FILTER_TAGS + 1).join(",")}`, `a tag filter can name at most ${MAX_FILTER_TAGS} tags`],
+      [`tags=${"x".repeat(MAX_TAG_LENGTH + 1)}`, `each tag must be 1-${MAX_TAG_LENGTH} characters, got ${MAX_TAG_LENGTH + 1}`],
+    ] as const) {
+      const res = await api.req("GET", `/v1/events?${query}`);
+      expect([res.status, res.body.error.message]).toEqual([400, message]);
+    }
+  });
+});
+
+describe("bulk actions (docs/tags.md)", () => {
+  it(`one call changes at most ${MAX_BULK_BATCH} jobs (${DEFAULT_BULK_BATCH} unless asked), checked by Conveyor and by the store`, async () => {
+    const { conveyor, store } = await setup();
+    for (let i = 0; i < 7; i++) await conveyor.enqueueBulk(Array.from({ length: 100 }, () => ({ queue: "q", name: "x" })));
+    expect(await conveyor.bulk("cancel", { queue: "q" })).toMatchObject({ changed: DEFAULT_BULK_BATCH, more: true });
+    expect(await conveyor.bulk("cancel", { queue: "q", state: "waiting" }, { limit: MAX_BULK_BATCH })).toMatchObject({ changed: MAX_BULK_BATCH, more: true });
+    const tooMany = new ValidationError(`limit must be a whole number from 1 to ${MAX_BULK_BATCH}`);
+    await expect(conveyor.bulk("cancel", { queue: "q" }, { limit: MAX_BULK_BATCH + 1 })).rejects.toThrow(tooMany);
+    const view = store.forTenant(DEFAULT_TENANT);
+    await expect(view.bulkCandidates("cancel", { queue: "q" }, undefined, MAX_BULK_BATCH + 1)).rejects.toThrow(tooMany);
+    const found = await view.bulkCandidates("cancel", { queue: "q" }, undefined, MAX_BULK_BATCH);
+    const audit = { actor: { kind: "library" as const, tokenId: null, requestId: null }, action: "jobs.bulk_cancel" as const, targetId: "x", at: 0 };
+    await expect(view.applyBulk({ action: "cancel", filter: { queue: "q" }, candidates: found.jobs, moreMatched: false, cap: MAX_BULK_BATCH + 1, now: 0, audit })).rejects.toThrow(
+      new ValidationError(`cap must be a whole number from 1 to ${MAX_BULK_BATCH}`),
+    );
+    expect((await conveyor.listJobs({ state: "waiting", limit: 500 })).items).toHaveLength(100);
+  });
+
+  it(`a preview shows at most ${MAX_PREVIEW_SAMPLE} jobs and counts up to ${PREVIEW_COUNT_CAP}, checked by Conveyor and by the store`, async () => {
+    const { conveyor, store } = await setup();
+    await conveyor.enqueueBulk(Array.from({ length: 150 }, () => ({ queue: "q", name: "x" })));
+    expect((await conveyor.previewBulk({ queue: "q" }, { sample: MAX_PREVIEW_SAMPLE })).sample).toHaveLength(MAX_PREVIEW_SAMPLE);
+    await expect(conveyor.previewBulk({ queue: "q" }, { sample: MAX_PREVIEW_SAMPLE + 1 })).rejects.toThrow(new ValidationError(`sample must be a whole number from 0 to ${MAX_PREVIEW_SAMPLE}`));
+    await expect(store.forTenant(DEFAULT_TENANT).previewBulk(null, { queue: "q" }, { cap: PREVIEW_COUNT_CAP + 1, sample: 0 })).rejects.toThrow(
+      new ValidationError(`cap must be a whole number from 0 to ${PREVIEW_COUNT_CAP}`),
+    );
   });
 });

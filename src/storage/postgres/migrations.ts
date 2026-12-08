@@ -405,6 +405,65 @@ UPDATE {{schema}}.flow_events SET dispatched_at = at WHERE dispatched_at IS NULL
 DROP INDEX {{schema}}.idx_flow_events_pending;
 `,
   },
+  {
+    // Job tags (SQLite migration 13; docs/tags.md): a JSON array of distinct tags, '[]' for none.
+    // A constant default: existing rows are not rewritten. Not compared or sorted (a lookup table
+    // will be, when filtering by tag is added), so no collation.
+    version: 13,
+    name: "job tags",
+    sql: `
+ALTER TABLE {{schema}}.jobs ADD COLUMN tags text NOT NULL DEFAULT '[]';
+`,
+  },
+  {
+    // Job tag indexes (SQLite migration 14; docs/tags.md): one per tag slot, only over jobs with a
+    // k-th tag, keyed (tenant_id, tag, id). The expression must be written the same way in
+    // PostgresTenantStore.listJobs for the planner to use the index. Built inside the migration's
+    // transaction (CREATE INDEX CONCURRENTLY can't be), which blocks writes to jobs while it runs.
+    version: 14,
+    name: "job tag indexes",
+    sql: `
+CREATE INDEX idx_jobs_tag_0 ON {{schema}}.jobs (tenant_id, ((tags::json) ->> 0), id) WHERE ((tags::json) ->> 0) IS NOT NULL;
+CREATE INDEX idx_jobs_tag_1 ON {{schema}}.jobs (tenant_id, ((tags::json) ->> 1), id) WHERE ((tags::json) ->> 1) IS NOT NULL;
+CREATE INDEX idx_jobs_tag_2 ON {{schema}}.jobs (tenant_id, ((tags::json) ->> 2), id) WHERE ((tags::json) ->> 2) IS NOT NULL;
+CREATE INDEX idx_jobs_tag_3 ON {{schema}}.jobs (tenant_id, ((tags::json) ->> 3), id) WHERE ((tags::json) ->> 3) IS NOT NULL;
+CREATE INDEX idx_jobs_tag_4 ON {{schema}}.jobs (tenant_id, ((tags::json) ->> 4), id) WHERE ((tags::json) ->> 4) IS NOT NULL;
+CREATE INDEX idx_jobs_tag_5 ON {{schema}}.jobs (tenant_id, ((tags::json) ->> 5), id) WHERE ((tags::json) ->> 5) IS NOT NULL;
+CREATE INDEX idx_jobs_tag_6 ON {{schema}}.jobs (tenant_id, ((tags::json) ->> 6), id) WHERE ((tags::json) ->> 6) IS NOT NULL;
+CREATE INDEX idx_jobs_tag_7 ON {{schema}}.jobs (tenant_id, ((tags::json) ->> 7), id) WHERE ((tags::json) ->> 7) IS NOT NULL;
+CREATE INDEX idx_jobs_tag_8 ON {{schema}}.jobs (tenant_id, ((tags::json) ->> 8), id) WHERE ((tags::json) ->> 8) IS NOT NULL;
+CREATE INDEX idx_jobs_tag_9 ON {{schema}}.jobs (tenant_id, ((tags::json) ->> 9), id) WHERE ((tags::json) ->> 9) IS NOT NULL;
+`,
+  },
+  {
+    // Schedule tags (SQLite migration 15; docs/tags.md): the tags every job of the schedule gets,
+    // a JSON array, '[]' for none. A constant default: existing rows are not rewritten.
+    version: 15,
+    name: "schedule tags",
+    sql: `
+ALTER TABLE {{schema}}.schedules ADD COLUMN tags text NOT NULL DEFAULT '[]';
+`,
+  },
+  {
+    // Audit details (SQLite migration 16): a bulk action's filter and counts, as JSON; NULL for
+    // every other entry. No default: existing rows are not rewritten.
+    version: 16,
+    name: "audit details",
+    sql: `
+ALTER TABLE {{schema}}.audit_log ADD COLUMN details text;
+`,
+  },
+  {
+    // Webhook tag filters (SQLite migration 17; docs/tags.md): the tags a webhook's events must
+    // carry, a JSON array, '[]' for none, and how they match. Constant defaults: existing rows are
+    // not rewritten (the CHECK reads them once; webhooks are few).
+    version: 17,
+    name: "webhook tag filters",
+    sql: `
+ALTER TABLE {{schema}}.webhooks ADD COLUMN tags text NOT NULL DEFAULT '[]';
+ALTER TABLE {{schema}}.webhooks ADD COLUMN tag_match text NOT NULL DEFAULT 'all' CHECK (tag_match IN ('all', 'any'));
+`,
+  },
 ]);
 
 /** Where the runner records applied migrations (the same columns as SQLite's). */

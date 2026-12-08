@@ -145,7 +145,29 @@ export interface Job {
    * invalid one) was. Its events, its worker's log lines and its webhook deliveries carry the trace.
    */
   traceparent: string | null;
+  /**
+   * Short labels for finding the job later (a customer id, a campaign): distinct, in the order
+   * given, at most MAX_TAGS. Empty for a job enqueued without tags. See docs/tags.md.
+   */
+  tags: string[];
 }
+
+/** The most tags one job can have. */
+export const MAX_TAGS = 10;
+/**
+ * The most times one job's tags can be changed (addJobTags, removeJobTags calls that changed
+ * something). Each change keeps a history row for as long as the job exists: this bounds them.
+ * A change that changes nothing isn't counted (and records nothing). See docs/tags.md, "Abuse and
+ * limits".
+ */
+export const MAX_TAG_CHANGES_PER_JOB = 100;
+/** The longest tag, in characters. */
+export const MAX_TAG_LENGTH = 64;
+/**
+ * A tag: 1-MAX_TAG_LENGTH of ASCII letters, digits and `_ . : -`, starting with a letter or
+ * digit. Case-sensitive ("Acme" and "acme" are different tags).
+ */
+export const TAG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
 
 export interface EnqueueOptions {
   priority?: number;
@@ -164,6 +186,11 @@ export interface EnqueueOptions {
   dependsOn?: DependencyInput[];
   /** W3C trace context to keep on the job. An invalid value is ignored (the job has none). */
   traceparent?: string;
+  /**
+   * Tags for the job (see TAG_PATTERN and MAX_TAGS). A repeated tag is kept once; an invalid one
+   * is a ValidationError. Omitted (or empty): the job has no tags.
+   */
+  tags?: string[];
 }
 
 export interface EnqueueRequest extends EnqueueOptions {
@@ -172,15 +199,74 @@ export interface EnqueueRequest extends EnqueueOptions {
   payload?: Json;
 }
 
+/** How a tag filter matches: jobs with every given tag ("all") or at least one ("any"). */
+export type TagMatch = "all" | "any";
+export const TAG_MATCHES: TagMatch[] = ["all", "any"];
+/** The most distinct tags one job filter can name. */
+export const MAX_FILTER_TAGS = 5;
+
+/** Which jobs listJobs returns: every condition given must hold. */
 export interface JobFilter {
   queue?: string;
   state?: JobState;
   name?: string;
   scheduleId?: string;
-  /** Return jobs with id < cursor (ids are time-sortable). */
+  /**
+   * Jobs with these tags: every one of them, or any one with `tagMatch: "any"`. At most
+   * MAX_FILTER_TAGS distinct tags, each a valid tag; repeats count once. Omitted or empty: no
+   * tag condition. See docs/tags.md.
+   */
+  tags?: string[];
+  /** Default "all". */
+  tagMatch?: TagMatch;
+  /** Jobs created at or after this time (ms since the epoch, a whole number). */
+  createdFrom?: number;
+  /** Jobs created before this time (ms since the epoch, a whole number). */
+  createdBefore?: number;
+  /**
+   * Return jobs with id < cursor (ids are time-sortable): the last id of the previous page. Ids
+   * never change, so a job is never returned twice, and one that matches all along is never
+   * skipped, whatever is added, changed or deleted between pages.
+   */
   cursor?: string;
   limit?: number;
 }
+
+/**
+ * What a bulk action does to each job it matches (see docs/tags.md, "Bulk actions"):
+ * - `cancel`: an unfinished job is cancelled, as by a single cancel (its dependents' policies
+ *   applied; a running job loses its lease);
+ * - `retry`: a dead or cancelled job is retried, as by a single retry;
+ * - `delete`: a finished job (completed, cancelled or dead) is deleted with its history, unless
+ *   an unfinished job depends on it (as retention keeps it).
+ */
+export type BulkAction = "cancel" | "retry" | "delete";
+export const BULK_ACTIONS: BulkAction[] = ["cancel", "retry", "delete"];
+/** The most jobs one bulk execute call acts on (dependents changed with them included); and its default. */
+export const MAX_BULK_BATCH = 500;
+export const DEFAULT_BULK_BATCH = 100;
+/** A preview counts matching jobs up to this many; beyond it, it says "more than" this. */
+export const PREVIEW_COUNT_CAP = 10_000;
+/** The most jobs a preview shows; and its default. */
+export const MAX_PREVIEW_SAMPLE = 100;
+export const DEFAULT_PREVIEW_SAMPLE = 10;
+
+/**
+ * Why a bulk action left a job it matched alone:
+ * - `changed`: the job changed after it was matched (it is in another state, holds another lease,
+ *   was changed otherwise, no longer matches the filter, or is gone), so it was not acted on;
+ * - `unique_key`: retry only: another unfinished job holds its queue and unique key;
+ * - `dependency`: retry only: one of its `fail` dependencies is dead, cancelled or gone;
+ * - `dependents`: delete only: an unfinished job depends on it;
+ * - `rate_window`: delete only: the tenant has an enqueue rate quota, and the job was created
+ *   within its window (deleting it would make room under the quota).
+ */
+export const BULK_SKIP_REASONS = ["changed", "unique_key", "dependency", "dependents", "rate_window"] as const;
+export type BulkSkipReason = (typeof BULK_SKIP_REASONS)[number];
+export type BulkSkips = Record<BulkSkipReason, number>;
+
+/** The jobs a bulk action (or its preview) is about: a job listing's filters, without paging. */
+export type BulkFilter = Omit<JobFilter, "cursor" | "limit">;
 
 export interface Page<T> {
   items: T[];
@@ -221,6 +307,8 @@ export interface Schedule {
   enabled: boolean;
   /** "skip" does not enqueue if the previous run is still unfinished. */
   overlap: OverlapPolicy;
+  /** The tags every job of the schedule gets (the rules of a job's tags). Empty: none. */
+  tags: string[];
   nextRunAt: number;
   lastRunAt: number | null;
   lastJobId: string | null;
@@ -237,6 +325,14 @@ export interface Webhook {
   events: string[];
   /** Restrict to these queues; empty = all. */
   queues: string[];
+  /**
+   * Restrict to events of jobs with these tags (at most MAX_FILTER_TAGS, checked like a job list's
+   * tag filter); empty = any tags, or none. Matched against the tags the event recorded: see
+   * docs/tags.md, "Events, webhooks and the event stream".
+   */
+  tags: string[];
+  /** "all": a job with every one of `tags`; "any": with at least one. "all" when not given. */
+  tagMatch: TagMatch;
   enabled: boolean;
   createdAt: number;
   /**
@@ -355,6 +451,11 @@ export const AUDIT_ACTIONS = [
   "queue.pause",
   "queue.resume",
   "queue.update",
+  "job.tag",
+  "job.untag",
+  "jobs.bulk_cancel",
+  "jobs.bulk_retry",
+  "jobs.bulk_delete",
 ] as const;
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 
@@ -362,9 +463,11 @@ export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 export interface AuditInput {
   actor: AuditActor;
   action: AuditAction;
-  /** The changed thing's id (token, tenant, webhook, schedule id, or queue name). */
+  /** The changed thing's id (token, tenant, webhook, schedule or job id, or queue name; a bulk action's own id). */
   targetId: string;
   at: number;
+  /** What a bulk action was asked to do and did (its filter and counts); none for other actions. Never secrets or payloads. */
+  details?: Json;
 }
 
 /** One audit log row. */
@@ -376,6 +479,8 @@ export interface AuditEntry {
   targetId: string;
   at: number;
   requestId: string | null;
+  /** A bulk action's filter and counts; null for other actions. */
+  details: Json | null;
 }
 
 /** Code using the library directly, with no token (the default actor). */

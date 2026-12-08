@@ -47,7 +47,7 @@ for (const spec of [sqliteFileSpec, pgliteSpec()] as StoreSpec[]) {
       await spec.teardown?.();
     });
 
-    it("through every path: enqueue, flows, claims, completion, failure, retry, dead, cancel, the reaper, release, promotion, schedules, queues, verdicts, the sweep", async () => {
+    it("through every path: enqueue, flows, claims, completion, failure, retry, dead, cancel, the reaper, release, promotion, schedules, queues, verdicts, tags, the sweep", async () => {
       const clock = new ManualClock(T);
       const conveyor = new Conveyor({ store, clock, config: { leaseMs: 1000, heartbeatMs: 100 } });
       await conveyor.init();
@@ -122,6 +122,19 @@ for (const spec of [sqliteFileSpec, pgliteSpec()] as StoreSpec[]) {
         ],
       });
       await conveyor.cancelFlow(cancelled.id);
+
+      // Bulk actions: the same events as the single ones, one batch at a time.
+      for (let i = 0; i < 3; i++) await conveyor.enqueue({ queue: "bulk", name: "x", tags: ["bulk"] });
+      await conveyor.bulk("cancel", { tags: ["bulk"] }, { limit: 2 });
+      await conveyor.bulk("cancel", { tags: ["bulk"] });
+      await conveyor.bulk("retry", { tags: ["bulk"] });
+      await conveyor.bulk("cancel", { tags: ["bulk"] });
+      await conveyor.bulk("delete", { tags: ["bulk"] });
+
+      // Tags changed on a finished job; adding a tag it has records nothing.
+      await conveyor.addTags(a.id, ["customer:42", "vip"]);
+      await conveyor.addTags(a.id, ["vip"]);
+      await conveyor.removeTags(a.id, ["vip", "not-there"]);
 
       // The sweep: a blocked job with nothing to wait for, stored behind Conveyor's back (its
       // caller publishes what the store recorded, as Conveyor does).

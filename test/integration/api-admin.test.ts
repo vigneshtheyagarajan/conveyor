@@ -32,7 +32,23 @@ describe("schedules", () => {
       lastJobId: null,
       createdAt: T,
       updatedAt: T,
+      tags: [],
     });
+  });
+
+  it("POST and PATCH take tags, which every job of the schedule gets; bad tags are a 400", async () => {
+    const created = await api.req("POST", "/v1/schedules", { body: schedule({ tags: ["nightly", "report", "nightly"] }) });
+    expect(created.body.tags).toEqual(["nightly", "report"]);
+    const run = await api.req("POST", `/v1/schedules/${created.body.id}/trigger`);
+    expect((await api.req("GET", `/v1/jobs/${run.body.jobId}`)).body.tags).toEqual(["nightly", "report"]);
+    const patched = await api.req("PATCH", `/v1/schedules/${created.body.id}`, { body: { tags: ["weekly"] } });
+    expect(patched.body.tags).toEqual(["weekly"]);
+    expect((await api.req("PATCH", `/v1/schedules/${created.body.id}`, { body: { enabled: false } })).body.tags).toEqual(["weekly"]);
+    const bad = await api.req("PATCH", `/v1/schedules/${created.body.id}`, { body: { tags: ["no good"] } });
+    expect(bad.status).toBe(400);
+    expect(bad.body).toEqual(errorBody("validation_error", 'invalid tag "no good": use A-Z a-z 0-9 _ . : -, starting with a letter or digit'));
+    expect((await api.req("POST", "/v1/schedules", { body: schedule({ name: "other", tags: "x" }) })).status).toBe(400);
+    expect((await api.req("GET", `/v1/schedules/${created.body.id}`)).body.tags).toEqual(["weekly"]);
   });
 
   it.each<[string, Record<string, unknown>, string | RegExp]>([
@@ -133,6 +149,8 @@ describe("webhooks", () => {
       url: "https://example.test/hook",
       events: ["job.completed"],
       queues: ["q"],
+      tags: [],
+      tagMatch: "all",
       enabled: true,
       createdAt: T,
       previousSecretExpiresAt: null,
@@ -151,10 +169,21 @@ describe("webhooks", () => {
     ["non-string events", { url: "https://x.test", events: [1] }, "events must be an array of strings"],
     ["an event that is never delivered", { url: "https://x.test", events: ["queue.paused"] }, "event queue.paused is not delivered to webhooks; use one of job.enqueued, job.completed, job.failed, job.retrying, job.dead, job.cancelled, flow.completed, flow.failed or *"],
     ["a non-string secret", { url: "https://x.test", events: ["*"], secret: 5 }, "secret must be a string"],
+    ["too many tags", { url: "https://x.test", events: ["*"], tags: ["a", "b", "c", "d", "e", "f"] }, "a tag filter can name at most 5 tags"],
+    ["an invalid tag", { url: "https://x.test", events: ["*"], tags: ["a b"] }, 'invalid tag "a b": use A-Z a-z 0-9 _ . : -, starting with a letter or digit'],
+    ["tags that aren't a list", { url: "https://x.test", events: ["*"], tags: "a" }, "tags must be an array of strings"],
+    ["an unknown tagMatch", { url: "https://x.test", events: ["*"], tags: ["a"], tagMatch: "most" }, 'tagMatch must be "all" or "any"'],
   ])("POST rejects %s with 400", async (_label, body, message) => {
     const res = await api.req("POST", "/v1/webhooks", { body });
     expect(res.status).toBe(400);
     expect(res.body).toEqual(errorBody("validation_error", message));
+  });
+
+  it("POST takes a tag filter (tags, tagMatch), shown with the webhook; repeats count once", async () => {
+    const res = await api.req("POST", "/v1/webhooks", { body: { url: "https://example.test/hook", events: ["*"], tags: ["customer:42", "vip", "vip"], tagMatch: "any" } });
+    expect(res.status).toBe(201);
+    expect(res.body).toMatchObject({ tags: ["customer:42", "vip"], tagMatch: "any" });
+    expect((await api.req("GET", "/v1/webhooks")).body.items).toEqual([expect.objectContaining({ id: res.body.id, tags: ["customer:42", "vip"], tagMatch: "any" })]);
   });
 
   /** Fan out and deliver what is due (the dispatcher's passes, without its loop). */

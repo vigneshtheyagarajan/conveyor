@@ -135,6 +135,34 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
     expect(await target.forTenant(DEFAULT_TENANT).getSchedule(made.schedule.id)).toEqual(made.schedule);
   });
 
+  it("carries job tags (given at enqueue or changed later) and schedule tags, and a tag filter finds the same jobs on the target as on the source", async () => {
+    const target = await open();
+    expect((await importPostgres(target, fromString(exported))).ok).toBe(true);
+    const flowB = made.flow.jobs.find((j) => j.flowKey === "b")!;
+    expect((await target.forTenant(DEFAULT_TENANT).getJob(made.waiting.id))?.tags).toEqual(["customer:42", "spring-sale"]);
+    expect((await target.forTenant(DEFAULT_TENANT).getJob(flowB.id))?.tags).toEqual(["spring-sale", "Campaign.B"]);
+    expect((await target.forTenant(DEFAULT_TENANT).getJob(made.delayed.id))?.tags).toEqual(["changed:later"]);
+    expect((await target.forTenant(DEFAULT_TENANT).listJobEvents(made.delayed.id)).filter((e) => e.type === "tags_changed").map((e) => e.data)).toEqual([
+      { added: ["changed:later", "vip"], removed: [] },
+      { added: [], removed: ["vip"] },
+    ]);
+    expect((await target.forTenant(DEFAULT_TENANT).getSchedule(made.schedule.id))?.tags).toEqual(["nightly"]);
+    // Changes after the import go on as on the source: the target's indexes see them.
+    await target.forTenant(DEFAULT_TENANT).addJobTags(made.delayed.id, ["after:import"], T + 10);
+    expect((await target.forTenant(DEFAULT_TENANT).listJobs({ tags: ["after:import", "changed:later"] })).items.map((j) => j.id)).toEqual([made.delayed.id]);
+    const filters = [{ tags: ["spring-sale"] }, { tags: ["customer:42", "spring-sale"] }, { tags: ["Campaign.B", "customer:42"], tagMatch: "any" as const }, { tags: ["campaign.b"] }];
+    const src = new SqliteStore(source, { readOnly: true });
+    try {
+      for (const filter of filters) {
+        const ids = async (s: SqliteStore | PostgresStore) => (await s.forTenant(DEFAULT_TENANT).listJobs(filter)).items.map((j) => j.id);
+        expect(await ids(target), JSON.stringify(filter)).toEqual(await ids(src));
+      }
+      expect((await src.forTenant(DEFAULT_TENANT).listJobs({ tags: ["spring-sale"] })).items.map((j) => j.id)).toEqual([flowB.id, made.waiting.id].sort().reverse());
+    } finally {
+      await src.close();
+    }
+  });
+
   it("goes on numbering history after the highest id imported", async () => {
     const target = await open();
     await importPostgres(target, fromString(exported));
@@ -244,7 +272,7 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
     const jobs = header.tables.find((tb: { name: string }) => tb.name === "jobs");
     jobs.columns = [...jobs.columns].reverse();
     const reordered = [JSON.stringify(header), ...lines.slice(1)].join("\n");
-    await expect(importPostgres(target, fromString(reordered))).rejects.toThrow(/^table jobs has columns id, queue, .* in the target but traceparent, tenant_id, terminated_by, .* in the export$/);
+    await expect(importPostgres(target, fromString(reordered))).rejects.toThrow(/^table jobs has columns id, queue, .* in the target but tags, traceparent, tenant_id, terminated_by, .* in the export$/);
     expect(onlySeeded(await tableCounts(target))).toBe(true);
     // --verify-only doesn't migrate: against a schema that doesn't exist, the versions differ.
     const empty = await open();

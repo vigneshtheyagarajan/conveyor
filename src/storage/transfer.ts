@@ -27,6 +27,8 @@ import type { Readable, Writable } from "node:stream";
 import { quoteIdent, type Queryable } from "./postgres/db.js";
 import type { PostgresStore } from "./postgres/postgres-store.js";
 import { SCHEMA_VERSION } from "./store.js";
+import { checkStorableTagFilter, checkTagList } from "./shared.js";
+import type { TagMatch } from "../core/types.js";
 
 export const EXPORT_FORMAT = "conveyor-export";
 export const EXPORT_FORMAT_VERSION = 1;
@@ -245,6 +247,35 @@ async function summarizeTarget(q: Queryable, qualified: string, spec: TableSpec,
   }
 }
 
+/**
+ * Check a row's tags as the stores check them on every insert (docs/tags.md, "Abuse and limits"):
+ * a job's and a schedule's tags (checkTagList: the tag rules, at most MAX_TAGS, no repeats), a
+ * webhook's tag filter (checkStorableTagFilter). The database would take anything in these text
+ * columns; an export of a database written outside Conveyor, or an edited file, could hold tags no
+ * path of Conveyor accepts, which the tag indexes and filters don't expect. Refused, naming the row.
+ */
+function checkImportedRow(table: string, columns: string[], row: Value[]): void {
+  if (table !== "jobs" && table !== "schedules" && table !== "webhooks") return;
+  const id = String(row[columns.indexOf("id")]);
+  const at = columns.indexOf("tags");
+  try {
+    const raw = at >= 0 ? row[at] : "[]";
+    let tags: unknown;
+    try {
+      tags = typeof raw === "string" ? JSON.parse(raw) : raw;
+    } catch {
+      throw new Error("tags is not a JSON array");
+    }
+    if (!Array.isArray(tags) || tags.some((t) => typeof t !== "string")) throw new Error("tags is not a JSON array of strings");
+    if (table === "webhooks") {
+      const m = columns.indexOf("tag_match");
+      checkStorableTagFilter({ id, tags: tags as string[], tagMatch: (m >= 0 ? row[m] : "all") as TagMatch });
+    } else checkTagList(tags as string[], `${table === "jobs" ? "job" : "schedule"} ${id}`);
+  } catch (err) {
+    throw new Error(`the export has a ${table} row (${id}) whose tags no path of Conveyor accepts: ${(err as Error).message}; nothing was imported`);
+  }
+}
+
 /** Insert one table's batch of rows. */
 async function insertBatch(q: Queryable, qualified: string, spec: TableSpec, columns: string[], rows: Value[][]): Promise<void> {
   const boolAt = booleanMask(spec, columns);
@@ -340,6 +371,7 @@ export async function importPostgres(store: PostgresStore, input: Readable, opts
           throw new Error(`the export has a ${spec.name} row of tenant ${JSON.stringify(tenant)}, which is not among its tenants: the file is inconsistent; nothing was imported`);
         }
       }
+      checkImportedRow(spec.name, columnsOf.get(spec.name)!, line.r);
       fileHashers.get(spec.name)!.add(line.r);
       batch.push(line.r);
       batchBytes += JSON.stringify(line.r).length;

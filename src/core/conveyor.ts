@@ -1,4 +1,5 @@
-import { ConflictError, NotFoundError, QueuePausedError, QuotaExceededError, ValidationError } from "./errors.js";
+import { ConflictError, LimitExceededError, NotFoundError, QueuePausedError, QuotaExceededError, ValidationError } from "./errors.js";
+import { TokenBucket } from "../ratelimit/token-bucket.js";
 import { EventBus, type RecordedEvent } from "./events.js";
 import { silentLogger, type Logger } from "./logger.js";
 import { DEFAULT_CONFIG, validateConfig, type ConveyorConfig } from "./config.js";
@@ -21,15 +22,35 @@ import type {
   QueueSettings,
   QueueStats,
 } from "./types.js";
-import { FAILURE_POLICIES, LIBRARY_ACTOR, type AuditActor } from "./types.js";
+import { BULK_ACTIONS, DEFAULT_BULK_BATCH, DEFAULT_PREVIEW_SAMPLE, FAILURE_POLICIES, LIBRARY_ACTOR, PREVIEW_COUNT_CAP, type AuditActor, type BulkAction, type BulkFilter, type BulkSkips } from "./types.js";
 import { assertUpToDate } from "../storage/migrate.js";
-import type { InsertOptions, JobTransition, QueuePatch, SystemStore, TenantStore } from "../storage/store.js";
+import type { BulkPreview, InsertOptions, JobTransition, QueuePatch, SystemStore, TenantStore } from "../storage/store.js";
+import { canonicalFilter, checkBulkLimit, checkJobFilter, isEmptyFilter } from "../storage/shared.js";
 import { DEFAULT_TENANT, type TenantId } from "./tenant.js";
 import { systemClock, type Clock } from "../util/clock.js";
 import { jobId } from "../util/ids.js";
 import { DEFAULT_BACKOFF } from "../util/backoff.js";
-import { checkJsonSize, NAME_PATTERN } from "../util/validate.js";
+import { checkJsonSize, jobTags, NAME_PATTERN } from "../util/validate.js";
 import { normalizeTraceparent } from "../util/traceparent.js";
+
+/** What one call of Conveyor.bulk did. */
+export interface BulkExecution {
+  /** The call's id: the target of its audit entry. */
+  id: string;
+  action: BulkAction;
+  /** Jobs matched and changed. */
+  changed: number;
+  /** Other jobs changed as their consequence (dependents cancelled or revived). */
+  dependents: number;
+  /** Jobs matched and left alone, by reason (see BulkSkipReason). */
+  skipped: BulkSkips;
+  /** Why the call stopped before its last candidate, if it did. */
+  stoppedBy: "cap" | "quota" | null;
+  /** More jobs may match: call again, with `cursor`. */
+  more: boolean;
+  /** Where the next call starts (undefined: from the newest job). */
+  cursor: string | undefined;
+}
 
 export interface ConveyorOptions {
   /** The store (its SystemStore); this Conveyor works in `tenant`'s view of it. */
@@ -104,6 +125,8 @@ export class Conveyor {
   readonly events: EventBus;
   /** One Conveyor per tenant, shared by all of them. */
   private siblings: Map<TenantId, Conveyor>;
+  /** This tenant's bulk calls in the last minute (see takeBulkCall); made at the first one. */
+  private bulkCalls?: TokenBucket;
 
   constructor(opts: ConveyorOptions) {
     this.system = opts.store;
@@ -248,6 +271,8 @@ export class Conveyor {
       terminatedBy: null,
       // Kept only if valid: an invalid traceparent is ignored, not an error.
       traceparent: normalizeTraceparent(req.traceparent),
+      // Checked and without repeats (validate()).
+      tags: req.tags ?? [],
     };
   }
 
@@ -412,6 +437,108 @@ export class Conveyor {
     return res.job;
   }
 
+  /**
+   * Add tags to a job, whatever its state (a running, finished or dead job too). Tags it already
+   * has are left alone, so adding them again is safe; the rest are appended. The tags follow the
+   * enqueue rules, and the job can have at most MAX_TAGS (ValidationError, nothing changed). The
+   * change is atomic, recorded in the audit log as `job.tag` by `actor` and as a job.tags_changed
+   * event, but only if something changed. Returns the job with its tags.
+   */
+  async addTags(id: string, tags: string[], actor: AuditActor = LIBRARY_ACTOR): Promise<Job> {
+    return this.changeTags(id, tags, "job.tag", actor);
+  }
+
+  /** Remove tags from a job, as addTags adds them: removing a tag it hasn't got is safe (audited as `job.untag`). */
+  async removeTags(id: string, tags: string[], actor: AuditActor = LIBRARY_ACTOR): Promise<Job> {
+    return this.changeTags(id, tags, "job.untag", actor);
+  }
+
+  private async changeTags(id: string, tags: string[], action: "job.tag" | "job.untag", actor: AuditActor): Promise<Job> {
+    const now = this.clock.now();
+    const audit = { actor, action, targetId: id, at: now };
+    const res = action === "job.tag" ? await this.store.addJobTags(id, tags, now, audit) : await this.store.removeJobTags(id, tags, now, audit);
+    if (!res) throw new NotFoundError(`job ${id} not found`);
+    this.publish(res.events);
+    return res.job;
+  }
+
+  /**
+   * What a bulk action would act on, changing nothing: how many jobs match `filter` (and, with
+   * `action`, are in a state it applies to), counted up to PREVIEW_COUNT_CAP (`more`: more than
+   * that), and the newest `sample` of them (DEFAULT_PREVIEW_SAMPLE; at most MAX_PREVIEW_SAMPLE).
+   */
+  async previewBulk(filter: BulkFilter, opts: { action?: BulkAction; sample?: number } = {}): Promise<BulkPreview & { cap: number }> {
+    if (opts.action !== undefined && !BULK_ACTIONS.includes(opts.action)) throw new ValidationError(`action must be one of ${BULK_ACTIONS.join(", ")}`);
+    checkJobFilter(filter);
+    await this.takeBulkCall();
+    const found = await this.store.previewBulk(opts.action ?? null, filter, { cap: PREVIEW_COUNT_CAP, sample: opts.sample ?? DEFAULT_PREVIEW_SAMPLE });
+    return { ...found, cap: PREVIEW_COUNT_CAP };
+  }
+
+  /**
+   * One batch of a bulk action on the jobs matching `filter` (docs/tags.md, "Bulk actions"): the
+   * next `limit` of them (DEFAULT_BULK_BATCH, at most MAX_BULK_BATCH) below `cursor`, newest
+   * first, each acted on only if it is unchanged since it was matched (otherwise skipped as
+   * `changed`). The call changes at most `limit` jobs, dependents included. Call it again with
+   * the returned `cursor` while `more`. A filter with no condition at all is refused unless
+   * `all: true` says that every job is meant. One audit entry (`jobs.bulk_<action>`, by `actor`,
+   * with the filter and the counts) per call; each job's events as its single action records them.
+   */
+  async bulk(action: BulkAction, filter: BulkFilter, opts: { limit?: number; cursor?: string; all?: boolean } = {}, actor: AuditActor = LIBRARY_ACTOR): Promise<BulkExecution> {
+    if (!BULK_ACTIONS.includes(action)) throw new ValidationError(`action must be one of ${BULK_ACTIONS.join(", ")}`);
+    const f = checkJobFilter(filter);
+    if (isEmptyFilter(filter) && opts.all !== true) {
+      throw new ValidationError("a bulk action needs a filter (queue, state, name, scheduleId, tags or a time range); to act on every job, pass all: true");
+    }
+    const limit = checkBulkLimit(opts.limit ?? DEFAULT_BULK_BATCH, "limit");
+    await this.takeBulkCall();
+    const now = this.clock.now();
+    const id = randomUUID();
+    const found = await this.store.bulkCandidates(action, filter, opts.cursor, limit);
+    const res = await this.store.applyBulk({
+      action,
+      filter,
+      candidates: found.jobs,
+      moreMatched: found.more,
+      cap: limit,
+      now,
+      audit: {
+        actor,
+        action: `jobs.bulk_${action}`,
+        targetId: id,
+        at: now,
+        details: { filter: canonicalFilter(f), all: opts.all === true, limit, cursor: opts.cursor ?? null, matched: found.jobs.length },
+      },
+    });
+    this.publish(res.events);
+    // Where the next call starts: after the last job decided (the ones left are matched again).
+    const cursor = res.processed > 0 ? found.jobs[res.processed - 1]!.id : opts.cursor;
+    return { id, action, changed: res.changed, dependents: res.dependents, skipped: res.skipped, stoppedBy: res.stoppedBy, more: res.more, cursor: res.more ? cursor : undefined };
+  }
+
+  /**
+   * One of this tenant's bulk calls (previews and batches), under bulkMaxCallsPerMinute: a token
+   * bucket per Conveyor (one per tenant in a process, siblings included), refilled evenly over a
+   * minute. Taken after the call's input is checked and the tenant is known to be active (the
+   * tenant gate's cached check), so a refused input or a suspended tenant costs nothing, and a
+   * suspended tenant is told it is suspended. Throws a LimitExceededError, with how long to wait,
+   * when it is empty.
+   */
+  private async takeBulkCall(): Promise<void> {
+    await this.system.assertTenant(this.tenant);
+    const max = this.config.bulkMaxCallsPerMinute;
+    if (max === 0) return;
+    if (!this.bulkCalls || this.bulkCalls.capacity !== max) this.bulkCalls = new TokenBucket(max, 60_000, this.clock, this.bulkCalls?.available());
+    if (this.bulkCalls.tryTake()) return;
+    const wait = this.bulkCalls.msUntilAvailable();
+    throw new LimitExceededError(
+      "bulkMaxCallsPerMinute",
+      max,
+      `too many bulk action calls for tenant ${this.tenant}: at most ${max} a minute (CONVEYOR_BULK_MAX_CALLS_PER_MINUTE); try again in ${Math.ceil(wait / 1000)} s`,
+      wait,
+    );
+  }
+
   /** Retry every dead job in a queue (up to `limit`). Returns how many were retried. */
   async retryAllDead(queue: string, limit = 1000): Promise<number> {
     return (await this.retryDead(queue, limit)).retried;
@@ -554,6 +681,7 @@ export class Conveyor {
     // PostgreSQL can't store NUL in text, so no backend accepts it.
     if (req.uniqueKey?.includes("\0")) throw new ValidationError("uniqueKey must not contain NUL characters");
     checkJsonSize(req.payload, "payload", this.config.maxPayloadBytes);
+    out.tags = jobTags(req.tags);
     return { req: out, deps: parseDependencies(req.dependsOn) };
   }
 }

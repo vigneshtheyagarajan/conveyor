@@ -41,6 +41,7 @@ function job(id: string, over: Partial<Job> = {}): Job {
     flowKey: null,
     terminatedBy: null,
     traceparent: null,
+    tags: [],
     ...over,
   };
 }
@@ -216,9 +217,10 @@ describe("eventsFor", () => {
       "promote",
       "reconcile",
       "schedule-fire",
+      "tags",
       "queue-update",
     ];
-    expect(new Set(kinds).size).toBe(14);
+    expect(new Set(kinds).size).toBe(15);
   });
 });
 
@@ -232,6 +234,22 @@ describe("eventRow: what the log stores", () => {
     expect(completed.job.result).toEqual({ r: 1 });
     const cancelled = JSON.parse(eventRow({ type: "job.cancelled", job: active, from: "active", cause: null, at: T }).data);
     expect(cancelled.job).not.toHaveProperty("result");
+  });
+
+  it("tags: job.tags_changed with the job (its new tags, its state as before) and what was added and removed; the log keeps both lists", () => {
+    const j = job("a", { state: "dead", tags: ["x", "y"] });
+    const [e] = eventsFor({ kind: "tags", job: j, added: ["y"], removed: ["z"], at: T + 5 });
+    expect(e).toEqual({ type: "job.tags_changed", job: j, from: "dead", cause: null, added: ["y"], removed: ["z"], at: T + 5 });
+    expect(busArgs(e!)).toEqual([j, ["y"], ["z"]]);
+    const data = JSON.parse(eventRow(e!).data);
+    expect(data).toMatchObject({ from: "dead", added: ["y"], removed: ["z"], job: { id: "a", tags: ["x", "y"] } });
+    expect(eventRow(e!)).toMatchObject({ type: "job.tags_changed", jobId: "a", orderKey: "job:a", at: T + 5 });
+  });
+
+  it("keeps the job's tags; a job without tags has none recorded, as before tags existed (see event-tags.test.ts)", () => {
+    const tagged = job("a", { tags: ["customer:42", "spring-sale"] });
+    expect(JSON.parse(eventRow({ type: "job.enqueued", job: tagged, from: null, cause: null, at: T }).data).job.tags).toEqual(["customer:42", "spring-sale"]);
+    expect(JSON.parse(eventRow({ type: "job.enqueued", job: job("b"), from: null, cause: null, at: T }).data).job).not.toHaveProperty("tags");
   });
 
   it("has the job, queue and flow of the event, and a key for ordering", () => {

@@ -38,6 +38,12 @@ export interface ConveyorConfig {
   eventBacklogWarnMs: number;
   /** Event streams (GET /v1/events) a serve process keeps open at once; more are refused with 503. */
   streamMaxConnections: number;
+  /**
+   * Event streams one tenant keeps open at once in a serve process (a share of
+   * streamMaxConnections); more are refused with 429 (LimitExceededError). Stops one tenant from
+   * taking every stream of a process.
+   */
+  streamMaxPerTenant: number;
   /** An event stream whose client has not read this many bytes yet is closed (the client is too slow). */
   streamMaxBufferBytes: number;
   /** How often an event stream sends a heartbeat comment. */
@@ -47,6 +53,12 @@ export interface ConveyorConfig {
    * queues seen after that are counted as queue="other". Bounds the number of series.
    */
   metricsMaxQueues: number;
+  /**
+   * Bulk action calls (previews and batches together) one tenant may make per minute, through one
+   * Conveyor (in serve: per tenant and process); more are refused with 429 (LimitExceededError)
+   * and a Retry-After. 0: no limit. See docs/tags.md, "Abuse and limits".
+   */
+  bulkMaxCallsPerMinute: number;
   maxPayloadBytes: number;
   /**
    * A postgres:// or postgresql:// URL: use PostgreSQL instead of the SQLite file at `dbPath`.
@@ -131,9 +143,11 @@ export const DEFAULT_CONFIG: ConveyorConfig = {
   eventPollMs: 250,
   eventBacklogWarnMs: 10 * 60 * 1000,
   streamMaxConnections: 100,
+  streamMaxPerTenant: 50,
   streamMaxBufferBytes: 1024 * 1024,
   streamHeartbeatMs: 15_000,
   metricsMaxQueues: 100,
+  bulkMaxCallsPerMinute: 60,
   maxPayloadBytes: 256 * 1024,
   databaseUrl: null,
   databaseSchema: "conveyor",
@@ -180,9 +194,12 @@ const NUMBER_SETTINGS: { key: NumericKey; env: string; min: number; max: number 
   { key: "eventPollMs", env: "CONVEYOR_EVENT_POLL_MS", min: 1, max: MAX_TIMER_MS },
   { key: "eventBacklogWarnMs", env: "CONVEYOR_EVENT_BACKLOG_WARN_MS", min: 0, max: Number.MAX_SAFE_INTEGER },
   { key: "streamMaxConnections", env: "CONVEYOR_STREAM_MAX_CONNECTIONS", min: 1, max: 100_000 },
+  { key: "streamMaxPerTenant", env: "CONVEYOR_STREAM_MAX_PER_TENANT", min: 1, max: 100_000 },
   { key: "streamMaxBufferBytes", env: "CONVEYOR_STREAM_MAX_BUFFER_BYTES", min: 1024, max: Number.MAX_SAFE_INTEGER },
   { key: "streamHeartbeatMs", env: "CONVEYOR_STREAM_HEARTBEAT_MS", min: 1, max: MAX_TIMER_MS },
   { key: "metricsMaxQueues", env: "CONVEYOR_METRICS_MAX_QUEUES", min: 1, max: 100_000 },
+  // 0: no limit.
+  { key: "bulkMaxCallsPerMinute", env: "CONVEYOR_BULK_MAX_CALLS_PER_MINUTE", min: 0, max: 1_000_000 },
   { key: "maxPayloadBytes", env: "CONVEYOR_MAX_PAYLOAD_BYTES", min: 1, max: Number.MAX_SAFE_INTEGER },
   { key: "databasePoolSize", env: "CONVEYOR_DATABASE_POOL_SIZE", min: 1, max: 1000 },
   { key: "databaseConnectTimeoutMs", env: "CONVEYOR_DATABASE_CONNECT_TIMEOUT_MS", min: 1, max: MAX_TIMER_MS },

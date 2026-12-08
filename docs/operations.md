@@ -44,10 +44,11 @@ and there is no sequencer.
 
 Every change to a job, a queue or a flow records its events in the `events` table: `job.enqueued`,
 `job.claimed`, `job.completed`, `job.failed`, `job.retrying`, `job.dead`, `job.cancelled`,
-`job.reaped`, `job.unblocked`, `job.released`, `job.promoted`, `queue.paused`, `queue.resumed`,
+`job.reaped`, `job.unblocked`, `job.released`, `job.promoted`, `job.tags_changed`, `queue.paused`, `queue.resumed`,
 `schedule.fired`, `flow.completed`, `flow.failed` (not `job.progress`, which stays in-process).
 A simple job makes three (enqueued, claimed, completed); each retry adds a few. An event row is
-the job's state as JSON (no payload; the result on `job.completed`), typically under a kilobyte.
+the job's state as JSON (no payload; the result on `job.completed`; its tags, if it has any),
+typically under a kilobyte.
 
 Each event has a **position**: the order events committed in, increasing, never reused (not even
 after the newest events were deleted), the same in every process. Readers keep their place in the
@@ -99,8 +100,9 @@ the folded metrics don't count what was deleted in between.
 ## Webhook delivery
 
 A webhook subscribes to event types (`job.enqueued`, `job.completed`, `job.failed`,
-`job.retrying`, `job.dead`, `job.cancelled`, `flow.completed`, `flow.failed`, or `*`) and
-optionally to queues. `serve` fans each new event out to the webhooks that want it (a pending
+`job.retrying`, `job.dead`, `job.cancelled`, `flow.completed`, `flow.failed`, or `*`), and
+optionally to queues and to tags (`tags`, `tagMatch`: the jobs with all, or any, of up to 5 tags,
+as the event recorded them). `serve` fans each new event out to the webhooks that want it (a pending
 delivery each, written in the transaction that moves the webhook's cursor) and sends what is due.
 
 | Status (API) | Meaning |
@@ -130,17 +132,22 @@ delivery each, written in the transaction that moves the webhook's cursor) and s
   deliveries once the receiver is fixed.
 - **Disabled webhooks** (`enabled: false`) get no deliveries for the events in between (their cursor
   moves on). A deleted webhook's deliveries and cursor are deleted with it.
-- There is no check of webhook URLs against private or internal addresses; only admins can create
+- Webhook URLs may not point at private or internal addresses (checked at creation and at every
+  delivery; `CONVEYOR_WEBHOOK_ALLOW_PRIVATE=true` for development). Only admins can create
   webhooks.
 
 ## Event stream
 
 `GET /v1/events` (token with `jobs:read`) streams the log as Server-Sent Events: `id` is the
 position, `event` the type, `data` the event as JSON. Clients resume with `Last-Event-Id` (or
-`?after=<position>`) without gaps or repeats; filters `types` and `queue` work like a webhook's.
+`?after=<position>`) without gaps or repeats; filters `types`, `queue`, `tags` and `tagMatch` work
+like a webhook's (tags: the ones each event recorded, so a replay matches what the live stream did).
 Any `serve` can serve any client. Per `serve` process:
 
 - at most `CONVEYOR_STREAM_MAX_CONNECTIONS` (100) streams; more get 503;
+- at most `CONVEYOR_STREAM_MAX_PER_TENANT` (50) of them for one tenant; more get 429;
+- a suspended tenant's streams end (within the tenant check's interval, 2 s), and it can't open
+  more;
 - a stream whose client lets more than `CONVEYOR_STREAM_MAX_BUFFER_BYTES` (1 MiB) pile up is closed
   (the client reconnects with its last id); `conveyor_event_streams_closed_slow_total` counts them;
 - a heartbeat comment every `CONVEYOR_STREAM_HEARTBEAT_MS` (15 s), so idle connections survive
@@ -169,6 +176,10 @@ They are in the database, so they survive restarts and don't reset when a serve 
 | `conveyor_job_duration_seconds`: from start to completion | histogram | `queue` |
 | `conveyor_job_blocked_seconds`: waiting on dependencies | histogram | `queue` |
 | `conveyor_webhook_delivery_seconds`: from the event to a successful delivery | histogram | `queue` (the event's; none for flow verdicts) |
+| `conveyor_bulk_calls_total`: bulk action batches (not previews) | counter | `action`, `outcome` (`done`, `more`, `quota`, `failed`) |
+| `conveyor_bulk_jobs_changed_total`, `conveyor_bulk_dependents_changed_total`: jobs bulk actions changed, and dependents changed with them | counter | `action` |
+| `conveyor_bulk_jobs_skipped_total`: jobs bulk actions matched and left alone | counter | `action`, `reason` |
+| `conveyor_bulk_apply_seconds`: a bulk call's apply step, lock waits included | histogram | `action` |
 
 Histograms have fixed buckets, so `histogram_quantile(0.95, rate(conveyor_job_wait_seconds_bucket[5m]))`
 works (wrapped in `max without (instance)` if several serves are scraped). Each scrape folds what
@@ -177,6 +188,14 @@ is new first, so values are current; a serve also folds every second in the back
 At most `CONVEYOR_METRICS_MAX_QUEUES` (100) queues get their own `queue` label; the metrics of
 queues first seen after that are counted under `queue="other"`. On PostgreSQL the limit can be
 passed by a few labels when new queues appear at the same moment.
+
+**Bulk action metrics** aren't folded from events: each call adds them in its own transaction, so
+a batch is counted once, when it commits. A call that fails is rolled back and then counted as
+`outcome="failed"` (best effort: if that write fails too, it isn't counted). They have no `queue`
+label, and no label takes a value from a tag, a filter or anything else a caller sends. That keeps
+the series bounded: at most 12 call series, 3 + 3 changed, 15 skipped and 3 histograms per tenant
+(see docs/tags.md, "Metrics of bulk actions"). To see what a particular call did (its filter,
+tags included), read its audit entry (`jobs.bulk_*`, with `details`).
 
 **Gauges** are read from the database at scrape time, so they are also the same in every serve:
 `conveyor_queue_jobs{queue,state}`, `conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`,
@@ -242,6 +261,8 @@ variable.
 | `CONVEYOR_WEBHOOK_MAX_ATTEMPTS` | `5` | serve | attempts before a delivery is `failed` |
 | `CONVEYOR_WEBHOOK_RETRY_BASE_MS` / `_RETRY_MAX_MS` | `2000` / `300000` | serve | retry backoff, doubling with jitter |
 | `CONVEYOR_STREAM_MAX_CONNECTIONS` | `100` | serve | event streams per serve |
+| `CONVEYOR_STREAM_MAX_PER_TENANT` | `50` | serve | event streams of one tenant per serve; more get 429 |
+| `CONVEYOR_BULK_MAX_CALLS_PER_MINUTE` | `60` | serve, CLI | bulk previews and batches per tenant per minute, per process; more get 429 with `Retry-After`; `0`: no limit |
 | `CONVEYOR_STREAM_MAX_BUFFER_BYTES` | `1048576` | serve | unsent bytes before a slow stream is closed |
 | `CONVEYOR_STREAM_HEARTBEAT_MS` | `15000` | serve | event stream heartbeat |
 | `CONVEYOR_METRICS_MAX_QUEUES` | `100` | serve | queues with their own metrics label; the rest are `other` |

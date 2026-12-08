@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
-import { ConflictError, NotFoundError, ValidationError } from "../core/errors.js";
+import { ConflictError, NotFoundError, QuotaExceededError, ValidationError } from "../core/errors.js";
 import { domainEventTenant, type DomainEvent, type RecordedEvent } from "../core/events.js";
 import { capQueues, type MetricSample } from "../metrics/fold.js";
 import type {
@@ -26,7 +26,7 @@ import type {
   AuditEntry,
   AuditInput,
 } from "../core/types.js";
-import { UNFINISHED_STATES } from "../core/types.js";
+import { MAX_TAG_CHANGES_PER_JOB, UNFINISHED_STATES, type BulkAction, type BulkFilter, type BulkSkipReason } from "../core/types.js";
 import type { Json } from "../util/json.js";
 import { isDone, migrationStatus, runMigrations, type Migration, type MigrationState, type MigrationStatus } from "./migrate.js";
 import { SQLITE_SCHEMA_MIGRATIONS, sqliteMigrations } from "./migrations.js";
@@ -34,6 +34,25 @@ import {
   checkClaim,
   checkFlow,
   checkStorable,
+  checkTagList,
+  BULK_ACTION_STATES,
+  bulkAudit,
+  tooManyTagChanges,
+  bulkMetrics,
+  bulkStates,
+  checkBulkLimit,
+  checkPreview,
+  matchesFilter,
+  noSkips,
+  RetryConflict,
+  asConflict,
+  storedDetails,
+  unchangedSince,
+  type CheckedJobFilter,
+  checkJobFilter,
+  planTagChange,
+  storedTags,
+  tagArms,
   errorText,
   decideChild,
   decideRelease,
@@ -69,6 +88,7 @@ import {
   toSystemToken,
   toCredential,
   toWebhook,
+  checkStorableTagFilter,
   checkOwnTenant,
   toTenant,
   type ParentState,
@@ -112,6 +132,11 @@ import {
   type SystemStore,
   type TenantDelivery,
   type TenantStore,
+  type TagChangeResult,
+  type ApplyBulkParams,
+  type BulkApplyResult,
+  type BulkCandidates,
+  type BulkPreview,
   type TransitionResult,
   tenantShare,
   webhookConsumer,
@@ -227,6 +252,25 @@ class SqliteConnection {
       throw err;
     }
   }
+  /**
+   * Run `fn` (synchronous) under a savepoint of the transaction in progress: if it throws, what it
+   * wrote is undone (the transaction goes on) and the error is rethrown. For a change made of parts
+   * that may each fail on their own (the jobs of a bulk action).
+   */
+  savepoint<T>(fn: () => T): T {
+    if (!this.writing) throw new Error("a savepoint needs the transaction in progress (a bug in the store)");
+    this.db.exec("SAVEPOINT conveyor_part");
+    try {
+      const result = fn();
+      this.db.exec("RELEASE conveyor_part");
+      return result;
+    } catch (err) {
+      this.db.exec("ROLLBACK TO conveyor_part");
+      this.db.exec("RELEASE conveyor_part");
+      throw err;
+    }
+  }
+
 
   clear(): void {
     this.statements.clear();
@@ -385,7 +429,8 @@ class SqliteConnection {
     const byTenant = new Map<string, MetricSample[]>();
     for (const x of m.samples) byTenant.set(x.tenantId, [...(byTenant.get(x.tenantId) ?? []), x]);
     for (const [tenant, samples] of byTenant) {
-      const known = this.all("SELECT DISTINCT queue FROM metric_samples WHERE tenant_id = ?", tenant).map((r) => s(r.queue));
+      // Samples without a queue label (a bulk action's) have no cap to check.
+      const known = samples.every((x) => x.queue === "") ? [] : this.all("SELECT DISTINCT queue FROM metric_samples WHERE tenant_id = ?", tenant).map((r) => s(r.queue));
       for (const x of capQueues(samples, known, m.maxQueues)) {
         this.run(
           `INSERT INTO metric_samples (tenant_id, name, queue, labels, le, value) VALUES (?, ?, ?, ?, ?, ?)
@@ -641,7 +686,7 @@ export class SqliteStore implements SystemStore {
   /** An audit entry about a tenant (its creation, status or quotas), in the caller's transaction. */
   private writeAudit(tenant: TenantId, a: AuditInput): void {
     this.run(
-      "INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       tenant,
       a.actor.kind,
       a.actor.tokenId,
@@ -649,6 +694,7 @@ export class SqliteStore implements SystemStore {
       a.targetId,
       a.at,
       a.actor.requestId,
+      storedDetails(a),
     );
   }
 
@@ -1006,6 +1052,14 @@ export class SqliteStore implements SystemStore {
 }
 
 /** One tenant's view of a SqliteStore: every statement binds the tenant (see TenantStore). */
+/**
+ * A job's tag in slot k, written exactly as its index is (migration 14): SQLite uses an index on
+ * an expression only for that same expression.
+ */
+const tagSlot = (k: number) => `json_extract(tags, '$[${k}]')`;
+/** Whether the job being read has the tag bound to the placeholder. */
+const HAS_TAG = "EXISTS (SELECT 1 FROM json_each(jobs.tags) WHERE value = ?)";
+
 class SqliteTenantStore implements TenantStore {
   constructor(
     private readonly c: SqliteConnection,
@@ -1185,8 +1239,8 @@ class SqliteTenantStore implements TenantStore {
       `INSERT INTO jobs (id, queue, name, payload, state, priority, attempts, max_attempts, backoff,
         timeout_ms, run_at, created_at, updated_at, started_at, finished_at, worker_id, lease_token,
         lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key,
-        terminated_by, tenant_id, traceparent)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        terminated_by, tenant_id, traceparent, tags)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       job.id,
       job.queue,
       job.name,
@@ -1215,6 +1269,7 @@ class SqliteTenantStore implements TenantStore {
       job.terminatedBy ?? null,
       this.tenantId,
       job.traceparent ?? null,
+      storedTags(job),
     );
   }
 
@@ -1267,34 +1322,70 @@ class SqliteTenantStore implements TenantStore {
   }
 
   async listJobs(filter: JobFilter): Promise<Page<Job>> {
+    const f = checkJobFilter(filter);
+    const rows = this.matching(f, null, f.limit + 1, "*");
+    const items = rows.slice(0, f.limit).map(toJob);
+    const nextCursor = rows.length > f.limit ? items[items.length - 1]!.id : null;
+    return { items, nextCursor };
+  }
+
+  /**
+   * The jobs a checked filter matches (ids below its cursor), and with `states`, only those in one
+   * of them; newest first, at most `limit`: whole rows (`*`), or their ids. listJobs, previews and
+   * bulk candidates all read through this.
+   */
+  private matching(f: CheckedJobFilter, states: JobState[] | null, limit: number, columns: "*" | "id"): Row[] {
+    if (states !== null && states.length === 0) return [];
     const where: string[] = ["tenant_id = ?"];
     const params: SQLInputValue[] = [this.tenantId];
-    if (filter.queue) {
+    if (f.queue) {
       where.push("queue = ?");
-      params.push(filter.queue);
+      params.push(f.queue);
     }
-    if (filter.state) {
+    if (f.state) {
       where.push("state = ?");
-      params.push(filter.state);
+      params.push(f.state);
     }
-    if (filter.name) {
+    if (states !== null) {
+      where.push(`state IN (${states.map(() => "?").join(", ")})`);
+      params.push(...states);
+    }
+    if (f.name) {
       where.push("name = ?");
-      params.push(filter.name);
+      params.push(f.name);
     }
-    if (filter.scheduleId) {
+    if (f.scheduleId) {
       where.push("schedule_id = ?");
-      params.push(filter.scheduleId);
+      params.push(f.scheduleId);
     }
-    if (filter.cursor) {
+    if (f.createdFrom !== undefined) {
+      where.push("created_at >= ?");
+      params.push(f.createdFrom);
+    }
+    if (f.createdBefore !== undefined) {
+      where.push("created_at < ?");
+      params.push(f.createdBefore);
+    }
+    if (f.cursor) {
       where.push("id < ?");
-      params.push(filter.cursor);
+      params.push(f.cursor);
     }
-    const limit = Math.min(Math.max(filter.limit ?? 50, 1), MAX_PAGE);
-    const sql = `SELECT * FROM jobs WHERE ${where.join(" AND ")} ORDER BY id DESC LIMIT ?`;
-    const rows = this.c.db.prepare(sql).all(...params, limit + 1) as Row[];
-    const items = rows.slice(0, limit).map(toJob);
-    const nextCursor = rows.length > limit ? items[items.length - 1]!.id : null;
-    return { items, nextCursor };
+    if (f.tags.length === 0) {
+      return this.c.db.prepare(`SELECT ${columns} FROM jobs WHERE ${where.join(" AND ")} ORDER BY id DESC LIMIT ?`).all(...params, limit) as Row[];
+    }
+    // A tag filter (docs/tags.md): one walk of a tag slot's index per arm (tagArms), each with
+    // every other condition, newest first and cut at `limit`; the arms are merged by id. The
+    // outer query reads the rows, and its tenant condition keeps them this tenant's.
+    const arms: string[] = [];
+    const armParams: SQLInputValue[] = [];
+    for (const arm of tagArms(f.tags, f.tagMatch)) {
+      const conds = [...where, `${tagSlot(arm.slot)} = ?`, ...arm.has.map(() => HAS_TAG), ...arm.lacks.map(() => `NOT ${HAS_TAG}`)];
+      arms.push(`SELECT id FROM (SELECT id FROM jobs WHERE ${conds.join(" AND ")} ORDER BY id DESC LIMIT ?)`);
+      armParams.push(...params, arm.tag, ...arm.has, ...arm.lacks, limit);
+    }
+    return this.c.db
+      .prepare(`SELECT ${columns} FROM jobs WHERE tenant_id = ? AND id IN (${arms.join(" UNION ALL ")} ORDER BY id DESC LIMIT ?) ORDER BY id DESC`)
+      .all(this.tenantId, ...armParams, limit) as Row[];
   }
 
   async countJobs(queue?: string): Promise<QueueCounts> {
@@ -1478,53 +1569,187 @@ class SqliteTenantStore implements TenantStore {
     return this.tx(() => {
       const before = this.jobRow(id);
       if (!before || !UNFINISHED_STATES.includes(before.state)) return undefined;
-      this.run(
-        `UPDATE jobs SET state = 'cancelled', finished_at = ?, updated_at = ?,
-           lease_token = NULL, lease_expires_at = NULL
-         WHERE id = ? AND state = ? AND tenant_id = ?`,
-        now,
-        now,
-        id,
-        before.state,
-        this.tenantId,
-      );
-      this.insertEventRow(id, "cancelled", { previousState: before.state }, now);
-      const changed = this.transitioned(id, before.state, this.settleDependents(id, now), now);
-      return this.withEvents(changed, { kind: "cancel", ...changed, at: now });
+      return this.cancelFrom(before, now);
     });
   }
 
+  /**
+   * Cancel an unfinished job as read in this transaction (cancelJob, and a bulk cancel): its lease
+   * ends, its dependents' policies are applied, its events recorded.
+   */
+  private cancelFrom(before: Job, now: number): TransitionResult {
+    const id = before.id;
+    this.run(
+      `UPDATE jobs SET state = 'cancelled', finished_at = ?, updated_at = ?,
+         lease_token = NULL, lease_expires_at = NULL
+       WHERE id = ? AND state = ? AND tenant_id = ?`,
+      now,
+      now,
+      id,
+      before.state,
+      this.tenantId,
+    );
+    this.insertEventRow(id, "cancelled", { previousState: before.state }, now);
+    const changed = this.transitioned(id, before.state, this.settleDependents(id, now), now);
+    return this.withEvents(changed, { kind: "cancel", ...changed, at: now });
+  }
+
   async retryJob(id: string, now: number): Promise<TransitionResult | undefined> {
+    try {
+      return this.tx(() => {
+        const before = this.jobRow(id);
+        if (!before || !FAILED_STATES.includes(before.state)) return undefined;
+        return this.retryFrom(before, now);
+      });
+    } catch (err) {
+      throw asConflict(err);
+    }
+  }
+
+  /**
+   * Retry a dead or cancelled job as read in this transaction (retryJob, and a bulk retry).
+   * Refusals are RetryConflicts (ConflictErrors), thrown before anything is written; going past
+   * the job quota is a QuotaExceededError, thrown after: the caller's transaction (or savepoint)
+   * must be rolled back.
+   */
+  private retryFrom(before: Job, now: number): TransitionResult {
+    const id = before.id;
+    const parents = this.parentRows(id);
+    // A job never runs without a dependency it was created with.
+    const missing = parents.filter((p) => p.state === null).map((p) => p.id);
+    if (missing.length > 0) throw new RetryConflict("dependency", retryMissingDependencies(id, missing));
+    const failed = parents.find((p) => p.onFailure === "fail" && FAILED_STATES.includes(p.state!));
+    if (failed) throw new RetryConflict("dependency", retryFailedDependency(failed));
+    // Coming back would make it unfinished again: not while another unfinished job has its key.
+    const holder = before.uniqueKey === null ? undefined : this.holderOfKey(before.queue, before.uniqueKey);
+    if (holder) throw new RetryConflict("unique_key", retryKeyHeld(id, holder.id, before.uniqueKey!));
+    const state: JobState = parents.some((p) => UNFINISHED_STATES.includes(p.state!)) ? "blocked" : "waiting";
+    this.run(
+      `UPDATE jobs SET state = ?, run_at = ?, updated_at = ?, finished_at = NULL, worker_id = NULL,
+         lease_token = NULL, lease_expires_at = NULL, attempts = 0, terminated_by = NULL
+       WHERE id = ? AND state = ? AND tenant_id = ?`,
+      state,
+      now,
+      now,
+      id,
+      before.state,
+      this.tenantId,
+    );
+    this.insertEventRow(id, "retried", { previousState: before.state, state }, now);
+    const changed = this.transitioned(id, before.state, this.reviveDependents(id, now));
+    // A retried job (and the dependents it revives) is unfinished again: it counts.
+    this.enforce(["maxUnfinishedJobs"], now);
+    return this.withEvents(changed, { kind: "retry", ...changed, at: now });
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Bulk actions (TenantStore.previewBulk, bulkCandidates, applyBulk; docs/tags.md)
+
+  async previewBulk(action: BulkAction | null, filter: BulkFilter, opts: { cap: number; sample: number }): Promise<BulkPreview> {
+    const f = checkJobFilter(filter);
+    const { cap, sample } = checkPreview(opts);
+    const states = action === null ? null : bulkStates(action, f.state);
+    const ids = this.matching(f, states, cap + 1, "id");
+    return { count: Math.min(ids.length, cap), more: ids.length > cap, sample: sample > 0 ? this.matching(f, states, sample, "*").map(toJob) : [] };
+  }
+
+  async bulkCandidates(action: BulkAction, filter: BulkFilter, cursor: string | undefined, limit: number): Promise<BulkCandidates> {
+    const f = checkJobFilter({ ...filter, cursor });
+    const n = checkBulkLimit(limit, "limit");
+    const rows = this.matching(f, bulkStates(action, f.state), n + 1, "*");
+    return { jobs: rows.slice(0, n).map(toJob), more: rows.length > n };
+  }
+
+  async applyBulk(p: ApplyBulkParams): Promise<BulkApplyResult> {
+    const f = checkJobFilter(p.filter);
+    const cap = checkBulkLimit(p.cap, "cap");
+    // Timed from here: the wait for the write lock counts (conveyor_bulk_apply_seconds).
+    const started = performance.now();
+    try {
+      return this.applyBulkTx(p, f, cap, started);
+    } catch (err) {
+      // Rolled back, its samples with it: the failure is counted on its own, if it can be.
+      try {
+        this.tx(() => this.c.addMetricSamples(bulkMetrics(this.tenantId, p.action, undefined, started)));
+      } catch {
+        // The failure itself is what the caller must see.
+      }
+      throw err;
+    }
+  }
+
+  private applyBulkTx(p: ApplyBulkParams, f: CheckedJobFilter, cap: number, started: number): BulkApplyResult {
     return this.tx(() => {
-      const before = this.jobRow(id);
-      if (!before || !FAILED_STATES.includes(before.state)) return undefined;
-      const parents = this.parentRows(id);
-      // A job never runs without a dependency it was created with.
-      const missing = parents.filter((p) => p.state === null).map((p) => p.id);
-      if (missing.length > 0) throw new ConflictError(retryMissingDependencies(id, missing));
-      const failed = parents.find((p) => p.onFailure === "fail" && FAILED_STATES.includes(p.state!));
-      if (failed) throw new ConflictError(retryFailedDependency(failed));
-      // Coming back would make it unfinished again: not while another unfinished job has its key.
-      const holder = before.uniqueKey === null ? undefined : this.holderOfKey(before.queue, before.uniqueKey);
-      if (holder) throw new ConflictError(retryKeyHeld(id, holder.id, before.uniqueKey!));
-      const state: JobState = parents.some((p) => UNFINISHED_STATES.includes(p.state!)) ? "blocked" : "waiting";
-      this.run(
-        `UPDATE jobs SET state = ?, run_at = ?, updated_at = ?, finished_at = NULL, worker_id = NULL,
-           lease_token = NULL, lease_expires_at = NULL, attempts = 0, terminated_by = NULL
-         WHERE id = ? AND state = ? AND tenant_id = ?`,
-        state,
-        now,
-        now,
-        id,
-        before.state,
-        this.tenantId,
-      );
-      this.insertEventRow(id, "retried", { previousState: before.state, state }, now);
-      const changed = this.transitioned(id, before.state, this.reviveDependents(id, now));
-      // A retried job (and the dependents it revives) is unfinished again: it counts.
-      this.enforce(["maxUnfinishedJobs"], now);
-      return this.withEvents(changed, { kind: "retry", ...changed, at: now });
+      const out = { changed: 0, dependents: 0, skipped: noSkips(), processed: 0, stoppedBy: null as BulkApplyResult["stoppedBy"], events: [] as RecordedEvent[] };
+      // Deleting a job made within the window would make room under an enqueue rate quota.
+      const rateWindow = p.action === "delete" && this.quotas().maxEnqueuePerMinute !== null;
+      for (const matched of p.candidates) {
+        if (out.changed + out.dependents >= cap) {
+          out.stoppedBy = "cap";
+          break;
+        }
+        // Decided now, on the job as it is in this transaction (the write lock is held).
+        const job = this.jobRow(matched.id);
+        if (!job || !unchangedSince(matched, job) || !matchesFilter(job, f) || !BULK_ACTION_STATES[p.action].includes(job.state)) {
+          out.skipped.changed++;
+          out.processed++;
+          continue;
+        }
+        try {
+          // Under a savepoint: a job that fails is undone alone.
+          const res = this.c.savepoint(() => this.bulkOne(p.action, job, p.now, rateWindow));
+          if ("skip" in res) out.skipped[res.skip]++;
+          else {
+            out.changed++;
+            out.dependents += res.dependents.length;
+            out.events.push(...res.events);
+          }
+          out.processed++;
+        } catch (err) {
+          if (err instanceof RetryConflict) {
+            out.skipped[err.reason]++;
+            out.processed++;
+          } else if (err instanceof QuotaExceededError) {
+            // Undone; the next retries would go past it too. Left for a later call.
+            out.stoppedBy = "quota";
+            break;
+          } else throw err;
+        }
+      }
+      const more = out.processed < p.candidates.length || p.moreMatched;
+      this.writeAudit(bulkAudit(p.audit, out, more));
+      // Its metrics commit with it: a batch is counted once, when it is done.
+      this.c.addMetricSamples(bulkMetrics(this.tenantId, p.action, { ...out, more }, started));
+      return { ...out, more };
     });
+  }
+
+  /** One job of a bulk action, unchanged since matched, in the call's transaction (under a savepoint). */
+  private bulkOne(action: BulkAction, job: Job, now: number, rateWindow: boolean): { skip: BulkSkipReason } | { dependents: JobTransition[]; events: RecordedEvent[] } {
+    switch (action) {
+      case "cancel":
+        return this.cancelFrom(job, now);
+      case "retry":
+        return this.retryFrom(job, now);
+      case "delete":
+        // As retention: a job an unfinished job depends on is kept for it.
+        if (this.hasUnfinishedDependents(job.id)) return { skip: "dependents" };
+        if (rateWindow && job.createdAt > now - ENQUEUE_RATE_WINDOW_MS) return { skip: "rate_window" };
+        // Its history and its own edges go with it (ON DELETE CASCADE); edges to it stay, as after retention.
+        this.run("DELETE FROM jobs WHERE id = ? AND tenant_id = ?", job.id, this.tenantId);
+        return { dependents: [], events: [] };
+    }
+  }
+
+  private hasUnfinishedDependents(id: string): boolean {
+    return (
+      this.get(
+        `SELECT 1 FROM job_dependencies d JOIN jobs c ON c.id = d.child_id AND c.tenant_id = d.tenant_id
+          WHERE d.parent_id = ? AND d.tenant_id = ? AND c.state IN (${UNFINISHED_SQL}) LIMIT 1`,
+        id,
+        this.tenantId,
+      ) !== undefined
+    );
   }
 
   /**
@@ -1602,6 +1827,43 @@ class SqliteTenantStore implements TenantStore {
   }
 
   /** Hand the job back untouched: it keeps its place, and the claim's attempt is returned. */
+  async addJobTags(id: string, tags: string[], now: number, audit?: AuditInput): Promise<TagChangeResult | undefined> {
+    return this.changeTags(id, { add: tags }, now, audit);
+  }
+
+  async removeJobTags(id: string, tags: string[], now: number, audit?: AuditInput): Promise<TagChangeResult | undefined> {
+    return this.changeTags(id, { remove: tags }, now, audit);
+  }
+
+  /**
+   * addJobTags and removeJobTags: the job's tags read, the change decided (planTagChange) and
+   * written, with its history row, audit entry and event, in one write transaction. The tag
+   * indexes are on the column, so they change in the same statement.
+   */
+  private changeTags(id: string, change: { add?: string[]; remove?: string[] }, now: number, audit: AuditInput | undefined): TagChangeResult | undefined {
+    planTagChange(id, [], change); // the tags given, checked before anything is read
+    return this.tx(() => {
+      const before = this.jobRow(id);
+      if (!before) return undefined;
+      const { tags, added, removed } = planTagChange(id, before.tags, change);
+      if (added.length === 0 && removed.length === 0) return { job: before, added, removed, events: [] };
+      // At most MAX_TAG_CHANGES_PER_JOB changes (history rows) per job; counting stops there.
+      const changes = Number(
+        this.get(
+          "SELECT count(*) AS n FROM (SELECT 1 FROM job_events e JOIN jobs j ON j.id = e.job_id AND j.tenant_id = ? WHERE e.job_id = ? AND e.type = 'tags_changed' LIMIT ?)",
+          this.tenantId,
+          id,
+          MAX_TAG_CHANGES_PER_JOB,
+        )!.n,
+      );
+      if (changes >= MAX_TAG_CHANGES_PER_JOB) throw tooManyTagChanges(id);
+      const job = toJob(this.get("UPDATE jobs SET tags = ? WHERE id = ? AND tenant_id = ? RETURNING *", JSON.stringify(tags), id, this.tenantId)!);
+      this.insertEventRow(id, "tags_changed", { added, removed }, now);
+      if (audit) this.writeAudit(audit);
+      return { job, added, removed, events: this.recordEvents({ kind: "tags", job, added, removed, at: now }) };
+    });
+  }
+
   async releaseLease(id: string, leaseToken: string, now: number): Promise<TransitionResult | undefined> {
     return this.tx(() => {
       const workerId = this.get("SELECT worker_id FROM jobs WHERE id = ? AND state = 'active' AND lease_token = ? AND tenant_id = ?", id, leaseToken, this.tenantId)?.worker_id;
@@ -1862,6 +2124,7 @@ class SqliteTenantStore implements TenantStore {
   }
 
   async insertSchedule(s: Unscoped<Schedule>, audit?: AuditInput): Promise<void> {
+    checkTagList(s.tags, `schedule ${s.id}`);
     this.tx(() => {
       this.scheduleNameFree(s.name, () => this.insertScheduleRow(s));
       this.enforce(["maxSchedules"], s.createdAt);
@@ -1888,8 +2151,8 @@ class SqliteTenantStore implements TenantStore {
     checkOwnTenant(s, this.tenantId, `schedule ${s.id}`);
     this.run(
       `INSERT INTO schedules (id, name, queue, job_name, payload, cron, timezone, enabled, overlap,
-         next_run_at, last_run_at, last_job_id, created_at, updated_at, tenant_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         next_run_at, last_run_at, last_job_id, created_at, updated_at, tenant_id, tags)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       s.id,
       s.name,
       s.queue,
@@ -1905,10 +2168,12 @@ class SqliteTenantStore implements TenantStore {
       s.createdAt,
       s.updatedAt,
       this.tenantId,
+      JSON.stringify(s.tags ?? []),
     );
   }
 
   async updateSchedule(id: string, patch: SchedulePatch, audit?: AuditInput): Promise<boolean> {
+    if (patch.tags !== undefined) checkTagList(patch.tags, `schedule ${id}`);
     const sets: string[] = [];
     const params: SQLInputValue[] = [];
     for (const [key, value] of Object.entries(patch) as [keyof SchedulePatch, unknown][]) {
@@ -1987,6 +2252,7 @@ class SqliteTenantStore implements TenantStore {
 
   async insertWebhook(w: Unscoped<Webhook>, audit?: AuditInput): Promise<void> {
     checkOwnTenant(w, this.tenantId, `webhook ${w.id}`);
+    checkStorableTagFilter(w);
     this.tx(() => {
       this.insertWebhookRow(w);
       this.enforce(["maxWebhooks"], w.createdAt);
@@ -2004,13 +2270,15 @@ class SqliteTenantStore implements TenantStore {
 
   private insertWebhookRow(w: Unscoped<Webhook>): void {
     this.run(
-      `INSERT INTO webhooks (id, url, secret, events, queues, enabled, created_at, previous_secret, previous_secret_expires_at, tenant_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO webhooks (id, url, secret, events, queues, tags, tag_match, enabled, created_at, previous_secret, previous_secret_expires_at, tenant_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       w.id,
       w.url,
       w.secret,
       JSON.stringify(w.events),
       JSON.stringify(w.queues),
+      JSON.stringify(w.tags ?? []),
+      w.tagMatch ?? "all",
       w.enabled ? 1 : 0,
       w.createdAt,
       w.previousSecret ?? null,
@@ -2295,7 +2563,7 @@ class SqliteTenantStore implements TenantStore {
   /** The audit entry of a change made in the caller's transaction. */
   private writeAudit(a: AuditInput): void {
     this.run(
-      "INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       this.tenantId,
       a.actor.kind,
       a.actor.tokenId,
@@ -2303,6 +2571,7 @@ class SqliteTenantStore implements TenantStore {
       a.targetId,
       a.at,
       a.actor.requestId,
+      storedDetails(a),
     );
   }
 
@@ -2336,5 +2605,6 @@ function latest(jobs: { createdAt: number }[]): number {
 function scheduleValue(key: keyof SchedulePatch, value: unknown): SQLInputValue {
   if (key === "payload") return JSON.stringify(value ?? null);
   if (key === "enabled") return value ? 1 : 0;
+  if (key === "tags") return JSON.stringify(value ?? []);
   return value as SQLInputValue;
 }

@@ -16,7 +16,7 @@ const T = "2026-01-05T12:00:00.000Z";
 const JOB_FIELDS = [
   "id", "queue", "name", "state", "payload", "priority", "attempts", "maxAttempts", "progress", "result", "lastError",
   "uniqueKey", "scheduleId", "flowId", "flowKey", "terminatedBy", "timeoutMs", "runAt", "createdAt", "startedAt",
-  "finishedAt", "workerId", "leaseExpiresAt", "traceparent",
+  "finishedAt", "workerId", "leaseExpiresAt", "traceparent", "tags",
 ].sort();
 
 /** Everything stored: to check a rejected request stored nothing. */

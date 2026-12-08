@@ -29,6 +29,7 @@ export function jobView(j: Job) {
     workerId: j.workerId,
     leaseExpiresAt: iso(j.leaseExpiresAt),
     traceparent: j.traceparent,
+    tags: j.tags,
   };
 }
 
@@ -114,5 +115,5 @@ export function tenantView(t: Tenant) {
 
 /** An audit entry: ids only (token id, never a secret; no bodies). */
 export function auditView(e: AuditEntry) {
-  return { id: e.id, tenantId: e.tenantId, actor: e.actor, action: e.action, targetId: e.targetId, at: iso(e.at), requestId: e.requestId };
+  return { id: e.id, tenantId: e.tenantId, actor: e.actor, action: e.action, targetId: e.targetId, at: iso(e.at), requestId: e.requestId, details: e.details };
 }

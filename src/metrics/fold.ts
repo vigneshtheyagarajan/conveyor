@@ -8,9 +8,15 @@
 // it the same way (observe) when it records a delivery's success.
 //
 // Label cardinality is bounded: at most metricsMaxQueues distinct queue labels; a queue seen after
-// that is counted under queue="other" (capQueues).
+// that is counted under queue="other" (capQueues). Every other label takes its values from a fixed
+// list (event types, bulk actions, their outcomes and skip reasons): never a tag, a filter, a job
+// id or anything else a caller chooses (docs/tags.md, "Metrics of bulk actions").
+//
+// Bulk actions aren't events either: each call's apply step adds its samples (bulkSamples) in its
+// own transaction, so a batch is counted once, exactly when it commits.
 import type { TenantId } from "../core/tenant.js";
-import type { StoredEvent } from "../storage/store.js";
+import { BULK_ACTIONS, BULK_SKIP_REASONS, type BulkAction } from "../core/types.js";
+import type { BulkApplyResult, StoredEvent } from "../storage/store.js";
 
 export interface FoldedMetric {
   name: string;
@@ -54,7 +60,29 @@ export const METRICS = {
     type: "histogram",
     buckets: [0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 1800],
   },
+  bulkCalls: {
+    name: "conveyor_bulk_calls_total",
+    help: "Bulk action calls (their apply step), by action and outcome: done (nothing more matched), more (more to do), quota (stopped by the job quota), failed (rolled back)",
+    type: "counter",
+  },
+  bulkChanged: { name: "conveyor_bulk_jobs_changed_total", help: "Jobs bulk actions changed (matched jobs; their dependents not included), by action", type: "counter" },
+  bulkDependents: {
+    name: "conveyor_bulk_dependents_changed_total",
+    help: "Dependents bulk actions changed along with the jobs they matched (cancelled, revived or released), by action",
+    type: "counter",
+  },
+  bulkSkipped: { name: "conveyor_bulk_jobs_skipped_total", help: "Jobs bulk actions matched and left alone, by action and reason", type: "counter" },
+  bulkApply: {
+    name: "conveyor_bulk_apply_seconds",
+    help: "How long a bulk action call's apply step took (its transaction, lock waits included), by action",
+    type: "histogram",
+    buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30],
+  },
 } as const satisfies Record<string, FoldedMetric>;
+
+/** What a bulk action call came to (the `outcome` label of conveyor_bulk_calls_total). */
+export const BULK_OUTCOMES = ["done", "more", "quota", "failed"] as const;
+export type BulkOutcome = (typeof BULK_OUTCOMES)[number];
 
 /** An increment of one stored sample (metric_samples row). */
 export interface MetricSample {
@@ -73,17 +101,37 @@ export interface MetricSample {
 /** The queue label past the cap. */
 export const OTHER_QUEUE = "other";
 
-const counter = (m: FoldedMetric, tenantId: TenantId, queue: string, labels = ""): MetricSample => ({ tenantId, name: m.name, queue, labels, le: "", value: 1 });
+const counter = (m: FoldedMetric, tenantId: TenantId, queue: string, labels = "", value = 1): MetricSample => ({ tenantId, name: m.name, queue, labels, le: "", value });
 
 /** One observation of a histogram: its bucket (the smallest bound it fits under, or +Inf), sum and count. */
-export function observe(m: FoldedMetric, tenantId: TenantId, queue: string, seconds: number): MetricSample[] {
+export function observe(m: FoldedMetric, tenantId: TenantId, queue: string, seconds: number, labels = ""): MetricSample[] {
   const value = Math.max(0, seconds);
   const bound = m.buckets!.find((b) => value <= b);
   return [
-    { tenantId, name: m.name, queue, labels: "", le: bound === undefined ? "+Inf" : String(bound), value: 1 },
-    { tenantId, name: m.name, queue, labels: "", le: "sum", value },
-    { tenantId, name: m.name, queue, labels: "", le: "count", value: 1 },
+    { tenantId, name: m.name, queue, labels, le: bound === undefined ? "+Inf" : String(bound), value: 1 },
+    { tenantId, name: m.name, queue, labels, le: "sum", value },
+    { tenantId, name: m.name, queue, labels, le: "count", value: 1 },
   ];
+}
+
+/**
+ * The samples of one bulk action call's apply step (TenantStore.applyBulk): the call, by its
+ * outcome; the jobs it changed, the dependents with them, and the jobs it skipped, by reason; and
+ * how long it took. `res` undefined: it failed (rolled back; counted as such, and its time). No
+ * queue label, and the other labels only from fixed lists, so a tenant has at most 3 x 4 call
+ * series, 3 changed, 3 dependents, 3 x 5 skipped and 3 histograms, whatever its filters and tags.
+ * Counts of zero add nothing.
+ */
+export function bulkSamples(tenantId: TenantId, action: BulkAction, res: Pick<BulkApplyResult, "changed" | "dependents" | "skipped" | "stoppedBy" | "more"> | undefined, seconds: number): MetricSample[] {
+  if (!BULK_ACTIONS.includes(action)) throw new Error(`not a bulk action: ${String(action)}`);
+  const outcome: BulkOutcome = res === undefined ? "failed" : res.stoppedBy === "quota" ? "quota" : res.more ? "more" : "done";
+  const a = `action="${action}"`;
+  const out = [counter(METRICS.bulkCalls, tenantId, "", `${a},outcome="${outcome}"`), ...observe(METRICS.bulkApply, tenantId, "", seconds, a)];
+  if (!res) return out;
+  if (res.changed > 0) out.push(counter(METRICS.bulkChanged, tenantId, "", a, res.changed));
+  if (res.dependents > 0) out.push(counter(METRICS.bulkDependents, tenantId, "", a, res.dependents));
+  for (const reason of BULK_SKIP_REASONS) if (res.skipped[reason] > 0) out.push(counter(METRICS.bulkSkipped, tenantId, "", `${a},reason="${reason}"`, res.skipped[reason]));
+  return out;
 }
 
 interface JobData {

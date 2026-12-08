@@ -79,7 +79,8 @@ describe("the audit catches", () => {
 
   it("the tenant only in a conditional part of a built statement", () => {
     const srcs = altered("postgres", 'const where: string[] = ["tenant_id = $1"];', 'const where: string[] = [];\n    if (filter.queue) where.push("tenant_id = $1");');
-    expect(gapsIn(srcs)).toEqual(["postgres PostgresTenantStore.listJobs#1: tenant_id only in a conditional part"]);
+    // (The listing's statement is in matching(), which listJobs, previews and bulk actions share.)
+    expect(gapsIn(srcs)).toEqual(["postgres PostgresTenantStore.matching#1: tenant_id only in a conditional part"]);
   });
 
   it("an exemption no statement needs (stale), and a statement whose exemption is gone (a gap)", () => {

@@ -122,7 +122,8 @@ describe.runIf(TEST_DATABASE_URL)("moving from SQLite to PostgreSQL with the CLI
     expect(runningEvents).toEqual(["enqueued", "claimed", "lease_expired", "claimed", "completed"]);
     // Plain jobs that were waiting (and delayed, now due) on SQLite are picked up and run once.
     expect(await eventsOf(made.waitingId)).toEqual(["enqueued", "claimed", "completed"]);
-    expect(await eventsOf(made.delayedId)).toEqual(["enqueued", "claimed", "completed"]);
+    // (The delayed one had a tag added, and removed, on SQLite: its history carries both changes.)
+    expect(await eventsOf(made.delayedId)).toEqual(["enqueued", "tags_changed", "tags_changed", "claimed", "completed"]);
     const results = await q<{ id: string; result: unknown }>(`SELECT id, result FROM "${schema}".jobs WHERE id = ANY($1::text[])`, [[made.waitingId, made.delayedId]]);
     expect(results.map((r) => JSON.parse(r.result as string))).toEqual(["ok", "ok"]);
     console.log(`[transfer] after the import: flow c events ${cEvents.join(" > ")}; flow verdict ${flow[0]!.event}; schedule last_run_at ${new Date(schedule.last_run_at).toISOString()} -> next_run_at ${new Date(schedule.next_run_at).toISOString()}; stale active job: ${runningEvents.join(" > ")}`);

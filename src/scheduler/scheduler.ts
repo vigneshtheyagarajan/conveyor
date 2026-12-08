@@ -5,7 +5,7 @@ import type { Logger } from "../core/logger.js";
 import { LIBRARY_ACTOR, type AuditActor, type OverlapPolicy, type Schedule } from "../core/types.js";
 import type { SchedulePatch } from "../storage/store.js";
 import type { Json } from "../util/json.js";
-import { checkJsonSize, NAME_PATTERN } from "../util/validate.js";
+import { checkJsonSize, jobTags, NAME_PATTERN } from "../util/validate.js";
 import { isValidTimezone, nextRun, parseCron, upcomingRuns } from "./cron.js";
 
 export interface ScheduleInput {
@@ -17,6 +17,8 @@ export interface ScheduleInput {
   timezone?: string;
   enabled?: boolean;
   overlap?: OverlapPolicy;
+  /** Tags for every job the schedule enqueues (the rules of a job's tags; repeats kept once). */
+  tags?: string[];
 }
 
 // Turns cron schedules into jobs
@@ -87,6 +89,7 @@ export class Scheduler {
       name: schedule.jobName,
       payload: schedule.payload,
       scheduleId: schedule.id,
+      tags: schedule.tags,
     });
     const { outcome, events } = await owner.store.fireSchedule({
       scheduleId: schedule.id,
@@ -136,6 +139,7 @@ export class Scheduler {
       timezone,
       enabled: input.enabled ?? true,
       overlap: input.overlap ?? "allow",
+      tags: jobTags(input.tags),
       nextRunAt: nextRun(input.cron, now, timezone),
       lastRunAt: null,
       lastJobId: null,
@@ -162,6 +166,7 @@ export class Scheduler {
       timezone: patch.timezone ?? current.timezone,
       enabled: patch.enabled ?? current.enabled,
       overlap: patch.overlap ?? current.overlap,
+      tags: patch.tags !== undefined ? jobTags(patch.tags) : current.tags,
     };
     this.validate(merged);
     if (merged.name !== current.name && (await this.store.getScheduleByName(merged.name))) {
@@ -207,6 +212,7 @@ export class Scheduler {
       name: s.jobName,
       payload: s.payload,
       scheduleId: s.id,
+      tags: s.tags,
     });
     return job.id;
   }
@@ -234,5 +240,6 @@ export class Scheduler {
     }
     // Every run enqueues this payload, so it is held to the same limit as an enqueued job's.
     checkJsonSize(input.payload, "payload", this.conveyor.config.maxPayloadBytes);
+    jobTags(input.tags);
   }
 }

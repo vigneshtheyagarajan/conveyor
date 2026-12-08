@@ -184,6 +184,88 @@ for (const spec of specs) {
       });
     });
 
+    describe("bulk actions (added by their apply step, in its transaction; docs/tags.md, \"Metrics of bulk actions\")", () => {
+      /** Make every audit entry fail, in the database itself: a bulk call's last write. */
+      async function failAudit(on: boolean): Promise<void> {
+        if (store instanceof SqliteStore) {
+          store.db.exec(on ? "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'forced audit failure'); END" : "DROP TRIGGER fail_audit");
+        } else if (store instanceof PostgresStore) {
+          const x = `"${store.schema}"`;
+          await store.db.exec(
+            on
+              ? `CREATE FUNCTION ${x}.fail_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'forced audit failure'; END $$;
+                 CREATE TRIGGER fail_audit BEFORE INSERT ON ${x}.audit_log FOR EACH ROW EXECUTE FUNCTION ${x}.fail_audit();`
+              : `DROP FUNCTION ${x}.fail_audit() CASCADE`,
+          );
+        }
+      }
+
+      it("calls by action and outcome, jobs changed, dependents, jobs skipped by reason, and the apply time; a failed call counts as failed", async () => {
+        const a = await proc();
+        const tag = "customer:42";
+        for (let i = 0; i < 3; i++) await a.conveyor.enqueue({ queue: "q", name: "x", tags: [tag] });
+        const parent = await a.conveyor.enqueue({ queue: "q", name: "parent", tags: ["parent"] });
+        await a.conveyor.enqueue({ queue: "q", name: "kid", dependsOn: [parent.id] });
+        // cancel: a batch of 2 (more left), then the last one (done); the parent, with its dependent.
+        expect((await a.conveyor.bulk("cancel", { tags: [tag] }, { limit: 2 })).more).toBe(true);
+        expect((await a.conveyor.bulk("cancel", { tags: [tag] })).changed).toBe(1);
+        expect((await a.conveyor.bulk("cancel", { tags: ["parent"] })).dependents).toBe(1);
+        // retry: a job changed between the two steps is skipped (changed).
+        const view = store.forTenant(a.conveyor.tenant);
+        const found = await view.bulkCandidates("retry", { tags: [tag] }, undefined, 10);
+        await a.conveyor.retry(found.jobs[0]!.id);
+        await view.applyBulk({ action: "retry", filter: { tags: [tag] }, candidates: found.jobs, moreMatched: false, cap: 10, now: clock.now(), audit: { actor: { kind: "library", tokenId: null, requestId: null }, action: "jobs.bulk_retry", targetId: "r", at: clock.now() } });
+        // delete: a call that fails is rolled back, and counted as failed (nothing changed).
+        await failAudit(true);
+        await expect(a.conveyor.bulk("delete", { tags: ["parent"] })).rejects.toThrow(/forced audit failure/);
+        await failAudit(false);
+        expect(await a.conveyor.getJob(parent.id)).toBeDefined();
+
+        expect(await counters()).toEqual({
+          [`${METRICS.bulkCalls.name} action="cancel",outcome="more"`]: 1,
+          [`${METRICS.bulkCalls.name} action="cancel",outcome="done"`]: 2,
+          [`${METRICS.bulkCalls.name} action="retry",outcome="done"`]: 1,
+          [`${METRICS.bulkCalls.name} action="delete",outcome="failed"`]: 1,
+          [`${METRICS.bulkChanged.name} action="cancel"`]: 4,
+          [`${METRICS.bulkChanged.name} action="retry"`]: 2,
+          [`${METRICS.bulkDependents.name} action="cancel"`]: 1,
+          [`${METRICS.bulkSkipped.name} action="retry",reason="changed"`]: 1,
+        });
+        const samples = await store.listMetricSamples();
+        const total = (labels: string, le: string) => samples.filter((x) => x.name === METRICS.bulkApply.name && x.labels === labels && x.le === le).reduce((n, x) => n + x.value, 0);
+        expect([total('action="cancel"', "count"), total('action="retry"', "count"), total('action="delete"', "count")]).toEqual([3, 1, 1]);
+        expect(total('action="cancel"', "sum")).toBeGreaterThan(0);
+        // Never a tag (or a queue) as a label.
+        expect(JSON.stringify(samples.filter((x) => x.name.startsWith("conveyor_bulk_")))).not.toMatch(/customer|parent|queue="q"/);
+        expect(samples.filter((x) => x.name.startsWith("conveyor_bulk_")).every((x) => x.queue === "")).toBe(true);
+
+        const text = await a.metrics.render();
+        expect(text).toContain('conveyor_bulk_calls_total{action="cancel",outcome="done"} 2');
+        expect(text).toContain('conveyor_bulk_jobs_skipped_total{action="retry",reason="changed"} 1');
+        expect(text).toContain('conveyor_bulk_apply_seconds_count{action="cancel"} 3');
+      });
+
+      it("the number of series doesn't grow with tags, filters or calls: at most one per action, outcome and skip reason", async () => {
+        const a = await proc();
+        for (let i = 0; i < 40; i++) {
+          const tag = `campaign-${i}`;
+          await a.conveyor.enqueue({ queue: `q${i % 7}`, name: "x", tags: [tag] });
+          await a.conveyor.bulk(i % 2 ? "cancel" : "retry", { tags: [tag], queue: `q${i % 7}` });
+        }
+        const bulk = (await store.listMetricSamples()).filter((x) => x.name.startsWith("conveyor_bulk_"));
+        const series = new Set(bulk.map((x) => `${x.name}{${x.labels}}`));
+        // 3 actions x 4 outcomes + 3 + 3 + 3 x 5 reasons counters, and 3 histograms.
+        expect(series.size).toBeLessThanOrEqual(3 * 4 + 3 + 3 + 3 * 5 + 3);
+        expect([...series].sort()).toEqual([
+          'conveyor_bulk_apply_seconds{action="cancel"}',
+          'conveyor_bulk_apply_seconds{action="retry"}',
+          'conveyor_bulk_calls_total{action="cancel",outcome="done"}',
+          'conveyor_bulk_calls_total{action="retry",outcome="done"}',
+          'conveyor_bulk_jobs_changed_total{action="cancel"}',
+        ]);
+      });
+    });
+
     it("counts flow verdicts and jobs cancelled by a dependency", async () => {
       const a = await proc();
       const flow = await a.conveyor.enqueueFlow({

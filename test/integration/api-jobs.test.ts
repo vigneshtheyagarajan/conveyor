@@ -23,6 +23,7 @@ describe("POST /v1/jobs", () => {
         timeoutMs: 3000,
         uniqueKey: "user:1",
         backoff: { type: "fixed", delayMs: 100 },
+        tags: ["customer:42", "spring-sale", "customer:42"],
       },
     });
     expect(res.status).toBe(201);
@@ -51,6 +52,7 @@ describe("POST /v1/jobs", () => {
       workerId: null,
       leaseExpiresAt: null,
       traceparent: null,
+      tags: ["customer:42", "spring-sale"],
     });
     expect((await api.conveyor.getJob(res.body.id)).backoff).toEqual({ type: "fixed", delayMs: 100 });
   });
@@ -204,6 +206,97 @@ describe("GET /v1/jobs", () => {
     const res = await api.req("GET", "/v1/jobs?state=finished");
     expect(res.status).toBe(400);
     expect(res.body).toEqual(errorBody("validation_error", "unknown state finished"));
+  });
+});
+
+describe("tags", () => {
+  const ids = (res: { body: { items: { id: string }[] } }) => res.body.items.map((j) => j.id);
+
+  it("POST /v1/jobs, /bulk and /v1/flows take tags, and the job view shows them; bad tags are a 400 that stores nothing", async () => {
+    const one = await api.req("POST", "/v1/jobs", { body: { queue: "q", name: "x", tags: ["customer:42"] } });
+    expect(one.body.tags).toEqual(["customer:42"]);
+    expect((await api.req("GET", `/v1/jobs/${one.body.id}`)).body.tags).toEqual(["customer:42"]);
+    expect((await api.req("POST", "/v1/jobs", { body: { queue: "q", name: "x" } })).body.tags).toEqual([]);
+    const bulk = await api.req("POST", "/v1/jobs/bulk", { body: { jobs: [{ queue: "q", name: "a", tags: ["b1"] }, { queue: "q", name: "b" }] } });
+    expect(bulk.body.jobs.map((j: { tags: string[] }) => j.tags)).toEqual([["b1"], []]);
+    const flow = await api.req("POST", "/v1/flows", { body: { jobs: [{ key: "k", queue: "q", name: "f", tags: ["flow"] }] } });
+    expect(flow.body.jobs[0].tags).toEqual(["flow"]);
+    const before = (await api.conveyor.listJobs({ limit: 500 })).items.length;
+    for (const [body, message] of [
+      [{ queue: "q", name: "x", tags: ["bad tag"] }, 'invalid tag "bad tag": use A-Z a-z 0-9 _ . : -, starting with a letter or digit'],
+      [{ queue: "q", name: "x", tags: "a,b" }, "tags must be an array of strings"],
+      [{ queue: "q", name: "x", tags: Array.from({ length: 11 }, (_, i) => `t${i}`) }, "a job can have at most 10 tags"],
+    ] as const) {
+      const res = await api.req("POST", "/v1/jobs", { body });
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual(errorBody("validation_error", message));
+    }
+    expect((await api.req("POST", "/v1/jobs/bulk", { body: { jobs: [{ queue: "q", name: "a" }, { queue: "q", name: "b", tags: [1] }] } })).status).toBe(400);
+    expect((await api.conveyor.listJobs({ limit: 500 })).items).toHaveLength(before);
+  });
+
+  it("GET /v1/jobs filters by tags (all by default, or any) and by creation time, with the other filters", async () => {
+    const a = await api.conveyor.enqueue({ queue: "q1", name: "x", tags: ["t", "u"] });
+    api.clock.advance(1000);
+    const b = await api.conveyor.enqueue({ queue: "q2", name: "x", tags: ["u"] });
+    api.clock.advance(1000);
+    const c = await api.conveyor.enqueue({ queue: "q2", name: "x", tags: ["t"] });
+    const t0 = new Date(a.createdAt).toISOString();
+    const t1 = new Date(b.createdAt).toISOString();
+    expect(ids(await api.req("GET", "/v1/jobs?tags=t"))).toEqual([c.id, a.id]);
+    expect(ids(await api.req("GET", "/v1/jobs?tags=t,u"))).toEqual([a.id]);
+    expect(ids(await api.req("GET", "/v1/jobs?tags=t,u&tagMatch=any"))).toEqual([c.id, b.id, a.id]);
+    expect(ids(await api.req("GET", "/v1/jobs?tags=t,u&tagMatch=any&queue=q2"))).toEqual([c.id, b.id]);
+    expect(ids(await api.req("GET", `/v1/jobs?tags=u&createdFrom=${t1}`))).toEqual([b.id]);
+    expect(ids(await api.req("GET", `/v1/jobs?createdFrom=${t0}&createdBefore=${t1}`))).toEqual([a.id]);
+    expect(ids(await api.req("GET", "/v1/jobs?tags="))).toEqual([c.id, b.id, a.id]);
+  });
+
+  it("pages a tag filter with the signed cursor, which is bound to the tags (as a set), the match and the time range", async () => {
+    const made: string[] = [];
+    for (let i = 0; i < 7; i++) made.push((await api.conveyor.enqueue({ queue: "q", name: "x", tags: i % 2 ? ["a", "b"] : ["a"] })).id);
+    await api.conveyor.enqueue({ queue: "q", name: "x" });
+    const query = "tags=a,b&tagMatch=any&createdFrom=2026-01-01T00:00:00Z";
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const page: { body: { items: { id: string }[]; nextCursor: string | null } } = await api.req("GET", `/v1/jobs?${query}&limit=3${cursor ? `&cursor=${cursor}` : ""}`);
+      seen.push(...ids(page));
+      cursor = page.body.nextCursor;
+    } while (cursor);
+    expect(seen).toEqual([...made].reverse());
+    const first = (await api.req("GET", `/v1/jobs?${query}&limit=3`)).body.nextCursor as string;
+    // The same filter, written differently: the same cursor works.
+    expect((await api.req("GET", `/v1/jobs?tags=b,a,b&tagMatch=any&createdFrom=2026-01-01T00:00:00.000Z&cursor=${first}`)).status).toBe(200);
+    // Another filter: refused.
+    for (const other of ["tags=a", "tags=a,b", "tags=a,b,c&tagMatch=any", "tags=a,b&tagMatch=any", "tags=a,b&tagMatch=any&createdFrom=2026-01-02T00:00:00Z", `tags=a,b&tagMatch=any&createdFrom=2026-01-01T00:00:00Z&createdBefore=2027-01-01T00:00:00Z`, ""]) {
+      const res = await api.req("GET", `/v1/jobs?${other}&cursor=${first}`);
+      expect(res.status, other).toBe(400);
+      expect(res.body.error.message).toBe("invalid cursor: use the nextCursor of the same list, with the same filters");
+    }
+    // A list without tag or time filters is bound as before.
+    const plain = (await api.req("GET", "/v1/jobs?limit=2")).body.nextCursor as string;
+    expect((await api.req("GET", `/v1/jobs?limit=2&cursor=${plain}`)).status).toBe(200);
+    expect((await api.req("GET", `/v1/jobs?tags=a&cursor=${plain}`)).status).toBe(400);
+    // tagMatch says nothing without tags (all is the default with them).
+    expect((await api.req("GET", `/v1/jobs?tagMatch=any&cursor=${plain}`)).status).toBe(200);
+    const all = (await api.req("GET", "/v1/jobs?tags=a&limit=2")).body.nextCursor as string;
+    expect((await api.req("GET", `/v1/jobs?tags=a&tagMatch=all&cursor=${all}`)).status).toBe(200);
+  });
+
+  it.each<[string, string]>([
+    ["tags=bad%20tag", 'invalid tag "bad tag": use A-Z a-z 0-9 _ . : -, starting with a letter or digit'],
+    ["tags=a,,b", "each tag must be 1-64 characters, got 0"],
+    ["tags=a,b,c,d,e,f", "a tag filter can name at most 5 tags"],
+    ["tags=a&tagMatch=some", 'tagMatch must be "all" or "any"'],
+    ["createdFrom=yesterday", "createdFrom must be an ISO-8601 timestamp"],
+    ["createdBefore=1736078400000", "createdBefore must be an ISO-8601 timestamp"],
+    ["createdFrom=1969-12-31T23:59:59Z", "createdFrom must not be before 1970-01-01T00:00:00.000Z"],
+    ["createdFrom=2026-01-05T00:00:00Z&createdBefore=2026-01-05T00:00:00Z", "createdFrom must be before createdBefore"],
+  ])("GET /v1/jobs?%s is a 400", async (query, message) => {
+    const res = await api.req("GET", `/v1/jobs?${query}`);
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual(errorBody("validation_error", message));
   });
 });
 
