@@ -9,7 +9,8 @@ import type { EventName } from "../core/events.js";
 import { ALL_EVENTS, WORKER_EVENTS } from "../core/events.js";
 import type { Logger } from "../core/logger.js";
 import { flowStatus, stateCounts } from "../core/flow.js";
-import { LIBRARY_ACTOR, type AuditActor, type BatchFinish, type BatchRetried, type Job, type Webhook, type WebhookDelivery } from "../core/types.js";
+import { LIBRARY_ACTOR, type AuditActor, type BatchFinish, type BatchRetried, type Job, type TagMatch, type Webhook, type WebhookDelivery } from "../core/types.js";
+import { checkTagFilter } from "../storage/shared.js";
 import { webhookConsumer, type MetricIncrements, type StoredEvent, type TenantDelivery } from "../storage/store.js";
 import { METRICS, observe } from "../metrics/fold.js";
 import { childTraceparent } from "../util/traceparent.js";
@@ -22,6 +23,10 @@ export interface WebhookInput {
   url: string;
   events: string[];
   queues?: string[];
+  /** Only events of jobs with these tags (see Webhook.tags); at most MAX_FILTER_TAGS. */
+  tags?: string[];
+  /** How `tags` match: "all" (the default) or "any". */
+  tagMatch?: TagMatch;
   secret?: string;
 }
 
@@ -393,6 +398,8 @@ export class WebhookDispatcher {
     if (queues.length > MAX_WEBHOOK_QUEUES) throw new ValidationError(`queues can list at most ${MAX_WEBHOOK_QUEUES} queues`);
     for (const q of queues) if (typeof q !== "string" || !NAME_PATTERN.test(q)) throw new ValidationError(`invalid queue name ${JSON.stringify(q)}`);
     if (new Set(queues).size !== queues.length) throw new ValidationError("queues must not repeat a queue");
+    // Checked as a job list's tag filter is (repeats dropped: a tag filter is a set).
+    const { tags, tagMatch } = checkTagFilter(input.tags, input.tagMatch);
     if (input.secret !== undefined) checkGivenSecret(input.secret);
     for (const e of input.events) {
       if (e === "*" || (WEBHOOK_EVENTS as readonly string[]).includes(e)) continue;
@@ -411,6 +418,8 @@ export class WebhookDispatcher {
       secret: input.secret ?? newSecret(),
       events: input.events,
       queues,
+      tags,
+      tagMatch,
       enabled: true,
       createdAt: c.clock.now(),
       previousSecret: null,
@@ -539,7 +548,9 @@ const iso = (ms: number) => new Date(ms).toISOString();
 /**
  * The JSON a receiver gets: the event's stable id (its uid), type, position in the log and time,
  * and what happened. A job event shows the job as the event recorded it (its group only if it has
- * one); a flow verdict shows the verdict and the flow's jobs as they were when it was fanned out.
+ * one); a flow verdict shows the verdict and the flow's jobs as they were when it was fanned out. A
+ * job's `tags` are there only if it has any, last: a job without tags gets exactly the body it got
+ * before tags existed.
  */
 export function deliveryBody(e: StoredEvent, flows: Map<string, Job[]>): string {
   const base = { id: e.uid, event: e.type, position: e.position, createdAt: iso(e.at) };
@@ -555,7 +566,7 @@ export function deliveryBody(e: StoredEvent, flows: Map<string, Job[]>): string 
         at: iso(o.at),
         status: flowStatus(jobs),
         counts: stateCounts(jobs),
-        jobs: jobs.map((j) => ({ id: j.id, key: j.flowKey, queue: j.queue, name: j.name, state: j.state })),
+        jobs: jobs.map((j) => ({ id: j.id, key: j.flowKey, queue: j.queue, name: j.name, state: j.state, ...withTags(j.tags) })),
       },
     });
   }
@@ -609,8 +620,14 @@ export function deliveryBody(e: StoredEvent, flows: Map<string, Job[]>): string 
       // Only for a job in a concurrency group: a job without one gets the body it always had. (The
       // snapshot has the key only when set; an event stored with an explicit null gets none either.)
       ...(job.concurrencyKey ? { concurrencyKey: job.concurrencyKey } : {}),
+      ...withTags(job.tags),
     },
   });
+}
+
+/** `{ tags }` for a job with tags; nothing for one without (its body as before tags existed). */
+function withTags(tags: string[] | undefined): { tags?: string[] } {
+  return tags && tags.length > 0 ? { tags } : {};
 }
 
 /** One tenant's webhooks (see WebhookDispatcher.forTenant). */

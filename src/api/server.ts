@@ -4,7 +4,8 @@ import type { AddressInfo } from "node:net";
 import { Broker } from "../broker/broker.js";
 import { isLoopbackHost, normalizeHostName } from "../core/config.js";
 import type { Conveyor } from "../core/conveyor.js";
-import { ConveyorError, ForbiddenError } from "../core/errors.js";
+import { ConveyorError, ForbiddenError, LimitExceededError } from "../core/errors.js";
+import { sqlState } from "../storage/postgres/db.js";
 import type { TenantId } from "../core/tenant.js";
 import type { Logger } from "../core/logger.js";
 import { conveyorMetrics } from "../metrics/conveyor-metrics.js";
@@ -19,7 +20,7 @@ import { registerTenantRoutes } from "./handlers/tenants.js";
 import { quotaDefaults } from "../core/config.js";
 import { registerFlowRoutes } from "./handlers/flows.js";
 import { registerBatchRoutes } from "./handlers/batches.js";
-import { registerJobRoutes } from "./handlers/jobs.js";
+import { registerBulkRoutes, registerJobRoutes } from "./handlers/jobs.js";
 import { registerQueueRoutes } from "./handlers/queues.js";
 import { registerGroupRoutes } from "./handlers/groups.js";
 import { registerWorkerRoutes } from "./handlers/workers.js";
@@ -37,6 +38,8 @@ const STATUS_BY_CODE: Record<string, number> = {
   queue_paused: 423,
   // A tenant's quota (the body names it, with its limit).
   quota_exceeded: 429,
+  // A limit on one caller: a rate (with Retry-After), or a count (the body names it).
+  limit_exceeded: 429,
   unavailable: 503,
 };
 
@@ -104,6 +107,7 @@ export class ApiServer {
       );
     }
     registerJobRoutes(this.router);
+    registerBulkRoutes(this.router);
     registerFlowRoutes(this.router);
     registerBatchRoutes(this.router);
     registerQueueRoutes(this.router);
@@ -208,12 +212,29 @@ export class ApiServer {
     } catch (err) {
       if (err instanceof ConveyorError) {
         status = STATUS_BY_CODE[err.code] ?? 400;
+        if (err instanceof LimitExceededError && err.retryAfterMs !== undefined) res.setHeader("retry-after", String(Math.max(1, Math.ceil(err.retryAfterMs / 1000))));
         this.send(res, status, { error: { code: err.code, message: err.message, ...err.details() } }, requestId);
       } else if (err instanceof BodyError) {
         status = err.status;
         // The rest of an oversized upload is discarded; don't reuse the connection for it.
         if (status === 413) res.setHeader("connection", "close");
         this.send(res, status, { error: { code: err.code, message: err.message } }, requestId);
+      } else if (sqlState(err) === "57014" && /statement timeout/.test(String((err as Error).message))) {
+        // PostgreSQL's statement_timeout: the one bound on how many rows a filter may read to find
+        // its matches (docs/tags.md, "Abuse and limits"). The caller can narrow the filter.
+        status = 503;
+        this.logger.warn("a statement ran past the statement timeout", { requestId, path });
+        this.send(
+          res,
+          503,
+          {
+            error: {
+              code: "query_timeout",
+              message: `the database stopped the query after ${this.opts.conveyor.config.databaseStatementTimeoutMs} ms (CONVEYOR_DATABASE_STATEMENT_TIMEOUT_MS); narrow the filter (a queue, a state, or the rarest tag first)`,
+            },
+          },
+          requestId,
+        );
       } else {
         status = 500;
         this.logger.error("unhandled error", { err, requestId, path });

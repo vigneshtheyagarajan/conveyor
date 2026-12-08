@@ -2,7 +2,7 @@
 // texts of the errors it stores or throws, and the mapping of database rows to Conveyor's types.
 // Nothing here touches a database, so two backends can't drift apart on what they decide; they
 // differ only in how they read, lock and write.
-import { ConflictError, QuotaExceededError, ValidationError } from "../core/errors.js";
+import { ConflictError, LimitExceededError, QuotaExceededError, ValidationError } from "../core/errors.js";
 import type {
   Unscoped,
   ApiToken,
@@ -40,15 +40,15 @@ import type {
   WorkerRecord,
   WorkerStatus,
 } from "../core/types.js";
-import { FINISHED_BATCH_STATES, JOB_STATES, RETAINED_STATES, TERMINAL_STATES, UNFINISHED_STATES, type AuditActor, type AuditInput } from "../core/types.js";
-import { labelledSamples, METRICS, type FoldedMetric, type MetricSample } from "../metrics/fold.js";
+import { BULK_SKIP_REASONS, FINISHED_BATCH_STATES, JOB_STATES, MAX_BULK_BATCH, MAX_PREVIEW_SAMPLE, MAX_TAG_CHANGES_PER_JOB, MAX_TAGS, PREVIEW_COUNT_CAP, RETAINED_STATES, TAG_MATCHES, TERMINAL_STATES, UNFINISHED_STATES, type AuditActor, type AuditInput, type BulkAction, type BulkFilter, type BulkSkips, type JobFilter, type TagMatch } from "../core/types.js";
+import { bulkSamples, labelledSamples, METRICS, type FoldedMetric, type MetricSample } from "../metrics/fold.js";
 import type { DomainEvent, JobDomainEvent, WorkerReleaseReason } from "../core/events.js";
 import type { BackoffStrategy } from "../util/backoff.js";
 import { safeParse, type Json } from "../util/json.js";
 import { storedErrorText, withoutNul } from "../util/text.js";
 import { DEFAULTED_QUOTAS, QUOTA_NAMES, USAGE_COUNT_CAP, type DefaultedQuota, type QuotaDefaults, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus, type TenantUsage } from "../core/tenant.js";
-import { checkConcurrencyKey, NAME_PATTERN, checkRegistryWorkerId, claimQueues, MAX_CLAIM_QUEUES, MAX_LABELS, normalizeLabels } from "../util/validate.js";
-import type { ClaimParams, ClaimStats, Credential, EventConsumer, JobTransition, NewFlow, QueuePatch, QueueRetentionPatch, RetentionDefaults, SchedulePatch, StoredEvent } from "./store.js";
+import { checkConcurrencyKey, filterTags, jobTags, NAME_PATTERN, checkRegistryWorkerId, claimQueues, MAX_CLAIM_QUEUES, MAX_LABELS, normalizeLabels } from "../util/validate.js";
+import type { ClaimParams, ClaimStats, Credential, EventConsumer, JobTransition, MetricIncrements, NewFlow, QueuePatch, QueueRetentionPatch, RetentionDefaults, SchedulePatch, StoredEvent } from "./store.js";
 
 /** Longest relative deadline a queue default can have: 100 years (MAX_DELAY_MS in Conveyor). */
 const MAX_DEADLINE_MS = 100 * 365.25 * 24 * 60 * 60 * 1000;
@@ -123,7 +123,7 @@ export function retryDeadline(job: Pick<Job, "id" | "expireAfterMs" | "expiresAt
     return given;
   }
   if (job.expireAfterMs !== null) return { expireAfterMs: job.expireAfterMs, expiresAt: null };
-  if (job.expiresAt !== null && job.expiresAt <= now) throw new ConflictError(retryDeadlinePassed(job.id, job.expiresAt));
+  if (job.expiresAt !== null && job.expiresAt <= now) throw new RetryConflict("deadline", retryDeadlinePassed(job.id, job.expiresAt));
   return { expireAfterMs: null, expiresAt: job.expiresAt };
 }
 
@@ -211,13 +211,15 @@ export function dependencyFailedError(failed: Pick<ParentState, "id" | "state" |
  * Throws a ValidationError for a job no backend can store. Conveyor refuses these requests
  * first; this keeps every store consistent for callers that use one directly.
  */
-export function checkStorable(job: Pick<Job, "id" | "uniqueKey" | "group" | "requiredLabels"> & { expireAfterMs?: number | null; concurrencyKey?: string | null }): void {
+export function checkStorable(job: Pick<Job, "id" | "uniqueKey" | "group" | "requiredLabels"> & { tags?: string[]; expireAfterMs?: number | null; concurrencyKey?: string | null }): void {
   if (job.uniqueKey?.includes("\0")) throw new ValidationError(`job ${job.id}: uniqueKey must not contain NUL characters`);
   if (job.group?.includes("\0")) throw new ValidationError(`job ${job.id}: group must not contain NUL characters`);
   if (job.concurrencyKey?.includes("\0")) throw new ValidationError(`job ${job.id}: concurrencyKey must not contain NUL characters`);
   const rel = job.expireAfterMs;
   if (rel !== null && rel !== undefined && (!Number.isSafeInteger(rel) || rel < 1)) throw new ValidationError(`job ${job.id}: expireAfterMs must be a positive integer or null`);
   requiredLabelsColumn(job);
+  // Only tags as Conveyor leaves them (valid, no repeats): what the tag indexes rely on.
+  checkTagList(job.tags, `job ${job.id}`);
 }
 
 /**
@@ -379,6 +381,288 @@ export function checkGroupLimit(queue: string, concurrencyKey: string, limit: nu
   if (!Number.isSafeInteger(limit) || limit < 1) throw new ValidationError("limit must be a positive integer");
 }
 
+/**
+ * Throws a ValidationError for tags no backend stores for a job or a schedule (`what` names it):
+ * tags that break the rules, or repeat a tag. Conveyor and the Scheduler refuse them first.
+ */
+export function checkTagList(tags: readonly string[] | undefined, what: string): void {
+  const given = tags ?? [];
+  let checked: string[];
+  try {
+    checked = jobTags(given);
+  } catch (err) {
+    throw new ValidationError(`${what}: ${(err as Error).message}`);
+  }
+  if (checked.length !== given.length) throw new ValidationError(`${what}: tags must not repeat a tag`);
+}
+
+/**
+ * A tag filter as webhooks and the event stream take it (docs/tags.md): `tags` checked like a job
+ * list's (filterTags: at most MAX_FILTER_TAGS valid tags, repeats dropped), `tagMatch` "all" (the
+ * default) or "any". Throws a ValidationError for anything else.
+ */
+export function checkTagFilter(tags: unknown, tagMatch: unknown): { tags: string[]; tagMatch: TagMatch } {
+  const checked = filterTags(tags);
+  const match = tagMatch ?? "all";
+  if (!TAG_MATCHES.includes(match as TagMatch)) throw new ValidationError('tagMatch must be "all" or "any"');
+  return { tags: checked, tagMatch: match as TagMatch };
+}
+
+/** Throws a ValidationError for a webhook tag filter no backend stores: one checkTagFilter refuses, or repeating a tag. */
+export function checkStorableTagFilter(w: { id: string; tags?: readonly string[]; tagMatch?: TagMatch }): void {
+  let checked: { tags: string[] };
+  try {
+    checked = checkTagFilter(w.tags ?? [], w.tagMatch ?? "all");
+  } catch (err) {
+    throw new ValidationError(`webhook ${w.id}: ${(err as Error).message}`);
+  }
+  if (checked.tags.length !== (w.tags ?? []).length) throw new ValidationError(`webhook ${w.id}: tags must not repeat a tag`);
+}
+
+/** The error for a job whose tags were changed MAX_TAG_CHANGES_PER_JOB times already (`changes`). */
+export function tooManyTagChanges(jobId: string): LimitExceededError {
+  return new LimitExceededError(
+    "MAX_TAG_CHANGES_PER_JOB",
+    MAX_TAG_CHANGES_PER_JOB,
+    `job ${jobId}: its tags have been changed ${MAX_TAG_CHANGES_PER_JOB} times, the most a job's can be (each change keeps a history row); enqueue a new job instead`,
+  );
+}
+
+/**
+ * A change of a job's tags (addJobTags, removeJobTags), decided from the tags it has, read in the
+ * change's transaction: `add` appended in the order given unless the job has them, `remove` taken
+ * out wherever they are. Adding a tag the job has and removing one it hasn't change nothing. The
+ * tags given are checked like an enqueue's; a result over MAX_TAGS is a ValidationError.
+ */
+export function planTagChange(jobId: string, current: string[], change: { add?: string[]; remove?: string[] }): { tags: string[]; added: string[]; removed: string[] } {
+  let add: string[];
+  let remove: string[];
+  try {
+    add = jobTags(change.add);
+    remove = jobTags(change.remove);
+  } catch (err) {
+    throw new ValidationError(`job ${jobId}: ${(err as Error).message}`);
+  }
+  const removed = current.filter((t) => remove.includes(t));
+  const kept = current.filter((t) => !remove.includes(t));
+  const added = add.filter((t) => !kept.includes(t));
+  const tags = [...kept, ...added];
+  if (tags.length > MAX_TAGS) throw new ValidationError(`job ${jobId}: a job can have at most ${MAX_TAGS} tags (it has ${kept.length}, and ${added.length} would be added)`);
+  return { tags, added, removed };
+}
+
+/** jobs.tags as stored: a JSON array. */
+export function storedTags(job: Pick<Job, "tags">): string {
+  return JSON.stringify(job.tags ?? []);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Listing jobs
+
+/**
+ * The tag slots: a job's k-th tag (0-based) is in slot k, and each slot has an index of its own
+ * on both backends, (tenant_id, <the k-th tag>, id), only over jobs that have a k-th tag
+ * (migration 14, idx_jobs_tag_0 ... idx_jobs_tag_9). One per tag a job can have.
+ */
+export const TAG_SLOTS = MAX_TAGS;
+
+/** A JobFilter as the stores run it: checked, tags without repeats, a page size in range. */
+export interface CheckedJobFilter extends Omit<JobFilter, "tags" | "tagMatch" | "limit"> {
+  tags: string[];
+  tagMatch: TagMatch;
+  limit: number;
+}
+
+/** The longest id a filter names (a schedule id, a cursor): far past any id Conveyor makes. */
+const MAX_ID_LENGTH = 256;
+
+/** Throws a ValidationError for a filter no backend runs; see JobFilter and docs/tags.md. */
+export function checkJobFilter(filter: JobFilter): CheckedJobFilter {
+  // A value no job can have is an error, not an empty result, as for tags: the same on every
+  // path (the library, GET /v1/jobs, bulk bodies, the CLI). "" (or nothing) is no condition.
+  if (filter.state !== undefined && filter.state !== null && !JOB_STATES.includes(filter.state)) throw new ValidationError(`unknown state ${String(filter.state)}`);
+  for (const [key, what] of [
+    ["queue", "queue"],
+    ["name", "job"],
+  ] as const) {
+    const v = filter[key];
+    if (v !== undefined && v !== null && v !== "" && (typeof v !== "string" || !NAME_PATTERN.test(v))) throw new ValidationError(`invalid ${what} name ${JSON.stringify(v).slice(0, 80)}`);
+  }
+  const sid = filter.scheduleId;
+  if (sid !== undefined && sid !== null && (typeof sid !== "string" || sid.length > MAX_ID_LENGTH)) throw new ValidationError(`scheduleId must be a string of at most ${MAX_ID_LENGTH} characters`);
+  const cursor = filter.cursor;
+  if (cursor !== undefined && cursor !== null && (typeof cursor !== "string" || cursor.length > MAX_ID_LENGTH)) throw new ValidationError(`cursor must be a job id (at most ${MAX_ID_LENGTH} characters)`);
+  const tags = filterTags(filter.tags);
+  const tagMatch = filter.tagMatch ?? "all";
+  if (!TAG_MATCHES.includes(tagMatch)) throw new ValidationError('tagMatch must be "all" or "any"');
+  const createdFrom = timeBound(filter.createdFrom, "createdFrom");
+  const createdBefore = timeBound(filter.createdBefore, "createdBefore");
+  if (createdFrom !== undefined && createdBefore !== undefined && createdFrom >= createdBefore) {
+    throw new ValidationError("createdFrom must be before createdBefore");
+  }
+  const limit = Math.min(Math.max(filter.limit ?? 50, 1), MAX_PAGE);
+  return { ...filter, tags, tagMatch, createdFrom, createdBefore, limit };
+}
+
+function timeBound(value: unknown, name: string): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new ValidationError(`${name} must be a whole number of milliseconds since the epoch`);
+  }
+  return value;
+}
+
+/**
+ * One walk of one tag slot's index: the jobs whose tag in `slot` is `tag`, that also have every
+ * tag of `has` and none of `lacks`. A tag filter is the union of its arms, each read newest first
+ * and cut at the page size, so a page costs at most (arms x page size) index entries, however many
+ * jobs have the tags.
+ */
+export interface TagArm {
+  slot: number;
+  tag: string;
+  has: string[];
+  lacks: string[];
+}
+
+/**
+ * The arms of a tag filter. Each matching job comes from exactly one arm, so the arms' union has
+ * no repeats (which would cost page slots):
+ * - "all": the first tag in each slot, with the others required. A job holds a tag once, in one
+ *   slot, so one arm finds it.
+ * - "any": every tag in each slot, without the tags before it: a job is found by the arm of the
+ *   first filter tag it has, in that tag's slot.
+ */
+export function tagArms(tags: string[], match: TagMatch): TagArm[] {
+  const slots = Array.from({ length: TAG_SLOTS }, (_, k) => k);
+  if (tags.length === 0) return [];
+  if (match === "all") return slots.map((slot) => ({ slot, tag: tags[0]!, has: tags.slice(1), lacks: [] }));
+  return tags.flatMap((tag, i) => slots.map((slot) => ({ slot, tag, has: [], lacks: tags.slice(0, i) })));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bulk actions (docs/tags.md, "Bulk actions")
+
+/** The states each bulk action applies to: it never matches a job in any other. */
+export const BULK_ACTION_STATES: Record<BulkAction, JobState[]> = {
+  cancel: UNFINISHED_STATES,
+  retry: ["dead", "cancelled"],
+  delete: ["completed", "cancelled", "dead"],
+};
+
+/**
+ * The states a bulk action's candidates can be in: the action's, narrowed to the filter's own
+ * state if it has one (empty: the filter asks for a state the action doesn't apply to).
+ */
+export function bulkStates(action: BulkAction, state: JobState | undefined): JobState[] {
+  const states = BULK_ACTION_STATES[action];
+  return state === undefined ? states : states.filter((s) => s === state);
+}
+
+/** Whether a job, as it is now, matches a (checked) filter: the conditions listJobs applies, in memory. */
+export function matchesFilter(job: Job, f: CheckedJobFilter): boolean {
+  if (f.queue && job.queue !== f.queue) return false;
+  if (f.state && job.state !== f.state) return false;
+  if (f.name && job.name !== f.name) return false;
+  if (f.scheduleId && job.scheduleId !== f.scheduleId) return false;
+  if (f.batchId && job.batchId !== f.batchId) return false;
+  if (f.concurrencyKey !== undefined && job.concurrencyKey !== f.concurrencyKey) return false;
+  if (f.createdFrom !== undefined && job.createdAt < f.createdFrom) return false;
+  if (f.createdBefore !== undefined && job.createdAt >= f.createdBefore) return false;
+  return tagsMatch(job.tags, f.tags, f.tagMatch);
+}
+
+/**
+ * Whether a job with tags `has` matches a tag filter (`tags`, checked, and `match`): with "all"
+ * it has every one of them, with "any" at least one. No tags in the filter: every job matches.
+ * The one rule of job listing, bulk actions, webhooks and the event stream (docs/tags.md).
+ */
+export function tagsMatch(has: readonly string[], tags: readonly string[], match: TagMatch): boolean {
+  if (tags.length === 0) return true;
+  return match === "any" ? tags.some((t) => has.includes(t)) : tags.every((t) => has.includes(t));
+}
+
+/**
+ * Whether a job is as it was when a bulk action matched it: in the same state and, while it runs,
+ * under the same lease (heartbeats and progress move updatedAt, not the run); otherwise with the
+ * same updatedAt, which every transition moves (a job claimed and released back to waiting has
+ * changed). Tag changes don't move updatedAt: the filter is checked again separately.
+ */
+export function unchangedSince(matched: Job, now: Job): boolean {
+  if (now.state !== matched.state) return false;
+  return now.state === "active" ? now.leaseToken === matched.leaseToken : now.updatedAt === matched.updatedAt;
+}
+
+/** Whether a filter has no condition at all: a bulk action on it would match every job. */
+export function isEmptyFilter(f: BulkFilter): boolean {
+  return !f.queue && !f.state && !f.name && !f.scheduleId && !f.batchId && f.concurrencyKey === undefined && (f.tags ?? []).length === 0 && f.createdFrom === undefined && f.createdBefore === undefined;
+}
+
+/**
+ * The folded metric samples of a bulk action call's apply step (bulkSamples), timed from `started`
+ * (performance.now()) to now; `res` undefined for a call that failed. No queue label: the cap on
+ * queue labels doesn't come into it.
+ */
+export function bulkMetrics(tenantId: TenantId, action: BulkAction, res: Parameters<typeof bulkSamples>[2], started: number): MetricIncrements {
+  return { samples: bulkSamples(tenantId, action, res, (performance.now() - started) / 1000), maxQueues: 0 };
+}
+
+/** A checked filter as an audit entry records it (and API cursors bind it): only what is set, tags as a set. */
+export function canonicalFilter(f: CheckedJobFilter): { [key: string]: Json } {
+  const out: { [key: string]: Json } = {};
+  for (const key of ["queue", "state", "name", "scheduleId", "batchId", "concurrencyKey"] as const) if (f[key]) out[key] = f[key]!;
+  if (f.tags.length > 0) {
+    out.tags = [...f.tags].sort();
+    out.tagMatch = f.tagMatch;
+  }
+  if (f.createdFrom !== undefined) out.createdFrom = f.createdFrom;
+  if (f.createdBefore !== undefined) out.createdBefore = f.createdBefore;
+  return out;
+}
+
+/** A bulk batch size (or cap): a whole number from 1 to MAX_BULK_BATCH. */
+export function checkBulkLimit(n: unknown, name: string): number {
+  if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1 || n > MAX_BULK_BATCH) throw new ValidationError(`${name} must be a whole number from 1 to ${MAX_BULK_BATCH}`);
+  return n;
+}
+
+/** A preview's counting cap (at most PREVIEW_COUNT_CAP) and sample size (at most MAX_PREVIEW_SAMPLE). */
+export function checkPreview(opts: { cap: number; sample: number }): { cap: number; sample: number } {
+  if (!Number.isSafeInteger(opts.cap) || opts.cap < 0 || opts.cap > PREVIEW_COUNT_CAP) throw new ValidationError(`cap must be a whole number from 0 to ${PREVIEW_COUNT_CAP}`);
+  if (!Number.isSafeInteger(opts.sample) || opts.sample < 0 || opts.sample > MAX_PREVIEW_SAMPLE) throw new ValidationError(`sample must be a whole number from 0 to ${MAX_PREVIEW_SAMPLE}`);
+  return opts;
+}
+
+/** A bulk action's audit entry: what it was asked (the caller's details) and what it did. */
+export function bulkAudit(
+  audit: AuditInput,
+  out: { changed: number; dependents: number; skipped: BulkSkips; processed: number; stoppedBy: string | null },
+  more: boolean,
+): AuditInput {
+  const asked = audit.details !== null && typeof audit.details === "object" && !Array.isArray(audit.details) ? audit.details : {};
+  return { ...audit, details: { ...asked, changed: out.changed, dependents: out.dependents, skipped: out.skipped, processed: out.processed, stoppedBy: out.stoppedBy, more } };
+}
+
+export const noSkips = (): BulkSkips => Object.fromEntries(BULK_SKIP_REASONS.map((r) => [r, 0])) as BulkSkips;
+
+/**
+ * A retry refused, with why, inside a store: a bulk retry counts it and goes on. A single retry
+ * (retryJob) throws it on as the plain ConflictError it always was (asConflict).
+ */
+export class RetryConflict extends ConflictError {
+  constructor(
+    readonly reason: "unique_key" | "dependency" | "deadline",
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** A RetryConflict as callers of retryJob see a refusal: a ConflictError, the same message. */
+export function asConflict(err: unknown): unknown {
+  return err instanceof RetryConflict ? new ConflictError(err.message) : err;
+}
+
 /** Throws a ValidationError for a claim no backend can store (a worker id with NUL). */
 export function checkClaim(params: Pick<ClaimParams, "workerId"> & Partial<Pick<ClaimParams, "queues">>): void {
   if (params.workerId.includes("\0")) throw new ValidationError("workerId must not contain NUL characters");
@@ -478,6 +762,7 @@ function jobMoves(t: Transition): { job: Job; from: JobState | null }[] {
   switch (t.kind) {
     case "group-limit-set":
     case "group-limit-delete":
+    case "tags":
       return [];
     case "insert":
       return [...t.inserted.map((job) => ({ job, from: null })), ...chain(t.settled)];
@@ -630,6 +915,7 @@ export function batchCallbackJob(batch: Batch, outcome: BatchOutcome, id: string
     lastError: null,
     uniqueKey: null,
     concurrencyKey: null,
+    tags: [],
     scheduleId: null,
     flowId: null,
     flowKey: null,
@@ -756,6 +1042,8 @@ export type Transition =
   | { kind: "expire"; jobs: JobTransition[]; dependents: JobTransition[]; flowOutcomes: FlowOutcome[]; at: number }
   | { kind: "reconcile"; jobs: JobTransition[]; flowOutcomes: FlowOutcome[]; at: number }
   | { kind: "schedule-fire"; scheduleId: string; job: Job; at: number }
+  /** Tags added to or removed from a job (addJobTags, removeJobTags); its state is unchanged. */
+  | { kind: "tags"; job: Job; added: string[]; removed: string[]; at: number }
   | { kind: "queue-update"; tenantId: TenantId; before: QueueSettings | undefined; after: QueueSettings; patch: QueuePatch; at: number }
   /**
    * A batch was closed (closeBatch, or createBatch without jobs and not open): no job changed, but
@@ -845,6 +1133,8 @@ export function eventsFor(t: Transition): DomainEvent[] {
       ];
     case "reconcile":
       return [...dependentEvents(t.jobs, t.at), ...flowEvents(t.flowOutcomes)];
+    case "tags":
+      return [{ type: "job.tags_changed", job: t.job, from: t.job.state, cause: null, added: t.added, removed: t.removed, at: t.at }];
     case "schedule-fire":
       return [
         { type: "job.enqueued", job: t.job, from: null, cause: null, at: t.at },
@@ -933,13 +1223,15 @@ export interface EventRow {
  * A job as events show it: everything but its payload (large, and the producer's business), its
  * lease token (a secret that lets its holder complete the job), and its result except in
  * job.completed; its deadline (expiresAt, expireAfterMs) and its concurrency key only if it has them.
+ * Its tags come last, and only if it has any: a job without tags is recorded exactly as before tags
+ * existed (docs/tags.md, "Events, webhooks and the event stream").
  */
 export function jobSnapshot(job: Job, withResult: boolean): Json {
   // batchId only for a job in a batch, so that the events of every other job are as they were.
-  const { payload: _payload, leaseToken: _token, result, backoff, batchId, expiresAt, expireAfterMs, concurrencyKey, ...rest } = job;
+  const { payload: _payload, leaseToken: _token, result, backoff, batchId, expiresAt, expireAfterMs, concurrencyKey, tags, ...rest } = job;
   // The deadline only for a job that has one: a job without looks as it did before deadlines.
   const deadline = { ...(expiresAt !== null ? { expiresAt } : {}), ...(expireAfterMs !== null ? { expireAfterMs } : {}) };
-  return { ...rest, ...deadline, backoff: backoff as Json, ...(withResult ? { result } : {}), ...(batchId !== null && batchId !== undefined ? { batchId } : {}), ...(concurrencyKey ? { concurrencyKey } : {}) } as Json;
+  return { ...rest, ...deadline, backoff: backoff as Json, ...(withResult ? { result } : {}), ...(batchId !== null && batchId !== undefined ? { batchId } : {}), ...(concurrencyKey ? { concurrencyKey } : {}), ...(tags && tags.length > 0 ? { tags } : {}) } as Json;
 }
 
 export function eventRow(e: DomainEvent): EventRow {
@@ -965,7 +1257,8 @@ export function eventRow(e: DomainEvent): EventRow {
         queue: e.job.queue,
         flowId: e.job.flowId,
         orderKey: `schedule:${e.scheduleId}`,
-        data: JSON.stringify({ scheduleId: e.scheduleId, jobId: e.job.id }),
+        // The job's tags (the schedule's), if it has any: what a tag filter matches the event on.
+        data: JSON.stringify({ scheduleId: e.scheduleId, jobId: e.job.id, ...(e.job.tags.length > 0 ? { tags: e.job.tags } : {}) }),
         traceparent: e.job.traceparent ?? null,
         at: e.at,
       };
@@ -1035,6 +1328,8 @@ function jobEventExtras(e: JobDomainEvent): Record<string, Json> {
       return { error: e.error, delayMs: e.delayMs };
     case "job.unblocked":
       return { blockedMs: e.blockedMs };
+    case "job.tags_changed":
+      return { added: e.added, removed: e.removed };
     default:
       return {};
   }
@@ -1260,12 +1555,12 @@ export const JOB_ROW_COLUMNS =
   "id, queue, name, payload, state, priority, attempts, max_attempts, backoff, timeout_ms, run_at, created_at, updated_at, started_at, finished_at, " +
   "worker_id, lease_token, lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key, terminated_by, tenant_id, traceparent";
 
-/** JOB_ROW_COLUMNS plus the job's group, batch and required labels: what the job archive keeps and a restore puts back. */
-export const ARCHIVED_JOB_COLUMNS = `${JOB_ROW_COLUMNS}, group_key, batch_id, required_labels`;
+/** JOB_ROW_COLUMNS plus the job's group, batch, required labels and tags: what the job archive keeps and a restore puts back. */
+export const ARCHIVED_JOB_COLUMNS = `${JOB_ROW_COLUMNS}, group_key, batch_id, required_labels, tags`;
 
 /** A job's values in ARCHIVED_JOB_COLUMNS order. */
 export function archivedJobValues(job: Job, tenant: TenantId): (string | number | null)[] {
-  return [...jobRowValues(job, tenant), job.group ?? "", job.batchId ?? null, requiredLabelsColumn(job)];
+  return [...jobRowValues(job, tenant), job.group ?? "", job.batchId ?? null, requiredLabelsColumn(job), storedTags(job)];
 }
 
 /** Why the pass deletes a job: past the age limit (checked first), or else beyond the count. */
@@ -1355,6 +1650,15 @@ export function checkArchivedJob(value: unknown, tenant: TenantId): ArchivedJob 
     if (typeof j[k] !== "number" || !Number.isFinite(j[k])) bad(`job ${String(j.id)}: ${k} must be a number`);
   }
   for (const k of ["startedAt", "finishedAt", "leaseExpiresAt"]) if (j[k] !== null && typeof j[k] !== "number") bad(`job ${String(j.id)}: ${k} must be a number or null`);
+  // Tags are optional in a line (an export from before they existed has none): [] then.
+  if (j.tags !== undefined) {
+    if (!Array.isArray(j.tags) || j.tags.some((t) => typeof t !== "string")) bad(`job ${String(j.id)}: tags must be a list of strings`);
+    try {
+      checkTagList(j.tags as string[], `job ${String(j.id)}`);
+    } catch (err) {
+      bad((err as Error).message);
+    }
+  }
   for (const k of ["workerId", "leaseToken", "lastError", "uniqueKey", "scheduleId", "flowId", "flowKey", "terminatedBy", "traceparent"]) {
     if (j[k] !== null && j[k] !== undefined && typeof j[k] !== "string") bad(`job ${String(j.id)}: ${k} must be a string or null`);
   }
@@ -1551,6 +1855,7 @@ export function toJob(r: Row): Job {
     batchId: sn(r.batch_id),
     // Only when there are some: a job without labels is the same object as before they existed.
     ...(r.required_labels == null ? {} : { requiredLabels: safeParse<string[]>(r.required_labels as string, []) }),
+    tags: toTags(r.tags),
   };
 }
 
@@ -1643,6 +1948,12 @@ export function toWorker(r: Row): WorkerRecord {
     host: sn(r.host),
     concurrency: nn(r.concurrency),
   };
+}
+
+/** jobs.tags: a JSON array of strings ('[]' for a job without tags). */
+function toTags(v: unknown): string[] {
+  const tags = safeParse<unknown>(v as string | null | undefined, []);
+  return Array.isArray(tags) ? tags.map(String) : [];
 }
 
 export function toParentState(r: Row): ParentState {
@@ -1842,6 +2153,7 @@ export const SCHEDULE_COLUMNS: Record<keyof SchedulePatch, string> = {
   lastJobId: "last_job_id",
   updatedAt: "updated_at",
   concurrencyKey: "concurrency_key",
+  tags: "tags",
 };
 
 export function toSchedule(r: Row): Schedule {
@@ -1862,6 +2174,7 @@ export function toSchedule(r: Row): Schedule {
     lastJobId: sn(r.last_job_id),
     createdAt: n(r.created_at),
     updatedAt: n(r.updated_at),
+    tags: toTags(r.tags),
   };
 }
 
@@ -1873,6 +2186,8 @@ export function toWebhook(r: Row): Webhook {
     secret: s(r.secret),
     events: safeParse<string[]>(r.events as string, []),
     queues: safeParse<string[]>(r.queues as string, []),
+    tags: toTags(r.tags),
+    tagMatch: r.tag_match === "any" ? "any" : "all",
     enabled: flag(r.enabled),
     createdAt: n(r.created_at),
     previousSecret: sn(r.previous_secret),

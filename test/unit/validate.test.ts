@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ValidationError } from "../../src/core/errors.js";
-import { asObject, bool, int, NAME_PATTERN, str, strArray } from "../../src/util/validate.js";
+import { MAX_TAG_LENGTH, MAX_TAGS, TAG_PATTERN } from "../../src/core/types.js";
+import { asObject, bool, int, jobTags, NAME_PATTERN, str, strArray } from "../../src/util/validate.js";
 
 describe("asObject", () => {
   it("accepts plain objects", () => {
@@ -97,4 +98,43 @@ describe("NAME_PATTERN", () => {
       expect(NAME_PATTERN.test(name)).toBe(false);
     },
   );
+});
+
+describe("jobTags", () => {
+  it("gives no tags for undefined, null or an empty array", () => {
+    expect(jobTags(undefined)).toEqual([]);
+    expect(jobTags(null)).toEqual([]);
+    expect(jobTags([])).toEqual([]);
+  });
+
+  it("keeps each tag once, in the order first given, exactly as written (case-sensitive, nothing trimmed)", () => {
+    expect(jobTags(["b", "a", "b", "B", "a"])).toEqual(["b", "a", "B"]);
+  });
+
+  it("counts distinct tags against MAX_TAGS", () => {
+    const most = Array.from({ length: MAX_TAGS }, (_, i) => `t${i}`);
+    expect(jobTags([...most, ...most])).toEqual(most);
+    expect(() => jobTags([...most, "one-more"])).toThrow(new ValidationError(`a job can have at most ${MAX_TAGS} tags`));
+  });
+
+  it.each<[unknown, string]>([
+    ["a", "tags must be an array of strings"],
+    [{ 0: "a" }, "tags must be an array of strings"],
+    [["a", null], "tags must be an array of strings"],
+    [[""], `each tag must be 1-${MAX_TAG_LENGTH} characters, got 0`],
+    [["x".repeat(MAX_TAG_LENGTH + 1)], `each tag must be 1-${MAX_TAG_LENGTH} characters, got ${MAX_TAG_LENGTH + 1}`],
+    [[" a"], 'invalid tag " a": use A-Z a-z 0-9 _ . : -, starting with a letter or digit'],
+  ])("rejects %j", (raw, message) => {
+    expect(() => jobTags(raw)).toThrow(new ValidationError(message));
+  });
+});
+
+describe("TAG_PATTERN", () => {
+  it.each(["a", "Z9", "customer:42", "spring-sale", "v1.2_rc", "x".repeat(MAX_TAG_LENGTH)])("accepts %j", (tag) => {
+    expect(TAG_PATTERN.test(tag)).toBe(true);
+  });
+
+  it.each(["", "-lead", ".lead", "_lead", ":lead", "has space", "a,b", "a/b", "a=b", "x".repeat(MAX_TAG_LENGTH + 1), "café", "a\n", "a\0"])("rejects %j", (tag) => {
+    expect(TAG_PATTERN.test(tag)).toBe(false);
+  });
 });

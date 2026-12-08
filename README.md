@@ -120,6 +120,7 @@ Delivery is **at-least-once**. Write idempotent handlers. See [docs/architecture
 | `concurrencyKey` | – (`null`: none) | 1-256 characters, no NUL. The job's concurrency group in its queue: while the group's limit of running jobs is reached, its other jobs wait and the queue's other jobs run. Kept across retries |
 | `dependsOn` | – | Job ids (or `{jobId, onFailure}`) that must finish first; at most 1000. The job is `blocked` until they have |
 | `group` | – (none) | At most 128 characters, no NUL; `""` means none. The job's group within its queue and tenant (see Group above). Shown on the job only when it has one |
+| `tags` | – | Up to 10 tags (`customer:42`, `spring-sale`): 1-64 of `A-Z a-z 0-9 _ . : -`, starting with a letter or digit, case-sensitive, repeats kept once. Jobs can be listed by tag (`GET /v1/jobs?tags=`), and tags added or removed later (`addTags`, `removeTags`). Events and webhook bodies carry them, and webhooks and the event stream can filter by them. See [docs/tags.md](docs/tags.md) |
 
 Times are whole milliseconds. `delayMs`, `runAt`, `timeoutMs`, the `backoff` settings and
 `retryInMs` (in `fail()`) are rounded to the nearest millisecond (`Math.round`, so .5 rounds up)
@@ -367,7 +368,8 @@ tenants existed, and everything made without naming one, is the `default` tenant
   (the same 404, or the same 400 for a dependency).
 - **A suspended tenant's** tokens get `403` (`tenant_unavailable`) on every route. A token whose
   tenant no longer exists gets `401`. The token and its tenant's status are read in one lookup
-  per request, so a suspension applies from the next request.
+  per request, so a suspension applies from the next request. Its open event streams end within
+  the tenant check's interval (2 s).
 - **System tokens** manage tenants (`/v1/tenants`) and mint their tokens, and nothing else:
   they get `403` on every other route, and tenant tokens (even `admin`) get `403` on
   `/v1/tenants`. They are created only from the CLI:
@@ -388,7 +390,7 @@ set:
 
 | Quota | Counts | Checked when |
 | --- | --- | --- |
-| `maxUnfinishedJobs` | jobs blocked, delayed, waiting or active | a job is enqueued (singly, in bulk, in a flow), fired by a schedule, or retried |
+| `maxUnfinishedJobs` | jobs blocked, delayed, waiting or active | a job is enqueued (singly, in bulk, in a flow), fired by a schedule, or retried (singly or by a bulk retry, which stops at the quota) |
 | `maxEnqueuePerMinute` | jobs created in the last 60 seconds | a job is enqueued or fired by a schedule |
 | `maxSchedules` | schedules | a schedule is created |
 | `maxWebhooks` | webhooks | a webhook is created |
@@ -424,7 +426,8 @@ toward no quota; retrying it makes it open again, so the retry is refused (chang
 webhook create, secret rotation and delete; schedule create, update and delete; queue pause,
 resume and settings changes; batch create, close, cancel and retry (a job joining a batch isn't
 an entry of its own); a job retried with a new deadline (`job.deadline`, with `details` of the old
-and new values; a queue's default deadline is part of a `queue.update`'s `changes`); a concurrency group's limit set or removed; worker register, drain and resume (and, by the system, each running job
+and new values; a queue's default deadline is part of a `queue.update`'s `changes`); a concurrency group's limit set or removed; tags added to or removed from a job; bulk actions (one entry per
+call, with the filter and the counts in `details`); worker register, drain and resume (and, by the system, each running job
 taken from a stale worker, `job.stale_release`, or handed over at a drain deadline,
 `job.drain_handover`) are recorded with who made them (the token's id, never its secret,
 or `cli`), the tenant, the action, the target's id, the time and the request's `x-request-id`. Each
@@ -475,7 +478,7 @@ anything else is replaced by a generated id.
 | GET | `/metrics` | metrics |
 | POST | `/v1/jobs` | jobs:write |
 | POST | `/v1/jobs/bulk` | jobs:write |
-| GET | `/v1/jobs?queue=&state=&name=&scheduleId=&concurrencyKey=&cursor=&limit=` | jobs:read |
+| GET | `/v1/jobs?queue=&state=&name=&scheduleId=&concurrencyKey=&tags=a,b&tagMatch=all\|any&createdFrom=&createdBefore=&cursor=&limit=` | jobs:read |
 | GET | `/v1/jobs/:id` | jobs:read |
 | GET | `/v1/jobs/:id/events` | jobs:read |
 | GET | `/v1/jobs/:id/dependencies` · `/dependents?cursor=&limit=` | jobs:read |
@@ -492,6 +495,9 @@ anything else is replaced by a generated id.
 | POST | `/v1/batches/:id/retry` | jobs:write |
 | POST | `/v1/jobs/:id/cancel` | jobs:write |
 | POST | `/v1/jobs/:id/retry` | jobs:write |
+| POST | `/v1/bulk/preview` (what a bulk action would act on: a count and a sample) | jobs:read |
+| POST | `/v1/bulk/cancel` · `/v1/bulk/retry` (one batch of jobs matching a filter) | jobs:write |
+| POST | `/v1/bulk/delete` (one batch of finished jobs matching a filter) | admin |
 | GET | `/v1/queues` | jobs:read |
 | GET | `/v1/queues/:name` | jobs:read |
 | GET | `/v1/queues/:name/groups` | jobs:read |
@@ -519,7 +525,7 @@ anything else is replaced by a generated id.
 | DELETE | `/v1/webhooks/:id` | admin |
 | GET | `/v1/webhooks/:id/deliveries` | admin |
 | POST | `/v1/webhooks/:id/deliveries/:deliveryId/redeliver` | admin |
-| GET | `/v1/events` (Server-Sent Events, see [Event stream](#event-stream)) | jobs:read |
+| GET | `/v1/events?types=&queue=&tags=&tagMatch=` (Server-Sent Events, see [Event stream](#event-stream)) | jobs:read |
 | GET/POST | `/v1/tokens` | admin |
 | POST | `/v1/tokens/:id/rotate` | admin |
 | DELETE | `/v1/tokens/:id` | admin |
@@ -572,11 +578,22 @@ reason alone stops a claim; `claimable` is true when none does. Two notes are ne
 is waiting for a token) and `workers` (no registry says which workers claim which queues). The
 `code`s are stable; the messages are for people. It is a snapshot: the facts can change right after.
 
-Limits: a claim (`POST /v1/leases`) names 1 to 100 valid queue names; a result is at most
-`CONVEYOR_MAX_RESULT_BYTES` of JSON (400 otherwise: the job stays leased, so the worker can fail
-it); error text is cut to 8 KiB (marked `[truncated]`); a schedule's payload is held to
-`CONVEYOR_MAX_PAYLOAD_BYTES` like a job's; JSON nested too deeply to store is a 400. Two requests
-creating a schedule with the same name at once get one 201 and one 409.
+Limits:
+- A claim (`POST /v1/leases`) names 1 to 100 valid queue names.
+- A result is at most `CONVEYOR_MAX_RESULT_BYTES` of JSON. Over it, 400, and the job stays leased,
+  so the worker can fail it.
+- Error text is cut to 8 KiB, marked `[truncated]`.
+- A schedule's payload is held to `CONVEYOR_MAX_PAYLOAD_BYTES`, like a job's.
+- JSON nested too deeply to store is a 400.
+- Two requests creating a schedule with the same name at once get one 201 and one 409.
+- A job has at most 10 tags, a tag filter at most 5, and a bulk call at most 500 jobs.
+- Bulk previews and batches are limited to `CONVEYOR_BULK_MAX_CALLS_PER_MINUTE` (60) per tenant
+  and process. Over it, `429` `{"error": {"code": "limit_exceeded", ..., "limit":
+  "bulkMaxCallsPerMinute", "max": 60, "retryAfterMs": ...}}`, with a `Retry-After` header.
+- A query that PostgreSQL stops at `CONVEYOR_DATABASE_STATEMENT_TIMEOUT_MS` is a `503`
+  `query_timeout`: narrow the filter.
+
+What each limit bounds, and what isn't bounded: [docs/tags.md](docs/tags.md#abuse-and-limits).
 
 `GET /v1/jobs?state=` takes any job state: `blocked`, `delayed`, `waiting`, `active`, `completed`,
 `dead`, `cancelled` or `expired`. A job's deadline shows as `expireAfterMs` and `expiresAt` (ISO-8601)
@@ -595,7 +612,15 @@ Webhooks can subscribe to `job.enqueued`, `job.completed`, `job.failed`,
 `data` has `batchId` when the job is in a batch (and only then), and `expiresAt` (and
 `expireAfterMs`) if it has a deadline; `job.expired` adds `"reason": "deadline_passed"`. A batch event's `data` is the
 batch's `id`, `name`, `outcome`, final `counts` and `total`, the `callbackJobId` it enqueued (or
-null) and `finishedAt`; a webhook limited to some queues doesn't get batch events.
+null) and `finishedAt`; a webhook limited to some queues doesn't get batch events. `POST /v1/webhooks` takes `{"url", "events", "queues", "tags", "tagMatch", "secret"}`:
+`queues` and `tags` narrow what is sent.
+- **Tags.** Up to 5 tags, and `"tagMatch": "all"` (the default: jobs with every one of them) or
+  `"any"` (with at least one). They are matched the same way as `GET /v1/jobs?tags=`.
+- **Which tags count.** The tags the event recorded, so a later change of the job's tags changes
+  which of its later events are sent, not which earlier ones were.
+- **Flow verdicts** are sent if one of the flow's jobs is in the queues and has the tags.
+
+See [docs/tags.md](docs/tags.md#events-webhooks-and-the-event-stream).
 
 Each delivery carries `conveyor-signature: t=<unix>,v1=<hex>`, where `v1` is the lowercase hex
 HMAC-SHA256 of `"<t>.<raw body>"` using the webhook secret. Verify it with
@@ -649,18 +674,31 @@ const res = await fetch("http://127.0.0.1:7420/v1/events?types=job.*&queue=email
   retention (`CONVEYOR_EVENT_RETENTION_MS`), the stream first sends one `reset` event whose data is
   `{"after": <yours>, "oldestPosition": <first one left>}`, then carries on from there. Any `serve`
   can serve the stream: positions are the same everywhere.
-- **Filters.** `types`: a comma list of event types, prefixes ending in `*` (`job.*`) or `*`;
-  `queue`: a comma list of queues (a flow verdict matches if one of the flow's jobs is in one; a
-  batch event never does). They mean what a webhook's event types and queues mean. `batch`: one
-  batch id: that batch's own events and its jobs' (not its callback job's, which is in no batch).
-  `jobId`: a comma list of up to 100 job ids, for the events of those jobs only (`job.expired`
-  included; a flow verdict by the job it names).
+- **Filters.**
+  - `types`: a comma list of event types, prefixes ending in `*` (`job.*`) or `*`.
+  - `queue`: a comma list of queues. A flow verdict matches if one of the flow's jobs is in one; a
+    batch event never does.
+  - `tags`: a comma list of up to 5 tags, and `tagMatch` (`all`, the default, or `any`). These
+    match the tags each event recorded: a job event's copy of the job, or the job that
+    `schedule.fired` enqueued. Queue events never match a tag filter.
+  - `batch`: one batch id: that batch's own events and its jobs' (not its callback job's, which is
+    in no batch).
+  - `jobId`: a comma list of up to 100 job ids, for the events of those jobs only (`job.expired`
+    included; a flow verdict by the job it names).
+
+  They mean what a webhook's event types, queues and tags mean. A replayed stream (`after`,
+  `Last-Event-Id`) matches exactly what the live one did.
+- **Tags in the data.** A job's copy in an event has `tags` (last) only when the job has tags.
+  Events of jobs without tags are exactly as they were before tags existed.
 - **Heartbeats.** A comment line every `CONVEYOR_STREAM_HEARTBEAT_MS` (15 s). It also carries the
   position the stream has looked at as its `id`, so a client whose filters matched nothing for a
   while doesn't rescan those events when it reconnects.
 - **Limits.** At most `CONVEYOR_STREAM_MAX_CONNECTIONS` (100) streams per `serve` process; more get
-  503. A stream whose client doesn't read (more than `CONVEYOR_STREAM_MAX_BUFFER_BYTES`, 1 MiB,
-  waiting to be sent) is closed; the client reconnects with its `Last-Event-Id`.
+  503. At most `CONVEYOR_STREAM_MAX_PER_TENANT` (50) of them for one tenant; more get `429`
+  (`limit_exceeded`). A stream whose client doesn't read (more than
+  `CONVEYOR_STREAM_MAX_BUFFER_BYTES`, 1 MiB, waiting to be sent) is closed; the client reconnects
+  with its `Last-Event-Id`.
+- **Suspension.** A suspended tenant's open streams end, and its reconnects get 403.
 
 ### Webhook delivery
 
@@ -673,7 +711,8 @@ same event id, in the `conveyor-event-id` header and as `id` in the body, so a r
 repeats. The body also has the event's `position` in the event log (it increases with every
 event), its `event` type and `createdAt`. A job event's `data` is the job's `id`, `queue`, `name`,
 `state`, `attempts`, `result` and `lastError`, plus its `concurrencyKey` if it has one (a job without
-a key gets exactly the body it always had).
+a key gets exactly the body it always had). `tags` comes last, only when the job has tags, so the body of a job without tags is the same as before
+tags existed. A flow verdict's `jobs` each carry their `tags` the same way.
 
 A failed attempt (not 2xx, a network error, or no answer within `CONVEYOR_WEBHOOK_TIMEOUT_MS`) is
 retried after `CONVEYOR_WEBHOOK_RETRY_BASE_MS` (2 s), then twice as long each time, with jitter,
@@ -682,8 +721,8 @@ attempts; then the delivery is `failed` (dead). `POST /v1/webhooks/:id/deliverie
 sends one again as a fresh delivery (a new delivery id and its own attempts, the same event id and
 body). A webhook receives one job's events in order: a job's later event waits until the earlier
 one was delivered or failed. Several `serve` processes can run: each event is delivered by one.
-Conveyor doesn't check webhook URLs against private or internal addresses (SSRF); only admins can
-create webhooks.
+Only admins can create webhooks, and their URLs may not point at internal addresses (see
+[Webhook signatures](#webhook-signatures), "Where webhooks may point").
 
 ## Metrics and tracing
 
@@ -707,14 +746,22 @@ Each scrape first folds what is new, so they are up to date when scraped.
 | `conveyor_job_duration_seconds` | histogram | from a job's start to its completion, by `queue` |
 | `conveyor_job_blocked_seconds` | histogram | time blocked on dependencies before release, by `queue` |
 | `conveyor_webhook_delivery_seconds` | histogram | from an event to its successful webhook delivery, by the event's `queue` (none for flow verdicts) |
+| `conveyor_bulk_calls_total` | counter | bulk action batches (cancel, retry, delete calls; previews aren't counted), by `action` (`cancel`, `retry`, `delete`) and `outcome` (`done`, `more`, `quota`, `failed`) |
+| `conveyor_bulk_jobs_changed_total`, `conveyor_bulk_dependents_changed_total` | counter | jobs bulk actions changed, and the dependents changed with them, by `action` |
+| `conveyor_bulk_jobs_skipped_total` | counter | jobs bulk actions matched and left alone, by `action` and `reason` (`changed`, `unique_key`, `dependency`, `dependents`, `rate_window`) |
+| `conveyor_bulk_apply_seconds` | histogram | how long a bulk call's apply step took, lock waits included, by `action` |
 
 The histograms have fixed buckets (`_bucket{le=...}`, `_sum`, `_count`), so they aggregate and
 `histogram_quantile()` works on them: 5 ms to an hour for wait and duration, 0.1 s to a day for
-blocked time, 50 ms to 30 minutes for webhook latency. They live in the database (table
+blocked time, 50 ms to 30 minutes for webhook latency, 5 ms to 30 s for a bulk call's apply step. They live in the database (table
 `metric_samples`), so they survive restarts; a new installation starts them from the first event
 kept in the event log.
 At most `CONVEYOR_METRICS_MAX_QUEUES` (100) queues get their own `queue` label; the metrics of
-queues seen after that are counted under `queue="other"`.
+queues seen after that are counted under `queue="other"`. Bulk action metrics have no `queue`
+label. Their labels come from fixed lists only, never from a tag or a filter, so a tenant has at
+most 33 bulk counter series and 3 histograms however many tags its jobs use. A bulk call's samples
+are written in its own transaction: a batch is counted once, when it commits. A call that fails is
+rolled back and counted as `failed`.
 
 Gauges are read from the database at scrape time: `conveyor_queue_jobs{queue,state}`,
 `conveyor_jobs_overdue{queue}` (waiting and delayed jobs past their deadline that the expiry sweep
@@ -769,7 +816,12 @@ conveyor flow-submit <file.json | -> | flow <id> | flow-cancel <id>
 conveyor batch-create [--name n] [--metadata json] [--callback-queue q --callback-name n [--callback-data json]]
 conveyor batch-show <id> | batch-list [--state s] [--limit n]
 conveyor batch-close <id> | batch-cancel <id> | batch-retry <id>
-conveyor jobs [--queue q] [--state s] [--concurrency-key key] | job <id> | cancel <id>
+conveyor enqueue ... [--tags a,b]         (a comma list, split as ?tags= is: nothing trimmed)
+conveyor jobs [--queue q] [--state s] [--concurrency-key key] [--tags a,b] [--tag-match all|any]
+              [--created-from iso] [--created-before iso] [--limit n] [--cursor id] | job <id> | cancel <id>
+conveyor bulk preview [filter] [--action a] [--sample n] | bulk cancel|retry|delete [filter]
+              [--limit n] [--cursor id] [--all]    (filter: --queue --state --job --tags --tag-match
+              --created-from --created-before)
 conveyor explain <id>                     (why the job hasn't started: what holds it back)
 conveyor retry <id> [--expire-after 30m | --expires-at time]   (a new deadline replaces the job's)
 conveyor queues | pause <q> | resume <q> | queue-set <q> [... | --default-expire-after 30m | 0] | dlq <q> [--retry]
@@ -778,7 +830,7 @@ conveyor groups <q> [--limit n] [--cursor c]
 conveyor group-limit-set <q> <key> <limit> | group-limit <q> <key> | group-limit-rm <q> <key>
 conveyor group-limits [--queue q] [--limit n] [--cursor c] | held <q> [--limit n] [--count-cap n]
 conveyor queues-export [--out file] | queues-import <file|->   (a tenant's fairness settings)
-conveyor schedules | schedule-add <name> --queue q --job j --cron "expr" [--tz zone] [--concurrency-key key] | schedule-rm <id>
+conveyor schedules | schedule-add <name> --queue q --job j --cron "expr" [--tz zone] [--concurrency-key key] [--tags a,b] | schedule-rm <id>
 conveyor token-create <name> --scopes a,b [--expires-in 30d] | tokens | token-revoke <id>
 conveyor token-rotate <id> [--grace 1h] [--expires-in 30d]
 conveyor tenants [list] | tenants create <id> [--name n] [quota options] | tenants suspend <id> | tenants resume <id>
@@ -788,6 +840,7 @@ conveyor tenants quota <id> [--max-jobs n] [--max-schedules n] [--max-webhooks n
 conveyor audit [--tenant id] [--limit n] [--action name]       (with each change's details: a group's limit before -> after)
 conveyor tokens create <name> --scopes a,b [--tenant id] | tokens create <name> --system
 conveyor tokens [list] [--tenant id | --system] | tokens revoke <id> [--tenant id | --system]
+conveyor export [--out file] | import <file|-> [--verify-only]
 ```
 
 Workers and labels from the CLI (a label is 1-63 lower case letters, digits and `_ . : = -`):
@@ -864,6 +917,8 @@ Environment variables (see `.env.example`):
 | `CONVEYOR_EVENT_POLL_MS` | `250`. PostgreSQL only: how often the event sequencer looks for new events when nothing nudged it |
 | `CONVEYOR_EVENT_BACKLOG_WARN_MS` | 10 minutes. Warn when an event consumer's oldest unprocessed event is older than this (with only workers running, nothing consumes), or when events wait this long for their position. `0`: never |
 | `CONVEYOR_STREAM_MAX_CONNECTIONS` / `CONVEYOR_STREAM_MAX_BUFFER_BYTES` / `CONVEYOR_STREAM_HEARTBEAT_MS` | `100` / `1048576` / `15000`. Event streams (`GET /v1/events`) per serve process, the unsent bytes after which a stream's client counts as too slow and is disconnected, and the heartbeat interval |
+| `CONVEYOR_STREAM_MAX_PER_TENANT` | `50`. Event streams one tenant may have open at once in a serve process; more get `429` |
+| `CONVEYOR_BULK_MAX_CALLS_PER_MINUTE` | `60`. Bulk action calls (previews and batches) per tenant per minute, in each process; more get `429` with `Retry-After`. `0`: no limit |
 | `CONVEYOR_METRICS_MAX_QUEUES` | `100`. Queues that get their own `queue` label in the folded metrics; later ones are counted as `queue="other"` (see [Metrics and tracing](#metrics-and-tracing)) |
 | `CONVEYOR_METRICS_MAX_GROUPS` | `50` (at most 1000). Concurrency groups with a limit that get `conveyor_group_*` series, per tenant, full groups first; `0`: no group metrics |
 | `CONVEYOR_MAX_PAYLOAD_BYTES` | `262144` |
@@ -892,8 +947,10 @@ Environment variables (see `.env.example`):
 
 Every numeric setting is a whole number: `1.5`, `1e3` and `-1` are refused at startup, with an
 error naming the variable. `CONVEYOR_PORT` is 0-65535 (0 picks a free port) and
-`CONVEYOR_RETENTION_MS`, `CONVEYOR_EVENT_RETENTION_MS`, `CONVEYOR_EVENT_MAX_ROWS` and
-`CONVEYOR_EVENT_BACKLOG_WARN_MS` may be 0; the others must be at least 1. The settings that drive timers
+`CONVEYOR_RETENTION_MS`, `CONVEYOR_AUDIT_RETENTION_MS`, `CONVEYOR_EVENT_RETENTION_MS`,
+`CONVEYOR_EVENT_MAX_ROWS`, `CONVEYOR_EVENT_BACKLOG_WARN_MS`,
+`CONVEYOR_DATABASE_STATEMENT_TIMEOUT_MS`, `CONVEYOR_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS` and
+`CONVEYOR_BULK_MAX_CALLS_PER_MINUTE` may be 0; the others must be at least 1. The settings that drive timers
 (`CONVEYOR_LEASE_MS`, `CONVEYOR_HEARTBEAT_MS`, the two intervals and `CONVEYOR_WEBHOOK_TIMEOUT_MS`)
 are at most 2147483647 (about 24.8 days), the longest a timer can wait. The same rules apply to
 settings passed in code (`new Conveyor({ config })`, `createRuntime(overrides)`).
@@ -934,7 +991,8 @@ the `default` tenant, and existing tokens keep working as its tokens), the event
 not yet delivered move into it; existing webhooks are delivered from it), then the worker registry
 and job labels (migrations 22-28: new `workers` table and indexes, `jobs.required_labels`, NULL for
 every existing job, and two tenant quota columns; nothing changes until a worker registers) and job
-deadlines (migration 29: existing jobs and queues get none). See
+deadlines (migration 29: existing jobs and queues get none), concurrency groups (migrations 30-31), job
+and schedule tags with their indexes (32-34) webhook tag filters (35) and the archive's tags (36). See
 [docs/upgrading.md](docs/upgrading.md) for the procedure, and for which development databases must
 be recreated because a migration changed before release, and for rolling migration 29 back.
 

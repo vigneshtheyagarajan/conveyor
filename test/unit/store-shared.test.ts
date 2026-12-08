@@ -2,10 +2,13 @@
 // transactions, and the mapping of rows, which must accept what any driver returns.
 import { describe, expect, it } from "vitest";
 import { ValidationError } from "../../src/core/errors.js";
-import type { Job } from "../../src/core/types.js";
+import { MAX_FILTER_TAGS, MAX_TAGS, type Job, type TagMatch } from "../../src/core/types.js";
 import {
   checkFlow,
+  checkJobFilter,
   checkStorable,
+  tagArms,
+  TAG_SLOTS,
   decideChild,
   decideFlowVerdict,
   decideRelease,
@@ -193,5 +196,76 @@ describe("row mappers", () => {
     expect(() => toToken(row)).toThrow("row has no tenant_id");
     expect(() => toToken({ ...row, tenant_id: null })).toThrow("row has no tenant_id");
     expect(() => toToken({ ...row, tenant_id: "" })).toThrow("row has no tenant_id");
+  });
+});
+
+describe("tagArms", () => {
+  /** Every ordering of every subset of `pool` with at most `max` tags (a job's tags, as stored). */
+  function tagLists(pool: string[], max: number): string[][] {
+    const out: string[][] = [[]];
+    const grow = (list: string[]) => {
+      if (list.length === max) return;
+      for (const t of pool) {
+        if (list.includes(t)) continue;
+        out.push([...list, t]);
+        grow([...list, t]);
+      }
+    };
+    grow([]);
+    return out;
+  }
+  /** How many arms read a job with these tags (its k-th tag in slot k). */
+  const hits = (jobTags: string[], filter: string[], match: TagMatch) =>
+    tagArms(filter, match).filter((a) => jobTags[a.slot] === a.tag && a.has.every((t) => jobTags.includes(t)) && !a.lacks.some((t) => jobTags.includes(t))).length;
+
+  it("has one slot per tag a job can have", () => {
+    expect(TAG_SLOTS).toBe(MAX_TAGS);
+    expect(tagArms(["a"], "all").map((a) => a.slot)).toEqual(Array.from({ length: MAX_TAGS }, (_, k) => k));
+  });
+
+  it.each<TagMatch>(["all", "any"])("%s: every job that matches is read by exactly one arm, and no other job by any", (match) => {
+    const pool = ["a", "b", "c", "d"];
+    for (const filter of tagLists(["a", "b", "c"], 3).filter((f) => f.length > 0)) {
+      for (const tags of tagLists(pool, 4)) {
+        const matches = match === "all" ? filter.every((t) => tags.includes(t)) : filter.some((t) => tags.includes(t));
+        expect(hits(tags, filter, match), `${JSON.stringify(tags)} against ${match} ${JSON.stringify(filter)}`).toBe(matches ? 1 : 0);
+      }
+    }
+  });
+
+  it("finds a tag in the last slot", () => {
+    const tags = Array.from({ length: MAX_TAGS }, (_, i) => `t${i}`);
+    expect(hits(tags, [`t${MAX_TAGS - 1}`], "all")).toBe(1);
+    expect(hits(tags, ["x", `t${MAX_TAGS - 1}`], "any")).toBe(1);
+  });
+
+  it("has arms only for a tag filter: (slots) for all, (tags x slots) for any", () => {
+    expect(tagArms([], "all")).toEqual([]);
+    expect(tagArms([], "any")).toEqual([]);
+    const most = Array.from({ length: MAX_FILTER_TAGS }, (_, i) => `t${i}`);
+    expect(tagArms(most, "all")).toHaveLength(TAG_SLOTS);
+    expect(tagArms(most, "any")).toHaveLength(TAG_SLOTS * MAX_FILTER_TAGS);
+  });
+});
+
+describe("checkJobFilter", () => {
+  it("defaults: no tags, all, 50 a page; tags without repeats; the page size in 1..500", () => {
+    expect(checkJobFilter({})).toMatchObject({ tags: [], tagMatch: "all", limit: 50 });
+    expect(checkJobFilter({ tags: ["b", "a", "b"], tagMatch: "any", limit: 0 })).toMatchObject({ tags: ["b", "a"], tagMatch: "any", limit: 1 });
+    expect(checkJobFilter({ limit: 10_000, createdFrom: 0, createdBefore: 1 })).toMatchObject({ limit: 500, createdFrom: 0, createdBefore: 1 });
+  });
+
+  it.each<[string, Record<string, unknown>, string]>([
+    ["tags that aren't an array", { tags: "a" }, "tags must be an array of strings"],
+    ["an invalid tag", { tags: ["a b"] }, 'invalid tag "a b"'],
+    ["too many tags", { tags: ["a", "b", "c", "d", "e", "f"] }, `a tag filter can name at most ${MAX_FILTER_TAGS} tags`],
+    ["an unknown match", { tags: ["a"], tagMatch: "some" }, 'tagMatch must be "all" or "any"'],
+    ["a fractional time", { createdFrom: 1.5 }, "createdFrom must be a whole number of milliseconds since the epoch"],
+    ["a negative time", { createdBefore: -1 }, "createdBefore must be a whole number of milliseconds since the epoch"],
+    ["a time as a string", { createdFrom: "2026-01-01" }, "createdFrom must be a whole number"],
+    ["an empty range", { createdFrom: 5, createdBefore: 5 }, "createdFrom must be before createdBefore"],
+  ])("refuses %s", (_label, filter, message) => {
+    expect(() => checkJobFilter(filter)).toThrow(ValidationError);
+    expect(() => checkJobFilter(filter)).toThrow(message);
   });
 });

@@ -48,21 +48,14 @@ as before groups existed, and only if that job's group is full, pass over full g
 claim, completion or limit change can commit between a group's count and the activation, in any
 process. Nothing else is needed; no lock of its own.
 
-**PostgreSQL.** Transactions run side by side, so claims of one group are serialized by an advisory
-lock keyed by the schema, tenant, queue and key (`lockGroup`; the key is the last part, and nothing
-before it can contain the separator, so two groups never share a key string; a hash collision only
-makes two groups wait for each other). A claim takes it after picking the job (which is locked
-`FOR NO KEY UPDATE`) and before the `UPDATE` that decides, in a new statement, so that statement
-sees every claim of the group that committed before. The lock is exclusive while the group has a
-limit: two claims can't both count the last free slot. It is shared while the group has none, so
-claims of unlimited groups run side by side; such a claim activates its job only if the group
-still has no limit, and otherwise starts again with the lock exclusive. Setting or removing a limit
-takes the lock exclusively: it waits for the claims of the group in flight, and every claim after it
-sees the new limit, so once `setGroupLimit` has returned no claim takes the group past it. (Removing
-a limit only loosens it; its lock orders it with the claims, but nothing could go wrong without it.)
-When the head's group is found full, the claim's transaction ends and the pass over full groups runs
-in a new one, so a transaction holds at most one group lock, and group locks can't deadlock. Lock
-order: the queue locks, the job's row, the group's lock.
+**PostgreSQL.** Transactions run side by side, so a queue with group limits is claimed under the queue's
+exclusive lock (the same lock a queue with a rate limit, group fairness or priority aging takes): its claims
+run one at a time, so two claims can't both count the last free slot, and every claim sees each claim that
+committed before it. Setting or removing a limit takes the queue's lock exclusively too: it waits for the
+claims in flight, and every claim after it sees the new limit, so once `setGroupLimit` has returned no claim
+takes the group past it. A queue whose groups have no limit is claimed under the shared lock, as before; a
+claim that finds a limit appeared starts again with the lock exclusive. When the head's group is found full,
+the pass over full groups runs in the same exclusive section, so a full group never blocks its queue.
 
 ## How a slot comes back
 
@@ -182,7 +175,7 @@ work whatever the tenant's status; no route or CLI command uses them yet: the AP
 through the tenant's `Conveyor`). `set` is one upsert that keeps `created_at`. `list` pages
 through one queue's limits, or every queue's, in queue then key order (byte order), through the
 primary key; its store cursor is the last limit's queue and key. Changing a limit records its event
-and audit entry (above). On PostgreSQL it takes the group's lock (above). `conveyor export` and
+and audit entry (above). On PostgreSQL it takes the queue's lock exclusively (above). `conveyor export` and
 `import` carry both the jobs' keys and `group_limits`.
 
 ## Using groups: the HTTP API and the CLI
@@ -395,7 +388,7 @@ jobs within a second (NOTIFY). Nothing seen contradicted this note, so no code c
 group: its tenant, queue and key. A group's `limit` caps how many of its jobs are active at once,
 across every process sharing the database, on SQLite, PGlite and PostgreSQL 16. The claim's SQL
 enforces it: head first, then a pass over full groups, so a full group never blocks its queue.
-PostgreSQL adds a per-group advisory lock. A slot comes back in the same transaction as the job
+On PostgreSQL a queue with group limits is claimed under the queue's exclusive lock. A slot comes back in the same transaction as the job
 leaving `active`. Limits are stored in `group_limits` (migrations 13-15) and managed through
 `Conveyor`, HTTP and the CLI, with audit entries and `group.limit_set` / `group.limit_removed`
 events. On top: idle workers are woken when a slot frees (in-process, and across processes by

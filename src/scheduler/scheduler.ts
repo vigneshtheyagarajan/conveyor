@@ -5,7 +5,7 @@ import type { Logger } from "../core/logger.js";
 import { LIBRARY_ACTOR, type AuditActor, type OverlapPolicy, type Schedule } from "../core/types.js";
 import type { SchedulePatch } from "../storage/store.js";
 import type { Json } from "../util/json.js";
-import { checkConcurrencyKey, checkJsonSize, NAME_PATTERN } from "../util/validate.js";
+import { checkConcurrencyKey, checkJsonSize, jobTags, NAME_PATTERN } from "../util/validate.js";
 import { isValidTimezone, nextRun, parseCron, upcomingRuns } from "./cron.js";
 
 export interface ScheduleInput {
@@ -19,6 +19,8 @@ export interface ScheduleInput {
   overlap?: OverlapPolicy;
   /** The concurrency key of the jobs it enqueues (see EnqueueOptions.concurrencyKey); null: none. */
   concurrencyKey?: string | null;
+  /** Tags for every job the schedule enqueues (the rules of a job's tags; repeats kept once). */
+  tags?: string[];
 }
 
 // Turns cron schedules into jobs
@@ -90,6 +92,7 @@ export class Scheduler {
       payload: schedule.payload,
       scheduleId: schedule.id,
       concurrencyKey: schedule.concurrencyKey,
+      tags: schedule.tags,
     });
     const { outcome, events } = await owner.store.fireSchedule({
       scheduleId: schedule.id,
@@ -140,6 +143,7 @@ export class Scheduler {
       enabled: input.enabled ?? true,
       overlap: input.overlap ?? "allow",
       concurrencyKey: input.concurrencyKey ?? null,
+      tags: jobTags(input.tags),
       nextRunAt: nextRun(input.cron, now, timezone),
       lastRunAt: null,
       lastJobId: null,
@@ -168,6 +172,7 @@ export class Scheduler {
       overlap: patch.overlap ?? current.overlap,
       // null removes the key; undefined keeps it.
       concurrencyKey: patch.concurrencyKey !== undefined ? patch.concurrencyKey : current.concurrencyKey,
+      tags: patch.tags !== undefined ? jobTags(patch.tags) : current.tags,
     };
     this.validate(merged);
     if (merged.name !== current.name && (await this.store.getScheduleByName(merged.name))) {
@@ -214,6 +219,7 @@ export class Scheduler {
       payload: s.payload,
       scheduleId: s.id,
       concurrencyKey: s.concurrencyKey,
+      tags: s.tags,
     });
     return job.id;
   }
@@ -243,5 +249,6 @@ export class Scheduler {
     }
     // Every run enqueues this payload, so it is held to the same limit as an enqueued job's.
     checkJsonSize(input.payload, "payload", this.conveyor.config.maxPayloadBytes);
+    jobTags(input.tags);
   }
 }

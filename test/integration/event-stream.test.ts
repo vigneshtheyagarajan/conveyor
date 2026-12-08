@@ -382,9 +382,48 @@ for (const spec of specs) {
       ]);
     });
 
+    it("filters by tags (all, or any), against the tags each event recorded: the same whether replayed from the log or sent live", async () => {
+      const { conveyor, base } = await serve();
+      const a = await conveyor.enqueue({ queue: "q", name: "a", tags: ["campaign:a", "vip"] });
+      const b = await conveyor.enqueue({ queue: "q", name: "b", tags: ["campaign:b"] });
+      const plain = await conveyor.enqueue({ queue: "q", name: "plain" });
+      // b gets the tag after its enqueue: that event stays as it was; the change (and what follows) has it.
+      await conveyor.addTags(b.id, ["campaign:a"]);
+      await conveyor.removeTags(a.id, ["campaign:a"]);
+      await sequenced(5);
+      const replay = await stream(base, "/v1/events?after=0&tags=campaign:a");
+      const any = await stream(base, "/v1/events?after=0&tags=campaign:a,vip&tagMatch=any");
+      const all = await stream(base, "/v1/events?after=0&tags=campaign:a,vip");
+      await replay.until(() => replay.events().length === 2);
+      // Live, after both caught up.
+      await conveyor.cancel(b.id);
+      await conveyor.cancel(a.id);
+      await conveyor.cancel(plain.id);
+      await replay.until(() => replay.events().length === 3);
+      await any.until(() => any.events().length === 5);
+      await new Promise((r) => setTimeout(r, 100));
+      const seen = (x: typeof replay) => x.events().map((m) => [m.event, (JSON.parse(m.data!) as { jobId: string }).jobId]);
+      expect(seen(replay)).toEqual([
+        ["job.enqueued", a.id],
+        ["job.tags_changed", b.id],
+        ["job.cancelled", b.id],
+      ]);
+      expect(seen(any)).toEqual([
+        ["job.enqueued", a.id],
+        ["job.tags_changed", b.id],
+        ["job.tags_changed", a.id],
+        ["job.cancelled", b.id],
+        ["job.cancelled", a.id],
+      ]);
+      expect(seen(all)).toEqual([["job.enqueued", a.id]]);
+      // The job as the event recorded it, its tags included.
+      expect(JSON.parse(replay.events()[0]!.data!).data.job.tags).toEqual(["campaign:a", "vip"]);
+      expect(JSON.parse(replay.events()[2]!.data!).data.job.tags).toEqual(["campaign:b", "campaign:a"]);
+    });
+
     it("refuses bad parameters with 400", async () => {
       const { base } = await serve();
-      for (const path of ["/v1/events?types=job.exploded", "/v1/events?types=nope*", "/v1/events?queue=bad%20name", "/v1/events?after=-1", "/v1/events?after=x", `/v1/events?jobId=${Array.from({ length: 101 }, (_, i) => `j${i}`).join(",")}`, `/v1/events?jobId=${"x".repeat(129)}`]) {
+      for (const path of ["/v1/events?types=job.exploded", "/v1/events?types=nope*", "/v1/events?queue=bad%20name", "/v1/events?after=-1", "/v1/events?after=x", `/v1/events?jobId=${Array.from({ length: 101 }, (_, i) => `j${i}`).join(",")}`, `/v1/events?jobId=${"x".repeat(129)}`, "/v1/events?tags=bad%20tag", "/v1/events?tags=a,b,c,d,e,f", "/v1/events?tags=a&tagMatch=most"]) {
         const res = await fetch(base + path);
         expect({ path, status: res.status }).toEqual({ path, status: 400 });
         expect(((await res.json()) as { error: { code: string } }).error.code).toBe("validation_error");
@@ -411,6 +450,44 @@ for (const spec of specs) {
       const deadline = Date.now() + 5000;
       while (api.streams.stats.open > 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
       expect((await stream(base)).status).toBe(200);
+    });
+
+    it("at most streamMaxPerTenant streams of one tenant per process: the next is refused with 429, naming the limit; a closed one frees its place", async () => {
+      const { base, api } = await serve({ streamMaxPerTenant: 2, streamMaxConnections: 10 });
+      const a = await stream(base);
+      await stream(base, "/v1/events?tags=x");
+      const refused = await fetch(`${base}/v1/events?tags=y`);
+      expect(refused.status).toBe(429);
+      expect(await refused.json()).toEqual({
+        error: {
+          code: "limit_exceeded",
+          message: "too many event streams for tenant default: at most 2 open at once per process (CONVEYOR_STREAM_MAX_PER_TENANT); close one first",
+          limit: "streamMaxPerTenant",
+          max: 2,
+        },
+      });
+      await a.close();
+      const deadline = Date.now() + 5000;
+      while (api.streams.stats.open > 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+      expect((await stream(base)).status).toBe(200);
+    });
+
+    it("a suspended tenant's streams end, live or catching up, and it can't open another; resumed, it can", async () => {
+      const { base, conveyor } = await serve();
+      await produce(conveyor, 3);
+      await sequenced(3);
+      const live = await stream(base, "/v1/events?after=0&tags=a");
+      await live.until(() => live.messages.length > 0);
+      await new Promise((r) => setTimeout(r, 100)); // caught up: live
+      // Suspended through this process's store: at once (another process's suspension: within the tenant check's interval).
+      await store.setTenantStatus(conveyor.tenant, "suspended", Date.now());
+      await live.until(() => live.ended);
+      const refused = await fetch(`${base}/v1/events?after=0`);
+      expect(refused.status).toBe(403);
+      expect(((await refused.json()) as { error: { code: string } }).error.code).toBe("tenant_unavailable");
+      await store.setTenantStatus(conveyor.tenant, "active", Date.now());
+      const again = await stream(base, "/v1/events?after=0");
+      await again.until(() => again.positions().length === 3);
     });
 
     it("a disconnect frees the stream and stops the tail; close() ends open streams; metrics count streams and bytes", async () => {

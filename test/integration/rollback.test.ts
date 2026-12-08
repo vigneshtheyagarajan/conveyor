@@ -1,4 +1,4 @@
-// The rollback scripts of the worker registry, retention and fairness migrations (scripts/rollback/31-to-29, 29-to-28, 28-to-21, 21-to-20, 20-to-17 and 17-to-12.*.sql, docs/upgrading.md
+// The rollback scripts of the worker registry, retention and fairness migrations (scripts/rollback/36-to-31, 31-to-29, 29-to-28, 28-to-21, 21-to-20, 20-to-17 and 17-to-12.*.sql, docs/upgrading.md
 // "Rolling back"): a database at the latest version, with fairness, worker and label data in every new table and column, rolled
 // back has exactly the schema of a fresh version 12 database, keeps its jobs and queues, and migrates
 // forward to 17 again. On SQLite, PGlite and (with CONVEYOR_TEST_DATABASE_URL) a real server.
@@ -23,6 +23,7 @@ import { TEST_DATABASE_URL } from "../store-specs.js";
 import { T } from "./store-contract.js";
 
 const SQLITE_SCRIPT =
+  readFileSync(new URL("../../scripts/rollback/36-to-31.sqlite.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/31-to-29.sqlite.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/29-to-28.sqlite.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/28-to-21.sqlite.sql", import.meta.url), "utf8") +
@@ -30,6 +31,7 @@ const SQLITE_SCRIPT =
   readFileSync(new URL("../../scripts/rollback/20-to-17.sqlite.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/17-to-12.sqlite.sql", import.meta.url), "utf8");
 const PG_SCRIPT =
+  readFileSync(new URL("../../scripts/rollback/36-to-31.postgres.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/31-to-29.postgres.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/29-to-28.postgres.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/28-to-21.postgres.sql", import.meta.url), "utf8") +
@@ -71,6 +73,10 @@ async function useEverything(store: Store): Promise<void> {
   await conveyor.enqueueBulk([1, 2].map(() => ({ queue: "emails", name: "keyed", concurrencyKey: "customer:1" })));
   await broker.claim(["emails"], "w");
   await new Scheduler(conveyor).create({ name: "keyed-nightly", queue: "emails", jobName: "digest", cron: "0 3 * * *", concurrencyKey: "customer:1" });
+  // Job tags: tagged jobs, a tagged schedule, and a webhook with a tag filter.
+  await conveyor.enqueue({ queue: "emails", name: "tagged", tags: ["customer:1", "vip"] });
+  await new Scheduler(conveyor).create({ name: "tagged-nightly", queue: "emails", jobName: "digest", cron: "0 4 * * *", tags: ["nightly"] });
+  await store.forTenant(DEFAULT_TENANT).insertWebhook({ id: "hook", url: "https://example.test/h", secret: "s", events: ["*"], queues: [], tags: ["vip"], tagMatch: "any", enabled: true, createdAt: T, previousSecret: null, previousSecretExpiresAt: null });
 }
 
 /** What must survive a rollback: the jobs, and the queue settings version 12 has. */

@@ -40,6 +40,7 @@ export function jobView(j: Job) {
     ...(j.batchId !== null ? { batchId: j.batchId } : {}),
     // Only for a job that requires labels: a job without them looks as it always did.
     ...(j.requiredLabels ? { requiredLabels: j.requiredLabels } : {}),
+    tags: j.tags,
   };
 }
 

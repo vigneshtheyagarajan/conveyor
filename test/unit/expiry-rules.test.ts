@@ -2,9 +2,9 @@
 // deadline a retry gives it, the usage view's capped counts, the import's consistency checks, and
 // what a webhook body shows of a deadline. (The stores' use of them is in expiry-contract.ts.)
 import { describe, expect, it } from "vitest";
-import { ConflictError, ValidationError } from "../../src/core/errors.js";
+import { ValidationError } from "../../src/core/errors.js";
 import { DEFAULT_TENANT } from "../../src/core/tenant.js";
-import { deadlineUsageOf, insertDeadline, retriedExpiresAt, retryDeadline, retryDeadlinePassed } from "../../src/storage/shared.js";
+import { RetryConflict, deadlineUsageOf, insertDeadline, retriedExpiresAt, retryDeadline, retryDeadlinePassed } from "../../src/storage/shared.js";
 import type { StoredEvent } from "../../src/storage/store.js";
 import { deadlineProblem } from "../../src/storage/transfer.js";
 import { deliveryBody } from "../../src/webhooks/dispatcher.js";
@@ -48,7 +48,7 @@ describe("retryDeadline and retriedExpiresAt", () => {
   it("without one: a relative deadline counts again, an absolute one ahead is kept, one that has passed is refused", () => {
     expect(retryDeadline(job({ expireAfterMs: 10, expiresAt: T - 100 }), undefined, T)).toEqual({ expireAfterMs: 10, expiresAt: null });
     expect(retryDeadline(job({ expiresAt: T + 1 }), undefined, T)).toEqual({ expireAfterMs: null, expiresAt: T + 1 });
-    expect(() => retryDeadline(job({ expiresAt: T }), undefined, T)).toThrow(new ConflictError(retryDeadlinePassed("j", T)));
+    expect(() => retryDeadline(job({ expiresAt: T }), undefined, T)).toThrow(new RetryConflict("deadline", retryDeadlinePassed("j", T)));
     expect(retryDeadline(job({}), undefined, T)).toEqual({ expireAfterMs: null, expiresAt: null });
   });
 

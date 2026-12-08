@@ -2,6 +2,137 @@
 
 ## Unreleased
 
+New: job tags (schema versions 32 and 33, on both backends; design in docs/tags.md).
+`EnqueueRequest.tags` (`enqueue`, `enqueueBulk`, flow jobs) takes up to 10 (`MAX_TAGS`) distinct
+tags of 1-64 characters (`MAX_TAG_LENGTH`), ASCII letters, digits and `_ . : -`, starting with a
+letter or digit (`TAG_PATTERN`). Tags are case-sensitive. A repeated tag is kept once, and
+anything else invalid is a `ValidationError` that stores nothing. `Job.tags` is always an array
+(`[]` for none, and for every job from before). It is stored in `jobs.tags` (migration 32, a JSON
+array) on SQLite and PostgreSQL, returned on every read, and carried by export and import; events'
+copies of the job carry it when it isn't empty (see below). The stores refuse tags that break the rules on every insert path.
+`listJobs` filters by tags (`tags`, and `tagMatch`: `"all"`, the default, or `"any"`; at most
+`MAX_FILTER_TAGS` = 5 distinct tags) and by creation time (`createdFrom` inclusive,
+`createdBefore` exclusive), combined with the other filters. Bad input is a `ValidationError`.
+The filter runs in the database through ten partial indexes on `jobs`, one per tag slot
+(migration 33, which blocks writes to `jobs` on PostgreSQL while it builds them). A page reads
+at most a page's worth of each index when the rows it reads match; a filter whose other
+conditions (a second tag in "all" mode, a state) are rare among a tag's jobs reads further (see
+docs/tags.md, "Abuse and limits"). Cursor paging never repeats or skips a job, whatever changes
+between pages. Breaking for code that builds `Job` objects or implements `Store`: `Job` has a new
+required field, and `listJobs` must take the new filters.
+
+New: bulk actions (no schema change of its own; docs/tags.md, "Bulk actions"). Cancel, retry or delete every
+job that matches a job listing's filters. `Conveyor.previewBulk`/`bulk`, `POST /v1/bulk/preview`
+(jobs:read) and `/v1/bulk/{cancel,retry}` (jobs:write) and `/v1/bulk/delete` (admin), `conveyor bulk
+preview|cancel|retry|delete`.
+- Preview counts up to 10,000 ("more than" beyond) and shows a sample.
+- Execute works in batches of at most 500 jobs (default 100), dependents included. It returns the
+  counts (changed, dependents, skipped by reason) and `more` with a cursor (signed on the API,
+  bound to the action and the filter).
+- Each job is decided when it is applied: one changed since it was matched is skipped.
+- Cancel and retry do what the single ones do, with the same events. Retry refusals are skipped;
+  the job quota stops a batch. A dead or cancelled job whose absolute deadline has passed is
+  skipped (reason `deadline`), as a single retry refuses it; expired jobs are not bulk-retried.
+- Delete removes finished jobs only, never one an unfinished job depends on, nor (under a rate
+  quota) one made within the quota's window.
+- A filter with no condition needs `all: true`.
+- One audit entry per call (`jobs.bulk_*`) with the filter and counts in `audit_log.details`
+  (the existing `details` column, migration 20; `details` in `GET /v1/audit` and `conveyor audit`).
+
+New store methods: `previewBulk`, `bulkCandidates`, `applyBulk` (breaking for `Store`
+implementations; `AuditEntry` has `details`).
+
+Limits on tags and bulk actions (docs/tags.md, "Abuse and limits": what a caller can make
+Conveyor do, what bounds each, what still doesn't).
+- New setting `CONVEYOR_BULK_MAX_CALLS_PER_MINUTE` (`bulkMaxCallsPerMinute`, default 60, `0` no
+  limit). It caps bulk previews and batches per tenant, per `Conveyor` (in `serve`, per tenant and
+  process). Over it: `LimitExceededError`, HTTP 429 `limit_exceeded` with `limit`, `max`,
+  `retryAfterMs` and a `Retry-After` header. Refused input doesn't count, and neither does a
+  call of a suspended tenant, which is told it is suspended (the tenant is checked first).
+- New setting `CONVEYOR_STREAM_MAX_PER_TENANT` (`streamMaxPerTenant`, default 50): the event
+  streams one tenant may hold open in a `serve` process. Over it: 429 `limit_exceeded`.
+- A job's tags can be changed at most 100 times (`MAX_TAG_CHANGES_PER_JOB`), since each change
+  keeps a history row. Past that: `LimitExceededError`, nothing written.
+- The API answers a statement stopped by PostgreSQL's `statement_timeout` with 503
+  `query_timeout` and what to do, instead of a 500.
+- New error class `LimitExceededError` (code `limit_exceeded`, HTTP 429).
+- A suspended tenant's open event streams end (live or catching up). Before, a stream opened
+  before the suspension kept sending. A stream whose setup fails now gets its error answer, not
+  an empty 200.
+- The same tags are accepted on every path (`hostile-tags.test.ts` feeds hostile input to 25).
+  - `conveyor ... --tags` no longer trims or drops empty pieces, so it splits as `?tags=` does
+    (`commaTags`): `--tags "a, b"` is now refused, as `?tags=a,%20b` always was.
+  - `conveyor import` checks the tags of jobs and schedules and webhooks' tag filters as the
+    stores do, and refuses a file that breaks the rules (an edited file, or a database written
+    outside Conveyor), importing nothing.
+- Job list and bulk filters refuse a state, queue or job name no job can have (400, exit code 1),
+  on every path. Before, invalid queue and job names gave an empty list, and so did an unknown
+  state in the library. The CLI's time flags use the API's check and message.
+
+Tags for watchers (schema version 35; docs/tags.md, "Events, webhooks and the event stream" and
+"Metrics of bulk actions").
+- Every job event's copy of the job (`data.job`, in the event log, `GET /v1/events` and its
+  replay) and every webhook body that carries a job (`data`, and a flow verdict's `jobs`) ends with
+  the job's `tags` when it has any. `schedule.fired` carries its job's tags the same way.
+- A job without tags produces exactly the events and bodies it did before, byte for byte. There is
+  no `tags: []`; a development build of this release recorded one, and those events stay as
+  written.
+- Webhooks take a tag filter: `tags` (at most 5) and `tagMatch` (`all`, the default, or `any`) in
+  `POST /v1/webhooks` and `WebhookDispatcher.create`, shown by `GET /v1/webhooks`. It is stored in
+  `webhooks.tags` and `webhooks.tag_match` (migration 35); existing webhooks get none.
+- `GET /v1/events` takes `tags` (a comma list) and `tagMatch`.
+- Both filters use the job list's rules, through the same function as the other filters. They
+  match the tags each event recorded, not the job's current ones, so replay and live streams, and
+  late webhook fan-out, agree. A flow verdict matches through its flow's jobs, and queue events
+  never match a tag filter. Bad input is a 400.
+- Bulk action metrics: `conveyor_bulk_calls_total{action,outcome}` (batches; previews aren't counted),
+  `conveyor_bulk_jobs_changed_total{action}`, `conveyor_bulk_dependents_changed_total{action}`,
+  `conveyor_bulk_jobs_skipped_total{action,reason}` and `conveyor_bulk_apply_seconds{action}`.
+  They are written in the batch's own transaction, so each batch is counted once; a failed call is
+  counted as `failed`. Labels come from fixed lists only (never tags), at most 33 counter series
+  and 3 histograms per tenant.
+- Breaking for code that builds `Webhook` objects or implements `Store`: `Webhook.tags` and
+  `Webhook.tagMatch` are required, and stores must store them. Receivers that refuse unknown
+  fields must accept `tags`.
+
+Bulk actions on PostgreSQL, race-safe (docs/tags.md, "Locks on PostgreSQL" and "Races on a real
+PostgreSQL server").
+- A batch now takes every lock it may need up front, in one order: the tenant's row (a retry under
+  a job quota), then every job row it may touch in id order (candidates, the dependents a cancel
+  reaches or a retry brings back, a retry's dependencies), then unique keys, then flows. Two
+  batches over overlapping jobs used to deadlock on a real server (PostgreSQL aborted one side
+  after 1 s and the call ran again); they no longer do.
+- Fewer statements a job, with no change in behaviour: the swept rows are used as read, only a
+  retry runs under a savepoint, a history row goes in with its events (single cancels and retries
+  too), and a delete is one statement. A cancel went from 7 statements a job to 3. In the
+  measurements, workers waited half as long or less for a batch's locks.
+- New race tests, run against a PostgreSQL server: `bulk-races.test.ts` and
+  `bulk-lock-order.test.ts`. New contract tests on every backend: a job the batch changed earlier
+  is skipped, and a candidate in a state the action doesn't apply to is never acted on.
+
+Job tags and the archive (schema version 36). A job's tags are archived with it and come back with a
+restore (`job_archive.tags`; an archive export line has `job.tags`, and a line from before tags existed
+imports with none). Retention, replay and `archive-import` treat tags like the job's other fields.
+
+Job tags, continued (schema version 34). Schedules have `tags` (`Scheduler.create`/`update`,
+`POST`/`PATCH /v1/schedules`, `conveyor schedule-add --tags`), given to every job they enqueue;
+`schedules.tags` is migration 34. An existing job's tags can be changed:
+`TenantStore.addJobTags`/`removeJobTags` (every backend) and `Conveyor.addTags`/`removeTags`.
+- The tags given follow the enqueue rules, and a job keeps at most 10.
+- Adding a tag the job has and removing one it hasn't are safe no-ops, which record nothing.
+- Any state is allowed. Only `tags` is written (not `updatedAt`), atomically, and a tag filter
+  sees the change at once.
+- Recorded with a history row, a new `job.tags_changed` event (log, bus and event stream; not
+  webhooks) and an audit entry (`job.tag` / `job.untag`).
+
+The HTTP API and the CLI take tags on enqueue (`tags` in `POST /v1/jobs`, `/bulk`, `/v1/flows`;
+`conveyor enqueue --tags`) and show them (`tags` in the job view; a TAGS column in `conveyor
+jobs`). `GET /v1/jobs` and `conveyor jobs` filter by `tags`, `tagMatch`, `createdFrom` and
+`createdBefore`. The signed list cursor covers the new filters (the tags as a set); cursors of
+lists without them are unchanged. `conveyor jobs --cursor` pages. Breaking for code that builds
+`Schedule` objects or implements `Store`: `Schedule.tags` is required, and `TenantStore` has the
+two new methods.
+
 Concurrency groups (schema versions 30 and 31, both backends; see docs/concurrency-groups.md). A job
 can be enqueued with a `concurrencyKey` (1-256 characters, no NUL; absent or `null` is no group), kept
 for the life of the job (a retry keeps it) and shown in its events' job snapshot and in job webhook

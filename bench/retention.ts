@@ -80,6 +80,7 @@ function job(over: Partial<Job>): Job {
     expiresAt: null,
     expireAfterMs: null,
     batchId: null,
+    tags: [],
     ...over,
   };
 }

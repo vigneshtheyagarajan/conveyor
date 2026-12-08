@@ -43,8 +43,11 @@ their settings, schedules, webhooks (URLs and secrets), API tokens, quotas and a
   reads a row and discards it. Job ids are time-ordered (they reveal when a job was created), not
   secret.
 - **Noisy neighbours.** Tenants share the database, its connections and its locks. Quotas bound
-  stored rows and enqueue rates, and promotion and retention take a fair share per tenant. CPU, I/O,
-  claims, the reaper and the other sweeps are not partitioned.
+  stored rows and enqueue rates, and promotion and retention take a fair share per tenant. Bulk
+  calls and event streams have a per-tenant limit in each process. CPU, I/O, claims, the reaper,
+  the other sweeps and list queries are not partitioned: a filter that reads many jobs to find few
+  costs what it costs, up to PostgreSQL's statement timeout (see
+  [tags.md](tags.md#abuse-and-limits)).
 - **Data at rest.** Payloads, results and webhook secrets are stored as given, unencrypted. Token
   secrets are stored only as SHA-256 hashes. Exports (`conveyor export`) contain every tenant's
   data, webhook secrets and token hashes; the file is created with mode 0600.
@@ -156,6 +159,13 @@ log; any other value is replaced by a generated id.
 | queue, job and schedule names | 1-128 of `A-Z a-z 0-9 _ . : -`, starting with a letter or digit |
 | tenant ids | 1-63 of `a-z 0-9 _ -`, starting with a letter or digit |
 | bulk enqueue, flow jobs, dependencies per job | 1000 each |
+| job and schedule tags | 10 per job (or schedule), each 1-64 of `A-Z a-z 0-9 _ . : -`, starting with a letter or digit |
+| tags in a filter (`GET /v1/jobs?tags=`, bulk actions, a webhook's `tags`, `GET /v1/events?tags=`) | 5 |
+| jobs changed by one bulk action call (`limit`) | 1-500 (default 100), dependents included; a filter with no condition needs `all: true` |
+| bulk preview | counts up to 10000 ("more than" beyond), shows at most 100 jobs |
+| bulk calls (previews and batches) | `CONVEYOR_BULK_MAX_CALLS_PER_MINUTE` (60) per tenant per minute, per process (429 `limit_exceeded`, `Retry-After`) |
+| changes of one job's tags | 100 (`MAX_TAG_CHANGES_PER_JOB`; 429 `limit_exceeded` from then on) |
+| event streams | `CONVEYOR_STREAM_MAX_CONNECTIONS` (100) per process (503), `CONVEYOR_STREAM_MAX_PER_TENANT` (50) of them per tenant (429) |
 | queues per claim | 1-100 |
 | concurrency keys (jobs, schedules, group limits, the job list filter) | 1-256 characters, no NUL |
 | a group's `limit` | a whole number from 1 to 2^53 - 1 |
@@ -193,7 +203,9 @@ tokens.
 
 Recorded: token create, rotate and revoke; tenant create, suspend, resume and quota changes;
 webhook create, secret rotation and delete; schedule create, update and delete; queue pause,
-resume and settings changes; concurrency group limits set and removed. Each entry has the actor (a tenant's token id or a system token's
+resume and settings changes; concurrency group limits set and removed; tags added to or removed from a job (`job.tag`, `job.untag`); bulk
+actions, one entry per call, with the filter and the counts in `details` (`jobs.bulk_cancel`,
+`jobs.bulk_retry`, `jobs.bulk_delete`). Each entry has the actor (a tenant's token id or a system token's
 id, `cli`, or `library` for code calling the library directly), the tenant, the action, the
 target's id, the time and the request id. A `queue.update` entry also has `changes`: each queue
 setting it changed, with its old and new value (limits, the rate limit, the per-group limits,

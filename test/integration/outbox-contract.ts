@@ -51,6 +51,7 @@ async function dump(store: Store): Promise<unknown> {
     ["events", "id"],
     ["event_sequence", "id"],
     ["group_limits", "tenant_id, queue, concurrency_key"],
+    // A change's audit entry rolls back with it too.
     ["audit_log", "id"],
   ];
   const out: Record<string, unknown> = {};
@@ -615,6 +616,37 @@ export function describeOutboxContract(spec: StoreSpec): void {
           setup: async () => {
             const [j] = await insert(running());
             return () => store.forTenant(DEFAULT_TENANT).releaseLease(j!.id, "tok", T);
+          },
+        },
+        {
+          name: "addJobTags",
+          fails: "job.tags_changed",
+          setup: async () => {
+            const [j] = await insert(makeJob({ state: "completed", finishedAt: T, tags: ["a"] }));
+            const audit = { actor: { kind: "cli" as const, tokenId: null, requestId: null }, action: "job.tag" as const, targetId: j!.id, at: T };
+            return () => store.forTenant(DEFAULT_TENANT).addJobTags(j!.id, ["b"], T + 1, audit);
+          },
+        },
+        {
+          name: "removeJobTags",
+          fails: "job.tags_changed",
+          setup: async () => {
+            const [j] = await insert(running({ tags: ["a", "b"] }));
+            return () => store.forTenant(DEFAULT_TENANT).removeJobTags(j!.id, ["a"], T + 1);
+          },
+        },
+        {
+          // The whole batch: the jobs cancelled before the failing one, and the call's audit entry.
+          name: "applyBulk",
+          fails: "job.cancelled",
+          setup: async () => {
+            await insert(makeJob({ tags: ["b"] }), makeJob({ tags: ["b"] }), running({ tags: ["b"] }));
+            const view = store.forTenant(DEFAULT_TENANT);
+            return async () => {
+              const found = await view.bulkCandidates("cancel", { tags: ["b"] }, undefined, 10);
+              const audit = { actor: { kind: "cli" as const, tokenId: null, requestId: null }, action: "jobs.bulk_cancel" as const, targetId: "bulk-1", at: T };
+              return view.applyBulk({ action: "cancel", filter: { tags: ["b"] }, candidates: found.jobs, moreMatched: found.more, cap: 10, now: T, audit });
+            };
           },
         },
         {

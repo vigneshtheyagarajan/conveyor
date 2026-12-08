@@ -31,6 +31,9 @@ import type {
   NewWorker,
   WorkerRecord,
   WorkerStatus,
+  BulkAction,
+  BulkFilter,
+  BulkSkips,
 } from "../core/types.js";
 import { JOB_STATES, type Unscoped } from "../core/types.js";
 import type { RecordedEvent, WorkerReleaseReason } from "../core/events.js";
@@ -151,6 +154,65 @@ export interface JobTransition {
 }
 
 /** The result of a transition: the job it was asked for, and what happened to its dependents. */
+/** What previewBulk found: nothing is changed. */
+export interface BulkPreview {
+  /** Matching jobs, counted up to the cap; with `more`, more than `count` (the cap) match. */
+  count: number;
+  more: boolean;
+  /** The newest matching jobs. */
+  sample: Job[];
+}
+
+/** The next jobs a bulk action would act on (bulkCandidates), as they were when matched. */
+export interface BulkCandidates {
+  /** Newest first, at most the limit asked for. */
+  jobs: Job[];
+  /** More jobs matched, below the last of these. */
+  more: boolean;
+}
+
+export interface ApplyBulkParams {
+  action: BulkAction;
+  filter: BulkFilter;
+  /** From bulkCandidates, in its order (newest first): each is acted on only if unchanged since. */
+  candidates: Job[];
+  /** Whether bulkCandidates found more than these. */
+  moreMatched: boolean;
+  /**
+   * The most jobs the call may change: the candidates changed and the dependents changed with
+   * them. The next candidate isn't started once this many have changed.
+   */
+  cap: number;
+  now: number;
+  /** Written once, with the outcome (counts) added to its details, in the call's transaction. */
+  audit: AuditInput;
+}
+
+export interface BulkApplyResult extends Recorded {
+  /** Candidates changed. */
+  changed: number;
+  /** Other jobs changed as their consequence (dependents cancelled, revived or released). */
+  dependents: number;
+  /** Candidates left alone, by reason. */
+  skipped: BulkSkips;
+  /** How many candidates were decided, from the first; the others are left for the next call. */
+  processed: number;
+  /** Why candidates were left: the cap was reached, or a retry would go past the tenant's job quota. */
+  stoppedBy: "cap" | "quota" | null;
+  /** More jobs may match: candidates left, or more matched than were taken. */
+  more: boolean;
+}
+
+/** A change of a job's tags (addJobTags, removeJobTags). Empty `added` and `removed`: nothing changed, nothing recorded. */
+export interface TagChangeResult extends Recorded {
+  /** The job with its tags after the change. */
+  job: Job;
+  /** The tags the change added (the job didn't have them), in the order given. */
+  added: string[];
+  /** The tags the change removed (the job had them). */
+  removed: string[];
+}
+
 export interface TransitionResult extends Recorded {
   job: Job;
   from: JobState;
@@ -515,7 +577,7 @@ export interface StoredEvent {
  * (tables, columns, constraints) in every backend, so a migration that changes it is added to each
  * backend's list in the same change, and this number goes up by one. `migrate()` returns it.
  */
-export const SCHEMA_VERSION = 31;
+export const SCHEMA_VERSION = 36;
 
 /** A reader of the event log that keeps its place in the log (its cursor) in the database. */
 export interface EventConsumer {
@@ -928,6 +990,44 @@ export interface TenantStore {
   getBatch(batchId: string): Promise<Batch | undefined>;
   /** This tenant's batches, newest first (by id), paged like listJobs; only those in `state` if given. */
   listBatches(page: { cursor?: string; limit?: number; state?: BatchState }): Promise<Page<Batch>>;
+
+  /**
+   * Add tags to a job, in any state (running, finished and dead jobs too), atomically: the job's
+   * tags are read and written in one transaction, with its history row (`tags_changed`), its
+   * event (job.tags_changed) and `audit`, so no reader sees half of a change and a tag filter
+   * sees the new tags once it commits. Tags the job has are left alone; the rest are appended in
+   * the order given. Nothing changes (no history, event or audit entry) if the job has them all.
+   * `tags` follow the enqueue rules (ValidationError otherwise), and so must the result (at most
+   * MAX_TAGS). The job's state, lease and updatedAt are not touched (a blocked job's updatedAt is
+   * when it became blocked). Undefined if the job doesn't exist (in this tenant).
+   */
+  addJobTags(id: string, tags: string[], now: number, audit?: AuditInput): Promise<TagChangeResult | undefined>;
+  /** Remove tags from a job, as addJobTags adds them: removing a tag it hasn't got changes nothing. */
+  removeJobTags(id: string, tags: string[], now: number, audit?: AuditInput): Promise<TagChangeResult | undefined>;
+
+  // Bulk actions (docs/tags.md, "Bulk actions"). The filter is checked as listJobs checks it.
+
+  /**
+   * Reads only. How many jobs match `filter` (and are in a state `action` applies to, if given),
+   * counted up to `cap` (then `more`: more than `cap` match), and the newest `sample` of them.
+   * Counting reads at most cap + 1 matches, through the same indexes as listJobs.
+   */
+  previewBulk(action: BulkAction | null, filter: BulkFilter, opts: { cap: number; sample: number }): Promise<BulkPreview>;
+  /** Reads only. The next `limit` jobs (ids below `cursor`, newest first) `action` would act on. */
+  bulkCandidates(action: BulkAction, filter: BulkFilter, cursor: string | undefined, limit: number): Promise<BulkCandidates>;
+  /**
+   * Act on candidates, in one transaction, deciding each at the moment it is applied: a job is
+   * acted on only if it is unchanged since it was matched (unchangedSince), still matches the
+   * filter, and is in a state the action applies to; otherwise it is skipped as `changed`.
+   * - cancel: as cancelJob (its dependents settled, flow verdicts recorded, its lease ended).
+   * - retry: as retryJob; refusals are skipped (`unique_key`, `dependency`); a retry that would
+   *   go past the tenant's job quota is undone, and the call stops there (`stoppedBy: "quota"`).
+   * - delete: the job and its history, unless an unfinished job depends on it (`dependents`) or,
+   *   with an enqueue rate quota, it was created within the quota's window (`rate_window`).
+   * Each job's events are recorded as its single action records them (delete records none, as
+   * retention doesn't). One audit entry, with the counts, whatever happened.
+   */
+  applyBulk(params: ApplyBulkParams): Promise<BulkApplyResult>;
 
   // Flow verdicts. Every transition that finishes a flow job (or cancels a flow) records the
   // flow's verdict, if it decides one, in its own transaction. The primary key on the flow id

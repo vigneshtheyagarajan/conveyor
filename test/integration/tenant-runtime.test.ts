@@ -98,6 +98,7 @@ describe("events", () => {
     expect(await new Maintenance(b).expireOverdue()).toBe(1); // expired
     await b.setGroupLimit("q", "k", 1); // group.limit_set
     await b.deleteGroupLimit("q", "k"); // group.limit_removed
+    await b.addTags(first.id, ["customer:1"]); // job.tags_changed
 
     expect([...seen.keys()].sort()).toEqual([...ALL_EVENTS].sort());
     for (const [event, calls] of seen) for (const args of calls) expect(eventTenant(event, args as never), event).toBe(B);

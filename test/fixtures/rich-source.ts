@@ -10,7 +10,8 @@ export const T = Date.UTC(2026, 0, 5, 12, 0, 0);
 /**
  * A SQLite database with one of everything, made through Conveyor: jobs in every state (a
  * blocked flow job among them), history, dependencies, a finished flow with its verdict, queues,
- * a schedule, a job in a concurrency group with its group's limit, webhooks, deliveries and tokens. Returns what the tests look for afterwards.
+ * a schedule, a job in a concurrency group with its group's limit, webhooks, deliveries and tokens; two jobs with
+ * tags. Returns what the tests look for afterwards.
  */
 export async function richSource(file: string) {
   const store = new SqliteStore(file);
@@ -19,13 +20,13 @@ export async function richSource(file: string) {
   await conveyor.init();
   const broker = new Broker(conveyor, { random: () => 0.5 });
   await conveyor.updateQueue("emails", { concurrency: 3, rateLimitMax: 10, rateLimitIntervalMs: 1000, paused: true });
-  const waiting = await conveyor.enqueue({ queue: "q", name: "x", payload: { ünïcode: "✓", n: [1, 2.5] }, uniqueKey: "user:1", priority: 7 });
+  const waiting = await conveyor.enqueue({ queue: "q", name: "x", payload: { ünïcode: "✓", n: [1, 2.5] }, uniqueKey: "user:1", priority: 7, tags: ["customer:42", "spring-sale"] });
   const delayed = await conveyor.enqueue({ queue: "q", name: "x", delayMs: 60_000 });
   // A flow half done: its first job completed, the second waiting, the last blocked on it.
   const flow = await conveyor.enqueueFlow({
     jobs: [
       { key: "a", queue: "flow", name: "step" },
-      { key: "b", queue: "flow", name: "step", dependsOn: ["a"] },
+      { key: "b", queue: "flow", name: "step", dependsOn: ["a"], tags: ["spring-sale", "Campaign.B"] },
       { key: "c", queue: "flow", name: "step", dependsOn: ["b"] },
     ],
   });
@@ -43,13 +44,16 @@ export async function richSource(file: string) {
   clock.advance(1000);
   const running = await conveyor.enqueue({ queue: "run", name: "x" });
   const lease = (await broker.claim(["run"], "old-worker"))!;
-  const schedule = await new Scheduler(conveyor).create({ name: "nightly", queue: "sched", jobName: "report", cron: "* * * * *", payload: { p: 1 } });
+  const schedule = await new Scheduler(conveyor).create({ name: "nightly", queue: "sched", jobName: "report", cron: "* * * * *", payload: { p: 1 }, tags: ["nightly"] });
   // A job in a concurrency group (in a queue no worker of the tests runs), its group's limit and another group's.
+  // Tags changed after the job was enqueued (a history row and an event of their own).
+  await conveyor.addTags(delayed.id, ["changed:later", "vip"]);
+  await conveyor.removeTags(delayed.id, ["vip"]);
   const grouped = await conveyor.enqueue({ queue: "grouped", name: "x", concurrencyKey: "customer:ä" });
   await conveyor.store.setGroupLimit("grouped", "customer:ä", 2, T);
   await conveyor.store.setGroupLimit("grouped", "api:stripe", 5, T + 1);
-  await conveyor.store.insertWebhook({ id: "hook-1", url: "https://example.test/h", secret: "s3cret", events: ["*"], queues: [], enabled: true, createdAt: T, previousSecret: "old-s3cret", previousSecretExpiresAt: T + 86_400_000 });
-  await conveyor.store.insertWebhook({ id: "hook-2", url: "https://example.test/off", secret: "x", events: ["job.dead"], queues: ["q"], enabled: false, createdAt: T, previousSecret: null, previousSecretExpiresAt: null });
+  await conveyor.store.insertWebhook({ id: "hook-1", url: "https://example.test/h", secret: "s3cret", events: ["*"], queues: [], tags: [], tagMatch: "all", enabled: true, createdAt: T, previousSecret: "old-s3cret", previousSecretExpiresAt: T + 86_400_000 });
+  await conveyor.store.insertWebhook({ id: "hook-2", url: "https://example.test/off", secret: "x", events: ["job.dead"], queues: ["q"], tags: ["customer:42", "vip"], tagMatch: "any", enabled: false, createdAt: T, previousSecret: null, previousSecretExpiresAt: null });
   await conveyor.store.insertDelivery({ id: "del-1", webhookId: "hook-1", event: "job.completed", body: "{}", status: "pending", attempts: 1, lastStatusCode: 503, lastError: "HTTP 503", nextAttemptAt: T + 5, createdAt: T, updatedAt: T, eventUid: null, orderKey: null, seq: null, traceparent: null });
   await conveyor.store.insertDelivery({ id: "del-2", webhookId: "hook-1", event: "job.dead", body: "{}", status: "failed", attempts: 5, lastStatusCode: null, lastError: "timeout", nextAttemptAt: null, createdAt: T, updatedAt: T, eventUid: null, orderKey: null, seq: null, traceparent: null });
   await conveyor.store.insertToken({ id: "tok-1", name: "ci", hash: "h1", scopes: ["jobs:read", "admin"], createdAt: T, lastUsedAt: T + 1, revokedAt: null, expiresAt: T + 3_600_000, replacedBy: "tok-2" });

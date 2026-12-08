@@ -10,6 +10,7 @@ import { SCHEMA_VERSION } from "../../src/storage/store.js";
 import { ManualClock } from "../../src/util/clock.js";
 import { tempDir } from "../helpers.js";
 import { DEFAULT_TENANT } from "../../src/core/tenant.js";
+import { MAX_TAGS } from "../../src/core/types.js";
 
 const T = Date.UTC(2026, 0, 5, 12, 0, 0);
 const LATEST = MIGRATIONS.length;
@@ -89,6 +90,8 @@ const EXPECTED_OLD_JOB: Job = {
   terminatedBy: null,
   traceparent: null,
   batchId: null,
+  // Migration 13: jobs from before it have no tags.
+  tags: [],
 };
 
 function insertRawRow(db: DatabaseSync, table: string, row: Record<string, string | number | null>) {
@@ -201,6 +204,11 @@ function seed(db: DatabaseSync, version: number) {
     insertRow(db, "jobs", { ...OLD_JOB, id: "job-grouped", state: "waiting", concurrency_key: "customer:1" });
     insertRawRow(db, "group_limits", { queue: "emails", concurrency_key: "customer:1", max_active: 2, created_at: T - 7000, updated_at: T - 6000, tenant_id: "default" });
   }
+  if (version >= 32) {
+    insertRow(db, "jobs", { ...OLD_JOB, id: "job-tagged", state: "waiting", tags: '["customer:42","spring-sale"]' });
+  }
+  if (version >= 34) db.prepare("UPDATE schedules SET tags = ? WHERE id = 'sched-1'").run('["nightly","report"]');
+  if (version >= 35) db.prepare("UPDATE webhooks SET tags = ?, tag_match = 'any' WHERE id = 'hook-1'").run('["customer:42","vip"]');
 }
 
 /** Check that everything seed(version) wrote reads back correctly through the Store. */
@@ -249,6 +257,8 @@ async function expectSeededData(store: SqliteStore, version: number) {
       lastJobId: "job-old",
       createdAt: T - 9000,
       updatedAt: T - 1,
+      // Migration 34: schedules from before it give their jobs no tags.
+      tags: version >= 34 ? ["nightly", "report"] : [],
     });
     expect((await store.forTenant(DEFAULT_TENANT).listJobs({ scheduleId: "sched-1" })).items.some((j) => ["delayed", "waiting", "active"].includes(j.state))).toBe(true);
   }
@@ -260,6 +270,9 @@ async function expectSeededData(store: SqliteStore, version: number) {
       secret: "whsec_x",
       events: ["job.completed", "job.dead"],
       queues: ["emails"],
+      // Migration 35: webhooks from before it have no tag filter.
+      tags: version >= 35 ? ["customer:42", "vip"] : [],
+      tagMatch: version >= 35 ? "any" : "all",
       enabled: true,
       createdAt: T - 9000,
       // Migration 10: no rotation yet for a webhook made before it.
@@ -320,6 +333,9 @@ async function expectSeededData(store: SqliteStore, version: number) {
       updatedAt: T - 6000,
     });
   }
+  if (version >= 32) {
+    expect(await store.forTenant(DEFAULT_TENANT).getJob("job-tagged")).toEqual({ ...EXPECTED_OLD_JOB, id: "job-tagged", state: "waiting", tags: ["customer:42", "spring-sale"] });
+  }
 }
 
 describe("migrations", () => {
@@ -337,7 +353,7 @@ describe("migrations", () => {
   });
 
   it("has one entry per schema version, ending at the version every backend shares", () => {
-    expect(LATEST).toBe(31);
+    expect(LATEST).toBe(36);
     expect(LATEST).toBe(SCHEMA_VERSION);
     for (const m of MIGRATIONS) expect(m.trim().length).toBeGreaterThan(0);
   });
@@ -457,6 +473,117 @@ describe("migrations", () => {
       expect(await conveyor.getJob(onRunning.id)).toMatchObject({ state: "waiting", runAt: T + 10 });
       const retried = await conveyor.retry("job-dead");
       expect(retried.state).toBe("waiting");
+    });
+  });
+
+  describe("31 -> 32 (job tags)", () => {
+    it("gives every existing job no tags without changing anything else, and stores tags from then on", async () => {
+      const file = tmp.file();
+      const old = createAtVersion(file, 31);
+      seed(old, 31);
+      const rowsBefore = old.prepare("SELECT * FROM jobs ORDER BY id").all() as Record<string, unknown>[];
+      old.close();
+      store = new SqliteStore(file);
+      expect(await store.migrate()).toBe(LATEST);
+      const rowsAfter = store.db.prepare("SELECT * FROM jobs ORDER BY id").all() as Record<string, unknown>[];
+      expect(rowsAfter).toEqual(rowsBefore.map((r) => ({ ...r, tags: "[]" })));
+      for (const r of rowsAfter) expect((await store.forTenant(DEFAULT_TENANT).getJob(String(r.id)))?.tags).toEqual([]);
+      const tagged: Job = { ...EXPECTED_OLD_JOB, id: "job-new", tags: ["customer:42"] };
+      await store.forTenant(DEFAULT_TENANT).insertJob(tagged);
+      expect(await store.forTenant(DEFAULT_TENANT).getJob("job-new")).toEqual(tagged);
+    });
+
+    it("adds jobs.tags as NOT NULL with the default '[]' (a job without tags)", async () => {
+      store = new SqliteStore(tmp.file());
+      await store.migrate();
+      const column = (store.db.prepare("PRAGMA table_info(jobs)").all() as { name: string; notnull: number; dflt_value: string | null }[]).find((c) => c.name === "tags");
+      expect(column).toMatchObject({ notnull: 1, dflt_value: "'[]'" });
+    });
+  });
+
+  describe("32 -> 33 (job tag indexes)", () => {
+    it("indexes the tags of existing jobs, one index per slot, so a tag filter finds them", async () => {
+      const file = tmp.file();
+      const old = createAtVersion(file, 32);
+      seed(old, 32);
+      const tags = Array.from({ length: MAX_TAGS }, (_, i) => `t${i}`);
+      insertRawRow(old, "jobs", { ...OLD_JOB, id: "job-ten-tags", state: "waiting", tags: JSON.stringify(tags), tenant_id: "default" });
+      old.close();
+      store = new SqliteStore(file);
+      expect(await store.migrate()).toBe(LATEST);
+      const indexes = (store.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_jobs_tag_%' ORDER BY name").all() as { name: string }[]).map((r) => r.name);
+      expect(indexes).toEqual(Array.from({ length: MAX_TAGS }, (_, k) => `idx_jobs_tag_${k}`));
+      // One entry per tag: the untagged jobs are in none of them.
+      const entries = indexes.map((name) => Number((store!.db.prepare(`SELECT count(*) AS n FROM jobs INDEXED BY ${name} WHERE json_extract(tags, '$[${name.slice(-1)}]') IS NOT NULL`).get() as { n: number }).n));
+      expect(entries).toEqual([2, 2, ...Array(MAX_TAGS - 2).fill(1)]);
+      const view = store.forTenant(DEFAULT_TENANT);
+      expect((await view.listJobs({ tags: ["spring-sale"] })).items.map((j) => j.id)).toEqual(["job-tagged"]);
+      expect((await view.listJobs({ tags: ["t9", "customer:42"], tagMatch: "any" })).items.map((j) => j.id)).toEqual(["job-ten-tags", "job-tagged"]);
+    });
+  });
+
+  describe("33 -> 34 (schedule tags)", () => {
+    it("gives every existing schedule no tags, changing nothing else; a schedule given tags then fires jobs with them", async () => {
+      const file = tmp.file();
+      const old = createAtVersion(file, 33);
+      seed(old, 33);
+      const before = old.prepare("SELECT * FROM schedules ORDER BY id").all() as Record<string, unknown>[];
+      old.close();
+      store = new SqliteStore(file);
+      expect(await store.migrate()).toBe(LATEST);
+      expect(store.db.prepare("SELECT * FROM schedules ORDER BY id").all()).toEqual(before.map((r) => ({ ...r, tags: "[]" })));
+      const view = store.forTenant(DEFAULT_TENANT);
+      // (The seeded schedule skips runs while its last job is unfinished; this run must fire.)
+      expect(await view.updateSchedule("sched-1", { tags: ["nightly"], overlap: "allow", updatedAt: T })).toBe(true);
+      const schedule = (await view.getSchedule("sched-1"))!;
+      expect(schedule.tags).toEqual(["nightly"]);
+      const job: Job = { ...EXPECTED_OLD_JOB, id: "job-fired", state: "waiting", scheduleId: "sched-1", tags: schedule.tags };
+      const fired = await view.fireSchedule({ scheduleId: "sched-1", slot: schedule.nextRunAt, cron: schedule.cron, timezone: schedule.timezone, nextRunAt: schedule.nextRunAt + 86_400_000, now: T, job });
+      expect(fired.outcome).toBe("fired");
+      expect((await view.listJobs({ tags: ["nightly"] })).items.map((j) => j.id)).toEqual(["job-fired"]);
+    });
+  });
+
+  describe("bulk actions' audit entries (details: migration 20)", () => {
+    it("a bulk action's entry has its details, in an audit log that stays append-only", async () => {
+      store = new SqliteStore(tmp.file());
+      await store.migrate();
+      const view = store.forTenant(DEFAULT_TENANT);
+      const conveyor = new Conveyor({ store, clock: new ManualClock(T) });
+      const res = await conveyor.bulk("cancel", { queue: "emails" });
+      const [entry] = (await view.listAudit({})).items;
+      expect(entry).toMatchObject({ action: "jobs.bulk_cancel", targetId: res.id, details: { filter: { queue: "emails" }, changed: res.changed } });
+      expect(() => store!.db.prepare("UPDATE audit_log SET details = '{}'").run()).toThrow("audit_log is append-only");
+    });
+  });
+
+  describe("34 -> 35 (webhook tag filters)", () => {
+    it("gives every existing webhook no tag filter (all its events, as before), changing nothing else; a tag_match other than all or any is refused", async () => {
+      const file = tmp.file();
+      const old = createAtVersion(file, 34);
+      seed(old, 34);
+      const before = old.prepare("SELECT * FROM webhooks ORDER BY id").all() as Record<string, unknown>[];
+      old.close();
+      store = new SqliteStore(file);
+      expect(await store.migrate()).toBe(LATEST);
+      expect(store.db.prepare("SELECT * FROM webhooks ORDER BY id").all()).toEqual(before.map((r) => ({ ...r, tags: "[]", tag_match: "all" })));
+      expect(await store.forTenant(DEFAULT_TENANT).getWebhook("hook-1")).toMatchObject({ tags: [], tagMatch: "all" });
+      expect(() => store!.db.prepare("UPDATE webhooks SET tag_match = 'most'").run()).toThrow(/CHECK constraint failed/);
+    });
+  });
+
+  describe("35 -> 36 (archive tags)", () => {
+    it("adds job_archive.tags as NOT NULL with the default '[]', changing no archived row", async () => {
+      const file = tmp.file();
+      const old = createAtVersion(file, 35);
+      seed(old, 35);
+      const before = old.prepare("SELECT * FROM job_archive ORDER BY id").all() as Record<string, unknown>[];
+      old.close();
+      store = new SqliteStore(file);
+      expect(await store.migrate()).toBe(LATEST);
+      expect(store.db.prepare("SELECT * FROM job_archive ORDER BY id").all()).toEqual(before.map((r) => ({ ...r, tags: "[]" })));
+      const column = (store.db.prepare("PRAGMA table_info(job_archive)").all() as { name: string; notnull: number; dflt_value: string | null }[]).find((c) => c.name === "tags");
+      expect(column).toMatchObject({ notnull: 1, dflt_value: "'[]'" });
     });
   });
 
@@ -611,8 +738,8 @@ describe("migrations", () => {
 
     // A database an older release left at version 9 (the last release without schema_migrations;
     // MIGRATIONS 1-9 are byte-identical to that release's) gets schema_migrations, tenants, the
-    // audit log (migrations 10, 11) and the event log (12): its jobs keep every value they had
-    // (gaining an empty traceparent), and the events log starts empty.
+    // audit log (migrations 10, 11), the event log (12) and job tags (13): its jobs keep every
+    // value they had (gaining an empty traceparent and no tags), and the events log starts empty.
     it("upgrades a version-9 database: the event log and metric samples are added, the pending-verdicts index goes, the jobs keep their values", async () => {
       const file = tmp.file();
       const old = createAtVersion(file, 9);
@@ -644,7 +771,7 @@ describe("migrations", () => {
       const rowsAfter = store.db.prepare("SELECT * FROM jobs ORDER BY id").all() as Record<string, unknown>[];
       expect(rowsAfter).toHaveLength(rowsBefore.length);
       for (const [i, r] of (rowsBefore as Record<string, unknown>[]).entries()) {
-        expect(rowsAfter[i]).toMatchObject({ ...r, traceparent: null });
+        expect(rowsAfter[i]).toMatchObject({ ...r, traceparent: null, tags: "[]" });
       }
       expect(store.db.prepare("SELECT COUNT(*) AS n FROM events").get()).toEqual({ n: 0 });
     });
@@ -669,6 +796,7 @@ describe("migrations", () => {
         "index idx_jobs_concurrency_waiting", // migration 31
         "index idx_jobs_expired",
         "index idx_jobs_expiring",
+        ...Array.from({ length: 10 }, (_, i) => `index idx_jobs_tag_${i}`), // migration 33
         "table group_limits", // migration 30
         "table schema_migrations",
         "trigger group_limits_tenant_immutable",
@@ -676,7 +804,7 @@ describe("migrations", () => {
       ]);
       expect(before.filter((b) => !after.some((o) => o.name === b.name))).toEqual([]);
       const rowsAfter = store.db.prepare("SELECT * FROM jobs ORDER BY id").all() as Record<string, unknown>[];
-      expect(rowsAfter).toEqual(rowsBefore.map((r) => ({ ...r, expires_at: null, expire_after_ms: null, concurrency_key: null })));
+      expect(rowsAfter).toEqual(rowsBefore.map((r) => ({ ...r, expires_at: null, expire_after_ms: null, concurrency_key: null, tags: "[]" })));
       expect(queuesBefore.length).toBeGreaterThan(0);
       expect(store.db.prepare("SELECT * FROM queues ORDER BY tenant_id, name").all()).toEqual(queuesBefore.map((q) => ({ ...q, default_expire_after_ms: 0 })));
       expect(store.db.prepare("SELECT COUNT(*) AS n FROM jobs INDEXED BY idx_jobs_expiring WHERE state IN ('waiting', 'delayed') AND expires_at IS NOT NULL").get()).toEqual({ n: 0 });
@@ -705,17 +833,20 @@ describe("migrations", () => {
       expect(notIn(after as Record<string, unknown>[], before as Record<string, unknown>[])).toEqual([
         "index idx_jobs_concurrency_active",
         "index idx_jobs_concurrency_waiting",
+        ...Array.from({ length: 10 }, (_, i) => `index idx_jobs_tag_${i}`), 
         "table group_limits",
-        "table jobs", // with its new column
-        "table schedules", // with its new column
+        "table job_archive", // with its new column (36)
+        "table jobs", // with its new columns
+        "table schedules", // with its new columns
         "table schema_migrations", // the runner's own (the version-29 file was written without it)
+        "table webhooks", // with its tag filter (35)
         "trigger group_limits_tenant_immutable",
         "trigger group_limits_tenant_required",
       ]);
-      expect(notIn(before as Record<string, unknown>[], after as Record<string, unknown>[])).toEqual(["table jobs", "table schedules"]);
+      expect(notIn(before as Record<string, unknown>[], after as Record<string, unknown>[])).toEqual(["table job_archive", "table jobs", "table schedules", "table webhooks"]);
       expect(userVersion(store.db)).toBe(LATEST);
-      expect(store.db.prepare("SELECT * FROM jobs ORDER BY id").all()).toEqual(rowsBefore.map((r) => ({ ...r, concurrency_key: null })));
-      expect(store.db.prepare("SELECT * FROM schedules ORDER BY id").all()).toEqual(schedulesBefore.map((r) => ({ ...r, concurrency_key: null })));
+      expect(store.db.prepare("SELECT * FROM jobs ORDER BY id").all()).toEqual(rowsBefore.map((r) => ({ ...r, concurrency_key: null, tags: "[]" })));
+      expect(store.db.prepare("SELECT * FROM schedules ORDER BY id").all()).toEqual(schedulesBefore.map((r) => ({ ...r, concurrency_key: null, tags: "[]" })));
       expect(store.db.prepare("SELECT COUNT(*) AS n FROM group_limits").get()).toEqual({ n: 0 });
       expect((await store.forTenant(DEFAULT_TENANT).getSchedule("sched-1"))?.concurrencyKey).toBeNull();
       await expectSeededData(store, 29);

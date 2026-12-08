@@ -107,12 +107,12 @@ describe.each(specs)("tenant guards: $name", (spec) => {
   it("quotas: each limited write is refused past its limit (nothing stored), null is unlimited, and usage counts", async () => {
     await store.insertTenant({ id: ACME, name: "acme", status: "active", createdAt: T, updatedAt: T, quotas: { maxUnfinishedJobs: 1, maxSchedules: 1, maxWebhooks: 1, maxTokens: 1 } });
     const v = store.forTenant(ACME);
-    const job = (id: string) => ({ tenantId: ACME, id, queue: "q", name: "x", payload: null, state: "waiting" as const, priority: 0, attempts: 0, maxAttempts: 1, backoff: null, timeoutMs: 0, runAt: T, expiresAt: null, expireAfterMs: null, createdAt: T, updatedAt: T, startedAt: null, finishedAt: null, workerId: null, leaseToken: null, leaseExpiresAt: null, progress: 0, result: null, lastError: null, uniqueKey: null, scheduleId: null, flowId: null, flowKey: null, terminatedBy: null, traceparent: null, batchId: null, concurrencyKey: null });
+    const job = (id: string) => ({ tenantId: ACME, id, queue: "q", name: "x", payload: null, state: "waiting" as const, priority: 0, attempts: 0, maxAttempts: 1, backoff: null, timeoutMs: 0, runAt: T, expiresAt: null, expireAfterMs: null, createdAt: T, updatedAt: T, startedAt: null, finishedAt: null, workerId: null, leaseToken: null, leaseExpiresAt: null, progress: 0, result: null, lastError: null, uniqueKey: null, scheduleId: null, flowId: null, flowKey: null, terminatedBy: null, traceparent: null, batchId: null, concurrencyKey: null, tags: [] });
     await v.insertJob(job("j1"));
     await expect(v.insertJob(job("j2"))).rejects.toThrow(new QuotaExceededError("maxUnfinishedJobs", 1));
     await expect(v.insertJobs([job("j3")], [])).rejects.toThrow(QuotaExceededError);
     expect(await v.getJob("j2")).toBeUndefined();
-    const s = { tenantId: ACME, id: "s1", name: "s1", queue: "q", jobName: "x", payload: null, cron: "* * * * *", timezone: "UTC", enabled: true, overlap: "allow" as const, concurrencyKey: null, nextRunAt: T, lastRunAt: null, lastJobId: null, createdAt: T, updatedAt: T };
+    const s = { tenantId: ACME, id: "s1", name: "s1", queue: "q", jobName: "x", payload: null, cron: "* * * * *", timezone: "UTC", enabled: true, overlap: "allow" as const, concurrencyKey: null, nextRunAt: T, lastRunAt: null, lastJobId: null, createdAt: T, updatedAt: T, tags: [] };
     await v.insertSchedule(s);
     await expect(v.insertSchedule({ ...s, id: "s2", name: "s2" })).rejects.toThrow(new QuotaExceededError("maxSchedules", 1));
     await createToken(v, "a", ["admin"], T);

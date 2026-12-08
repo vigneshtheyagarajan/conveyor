@@ -20,11 +20,12 @@ import type { Store } from "../storage/store.js";
 import { createSystemToken, createToken, revokeToken, rotateToken } from "../api/auth.js";
 import { NotFoundError, ValidationError } from "../core/errors.js";
 import { DEFAULT_TENANT, DEFAULTED_QUOTAS, effectiveQuotas, tenantId, type DefaultedQuota, type QuotaDefaults, type TenantId, type TenantQuotas, type TenantUsage } from "../core/tenant.js";
-import { AUDIT_ACTIONS, type AuditAction, type AuditActor, type AuditInput } from "../core/types.js";
+import { AUDIT_ACTIONS, BULK_ACTIONS, TAG_MATCHES, type AuditAction, type AuditActor, type AuditInput, type BulkAction, type BulkFilter, type TagMatch } from "../core/types.js";
 import { HandlerRegistry } from "../worker/handlers.js";
 import { Worker } from "../worker/worker.js";
 import { EventSequencer } from "../events/sequencer.js";
 import { cliJson, print, table } from "./output.js";
+import { commaTags, isoTime } from "../util/validate.js";
 
 const HELP = `conveyor - background job queue
 
@@ -47,15 +48,26 @@ Jobs
           [--batch id]                  add the job to an open batch
           [--label l ...]               labels a worker must have to run it (repeat for several)
           [--concurrency-key key]       a concurrency group of the queue (see group-limit-set)
+          [--tags a,b]                  at most 10 tags: A-Z a-z 0-9 _ . : -, 1-64 characters
           [--expire-after duration | --expires-at time]
                                         start deadline: from when the job becomes runnable (0:
                                         none, even if the queue has a default), or an ISO time
-  jobs [--queue q] [--state s] [--concurrency-key key] [--limit n]
+  jobs [--queue q] [--state s] [--concurrency-key key] [--limit n] [--tags a,b] [--tag-match all|any]
+       [--created-from iso] [--created-before iso] [--cursor id]
                                         s: blocked, delayed, waiting, active, completed, dead,
-                                        cancelled or expired
+                                        cancelled or expired; newest first; --tags: jobs with all
+                                        (or any) of them; --cursor: the nextCursor of the previous
+                                        page (--json)
   job <id>                              show a job and its history
   explain <id>                          why a job hasn't started (or what it is doing): what
                                         holds it back, in the order a claim checks it
+  bulk preview [filters] [--action cancel|retry|delete] [--sample n]
+                                        how many jobs match (up to 10000) and the newest of them
+  bulk cancel|retry|delete [filters] [--limit n] [--cursor id] [--all]
+                                        one batch (default 100, at most 500); filters: --queue q
+                                        --state s --job name --tags a,b --tag-match all|any
+                                        --created-from iso --created-before iso; with no filter
+                                        at all, --all is required; prints how to go on
   cancel <id>
   retry <id> [--expire-after duration | --expires-at time]
                                         requeue a dead, cancelled or expired job; a new deadline
@@ -160,6 +172,7 @@ Schedules
   schedules
   schedule-add <name> --queue q --job name --cron "expr" [--tz zone] [--payload json] [--skip-overlap]
                [--concurrency-key key]
+               [--tags a,b]             tags for every job the schedule enqueues
   schedule-rm <id>
 
 Tenants (every job, queue, schedule, webhook and token belongs to one; existing data is "default")
@@ -362,6 +375,11 @@ export interface MainOptions {
    */
   store?: Store;
 }
+/**
+ * `--tags a,b`: the tags, checked by Conveyor (undefined: none given). Split as the HTTP API
+ * splits `?tags=` (commaTags): nothing trimmed or dropped, so both accept the same tags.
+ */
+const tagList = commaTags;
 
 /** Run the CLI. Returns the process exit code; errors are reported on stderr. */
 export async function main(argv: string[], options: MainOptions = {}): Promise<number> {
@@ -389,6 +407,13 @@ async function run(argv: string[], options: MainOptions = {}): Promise<number> {
       "depends-on": { type: "string" },
       "on-failure": { type: "string" },
       traceparent: { type: "string" },
+      tags: { type: "string" },
+      "tag-match": { type: "string" },
+      "created-from": { type: "string" },
+      "created-before": { type: "string" },
+      cursor: { type: "string" },
+      sample: { type: "string" },
+      all: { type: "boolean", default: false },
       queue: { type: "string" },
       queues: { type: "string" },
       state: { type: "string" },
@@ -399,7 +424,6 @@ async function run(argv: string[], options: MainOptions = {}): Promise<number> {
       "rate-interval": { type: "string" },
       "max-attempts": { type: "string" },
       group: { type: "string" },
-      cursor: { type: "string" },
       "group-concurrency": { type: "string" },
       "group-rate-max": { type: "string" },
       "group-rate-interval": { type: "string" },
@@ -585,6 +609,7 @@ async function run(argv: string[], options: MainOptions = {}): Promise<number> {
           ...(values.batch !== undefined ? { batchId: values.batch } : {}),
           ...(values.label !== undefined ? { requiredLabels: values.label } : {}),
           ...(values["concurrency-key"] !== undefined ? { concurrencyKey: values["concurrency-key"] } : {}),
+          tags: tagList(values.tags),
           ...deadlineOptions(values),
         }));
         print(json ? job : `enqueued ${job.id} (${job.state}${job.group !== undefined ? `, group ${job.group}` : ""})${job.batchId ? ` in batch ${job.batchId}` : ""}`, json);
@@ -690,13 +715,67 @@ async function run(argv: string[], options: MainOptions = {}): Promise<number> {
         if (values.state !== undefined && !JOB_STATES.includes(values.state as JobState)) {
           throw new UsageError(`--state must be one of ${JOB_STATES.join(", ")}; got "${values.state}"`);
         }
+        const tagMatch = values["tag-match"];
+        if (tagMatch !== undefined && !TAG_MATCHES.includes(tagMatch as TagMatch)) throw new UsageError(`--tag-match must be all or any; got "${tagMatch}"`);
         const page = await conveyor.listJobs({
           queue: values.queue,
           state: values.state as JobState | undefined,
           concurrencyKey: values["concurrency-key"],
+          tags: tagList(values.tags),
+          tagMatch: tagMatch as TagMatch | undefined,
+          createdFrom: isoTime(values["created-from"], "--created-from"),
+          createdBefore: isoTime(values["created-before"], "--created-before"),
+          // The CLI works on the database itself: its cursor is the store's (the last job id of a page).
+          cursor: values.cursor,
           limit: num("limit", { min: 1 }) ?? 20,
         });
-        print(json ? page : table(page.items as never, ["id", "queue", "name", "state", "attempts", "runAt", "lastError"]), json);
+        const rows = page.items.map((j) => ({ ...j, tags: j.tags.length > 0 ? j.tags.join(",") : null }));
+        print(json ? page : table(rows as never, ["id", "queue", "name", "state", "attempts", "runAt", "tags", "lastError"]), json);
+        return 0;
+      }
+
+      case "bulk": {
+        const sub = need(args[0], "bulk preview|cancel|retry|delete");
+        const tagMatch = values["tag-match"];
+        if (tagMatch !== undefined && !TAG_MATCHES.includes(tagMatch as TagMatch)) throw new UsageError(`--tag-match must be all or any; got "${tagMatch}"`);
+        if (values.state !== undefined && !JOB_STATES.includes(values.state as JobState)) {
+          throw new UsageError(`--state must be one of ${JOB_STATES.join(", ")}; got "${values.state}"`);
+        }
+        const filter: BulkFilter = {
+          queue: values.queue,
+          state: values.state as JobState | undefined,
+          name: values.job,
+          tags: tagList(values.tags),
+          tagMatch: tagMatch as TagMatch | undefined,
+          createdFrom: isoTime(values["created-from"], "--created-from"),
+          createdBefore: isoTime(values["created-before"], "--created-before"),
+        };
+        if (sub === "preview") {
+          const action = values.action;
+          if (action !== undefined && !BULK_ACTIONS.includes(action as BulkAction)) throw new UsageError(`--action must be one of ${BULK_ACTIONS.join(", ")}; got "${action}"`);
+          const found = await conveyor.previewBulk(filter, { action: action as BulkAction | undefined, sample: num("sample", { min: 0 }) });
+          if (json) print(found, true);
+          else {
+            print(`${found.more ? `more than ${found.cap}` : found.count} ${found.count === 1 && !found.more ? "job matches" : "jobs match"}`, false);
+            if (found.sample.length > 0) print(table(found.sample.map((j) => ({ ...j, tags: j.tags.length > 0 ? j.tags.join(",") : null })) as never, ["id", "queue", "name", "state", "createdAt", "tags"]), false);
+          }
+          return 0;
+        }
+        if (!BULK_ACTIONS.includes(sub as BulkAction)) throw new UsageError(`bulk takes preview, ${BULK_ACTIONS.join(", ")}; got "${sub}"`);
+        const res = await conveyor.bulk(sub as BulkAction, filter, { limit: num("limit", { min: 1 }), cursor: values.cursor, all: values.all }, CLI_ACTOR);
+        if (json) print(res, true);
+        else {
+          const skipped = Object.entries(res.skipped).filter(([, n]) => n > 0);
+          const total = skipped.reduce((a, [, n]) => a + n, 0);
+          print(
+            `${sub}: ${res.changed} changed` +
+              (res.dependents > 0 ? ` (and ${res.dependents} dependents)` : "") +
+              `, ${total} skipped${total > 0 ? ` (${skipped.map(([r, n]) => `${r} ${n}`).join(", ")})` : ""}` +
+              (res.stoppedBy ? `; stopped: ${res.stoppedBy === "cap" ? "the batch is full" : "the tenant's job quota"}` : "") +
+              (res.more ? `\nmore may match: run it again${res.cursor ? ` with --cursor ${res.cursor}` : ""}` : ""),
+            false,
+          );
+        }
         return 0;
       }
 
@@ -1043,6 +1122,7 @@ async function run(argv: string[], options: MainOptions = {}): Promise<number> {
           payload: values.payload ? JSON.parse(values.payload) : null,
           overlap: values["skip-overlap"] ? "skip" : "allow",
           ...(values["concurrency-key"] !== undefined ? { concurrencyKey: values["concurrency-key"] } : {}),
+          tags: tagList(values.tags),
         }, CLI_ACTOR);
         print(json ? s : `created ${s.id}; next run ${new Date(s.nextRunAt).toISOString()}`, json);
         return 0;

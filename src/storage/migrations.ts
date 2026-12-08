@@ -835,6 +835,58 @@ export const MIGRATIONS: string[] = [
   CREATE INDEX idx_jobs_concurrency_waiting ON jobs (tenant_id, queue, concurrency_key)
     WHERE state = 'waiting' AND concurrency_key IS NOT NULL;
   `,
+  // 32 - job tags (docs/tags.md)
+  // A job's tags: a JSON array of distinct strings (each checked against TAG_PATTERN, at most
+  // MAX_TAGS), in the order given. '[]' is a job without tags, which every existing job becomes
+  // (a constant default: the table is not rewritten). This column is what reads return. Filtering
+  // by tag will go through a lookup table of its own, (tenant_id, tag, job_id), filled from this
+  // column by the migration that adds it.
+  `
+  ALTER TABLE jobs ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+  `,
+  // 33 - job tag indexes (docs/tags.md)
+  // One index per tag slot: a job's k-th tag is found through idx_jobs_tag_k, keyed
+  // (tenant_id, tag, id) so that a filter reads one tenant's jobs with the tag newest first (the
+  // order listJobs pages in). Partial: only jobs with a k-th tag have an entry, so an untagged job
+  // adds nothing to any of them, and a job with n tags adds n entries. The expression must be
+  // written the same way in the queries (SqliteTenantStore.listJobs) for SQLite to use the index.
+  // Ten slots: MAX_TAGS. Indexes derived from jobs.tags by the database itself, so nothing on the
+  // write path keeps them up to date, and they can't disagree with the column.
+  `
+  CREATE INDEX idx_jobs_tag_0 ON jobs (tenant_id, json_extract(tags, '$[0]'), id) WHERE json_extract(tags, '$[0]') IS NOT NULL;
+  CREATE INDEX idx_jobs_tag_1 ON jobs (tenant_id, json_extract(tags, '$[1]'), id) WHERE json_extract(tags, '$[1]') IS NOT NULL;
+  CREATE INDEX idx_jobs_tag_2 ON jobs (tenant_id, json_extract(tags, '$[2]'), id) WHERE json_extract(tags, '$[2]') IS NOT NULL;
+  CREATE INDEX idx_jobs_tag_3 ON jobs (tenant_id, json_extract(tags, '$[3]'), id) WHERE json_extract(tags, '$[3]') IS NOT NULL;
+  CREATE INDEX idx_jobs_tag_4 ON jobs (tenant_id, json_extract(tags, '$[4]'), id) WHERE json_extract(tags, '$[4]') IS NOT NULL;
+  CREATE INDEX idx_jobs_tag_5 ON jobs (tenant_id, json_extract(tags, '$[5]'), id) WHERE json_extract(tags, '$[5]') IS NOT NULL;
+  CREATE INDEX idx_jobs_tag_6 ON jobs (tenant_id, json_extract(tags, '$[6]'), id) WHERE json_extract(tags, '$[6]') IS NOT NULL;
+  CREATE INDEX idx_jobs_tag_7 ON jobs (tenant_id, json_extract(tags, '$[7]'), id) WHERE json_extract(tags, '$[7]') IS NOT NULL;
+  CREATE INDEX idx_jobs_tag_8 ON jobs (tenant_id, json_extract(tags, '$[8]'), id) WHERE json_extract(tags, '$[8]') IS NOT NULL;
+  CREATE INDEX idx_jobs_tag_9 ON jobs (tenant_id, json_extract(tags, '$[9]'), id) WHERE json_extract(tags, '$[9]') IS NOT NULL;
+  `,
+  // 34 - schedule tags (docs/tags.md)
+  // The tags every job of a schedule gets, as jobs.tags holds them: a JSON array, '[]' for none
+  // (every existing schedule; a constant default, so the table is not rewritten). Not indexed:
+  // schedules aren't listed by tag.
+  `
+  ALTER TABLE schedules ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+  `,
+  // 35 - webhook tag filters (docs/tags.md, "Events, webhooks and the event stream")
+  // A webhook can be sent only the events of jobs with some tags: tags, a JSON array of distinct
+  // tags (at most MAX_FILTER_TAGS), '[]' for no tag filter, which every existing webhook gets; and
+  // tag_match, 'all' or 'any'. Constant defaults: the table is not rewritten. Matched when events
+  // are fanned out, against the tags each event recorded: nothing is indexed.
+  `
+  ALTER TABLE webhooks ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+  ALTER TABLE webhooks ADD COLUMN tag_match TEXT NOT NULL DEFAULT 'all' CHECK (tag_match IN ('all', 'any'));
+  `,
+  // 36 - archive tags (docs/tags.md)
+  // The archive keeps a job's tags, and a restore puts them back, as it does the group and the
+  // labels. '[]' for every row archived before (a constant default: the table is not rewritten).
+  // Not indexed: the archive is not listed by tag.
+  `
+  ALTER TABLE job_archive ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+  `,
 ];
 
 
@@ -870,6 +922,11 @@ const NAMES = [
   "job deadlines",
   "concurrency groups",
   "schedule keys and held jobs",
+  "job tags",
+  "job tag indexes",
+  "schedule tags",
+  "webhook tag filters",
+  "archive tags",
 ];
 
 /** MIGRATIONS as the runner takes them, read at call time (tests append to MIGRATIONS). */

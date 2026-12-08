@@ -48,6 +48,10 @@
 //   refuses anything else), after the rows it changed, each with its tenant's id. Positions are
 //   given after commit, by sequenceEvents, one round at a time under an advisory lock (see its
 //   comment), in one global order for every tenant.
+// - Bulk actions (applyBulk) take every lock a batch may need up front, before changing anything:
+//   the tenant's row (a retry under a job quota), every job row the batch may touch in one
+//   statement in id order, then unique keys, then flows. Locked job by job, as single actions
+//   lock, two batches over overlapping jobs deadlocked (bulk-lock-order.test.ts).
 //
 // Lock order, so that concurrent transitions can't deadlock: a transaction locks parents before
 // children, and several rows of one kind in id order. Jobs get ids that increase with creation
@@ -97,7 +101,7 @@ import type {
   NewWorker,
   WorkerRecord,
 } from "../../core/types.js";
-import { BATCH_STATES, FINISHED_BATCH_STATES, SYSTEM_ACTOR, UNFINISHED_STATES, WORKER_STATES, type WorkerStatus } from "../../core/types.js";
+import { BATCH_STATES, FINISHED_BATCH_STATES, MAX_TAG_CHANGES_PER_JOB, SYSTEM_ACTOR, UNFINISHED_STATES, WORKER_STATES, type BulkAction, type BulkFilter, type BulkSkipReason, type WorkerStatus } from "../../core/types.js";
 import { checkRegistryWorkerId } from "../../util/validate.js";
 import type { Json } from "../../util/json.js";
 import { jobId } from "../../util/ids.js";
@@ -150,6 +154,24 @@ import {
   drainDeadline,
   workerRegistration,
   storableJob,
+  checkTagList,
+  BULK_ACTION_STATES,
+  bulkAudit,
+  tooManyTagChanges,
+  bulkMetrics,
+  bulkStates,
+  checkBulkLimit,
+  checkPreview,
+  matchesFilter,
+  noSkips,
+  RetryConflict,
+  asConflict,
+  unchangedSince,
+  type CheckedJobFilter,
+  checkJobFilter,
+  planTagChange,
+  storedTags,
+  tagArms,
   decideChild,
   decideFlowVerdict,
   decideRelease,
@@ -232,6 +254,7 @@ import {
   toSystemToken,
   toCredential,
   toWebhook,
+  checkStorableTagFilter,
   checkOwnTenant,
   toTenant,
   type ParentState,
@@ -299,6 +322,11 @@ import {
   type SystemStore,
   type TenantDelivery,
   type TenantStore,
+  type TagChangeResult,
+  type ApplyBulkParams,
+  type BulkApplyResult,
+  type BulkCandidates,
+  type BulkPreview,
   type TransitionResult,
   type GroupLimitUpdate,
   type GroupLimitRemoval,
@@ -431,7 +459,7 @@ const JOB_COLUMNS = [
   "id", "queue", "name", "payload", "state", "priority", "attempts", "max_attempts", "backoff", "timeout_ms",
   "run_at", "created_at", "updated_at", "started_at", "finished_at", "worker_id", "lease_token",
   "lease_expires_at", "progress", "result", "last_error", "unique_key", "schedule_id", "flow_id", "flow_key",
-  "terminated_by", "tenant_id", "traceparent", "group_key", "batch_id", "required_labels", "expires_at", "expire_after_ms", "concurrency_key",
+  "terminated_by", "tenant_id", "traceparent", "group_key", "batch_id", "required_labels", "expires_at", "expire_after_ms", "concurrency_key", "tags",
 ] as const; // prettier-ignore
 
 /** job_archive's job columns: JOB_COLUMNS without the deadline's (an archived job is finished), spelled out so the SQL audit sees tenant_id. */
@@ -439,7 +467,7 @@ const ARCHIVE_JOB_COLUMNS = [
   "id", "queue", "name", "payload", "state", "priority", "attempts", "max_attempts", "backoff", "timeout_ms",
   "run_at", "created_at", "updated_at", "started_at", "finished_at", "worker_id", "lease_token",
   "lease_expires_at", "progress", "result", "last_error", "unique_key", "schedule_id", "flow_id", "flow_key",
-  "terminated_by", "tenant_id", "traceparent", "group_key", "batch_id", "required_labels",
+  "terminated_by", "tenant_id", "traceparent", "group_key", "batch_id", "required_labels", "tags",
 ] as const; // prettier-ignore
 
 function jobValues(job: Unscoped<Job>, tenantId: TenantId): unknown[] {
@@ -478,6 +506,7 @@ function jobValues(job: Unscoped<Job>, tenantId: TenantId): unknown[] {
     job.expiresAt ?? null,
     job.expireAfterMs ?? null,
     job.concurrencyKey ?? null,
+    storedTags(job),
   ];
 }
 
@@ -1824,7 +1853,10 @@ class PgEventLog {
     for (const x of m.samples) byTenant.set(x.tenantId, [...(byTenant.get(x.tenantId) ?? []), x]);
     const xs: MetricSample[] = [];
     for (const [tenant, samples] of byTenant) {
-      const known = (await tx.query<{ queue: string }>(`SELECT DISTINCT queue FROM ${this.t.metrics} WHERE tenant_id = $1`, [tenant])).rows.map((r) => r.queue);
+      // Samples without a queue label (a bulk action's) have no cap to check.
+      const known = samples.every((x) => x.queue === "")
+        ? []
+        : (await tx.query<{ queue: string }>(`SELECT DISTINCT queue FROM ${this.t.metrics} WHERE tenant_id = $1`, [tenant])).rows.map((r) => r.queue);
       xs.push(...capQueues(samples, known, m.maxQueues));
     }
     // In key order, so two transactions adding to the same rows lock them in the same order.
@@ -1862,6 +1894,32 @@ class CancelRefused extends Error {
     super("a job of the batch refused to be cancelled");
   }
 }
+
+// Savepoints, for a change made of parts that may each fail on their own (the jobs of a bulk
+// action): transaction control, on the transaction's client, outside any tenant view (like
+// BEGIN and COMMIT, which Db.transaction runs).
+
+/** Start a part of the transaction `q` belongs to. */
+async function beginPart(q: Queryable): Promise<void> {
+  await q.query("SAVEPOINT conveyor_part");
+}
+
+/** The part went through: keep what it wrote. */
+async function endPart(q: Queryable): Promise<void> {
+  await q.query("RELEASE SAVEPOINT conveyor_part");
+}
+
+/** The part failed: undo what it wrote; the transaction goes on. */
+async function undoPart(q: Queryable): Promise<void> {
+  await q.query("ROLLBACK TO SAVEPOINT conveyor_part");
+  await q.query("RELEASE SAVEPOINT conveyor_part");
+}
+
+/**
+ * A job's tag in slot k, written exactly as its index is (migration 14), so the planner matches
+ * the index's expression.
+ */
+const pgTagSlot = (k: number) => `((tags::json) ->> ${k})`;
 
 class PostgresTenantStore implements TenantStore {
   private readonly db: Db;
@@ -2464,29 +2522,63 @@ class PostgresTenantStore implements TenantStore {
   }
 
   async listJobs(filter: JobFilter): Promise<Page<Job>> {
+    const f = checkJobFilter(filter);
+    const rows = await this.matching(f, null, f.limit + 1, "*");
+    const items = rows.slice(0, f.limit).map(toJob);
+    return { items, nextCursor: rows.length > f.limit ? items[items.length - 1]!.id : null };
+  }
+
+  /**
+   * The jobs a checked filter matches (ids below its cursor), and with `states`, only those in one
+   * of them; newest first, at most `limit`: whole rows (`*`), or their ids. listJobs, previews and
+   * bulk candidates all read through this.
+   */
+  private async matching(f: CheckedJobFilter, states: JobState[] | null, limit: number, columns: "*" | "id"): Promise<Row[]> {
+    if (states !== null && states.length === 0) return [];
     const where: string[] = ["tenant_id = $1"];
     const params: unknown[] = [this.tenantId];
     const add = (column: string, op: string, value: unknown) => {
       params.push(value);
       where.push(`${column} ${op} $${params.length}`);
     };
-    if (filter.queue) add("queue", "=", filter.queue);
-    if (filter.state) add("state", "=", filter.state);
-    if (filter.name) add("name", "=", filter.name);
-    if (filter.scheduleId) add("schedule_id", "=", filter.scheduleId);
-    if (filter.batchId) add("batch_id", "=", filter.batchId);
-    if (filter.concurrencyKey !== undefined) add("concurrency_key", "=", filter.concurrencyKey);
-    if (filter.cursor) add("id", "<", filter.cursor);
-    const limit = Math.min(Math.max(filter.limit ?? 50, 1), MAX_PAGE);
-    params.push(limit + 1);
-    const rows = (
-      await this.db.query(
-        `SELECT * FROM ${this.t.jobs} WHERE ${where.join(" AND ")} ORDER BY id DESC LIMIT $${params.length}`,
-        params,
-      )
-    ).rows;
-    const items = rows.slice(0, limit).map(toJob);
-    return { items, nextCursor: rows.length > limit ? items[items.length - 1]!.id : null };
+    if (f.queue) add("queue", "=", f.queue);
+    if (f.state) add("state", "=", f.state);
+    if (states !== null) {
+      params.push(states);
+      where.push(`state = ANY($${params.length}::text[])`);
+    }
+    if (f.name) add("name", "=", f.name);
+    if (f.scheduleId) add("schedule_id", "=", f.scheduleId);
+    if (f.batchId) add("batch_id", "=", f.batchId);
+    if (f.concurrencyKey !== undefined) add("concurrency_key", "=", f.concurrencyKey);
+    if (f.createdFrom !== undefined) add("created_at", ">=", f.createdFrom);
+    if (f.createdBefore !== undefined) add("created_at", "<", f.createdBefore);
+    if (f.cursor) add("id", "<", f.cursor);
+    if (f.tags.length === 0) {
+      params.push(limit);
+      return (await this.db.query(`SELECT ${columns} FROM ${this.t.jobs} WHERE ${where.join(" AND ")} ORDER BY id DESC LIMIT $${params.length}`, params)).rows;
+    }
+    // A tag filter (docs/tags.md): one walk of a tag slot's index per arm (tagArms), each with
+    // every other condition, newest first and cut at `limit`; the arms are merged by id (a Merge
+    // Append of backward index scans). The outer query reads the rows, and its tenant condition
+    // keeps them this tenant's. Parameters are numbered, so every arm shares the filter's and
+    // each tag's.
+    const ref = new Map<unknown, string>();
+    const param = (value: unknown) => {
+      if (!ref.has(value)) {
+        params.push(value);
+        ref.set(value, `$${params.length}`);
+      }
+      return ref.get(value)!;
+    };
+    const pageSize = param(limit);
+    const hasTag = (tag: string) => `EXISTS (SELECT 1 FROM json_array_elements_text(jobs.tags::json) AS e(tag) WHERE e.tag = ${param(tag)})`;
+    const arms: string[] = [];
+    for (const arm of tagArms(f.tags, f.tagMatch)) {
+      const conds = [...where, `${pgTagSlot(arm.slot)} = ${param(arm.tag)}`, ...arm.has.map(hasTag), ...arm.lacks.map((t) => `NOT ${hasTag(t)}`)];
+      arms.push(`SELECT id FROM (SELECT id FROM ${this.t.jobs} WHERE ${conds.join(" AND ")} ORDER BY id DESC LIMIT ${pageSize}) AS arm${arms.length}`);
+    }
+    return (await this.db.query(`SELECT ${columns} FROM ${this.t.jobs} WHERE tenant_id = $1 AND id IN (${arms.join(" UNION ALL ")} ORDER BY id DESC LIMIT ${pageSize}) ORDER BY id DESC`, params)).rows;
   }
 
   async countJobs(queue?: string): Promise<QueueCounts> {
@@ -3381,6 +3473,17 @@ class PostgresTenantStore implements TenantStore {
       // Locked: the state read here is the state the update changes.
       const before = await this.lockedJob(tx, id);
       if (!before || !UNFINISHED_STATES.includes(before.state)) return undefined;
+      return this.cancelLocked(tx, before, now);
+    });
+  }
+
+  /**
+   * Cancel an unfinished job locked and read in this transaction (cancelJob, and a bulk cancel):
+   * its lease ends, its dependents' policies are applied, its events recorded.
+   */
+  private async cancelLocked(tx: Queryable, before: Job, now: number): Promise<TransitionResult> {
+    const id = before.id;
+    {
       const row = (
         await tx.query(
           `UPDATE ${this.t.jobs} SET state = 'cancelled', finished_at = $1, updated_at = $1, lease_token = NULL, lease_expires_at = NULL
@@ -3388,9 +3491,47 @@ class PostgresTenantStore implements TenantStore {
           [now, id, this.tenantId],
         )
       ).rows[0]!;
-      await this.insertEvent(tx, id, "cancelled", { previousState: before.state }, now);
       const changed = await this.transitioned(tx, toJob(row), before.state, await this.settleDependents(tx, id, now), now);
-      return this.withEvents(tx, changed, { kind: "cancel", ...changed, at: now });
+      // Its history row goes in with its events, in one statement.
+      return this.withEvents(tx, changed, { kind: "cancel", ...changed, at: now }, [{ jobId: id, type: "cancelled", data: { previousState: before.state }, at: now }]);
+    }
+  }
+
+  async addJobTags(id: string, tags: string[], now: number, audit?: AuditInput): Promise<TagChangeResult | undefined> {
+    return this.changeTags(id, { add: tags }, now, audit);
+  }
+
+  async removeJobTags(id: string, tags: string[], now: number, audit?: AuditInput): Promise<TagChangeResult | undefined> {
+    return this.changeTags(id, { remove: tags }, now, audit);
+  }
+
+  /**
+   * addJobTags and removeJobTags: the job's row locked, its tags read, the change decided
+   * (planTagChange) and written, with its audit entry and, in one last statement, its history
+   * row and event. A concurrent change of the same job's tags waits for the lock and then reads
+   * these tags, so none is lost. The tag indexes are on the column, so they change with the row.
+   */
+  private async changeTags(id: string, change: { add?: string[]; remove?: string[] }, now: number, audit: AuditInput | undefined): Promise<TagChangeResult | undefined> {
+    planTagChange(id, [], change); // the tags given, checked before anything is read
+    return this.db.transaction(async (tx) => {
+      const before = await this.lockedJob(tx, id);
+      if (!before) return undefined;
+      const { tags, added, removed } = planTagChange(id, before.tags, change);
+      if (added.length === 0 && removed.length === 0) return { job: before, added, removed, events: [] };
+      // At most MAX_TAG_CHANGES_PER_JOB changes (history rows) per job; counting stops there. The
+      // job's row is locked: two changes of it can't both see room for one.
+      const changes = (
+        await tx.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM (SELECT 1 FROM ${this.t.events} e JOIN ${this.t.jobs} j ON j.id = e.job_id AND j.tenant_id = $2 WHERE e.job_id = $1 AND e.type = 'tags_changed' LIMIT $3) c`,
+          [id, this.tenantId, MAX_TAG_CHANGES_PER_JOB],
+        )
+      ).rows[0]!.n;
+      if (changes >= MAX_TAG_CHANGES_PER_JOB) throw tooManyTagChanges(id);
+      const row = (await tx.query(`UPDATE ${this.t.jobs} SET tags = $1 WHERE id = $2 AND tenant_id = $3 RETURNING *`, [JSON.stringify(tags), id, this.tenantId])).rows[0]!;
+      const job = toJob(row);
+      if (audit) await this.writeAudit(tx, audit);
+      const history = [{ jobId: id, type: "tags_changed", data: { added, removed }, at: now }];
+      return { job, added, removed, events: await this.recordEvents(tx, { kind: "tags", job, added, removed, at: now }, { history, checkTenant: this.tenantId }) };
     });
   }
 
@@ -3406,7 +3547,202 @@ class PostgresTenantStore implements TenantStore {
           return this.retryInTx(tx, id, now, quotas, RETRYABLE_STATES, given, audit);
         });
       } catch (err) {
-        if (!isKeyTaken(err) || attempt >= 3) throw err;
+        // Refusals are RetryConflicts inside (a bulk retry counts them): callers see the plain ConflictError.
+        if (!isKeyTaken(err) || attempt >= 3) throw asConflict(err);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Bulk actions (TenantStore.previewBulk, bulkCandidates, applyBulk; docs/tags.md)
+
+  async previewBulk(action: BulkAction | null, filter: BulkFilter, opts: { cap: number; sample: number }): Promise<BulkPreview> {
+    const f = checkJobFilter(filter);
+    const { cap, sample } = checkPreview(opts);
+    const states = action === null ? null : bulkStates(action, f.state);
+    const ids = await this.matching(f, states, cap + 1, "id");
+    return { count: Math.min(ids.length, cap), more: ids.length > cap, sample: sample > 0 ? (await this.matching(f, states, sample, "*")).map(toJob) : [] };
+  }
+
+  async bulkCandidates(action: BulkAction, filter: BulkFilter, cursor: string | undefined, limit: number): Promise<BulkCandidates> {
+    const f = checkJobFilter({ ...filter, cursor });
+    const n = checkBulkLimit(limit, "limit");
+    const rows = await this.matching(f, bulkStates(action, f.state), n + 1, "*");
+    return { jobs: rows.slice(0, n).map(toJob), more: rows.length > n };
+  }
+
+  /**
+   * In one transaction. Every lock the batch can need is taken up front, in the order every
+   * transaction takes its locks, before anything is changed: the tenant's row (a retry, with a job
+   * quota: see quotaLock), then job rows in id order (lockBulkRows: which is parents before
+   * children), then unique keys (a retry: in the order inserts take theirs), then flows (in flow
+   * id order, as recordFlowOutcomes). A batch then takes no lock another transaction can hold
+   * against it: two batches, or a batch and a single action, wait for each other but never in a
+   * cycle (bulk-lock-order.test.ts; they deadlocked when each job's locks were taken as it was
+   * decided). Each candidate is then decided on its row as swept (locked, so only this batch can
+   * change it), read again only if an earlier one of the batch changed it (as its dependent).
+   */
+  async applyBulk(p: ApplyBulkParams): Promise<BulkApplyResult> {
+    const f = checkJobFilter(p.filter);
+    const cap = checkBulkLimit(p.cap, "cap");
+    // Timed from here: lock waits, and a transaction run again after a deadlock, count (conveyor_bulk_apply_seconds).
+    const started = performance.now();
+    try {
+      return await this.applyBulkTx(p, f, cap, started);
+    } catch (err) {
+      // Rolled back, its samples with it: the failure is counted on its own, if it can be.
+      await this.db.transaction((tx) => this.log.addMetricSamples(tx, bulkMetrics(this.tenantId, p.action, undefined, started))).catch(() => undefined);
+      throw err;
+    }
+  }
+
+  private applyBulkTx(p: ApplyBulkParams, f: CheckedJobFilter, cap: number, started: number): Promise<BulkApplyResult> {
+    return this.db.transaction(async (tx) => {
+      const quotas = await this.quotaLock(tx, p.action === "retry" ? ["maxUnfinishedJobs"] : []);
+      const ids = [...new Set(p.candidates.map((c) => c.id))].sort();
+      const swept = await this.lockBulkRows(tx, p.action, ids);
+      if (p.action === "retry") {
+        const keys = swept.filter((j) => j.uniqueKey !== null && FAILED_STATES.includes(j.state)).map((j) => [j.queue, j.uniqueKey!] as const);
+        for (const [queue, key] of [...new Map(keys.map((k) => [JSON.stringify(k), k])).values()].sort((x, y) => (JSON.stringify(x) < JSON.stringify(y) ? -1 : 1))) {
+          await this.lockKey(tx, queue, key);
+        }
+      }
+      for (const flowId of [...new Set(swept.map((j) => j.flowId).filter((x): x is string => x !== null))].sort()) await this.lockFlow(tx, flowId);
+      const out = { changed: 0, dependents: 0, skipped: noSkips(), processed: 0, stoppedBy: null as BulkApplyResult["stoppedBy"], events: [] as RecordedEvent[] };
+      // Deleting a job made within the window would make room under an enqueue rate quota.
+      const rateWindow = p.action === "delete" && quotas.maxEnqueuePerMinute !== null;
+      // The rows as they are now, locked: only this batch can change them until it commits.
+      const current = new Map(swept.map((j) => [j.id, j]));
+      /** Jobs this batch changed (candidates and their dependents): read again before they are decided. */
+      const changedHere = new Set<string>();
+      for (const matched of p.candidates) {
+        if (out.changed + out.dependents >= cap) {
+          out.stoppedBy = "cap";
+          break;
+        }
+        const job = changedHere.has(matched.id) ? await this.lockedJob(tx, matched.id) : current.get(matched.id);
+        if (!job || !unchangedSince(matched, job) || !matchesFilter(job, f) || !BULK_ACTION_STATES[p.action].includes(job.state)) {
+          out.skipped.changed++;
+          out.processed++;
+          continue;
+        }
+        // A retry can fail on its own (a refusal, the quota): under a savepoint, it is undone
+        // alone. A cancel or a delete can't: anything that fails it fails the whole batch.
+        const part = p.action === "retry";
+        if (part) await beginPart(tx);
+        try {
+          const res = await this.bulkOne(tx, p.action, job, quotas, p.now, rateWindow);
+          if (part) await endPart(tx);
+          if ("skip" in res) out.skipped[res.skip]++;
+          else {
+            out.changed++;
+            out.dependents += res.dependents.length;
+            out.events.push(...res.events);
+            changedHere.add(job.id);
+            for (const d of res.dependents) changedHere.add(d.job.id);
+          }
+          out.processed++;
+        } catch (err) {
+          if (!part) throw err;
+          await undoPart(tx);
+          // A key taken by an insert between the holder check and the update: refused, as retryJob's next attempt would.
+          const keyTaken = sqlState(err) === "23505" && (err as { constraint?: string }).constraint === UNIQUE_INDEX;
+          if (err instanceof RetryConflict || keyTaken) {
+            out.skipped[keyTaken ? "unique_key" : (err as RetryConflict).reason]++;
+            out.processed++;
+          } else if (err instanceof QuotaExceededError) {
+            // Undone; the next retries would go past it too. Left for a later call.
+            out.stoppedBy = "quota";
+            break;
+          } else throw err;
+        }
+      }
+      const more = out.processed < p.candidates.length || p.moreMatched;
+      await this.writeAudit(tx, bulkAudit(p.audit, out, more));
+      // Its metrics commit with it: a batch is counted once, when it is done. Their rows are the
+      // last locks it takes (in key order, addMetricSamples), so they can't close a cycle.
+      await this.log.addMetricSamples(tx, bulkMetrics(this.tenantId, p.action, { ...out, more }, started));
+      return { ...out, more };
+    });
+  }
+
+  /**
+   * Lock, in one statement and in id order, every job row a bulk batch may lock, and return them:
+   * - cancel: the candidates, and every job its cascade may lock (settleDependents locks each
+   *   child of a job it cancels, and goes on through the blocked ones it cancels);
+   * - retry: the candidates, the dependents it may bring back (cancelled because of one,
+   *   transitively: reviveDependents), and the candidates' dependencies (retryOne's parents);
+   * - delete: the candidates.
+   * Jobs the cascade won't touch may be among them (a blocked child that is released, say): more
+   * locked than needed, never less. No job can join a cascade meanwhile: a dependent is added, or
+   * brought back, only under a lock on its dependency, which this holds.
+   */
+  private async lockBulkRows(tx: Queryable, action: BulkAction, ids: string[]): Promise<Job[]> {
+    if (ids.length === 0) return [];
+    if (action === "cancel") {
+      return (
+        await tx.query(
+          `WITH RECURSIVE down(id, spreads) AS (
+             SELECT id, true FROM ${this.t.jobs} WHERE id = ANY($1::text[]) AND tenant_id = $2
+             UNION
+             SELECT c.id, c.state = 'blocked' FROM down JOIN ${this.t.deps} d ON d.parent_id = down.id AND d.tenant_id = $2
+               JOIN ${this.t.jobs} c ON c.id = d.child_id AND c.tenant_id = $2
+              WHERE down.spreads)
+           SELECT j.* FROM ${this.t.jobs} j WHERE j.tenant_id = $2 AND j.id IN (SELECT id FROM down) ORDER BY j.id FOR UPDATE OF j`,
+          [ids, this.tenantId],
+        )
+      ).rows.map(toJob);
+    }
+    if (action === "retry") {
+      return (
+        await tx.query(
+          `WITH RECURSIVE down(id) AS (
+             SELECT id FROM ${this.t.jobs} WHERE id = ANY($1::text[]) AND tenant_id = $2
+             UNION
+             SELECT c.id FROM down JOIN ${this.t.jobs} c ON c.terminated_by = down.id AND c.tenant_id = $2 AND c.state = 'cancelled')
+           SELECT j.* FROM ${this.t.jobs} j
+            WHERE j.tenant_id = $2
+              AND (j.id IN (SELECT id FROM down) OR j.id IN (SELECT d.parent_id FROM ${this.t.deps} d WHERE d.child_id = ANY($1::text[]) AND d.tenant_id = $2))
+            ORDER BY j.id FOR UPDATE OF j`,
+          [ids, this.tenantId],
+        )
+      ).rows.map(toJob);
+    }
+    return (await tx.query(`SELECT * FROM ${this.t.jobs} WHERE id = ANY($1::text[]) AND tenant_id = $2 ORDER BY id FOR UPDATE`, [ids, this.tenantId])).rows.map(toJob);
+  }
+
+  /** One job of a bulk action, locked and unchanged since matched, in the call's transaction (a retry under a savepoint). */
+  private async bulkOne(
+    tx: Queryable,
+    action: BulkAction,
+    job: Job,
+    quotas: TenantQuotas,
+    now: number,
+    rateWindow: boolean,
+  ): Promise<{ skip: BulkSkipReason } | { dependents: JobTransition[]; events: RecordedEvent[] }> {
+    switch (action) {
+      case "cancel":
+        return this.cancelLocked(tx, job, now);
+      case "retry":
+        // As a single retry (its parents and the job are locked already: this takes no new lock). Refusals are
+        // RetryConflicts, which the call counts; going past the job quota throws, and the savepoint undoes it.
+        return (await this.retryInTx(tx, job.id, now, quotas, BULK_ACTION_STATES.retry)) ?? { skip: "changed" };
+      case "delete": {
+        if (rateWindow && job.createdAt > now - ENQUEUE_RATE_WINDOW_MS) return { skip: "rate_window" };
+        // As retention: a job an unfinished job depends on is kept for it (the job is locked, so
+        // no other reason leaves it). A dependent being inserted or revived locks its
+        // dependencies first, so it waits for this lock. Its history and its own edges go with it
+        // (ON DELETE CASCADE); edges to it stay, as after retention.
+        const deleted = (
+          await tx.query(
+            `DELETE FROM ${this.t.jobs} j WHERE j.id = $1 AND j.tenant_id = $2
+                AND NOT EXISTS (SELECT 1 FROM ${this.t.deps} d JOIN ${this.t.jobs} c ON c.id = d.child_id AND c.tenant_id = d.tenant_id
+                                 WHERE d.parent_id = j.id AND d.tenant_id = $2 AND c.state IN (${UNFINISHED_SQL}))
+             RETURNING j.id`,
+            [job.id, this.tenantId],
+          )
+        ).rowCount;
+        return deleted === 1 ? { dependents: [], events: [] } : { skip: "dependents" };
       }
     }
   }
@@ -3443,13 +3779,13 @@ class PostgresTenantStore implements TenantStore {
     const deadline = retryDeadline(before, given, now);
     // A job never runs without a dependency it was created with.
     const missing = parents.filter((p) => p.state === null).map((p) => p.id);
-    if (missing.length > 0) throw new ConflictError(retryMissingDependencies(id, missing));
+    if (missing.length > 0) throw new RetryConflict("dependency", retryMissingDependencies(id, missing));
     const failed = parents.find((p) => p.onFailure === "fail" && FAILED_STATES.includes(p.state!));
-    if (failed) throw new ConflictError(retryFailedDependency(failed));
+    if (failed) throw new RetryConflict("dependency", retryFailedDependency(failed));
     // Coming back would make it unfinished again: not while another unfinished job has its key.
     if (before.uniqueKey !== null) await this.lockKey(tx, before.queue, before.uniqueKey);
     const holder = before.uniqueKey === null ? undefined : await this.holderOfKey(tx, before.queue, before.uniqueKey);
-    if (holder) throw new ConflictError(retryKeyHeld(id, holder.id, before.uniqueKey!));
+    if (holder) throw new RetryConflict("unique_key", retryKeyHeld(id, holder.id, before.uniqueKey!));
     const state: JobState = parents.some((p) => UNFINISHED_STATES.includes(p.state!)) ? "blocked" : "waiting";
     const row = (
       await tx.query(
@@ -4514,12 +4850,26 @@ class PostgresTenantStore implements TenantStore {
 
   async insertWebhook(w: Unscoped<Webhook>, audit?: AuditInput): Promise<void> {
     checkOwnTenant(w, this.tenantId, `webhook ${w.id}`);
+    checkStorableTagFilter(w);
     await this.db.transaction(async (tx) => {
       const quotas = await this.quotaLock(tx, ["maxWebhooks"]);
       await tx.query(
-        `INSERT INTO ${this.t.webhooks} (id, url, secret, events, queues, enabled, created_at, previous_secret, previous_secret_expires_at, tenant_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-        [w.id, w.url, w.secret, JSON.stringify(w.events), JSON.stringify(w.queues), w.enabled, w.createdAt, w.previousSecret ?? null, w.previousSecretExpiresAt ?? null, this.tenantId],
+        `INSERT INTO ${this.t.webhooks} (id, url, secret, events, queues, tags, tag_match, enabled, created_at, previous_secret, previous_secret_expires_at, tenant_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+        [
+          w.id,
+          w.url,
+          w.secret,
+          JSON.stringify(w.events),
+          JSON.stringify(w.queues),
+          JSON.stringify(w.tags ?? []),
+          w.tagMatch ?? "all",
+          w.enabled,
+          w.createdAt,
+          w.previousSecret ?? null,
+          w.previousSecretExpiresAt ?? null,
+          this.tenantId,
+        ],
       );
       await this.enforce(tx, quotas, ["maxWebhooks"], w.createdAt);
       // Its cursor, after the last position given: it is sent only what happens from now on.
@@ -4820,6 +5170,7 @@ class PostgresTenantStore implements TenantStore {
 
   async insertSchedule(s: Unscoped<Schedule>, audit?: AuditInput): Promise<void> {
     checkStorableScheduleKey(s.concurrencyKey);
+    checkTagList(s.tags, `schedule ${s.id}`);
     await this.db.transaction(async (tx) => {
       const quotas = await this.quotaLock(tx, ["maxSchedules"]);
       try {
@@ -4847,22 +5198,23 @@ class PostgresTenantStore implements TenantStore {
   private async insertScheduleRow(q: Queryable, s: Unscoped<Schedule>): Promise<void> {
     checkOwnTenant(s, this.tenantId, `schedule ${s.id}`);
     await q.query(
-      `INSERT INTO ${this.t.schedules} (id, name, queue, job_name, payload, cron, timezone, enabled, overlap, next_run_at, last_run_at, last_job_id, created_at, updated_at, tenant_id, concurrency_key)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
-      [s.id, s.name, s.queue, s.jobName, JSON.stringify(s.payload ?? null), s.cron, s.timezone, s.enabled, s.overlap, s.nextRunAt, s.lastRunAt, s.lastJobId, s.createdAt, s.updatedAt, this.tenantId, s.concurrencyKey ?? null],
+      `INSERT INTO ${this.t.schedules} (id, name, queue, job_name, payload, cron, timezone, enabled, overlap, next_run_at, last_run_at, last_job_id, created_at, updated_at, tenant_id, concurrency_key, tags)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+      [s.id, s.name, s.queue, s.jobName, JSON.stringify(s.payload ?? null), s.cron, s.timezone, s.enabled, s.overlap, s.nextRunAt, s.lastRunAt, s.lastJobId, s.createdAt, s.updatedAt, this.tenantId, s.concurrencyKey ?? null, JSON.stringify(s.tags ?? [])],
     );
   }
 
   /** Only the given columns, in one UPDATE, so an edit and a tick never undo each other. */
   async updateSchedule(id: string, patch: SchedulePatch, audit?: AuditInput): Promise<boolean> {
     checkStorableScheduleKey(patch.concurrencyKey);
+    if (patch.tags !== undefined) checkTagList(patch.tags, `schedule ${id}`);
     const sets: string[] = [];
     const params: unknown[] = [];
     for (const [key, value] of Object.entries(patch) as [keyof SchedulePatch, unknown][]) {
       if (value === undefined) continue;
       const column = SCHEDULE_COLUMNS[key];
       if (!column) throw new Error(`schedule has no column for ${String(key)}`);
-      params.push(key === "payload" ? JSON.stringify(value ?? null) : key === "enabled" ? Boolean(value) : value);
+      params.push(key === "payload" ? JSON.stringify(value ?? null) : key === "enabled" ? Boolean(value) : key === "tags" ? JSON.stringify(value ?? []) : value);
       sets.push(`${column} = $${params.length}`);
     }
     if (sets.length === 0) return (await this.getSchedule(id)) !== undefined;

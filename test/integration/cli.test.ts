@@ -357,15 +357,95 @@ describe("jobs, job, cancel, retry", () => {
     const table = await cli("jobs");
     expect(table.code).toBe(0);
     const lines = table.stdout.trimEnd().split("\n");
-    expect(lines[0]).toMatch(/^ID\s+QUEUE\s+NAME\s+STATE\s+ATTEMPTS\s+RUNAT\s+LASTERROR$/);
+    expect(lines[0]).toMatch(/^ID\s+QUEUE\s+NAME\s+STATE\s+ATTEMPTS\s+RUNAT\s+TAGS\s+LASTERROR$/);
     expect(lines).toHaveLength(3);
-    expect(lines[1]).toMatch(/\bb\s+y\s+waiting\s+0\s+\d{4}-\d\d-\d\dT[\d:.]+Z\s+-$/);
+    expect(lines[1]).toMatch(/\bb\s+y\s+waiting\s+0\s+\d{4}-\d\d-\d\dT[\d:.]+Z\s+-\s+-$/);
 
     const json = JSON.parse((await cli("jobs", "--json", "--queue", "a")).stdout);
     expect(json.items.map((j: { queue: string }) => j.queue)).toEqual(["a"]);
     expect(JSON.parse((await cli("jobs", "--json", "--limit", "1")).stdout).items).toHaveLength(1);
     expect(JSON.parse((await cli("jobs", "--json", "--state", "dead")).stdout).items).toEqual([]);
     expect((await cli("jobs", "--queue", "none")).stdout).toBe("(none)\n");
+  });
+
+  it("enqueue --tags tags a job; jobs shows tags and filters by them (--tags, --tag-match) and by time, paging with --cursor", async () => {
+    const made: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const res = await cli("enqueue", "q", "x", "--tags", i % 2 ? "customer:1,vip" : "customer:1", "--json");
+      expect(res.code).toBe(0);
+      made.push(JSON.parse(res.stdout).id);
+    }
+    // Split as the HTTP API splits ?tags=: nothing trimmed, so a space is part of a tag (and refused).
+    expect(await cli("enqueue", "q", "x", "--tags", "customer:1, vip")).toMatchObject({ code: 1, stderr: 'error: invalid tag " vip": use A-Z a-z 0-9 _ . : -, starting with a letter or digit\n' });
+    expect(JSON.parse((await cli("job", made[1]!, "--json")).stdout).job.tags).toEqual(["customer:1", "vip"]);
+    await cli("enqueue", "q", "plain");
+    const table = (await cli("jobs", "--tags", "vip")).stdout.trimEnd().split("\n");
+    expect(table).toHaveLength(3);
+    expect(table[1]).toMatch(/\bcustomer:1,vip\s+-$/);
+    const list = async (...args: string[]) => JSON.parse((await cli("jobs", "--json", ...args)).stdout) as { items: Job[]; nextCursor: string | null };
+    expect((await list("--tags", "customer:1,vip")).items.map((j) => j.id)).toEqual([made[3], made[1]]);
+    expect((await list("--tags", "vip,nosuch", "--tag-match", "any")).items.map((j) => j.id)).toEqual([made[3], made[1]]);
+    expect((await list("--created-from", "2000-01-01T00:00:00Z", "--created-before", "2001-01-01T00:00:00Z")).items).toEqual([]);
+    expect((await list("--created-from", "2000-01-01T00:00:00Z")).items).toHaveLength(6);
+    // Paging: the nextCursor of one page is the --cursor of the next.
+    const seen: string[] = [];
+    let page = await list("--tags", "customer:1", "--limit", "2");
+    seen.push(...page.items.map((j) => j.id));
+    while (page.nextCursor) {
+      page = await list("--tags", "customer:1", "--limit", "2", "--cursor", page.nextCursor);
+      seen.push(...page.items.map((j) => j.id));
+    }
+    expect(seen).toEqual([...made].reverse());
+  });
+
+  it("bulk preview counts and shows what a filter matches; bulk cancel|retry|delete acts on one batch, and says how to go on", async () => {
+    for (let i = 0; i < 5; i++) await cli("enqueue", "q", "x", "--tags", "campaign:1");
+    await cli("enqueue", "q", "other");
+    const preview = await cli("bulk", "preview", "--tags", "campaign:1", "--action", "cancel", "--sample", "2");
+    expect(preview.code).toBe(0);
+    const lines = preview.stdout.trimEnd().split("\n");
+    expect(lines[0]).toBe("5 jobs match");
+    expect(lines[1]).toMatch(/^ID\s+QUEUE\s+NAME\s+STATE\s+CREATEDAT\s+TAGS$/);
+    expect(lines).toHaveLength(4);
+    expect(JSON.parse((await cli("bulk", "preview", "--job", "other", "--json")).stdout)).toMatchObject({ count: 1, more: false, cap: 10000 });
+    const first = await cli("bulk", "cancel", "--tags", "campaign:1", "--limit", "3");
+    expect(first.code).toBe(0);
+    const cursor = /--cursor (\S+)/.exec(first.stdout)?.[1];
+    expect(first.stdout).toBe(`cancel: 3 changed, 0 skipped\nmore may match: run it again with --cursor ${cursor}\n`);
+    expect(await cli("bulk", "cancel", "--tags", "campaign:1", "--limit", "3", "--cursor", cursor!)).toMatchObject({ code: 0, stdout: "cancel: 2 changed, 0 skipped\n" });
+    const retried = JSON.parse((await cli("bulk", "retry", "--tags", "campaign:1", "--json")).stdout);
+    expect(retried).toMatchObject({ action: "retry", changed: 5, more: false });
+    await cli("bulk", "cancel", "--tags", "campaign:1");
+    expect(await cli("bulk", "delete", "--tags", "campaign:1", "--state", "cancelled")).toMatchObject({ code: 0, stdout: "delete: 5 changed, 0 skipped\n" });
+    expect(JSON.parse((await cli("jobs", "--json")).stdout).items.map((j: Job) => j.name)).toEqual(["other"]);
+    // The audit log names the CLI.
+    const audit = (JSON.parse((await cli("audit", "--json")).stdout) as { action: string; actor: string; details: { changed: number } }[]).filter((e) => e.action.startsWith("jobs.bulk_"));
+    expect(audit.map((e) => [e.action, e.actor, e.details.changed])).toEqual([
+      ["jobs.bulk_delete", "cli", 5],
+      ["jobs.bulk_cancel", "cli", 5],
+      ["jobs.bulk_retry", "cli", 5],
+      ["jobs.bulk_cancel", "cli", 2],
+      ["jobs.bulk_cancel", "cli", 3],
+    ]);
+  });
+
+  it("bulk refuses no filter without --all, and bad input, with a clear error", async () => {
+    await cli("enqueue", "q", "x");
+    expect(await cli("bulk", "cancel")).toMatchObject({ code: 1, stderr: expect.stringContaining("a bulk action needs a filter") });
+    expect(await cli("bulk", "archive", "--queue", "q")).toMatchObject({ code: 1, stderr: expect.stringContaining('bulk takes preview, cancel, retry, delete; got "archive"') });
+    expect(await cli("bulk", "preview", "--action", "archive")).toMatchObject({ code: 1, stderr: expect.stringContaining('--action must be one of cancel, retry, delete; got "archive"') });
+    expect(await cli("bulk", "cancel", "--queue", "q", "--limit", "501")).toMatchObject({ code: 1, stderr: "error: limit must be a whole number from 1 to 500\n" });
+    expect(await cli("bulk", "cancel", "--state", "sleeping")).toMatchObject({ code: 1, stderr: expect.stringContaining("--state must be one of") });
+    expect(JSON.parse((await cli("jobs", "--json")).stdout).items[0].state).toBe("waiting");
+    expect(await cli("bulk", "cancel", "--all")).toMatchObject({ code: 0, stdout: "cancel: 1 changed, 0 skipped\n" });
+  });
+
+  it("refuses bad tags and filters with a clear error", async () => {
+    expect(await cli("enqueue", "q", "x", "--tags", "bad tag")).toMatchObject({ code: 1, stderr: expect.stringContaining('invalid tag "bad tag"') });
+    expect(await cli("jobs", "--tag-match", "some", "--tags", "a")).toMatchObject({ code: 1, stderr: expect.stringContaining('--tag-match must be all or any; got "some"') });
+    expect(await cli("jobs", "--created-from", "yesterday")).toMatchObject({ code: 1, stderr: "error: --created-from must be an ISO-8601 timestamp\n" });
+    expect(await cli("jobs", "--tags", "a,b,c,d,e,f")).toMatchObject({ code: 1, stderr: "error: a tag filter can name at most 5 tags\n" });
+    expect(JSON.parse((await cli("jobs", "--json")).stdout).items).toEqual([]);
   });
 
   // Regression (was KB-26): an unknown --state went straight to the query, so a typo such as
@@ -479,7 +559,7 @@ describe("queues", () => {
         id: "dead-1", queue: "q", name: "x", payload: null, state: "dead", priority: 0, attempts: 3, maxAttempts: 3, backoff: null,
         timeoutMs: 0, runAt: 0, expiresAt: null, expireAfterMs: null, createdAt: 0, updatedAt: 0, startedAt: 0, finishedAt: 1, workerId: null, leaseToken: null,
         leaseExpiresAt: null, progress: 0, result: null, lastError: "boom", uniqueKey: null, concurrencyKey: null, scheduleId: null,
-        flowId: null, flowKey: null, terminatedBy: null, traceparent: null, batchId: null,
+        flowId: null, flowKey: null, terminatedBy: null, traceparent: null, batchId: null, tags: [],
       });
     });
     const list = await cli("dlq", "q");
@@ -491,6 +571,15 @@ describe("queues", () => {
 });
 
 describe("schedules", () => {
+  it("schedule-add --tags gives every job of the schedule those tags", async () => {
+    const add = await cli("schedule-add", "nightly", "--queue", "q", "--job", "report", "--cron", "0 3 * * *", "--tags", "nightly,report", "--json");
+    expect(add.code).toBe(0);
+    expect(JSON.parse(add.stdout).tags).toEqual(["nightly", "report"]);
+    const [s] = await withStore((st) => st.listSchedules());
+    expect(s?.tags).toEqual(["nightly", "report"]);
+    expect(await cli("schedule-add", "bad", "--queue", "q", "--job", "report", "--cron", "0 3 * * *", "--tags", "no good")).toMatchObject({ code: 1, stderr: expect.stringContaining('invalid tag "no good"') });
+  });
+
   it("adds, lists and removes schedules", async () => {
     const add = await cli("schedule-add", "nightly", "--queue", "q", "--job", "report", "--cron", "0 3 * * *", "--tz", "Europe/London", "--payload", '{"a":1}', "--skip-overlap");
     expect(add.code).toBe(0);
@@ -723,7 +812,7 @@ function makeCliJob(id: string, state: "completed" | "dead"): Job {
     tenantId: DEFAULT_TENANT, id, queue: "q", name: "x", payload: null, state, priority: 0, attempts: 1, maxAttempts: 1, backoff: null,
     timeoutMs: 0, runAt: 0, expiresAt: null, expireAfterMs: null, createdAt: 0, updatedAt: 0, startedAt: 0, finishedAt: 1, workerId: null, leaseToken: null,
     leaseExpiresAt: null, progress: 0, result: null, lastError: null, uniqueKey: null, concurrencyKey: null, scheduleId: null,
-    flowId: null, flowKey: null, terminatedBy: null, traceparent: null, batchId: null,
+    flowId: null, flowKey: null, terminatedBy: null, traceparent: null, batchId: null, tags: [],
   };
 }
 

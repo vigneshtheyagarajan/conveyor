@@ -227,6 +227,8 @@ describe("two connections, one database file", { timeout: 120_000 }, () => {
         secret: "s",
         events: ["flow.completed", "flow.failed"],
         queues: [],
+        tags: [],
+        tagMatch: "all",
         enabled: true,
         createdAt: Date.now(),
         previousSecret: null,

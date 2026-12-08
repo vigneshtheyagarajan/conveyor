@@ -64,12 +64,13 @@ async function seed(store: Store, tenant: TenantId, p: "a" | "b"): Promise<void>
   const job = (over: Parameters<typeof makeJob>[0]) => makeJob({ tenantId: tenant, ...over });
   await v.updateQueue("emails", { concurrency: 5 }, T);
   await v.updateQueue("audited", { paused: true }, T, audit("queue.pause", "audited"));
-  const parent = job({ id: `${p}-parent`, queue: "emails", uniqueKey: "k", priority: p === "a" ? 100 : 0, runAt: T + older, createdAt: T + older });
+  // The same tags in both tenants: a tag filter must find only the tenant's own.
+  const parent = job({ id: `${p}-parent`, queue: "emails", uniqueKey: "k", priority: p === "a" ? 100 : 0, runAt: T + older, createdAt: T + older, tags: ["customer:1", "campaign:spring"] });
   await v.insertJobs([parent], [{ jobId: parent.id, type: "enqueued", data: null, at: T }]);
   await v.insertJobs([job({ id: `${p}-child`, queue: "emails", state: "blocked" })], [], [{ childId: `${p}-child`, parentId: parent.id, onFailure: "fail" }]);
-  await v.insertJob(job({ id: `${p}-only`, queue: "emails", uniqueKey: `only-${p}`, priority: p === "a" ? 100 : 0, runAt: T + older }));
+  await v.insertJob(job({ id: `${p}-only`, queue: "emails", uniqueKey: `only-${p}`, priority: p === "a" ? 100 : 0, runAt: T + older, tags: ["customer:1"] }));
   await v.insertJob(job({ id: `${p}-active`, queue: "work", state: "active", leaseToken: `${p}-lease`, leaseExpiresAt: T + 1000, attempts: 1, workerId: "w", startedAt: T }));
-  await v.insertJob(job({ id: `${p}-dead`, queue: "work", state: "dead", attempts: 3, maxAttempts: 3, finishedAt: T, lastError: "boom" }));
+  await v.insertJob(job({ id: `${p}-dead`, queue: "work", state: "dead", attempts: 3, maxAttempts: 3, finishedAt: T, lastError: "boom", tags: ["campaign:spring"] }));
   await v.insertJob(job({ id: `${p}-delayed`, queue: "work", state: "delayed", runAt: T + 60_000 }));
   // A group of the same name in both tenants, in a queue of its own.
   await v.insertJob(job({ id: `${p}-grouped`, queue: "grouped", group: "acme" }));
@@ -143,7 +144,15 @@ const CASES: Record<MethodName, (b: TenantStore) => Promise<unknown>> = {
   listDependencies: (b) => b.listDependencies("a-child"),
   listDependencyJobs: (b) => b.listDependencyJobs("a-child"),
   listDependentJobs: (b) => b.listDependentJobs("a-parent", {}),
-  listJobs: (b) => b.listJobs({ limit: 500 }),
+  // Every filter, with tags both tenants use, and A's ids as cursors.
+  listJobs: async (b) => [
+    await b.listJobs({ limit: 500 }),
+    await b.listJobs({ tags: ["customer:1"], limit: 500 }),
+    await b.listJobs({ tags: ["customer:1", "campaign:spring"], limit: 500 }),
+    await b.listJobs({ tags: ["campaign:spring", "customer:1"], tagMatch: "any", limit: 500 }),
+    await b.listJobs({ tags: ["customer:1"], tagMatch: "any", cursor: "a-parent", limit: 1 }),
+    await b.listJobs({ tags: ["campaign:spring"], state: "dead", createdFrom: 0, cursor: "c", limit: 500 }),
+  ],
   countJobs: (b) => b.countJobs("emails"),
   listGroups: (b) => b.listGroups("grouped", { now: T + 5 }),
   countActive: (b) => b.countActive("work"),
@@ -183,6 +192,25 @@ const CASES: Record<MethodName, (b: TenantStore) => Promise<unknown>> = {
   expireOverdue: (b) => b.expireOverdue(T + 5, 1),
   // both tenants have an overdue job in "work": B counts its own only
   countOverdue: (b) => b.countOverdue(T + 5),
+  // bulk actions: A's tags in the filter, A's jobs as candidates (B reads and changes nothing of A's)
+  previewBulk: (b) => b.previewBulk("cancel", { tags: ["customer:1"] }, { cap: 100, sample: 10 }),
+  bulkCandidates: async (b) => (await b.bulkCandidates("cancel", { tags: ["customer:1", "campaign:spring"], tagMatch: "any" }, undefined, 100)).jobs.map((j) => j.id),
+  applyBulk: async (b) => {
+    const aJob = makeJob({ tenantId: B, id: "a-parent", queue: "emails", uniqueKey: "k", tags: ["customer:1", "campaign:spring"] });
+    const { events: _events, ...res } = await b.applyBulk({
+      action: "cancel",
+      filter: { tags: ["customer:1"] },
+      candidates: [aJob, makeJob({ tenantId: B, id: "a-dead", state: "dead" })],
+      moreMatched: false,
+      cap: 100,
+      now: T + 5,
+      audit: audit("jobs.bulk_cancel", "bulk-1"),
+    });
+    return res;
+  },
+  // tags of A's job (A's tags, and a new one)
+  addJobTags: (b) => b.addJobTags("a-parent", ["stolen"], T + 5, audit("job.tag", "a-parent")),
+  removeJobTags: (b) => b.removeJobTags("a-parent", ["customer:1"], T + 5, audit("job.untag", "a-parent")),
   // flow verdicts
   getFlowOutcome: (b) => b.getFlowOutcome("a-vflow"),
   // batches (A's is open, with a job)
@@ -281,7 +309,11 @@ const CASES: Record<MethodName, (b: TenantStore) => Promise<unknown>> = {
 /** Every row of `tenant`, as stored; history and deliveries through their job and webhook. */
 async function snapshot(store: Store, tenant: TenantId) {
   const out: Record<string, unknown> = {};
-  for (const table of TENANT_TABLES.filter((t) => t !== "events")) out[table] = await raw(store, `SELECT * FROM {${table}} WHERE tenant_id = '${tenant}' ORDER BY 1, 2`);
+  for (const table of TENANT_TABLES.filter((t) => t !== "events")) {
+    // A bulk call's apply time differs from run to run: of its histogram, only the count is compared.
+    const timed = table === "metric_samples" ? " AND NOT (name = 'conveyor_bulk_apply_seconds' AND le <> 'count')" : "";
+    out[table] = await raw(store, `SELECT * FROM {${table}} WHERE tenant_id = '${tenant}'${timed} ORDER BY 1, 2`);
+  }
   // The log's ids, uids and positions depend on what else was written: compared by content, in order.
   out.events = await raw(store, `SELECT type, job_id, queue, flow_id, order_key, data, at, traceparent, tenant_id FROM {events} WHERE tenant_id = '${tenant}' ORDER BY id`);
   // Audit ids, like history ids, depend on what else was written.
@@ -380,6 +412,97 @@ export function describeTenantContract(spec: StoreSpec): void {
           expect(foreign.b).toEqual(missing.b);
         });
       }
+    });
+
+    it("tag filters find only the tenant's own jobs, in every mode and on every page, with the same tags in both", async () => {
+      const { a, b } = await twoTenants();
+      const mine = new Map<TenantId, string[]>([[A, []], [B, []]]);
+      // Interleaved, so the two tenants' ids alternate.
+      for (let i = 0; i < 6; i++) {
+        for (const c of [a, b]) {
+          const job = await c.enqueue({ queue: "q", name: "x", tags: ["customer:1", i % 2 ? "vip" : "std"] });
+          mine.get(c.tenant)!.push(job.id);
+        }
+      }
+      const filters = [{ tags: ["customer:1"] }, { tags: ["customer:1", "vip"] }, { tags: ["vip", "std"], tagMatch: "any" as const }];
+      for (const c of [a, b]) {
+        for (const filter of filters) {
+          const seen: string[] = [];
+          let cursor: string | undefined;
+          do {
+            const page = await c.listJobs({ ...filter, cursor, limit: 2 });
+            expect(page.items.every((j) => j.tenantId === c.tenant)).toBe(true);
+            seen.push(...page.items.map((j) => j.id));
+            cursor = page.nextCursor ?? undefined;
+          } while (cursor);
+          const expected = filter.tags.length === 2 && filter.tagMatch !== "any" ? mine.get(c.tenant)!.filter((_, i) => i % 2) : mine.get(c.tenant)!;
+          expect(seen).toEqual([...expected].reverse());
+        }
+      }
+      // A's cursor is only a position: B gets its own jobs below it.
+      const aPage = await a.listJobs({ tags: ["customer:1"], limit: 2 });
+      const below = await b.listJobs({ tags: ["customer:1"], cursor: aPage.nextCursor! });
+      expect(below.items.map((j) => j.id)).toEqual(mine.get(B)!.filter((id) => id < aPage.nextCursor!).reverse());
+    });
+
+    it("a tenant can't change another's job's tags (not found, as for a missing job), and each tenant's schedules tag only its own jobs", async () => {
+      const { a, b, clock } = await twoTenants();
+      const ja = await a.enqueue({ queue: "q", name: "x", tags: ["customer:1"] });
+      const jb = await b.enqueue({ queue: "q", name: "x", tags: ["customer:1"] });
+      const missing = await b.addTags("no-such-job", ["x"]).then(() => "ok", (e: Error) => `${e.constructor.name}: ${e.message.replace("no-such-job", "<id>")}`);
+      for (const change of [() => b.addTags(ja.id, ["stolen"]), () => b.removeTags(ja.id, ["customer:1"])]) {
+        expect(await change().then(() => "ok", (e: Error) => `${e.constructor.name}: ${e.message.replace(ja.id, "<id>")}`)).toBe(missing);
+      }
+      expect((await a.getJob(ja.id)).tags).toEqual(["customer:1"]);
+      expect((await a.jobEvents(ja.id)).map((e) => e.type)).toEqual(["enqueued"]);
+      expect((await a.store.listAudit({})).items).toEqual([]);
+      // A's own change: A's audit log and listing; B's untouched.
+      await a.addTags(ja.id, ["vip"]);
+      expect((await a.store.listAudit({})).items.map((e) => [e.tenantId, e.action, e.targetId])).toEqual([[A, "job.tag", ja.id]]);
+      expect((await b.store.listAudit({})).items).toEqual([]);
+      expect((await b.listJobs({ tags: ["vip"] })).items).toEqual([]);
+      expect((await b.listJobs({ tags: ["customer:1"] })).items.map((j) => j.id)).toEqual([jb.id]);
+      // The same schedule, with the same tags, in each tenant.
+      for (const c of [a, b]) await new Scheduler(c).create({ name: "nightly", queue: "q", jobName: "r", cron: "* * * * *", tags: ["nightly"] });
+      clock.advance(60_000);
+      expect(await new Scheduler(a).tick()).toHaveLength(2);
+      for (const c of [a, b]) {
+        const nightly = (await c.listJobs({ tags: ["nightly"] })).items;
+        expect(nightly.map((j) => [j.tenantId, j.tags])).toEqual([[c.tenant, ["nightly"]]]);
+      }
+    });
+
+    it("bulk actions see and change only their own tenant's jobs: previews, every action, candidates from another tenant, audit entries", async () => {
+      const { a, b } = await twoTenants();
+      const mine = async (c: typeof a) => {
+        const jobs = [];
+        for (let i = 0; i < 3; i++) jobs.push(await c.enqueue({ queue: "q", name: "x", tags: ["campaign:1"] }));
+        return jobs;
+      };
+      const [aJobs, bJobs] = [await mine(a), await mine(b)];
+      const aBefore = (await a.listJobs({ limit: 500 })).items;
+      expect(await b.previewBulk({ tags: ["campaign:1"] }, { action: "cancel" })).toMatchObject({ count: 3, more: false });
+      expect((await b.previewBulk({ tags: ["campaign:1"] })).sample.every((j) => j.tenantId === B)).toBe(true);
+      expect(await b.bulk("cancel", { tags: ["campaign:1"] })).toMatchObject({ changed: 3, more: false });
+      expect(await b.bulk("retry", { tags: ["campaign:1"] })).toMatchObject({ changed: 3 });
+      expect(await b.bulk("cancel", {}, { all: true })).toMatchObject({ changed: 3 });
+      expect(await b.bulk("delete", { queue: "q" })).toMatchObject({ changed: 3 });
+      expect((await b.listJobs({})).items).toEqual([]);
+      expect((await a.listJobs({ limit: 500 })).items).toEqual(aBefore);
+      // A's jobs handed to B's store as candidates: not found there, so skipped; A's untouched.
+      const found = await a.store.bulkCandidates("cancel", { tags: ["campaign:1"] }, undefined, 10);
+      const res = await b.store.applyBulk({ action: "cancel", filter: { tags: ["campaign:1"] }, candidates: found.jobs, moreMatched: false, cap: 10, now: T, audit: audit("jobs.bulk_cancel", "sneaky") });
+      expect(res).toMatchObject({ changed: 0, skipped: { changed: 3 } });
+      expect((await a.listJobs({ limit: 500 })).items).toEqual(aBefore);
+      expect(aJobs.every((j) => !bJobs.some((k) => k.id === j.id))).toBe(true);
+      expect((await a.store.listAudit({})).items).toEqual([]);
+      expect((await b.store.listAudit({})).items.map((e) => [e.tenantId, e.action])).toEqual([
+        [B, "jobs.bulk_cancel"],
+        [B, "jobs.bulk_delete"],
+        [B, "jobs.bulk_cancel"],
+        [B, "jobs.bulk_retry"],
+        [B, "jobs.bulk_cancel"],
+      ]);
     });
 
     it("the same queue name, unique key, schedule name and flow key work independently in two tenants", async () => {

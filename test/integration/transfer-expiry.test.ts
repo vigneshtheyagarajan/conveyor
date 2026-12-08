@@ -148,7 +148,7 @@ describe.each(targets)("export and import of deadlines, into PostgreSQL ($name)"
   it("carries deadlines, expired jobs, queue defaults and audit details, per tenant; a job without a deadline as before", async () => {
     const header = JSON.parse(exported.split("\n")[0]!) as ExportHeader;
     const cols = (name: string) => header.tables.find((x) => x.name === name)!.columns;
-    expect(cols("jobs").slice(-2)).toEqual(["expire_after_ms", "concurrency_key"]);
+    expect(cols("jobs").slice(-3)).toEqual(["expire_after_ms", "concurrency_key", "tags"]);
     expect(cols("queues").at(-1)).toBe("default_expire_after_ms");
     expect(cols("audit_log").at(-1)).toBe("details");
     const target = await open();
@@ -174,7 +174,7 @@ describe.each(targets)("export and import of deadlines, into PostgreSQL ($name)"
     expect(plain).toEqual({ ...made.plain, updatedAt: plain.updatedAt });
     expect(Object.keys(jobView(plain))).not.toContain("expiresAt");
     const plainLine = exported.split("\n").find((l) => l.includes(`"${made.plain.id}"`) && l.startsWith('{"t":"jobs"'))!;
-    expect((JSON.parse(plainLine) as { r: unknown[] }).r.slice(-2)).toEqual([null, null]);
+    expect((JSON.parse(plainLine) as { r: unknown[] }).r.slice(-3)).toEqual([null, null, "[]"]);
   });
 
   it("a waiting job whose deadline passed before the import is imported as it was: the claim refuses it, and the first sweep expires it", async () => {

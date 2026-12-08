@@ -1,10 +1,10 @@
 import { MAX_GROUP_LENGTH } from "../../core/conveyor.js";
 import { ValidationError } from "../../core/errors.js";
-import type { DependencyInput, EnqueueRequest, JobState } from "../../core/types.js";
-import { JOB_STATES } from "../../core/types.js";
+import type { BulkAction, BulkFilter, DependencyInput, EnqueueRequest, JobFilter, JobState, TagMatch } from "../../core/types.js";
+import { BULK_ACTIONS, JOB_STATES, MAX_BULK_BATCH, MAX_PREVIEW_SAMPLE, TAG_MATCHES } from "../../core/types.js";
 import { parseBackoff } from "../../util/backoff.js";
 import type { Json } from "../../util/json.js";
-import { asObject, checkConcurrencyKey, int, str, strArray } from "../../util/validate.js";
+import { asObject, bool, checkConcurrencyKey, commaTags, int, isoTime, str, strArray } from "../../util/validate.js";
 import { actorOf, tenantOf, type RequestContext, type Router } from "../router.js";
 import { explanationView, jobView, linkedJobView } from "../serialize.js";
 
@@ -59,7 +59,35 @@ export function parseEnqueue(raw: unknown): EnqueueRequest {
     ...(o.batchId !== undefined ? { batchId: str(o, "batchId", { required: true, max: 256 })! } : {}),
     // Checked by Conveyor: at most MAX_LABELS labels, each a valid label (LABEL_PATTERN).
     requiredLabels: strArray(o, "requiredLabels"),
+    // Checked by Conveyor: the tag rules (docs/tags.md).
+    tags: (o.tags ?? undefined) as string[] | undefined,
   };
+}
+
+/**
+ * The tag and time filters of GET /v1/jobs: `tags` (a comma list; empty: none), `tagMatch`
+ * (all, the default, or any), `createdFrom` and `createdBefore` (ISO-8601). The tags themselves
+ * are checked by the store, with the rest of the filter.
+ */
+export function tagFilterParams(query: URLSearchParams): Pick<JobFilter, "tags" | "tagMatch" | "createdFrom" | "createdBefore"> {
+  const tags = commaTags(query.get("tags"));
+  const tagMatch = query.get("tagMatch") ?? undefined;
+  if (tagMatch !== undefined && !TAG_MATCHES.includes(tagMatch as TagMatch)) throw new ValidationError('tagMatch must be "all" or "any"');
+  return { tags, tagMatch: tagMatch as TagMatch | undefined, createdFrom: timeParam(query, "createdFrom"), createdBefore: timeParam(query, "createdBefore") };
+}
+
+function timeParam(query: URLSearchParams, name: string): number | undefined {
+  return isoTime(query.get(name), name);
+}
+
+/**
+ * What a list cursor is bound to for these filters (besides the other query fields): the set of
+ * tags (sorted, without repeats: their order doesn't change what matches), the match mode when
+ * there are tags (all by default), and the time range.
+ */
+export function tagFilterCursorFields(f: Pick<JobFilter, "tags" | "tagMatch" | "createdFrom" | "createdBefore">): Record<string, string | number | undefined> {
+  const tags = f.tags && f.tags.length > 0 ? [...new Set(f.tags)].sort().join(",") : undefined;
+  return { tags, tagMatch: tags === undefined ? undefined : (f.tagMatch ?? "all"), createdFrom: f.createdFrom, createdBefore: f.createdBefore };
 }
 
 /** `limit` from a query string: a positive integer, or undefined. */
@@ -78,6 +106,88 @@ export function traceparentOf(ctx: RequestContext): { traceparent?: string } {
   const h = ctx.req.headers.traceparent;
   const value = Array.isArray(h) ? h[0] : h;
   return value === undefined ? {} : { traceparent: value };
+}
+
+/**
+ * A bulk action's filter from a JSON body: the filters of GET /v1/jobs, by the same names (`tags`
+ * an array of tags; `createdFrom` and `createdBefore` ISO-8601). The tags and the rest are
+ * checked by the store, as for a listing.
+ */
+export function bulkFilterBody(o: Record<string, unknown>): BulkFilter {
+  const state = str(o, "state");
+  if (state !== undefined && !JOB_STATES.includes(state as JobState)) throw new ValidationError(`unknown state ${state}`);
+  const tagMatch = str(o, "tagMatch");
+  if (tagMatch !== undefined && !TAG_MATCHES.includes(tagMatch as TagMatch)) throw new ValidationError('tagMatch must be "all" or "any"');
+  return {
+    queue: str(o, "queue"),
+    state: state as JobState | undefined,
+    name: str(o, "name"),
+    scheduleId: str(o, "scheduleId"),
+    tags: (o.tags ?? undefined) as string[] | undefined,
+    tagMatch: tagMatch as TagMatch | undefined,
+    createdFrom: isoTime(str(o, "createdFrom"), "createdFrom"),
+    createdBefore: isoTime(str(o, "createdBefore"), "createdBefore"),
+  };
+}
+
+/** Where a bulk action's next call starts, when that is the newest job: a cursor must hold a position. */
+const FROM_THE_START = "*";
+
+/**
+ * Preview and execute of bulk actions (docs/tags.md, "Bulk actions"). Execute's `nextCursor` is
+ * signed like a list's, and bound to the tenant, the action, the filter (tags as a set) and `all`.
+ */
+export function registerBulkRoutes(router: Router): void {
+  router.post(
+    "/v1/bulk/preview",
+    async (ctx) => {
+      const o = asObject(ctx.body);
+      const action = str(o, "action");
+      if (action !== undefined && !BULK_ACTIONS.includes(action as BulkAction)) throw new ValidationError(`action must be one of ${BULK_ACTIONS.join(", ")}`);
+      const sample = int(o, "sample", { min: 0, max: MAX_PREVIEW_SAMPLE });
+      const found = await tenantOf(ctx).conveyor.previewBulk(bulkFilterBody(o), { action: action as BulkAction | undefined, sample });
+      return { body: { count: found.count, more: found.more, cap: found.cap, sample: found.sample.map(jobView) } };
+    },
+    "jobs:read",
+  );
+
+  for (const action of BULK_ACTIONS) {
+    router.post(
+      `/v1/bulk/${action}`,
+      async (ctx) => {
+        const { conveyor, cursors, id: tenant } = tenantOf(ctx);
+        const o = asObject(ctx.body);
+        const filter = bulkFilterBody(o);
+        const limit = int(o, "limit", { min: 1, max: MAX_BULK_BATCH });
+        const all = bool(o, "all") === true;
+        const binding = {
+          list: `bulk:${action}`,
+          queue: filter.queue,
+          state: filter.state,
+          name: filter.name,
+          scheduleId: filter.scheduleId,
+          ...tagFilterCursorFields(filter),
+          all,
+        };
+        const position = cursors.take(str(o, "cursor") ?? null, tenant, binding);
+        const res = await conveyor.bulk(action, filter, { limit, cursor: position === FROM_THE_START ? undefined : position, all }, actorOf(ctx));
+        return {
+          body: {
+            id: res.id,
+            action: res.action,
+            changed: res.changed,
+            dependents: res.dependents,
+            skipped: res.skipped,
+            stoppedBy: res.stoppedBy,
+            more: res.more,
+            nextCursor: res.more ? cursors.encode(tenant, binding, res.cursor ?? FROM_THE_START) : null,
+          },
+        };
+      },
+      // Deleting is for good (a job and its history), and has no single-job route: admins only.
+      action === "delete" ? "admin" : "jobs:write",
+    );
+  }
 }
 
 export function registerJobRoutes(router: Router): void {
@@ -111,6 +221,7 @@ export function registerJobRoutes(router: Router): void {
       const state = query.get("state") ?? undefined;
       if (state && !JOB_STATES.includes(state as JobState)) throw new ValidationError(`unknown state ${state}`);
       const limit = limitParam(query);
+      const tagFilter = tagFilterParams(query);
       const filter = {
         queue: query.get("queue") ?? undefined,
         state: state as JobState | undefined,
@@ -118,9 +229,10 @@ export function registerJobRoutes(router: Router): void {
         scheduleId: query.get("scheduleId") ?? undefined,
         concurrencyKey: query.has("concurrencyKey") ? checkConcurrencyKey(query.get("concurrencyKey")) : undefined,
       };
-      // The cursor is bound to the tenant, this list and these filters (see cursor.ts).
-      const list = { list: "jobs", ...filter };
-      const page = await conveyor.listJobs({ ...filter, cursor: cursors.take(query.get("cursor"), tenant, list), limit });
+      // The cursor is bound to the tenant, this list and these filters (see cursor.ts). A filter
+      // left out is left out of the binding, so cursors without tag or time filters are unchanged.
+      const list = { list: "jobs", ...filter, ...tagFilterCursorFields(tagFilter) };
+      const page = await conveyor.listJobs({ ...filter, ...tagFilter, cursor: cursors.take(query.get("cursor"), tenant, list), limit });
       return { body: { items: page.items.map(jobView), nextCursor: cursors.next(tenant, list, page.nextCursor) } };
     },
     "jobs:read",

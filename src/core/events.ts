@@ -29,6 +29,8 @@ export interface ConveyorEvents {
   "job.expired": [job: Job];
   /** In-process only: never written to the event log (progress changes too often for that). */
   "job.progress": [job: Job, progress: number];
+  /** Tags were added to or removed from a job (its state is unchanged): the job with its new tags. */
+  "job.tags_changed": [job: Job, added: string[], removed: string[]];
   "queue.paused": [queue: string, tenantId: TenantId];
   "queue.resumed": [queue: string, tenantId: TenantId];
   "schedule.fired": [scheduleId: string, jobId: string, tenantId: TenantId];
@@ -165,6 +167,7 @@ export type DomainEvent =
   | (JobEventBase & { type: "job.dead"; error: string; reason?: WorkerReleaseReason })
   | (JobEventBase & { type: "job.retrying"; error: string; delayMs: number })
   | (JobEventBase & { type: "job.unblocked"; blockedMs: number })
+  | (JobEventBase & { type: "job.tags_changed"; added: string[]; removed: string[] })
   | { type: "queue.paused" | "queue.resumed"; queue: string; tenantId: TenantId; at: number }
   | { type: "schedule.fired"; scheduleId: string; job: Job; at: number }
   | { type: "flow.completed" | "flow.failed"; outcome: FlowOutcome; at: number }
@@ -221,6 +224,8 @@ export function busArgs(event: DomainEvent): unknown[] {
       return [event.job, event.error, event.delayMs];
     case "job.unblocked":
       return [event.job, event.blockedMs];
+    case "job.tags_changed":
+      return [event.job, event.added, event.removed];
     case "queue.paused":
     case "queue.resumed":
       return [event.queue, event.tenantId];
@@ -271,6 +276,7 @@ export const ALL_EVENTS: EventName[] = [
   "job.promoted",
   "job.expired",
   "job.progress",
+  "job.tags_changed",
   "queue.paused",
   "queue.resumed",
   "schedule.fired",

@@ -100,6 +100,8 @@ backend (`outbox-contract.ts`).
 | cancel | `job.cancelled`, then its dependents, then verdicts; `cancelFlow`: each unfinished job, dependents outside the flow, verdicts |
 | retry | `job.enqueued`, then dependents brought back (`job.enqueued` from `cancelled`) |
 | release | `job.released` (new) |
+| tags added or removed (`addJobTags`, `removeJobTags`) | `job.tags_changed` (new), only if a tag was added or removed |
+| bulk cancel or retry (`applyBulk`) | each job's events as its single cancel or retry records them, job after job; a bulk delete records none, as retention doesn't |
 | delayed job due (promoter) | `job.promoted` (new), one per job |
 | deadline passed (expiry sweep) | `job.expired`, one per job, earliest deadline first; then their dependents; then verdicts |
 | reconcile sweep | the jobs it settled, then verdicts |
@@ -738,7 +740,9 @@ is created with it, in the same transaction, after the last position given, so a
 only events after its creation (on PostgreSQL, `create` first numbers the events already
 committed). A pass reads each webhook's next events and, in the transaction that moves its cursor
 (`Store.consumeEvents`), writes a pending delivery for each event the webhook subscribes to (its
-event types, its queues; for a flow verdict, any of the flow's jobs' queues): a crash can neither
+event types, its queues and tags; for a flow verdict, any one of the flow's jobs that is in the
+queues and has the tags; tags are matched against the ones the event recorded, see
+[tags.md](tags.md#events-webhooks-and-the-event-stream)): a crash can neither
 skip nor duplicate an event, and of several dispatchers only one holds a cursor at a time. The
 delivery keeps the event's uid, position (`seq`) and ordering key. A disabled webhook's cursor
 moves on without deliveries; deleting a webhook deletes its cursor (and deliveries), so retention
@@ -767,8 +771,9 @@ hold one delivery's lease at the same time. `webhooks-e2e.test.ts` runs it end t
 `conveyor worker`, a receiver) on both backends: one signed delivery per event, retries, and a
 serve killed mid-send whose delivery another serve takes over.
 
-There is no SSRF check on webhook URLs (private or internal addresses): only admins can create
-webhooks.
+Webhook URLs are checked against private and internal addresses when a webhook is created and
+again at every delivery, on the address connected to (`src/webhooks/address.ts`, `transport.ts`;
+see security.md, "Where deliveries may go"). Only admins can create webhooks.
 
 ## Event stream
 
@@ -799,13 +804,18 @@ cumulative when rendered, so increments from any process simply add up.
 
 Webhook delivery latency isn't an event: the dispatcher passes its observation to
 `finishDelivery`, which adds it in the transaction that records the success, and only if it is
-still the delivery's lease holder (a stalled sender records nothing).
+still the delivery's lease holder (a stalled sender records nothing). Bulk actions aren't events
+either: `applyBulk` adds its call's samples (`bulkSamples`: the call by outcome, jobs changed and
+skipped, the apply time) in its own transaction, so a batch is counted once, when it commits; a
+call that fails is counted as `failed` in a transaction of its own after the rollback.
 
 Label cardinality: the store reads the distinct queues already in `metric_samples` in the same
 transaction and gives a new queue its own label only while there are fewer than
 `CONVEYOR_METRICS_MAX_QUEUES`; the rest go to `queue="other"` (`capQueues`). On SQLite this is
 exact (one writer). On PostgreSQL two transactions adding different new queues at once can both
 see room, so the cap can be passed by a few labels; it is a bound on growth, not an exact limit.
+Every other label takes its values from a fixed list (event types; bulk actions, their outcomes
+and skip reasons): never a tag, a filter or an id.
 
 Gauges (queue depth, deliveries, the event log, concurrency groups with a limit) are read from
 the database at scrape time; the group gauges are bounded by `CONVEYOR_METRICS_MAX_GROUPS` and a
@@ -938,12 +948,13 @@ in `schema_migrations` with the SHA-256 of their SQL. A SQLite database migrated
 release, which has only `user_version`, gets its history recorded (without applied times) the first
 time a release with the runner opens it.
 
-Both backends are at the same `SCHEMA_VERSION` (31). SQLite has its full history (migrations
-1-31); PostgreSQL starts at a baseline that creates the version-9 schema in one step, and from then
+Both backends are at the same `SCHEMA_VERSION` (36). SQLite has its full history (migrations
+1-36); PostgreSQL starts at a baseline that creates the version-9 schema in one step, and from then
 on every migration is added to both (10: token expiry and rotation; 11: tenants; 12: the event log;
 13-29: fair claiming, retention, batches, the worker registry, job deadlines, see [upgrading.md](upgrading.md);
 30-31: concurrency groups, see [concurrency-groups.md](concurrency-groups.md);
-`schema-parity.test.ts` compares the two schemas).
+32: job tags; 33: their indexes; 34: schedule tags; 35: webhook tag filters; 36: archive tags; see
+[tags.md](tags.md); `schema-parity.test.ts` compares the two schemas).
 
 ### Tenants
 
@@ -1117,14 +1128,14 @@ a retry (and the dependents it revives). A schedule at its tenant's job quota sk
 lease calls make no quota checks.
 
 **Audit log.** `audit_log` (tenant, actor kind and token id, action, target id, time, request id,
-and `detail`: the values a change of settings changed, as JSON, so far only for group limits, with
+and `details`: the values a change of settings changed, as JSON, so far only for group limits, with
 their key and their limit before and after; schema version 14) is written by the store in the same transaction as the change it records: the `TenantStore` and
 `SystemStore` methods that make audited changes take an optional `AuditInput`. The entry is only
 written if something changed (revoking an unknown token writes none), and it rolls back with the
 change (a write refused by a quota leaves none). Callers name the actor: the API a tenant's or the
 system's token (`actorOf`), the CLI `cli`, and code calling the library without one `library`.
-Secrets, signatures and payloads never reach it; it has no column for them (`detail` holds limits
-and keys only). The API's and the CLI's audit listings don't show `detail` yet. A trigger refuses
+Secrets, signatures and payloads never reach it; it has no column for them (`details` holds limits
+and keys only). The API's and the CLI's audit listings don't show `details` yet. A trigger refuses
 every `UPDATE` on both backends, a CHECK refuses an empty tenant, and a trigger refuses the
 `DELETE` of an entry at or after the retention cutoff: `audit_retention` holds one row whose cutoff
 the sweep moves forward (a trigger keeps it from moving back, or the row from being deleted) in the
@@ -1170,7 +1181,7 @@ lock, and every decision that reads and then writes happens under it:
 | --- | --- | --- |
 | A job is leased to one worker at a time | The claim's read and update run in one `BEGIN IMMEDIATE` transaction; no other writer can run in between. | The claim picks the job with `FOR NO KEY UPDATE SKIP LOCKED` (a job another claim is taking is skipped, not waited for) and activates it with an `UPDATE` that repeats `state = 'waiting'`, which PostgreSQL re-checks against the latest row. |
 | Queue concurrency limits | Counting a queue's active jobs and activating one happen under the write lock. | Claims take a per-queue (per tenant) advisory lock: exclusive for a queue with a limit, so counting its active jobs and activating one can't interleave with another claim; shared for a queue without one. |
-| Concurrency group limits | The group's count and the activation happen under the write lock. | A claim of a keyed job takes an advisory lock per group (tenant, queue, key) after picking the job and before the `UPDATE` that decides: exclusive while the group has a limit, shared while it has none (that claim then activates only if the group still has no limit). Setting or removing a limit takes it exclusively, so once `setGroupLimit` returns every later claim sees it. |
+| Concurrency group limits | The group's count and the activation happen under the write lock. | A queue with a group limit is claimed under its exclusive advisory lock (like a queue with a concurrency limit), so the group's count and the activation happen with no other claim of the queue in flight. Setting or removing a limit takes the same lock exclusively, so once `setGroupLimit` returns every later claim sees it. |
 | Pause is strict (once `pauseQueue` returns, no claim from that queue commits) | Pausing waits for the write lock, so a claim that read the queue as running has already committed. | Changing a queue's settings takes the queue's advisory lock exclusively, so it waits for every claim holding it (even shared); a later claim reads the queue paused. |
 | Changes to a queue's settings don't undo each other | `updateQueue` reads, merges, checks and writes (only the given columns) in one `BEGIN IMMEDIATE` transaction. | `updateQueue` takes the queue's advisory lock exclusively, reads the row `FOR UPDATE` in a new statement (so it sees the update before it), merges, checks, and writes only the given columns. |
 | A change's events commit with it | The event rows are written inside the change's `BEGIN IMMEDIATE` transaction. | The event rows are written through the change's transaction client, before its function returns. |
@@ -1184,7 +1195,7 @@ lock, and every decision that reads and then writes happens under it:
 | A schedule slot fires once; overlap "skip" is atomic | The slot is compared and moved in the same write transaction. | The schedule row is locked `FOR UPDATE` with the slot in the `WHERE`: a second scheduler waits, then finds the slot moved on (stale). The overlap check, the insert and the move happen under that lock. |
 | The promoter and retention don't undo other changes | They select and update under the write lock. | They pick rows in a locking CTE (once; an `IN (subquery ... LIMIT)` can be rescanned per row) and repeat their conditions in the `UPDATE`/`DELETE`; retention re-checks for unfinished dependents in a second statement. |
 | Migrations run once when processes start together | `BEGIN IMMEDIATE`, then the version is read again. | A transaction-scoped advisory lock per schema, then the history is read again. |
-| Idle workers hear about new work | Polling (`minPollMs` to `maxPollMs`), plus in-process wake-ups. | `NOTIFY` in the same transaction as the change (delivered only on commit) on a channel per schema, `LISTEN` on one dedicated connection that reconnects and then wakes everything once, because notifications sent while it was down are lost. Polling stays as the fallback. |
+| Idle workers hear about new work | Polling (`pollMs` to `maxPollMs`), plus in-process wake-ups. | `NOTIFY` in the same transaction as the change (delivered only on commit) on a channel per schema, `LISTEN` on one dedicated connection that reconnects and then wakes everything once, because notifications sent while it was down are lost. Polling stays as the fallback. |
 | A crashed client can't hold locks forever | A writer's lock ends with its process. | Locks end with the transaction; a session that stays idle inside one for `CONVEYOR_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS` (60 s by default) is ended by the server, which rolls it back. No store transaction waits on anything but the database while open (`transaction-audit.test.ts` checks this); `conveyor import`, which reads its file inside its one transaction, turns the timeout off for it. |
 
 Lock order: parents before children, and several rows of a kind in id order (a dependent is

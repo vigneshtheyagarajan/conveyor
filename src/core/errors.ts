@@ -98,3 +98,25 @@ export class QuotaExceededError extends ConveyorError {
     return { quota: this.quota, limit: this.limit };
   }
 }
+
+/**
+ * A limit on what one caller may make Conveyor do was reached (a rate, or a count that a setting
+ * or a constant bounds): nothing was done. The API answers 429 with the limit's name and value,
+ * and, for a rate, a Retry-After header.
+ */
+export class LimitExceededError extends ConveyorError {
+  constructor(
+    /** The setting or constant that sets it (e.g. bulkMaxCallsPerMinute). */
+    readonly limit: string,
+    readonly max: number,
+    message: string,
+    /** For a rate: how long until a call would be let through. */
+    readonly retryAfterMs?: number,
+  ) {
+    super("limit_exceeded", message);
+  }
+
+  override details(): Record<string, unknown> {
+    return { limit: this.limit, max: this.max, ...(this.retryAfterMs !== undefined ? { retryAfterMs: this.retryAfterMs } : {}) };
+  }
+}
