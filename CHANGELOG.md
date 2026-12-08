@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+Fairness (schema versions 13-17, both backends; see docs/fairness.md and docs/upgrading.md):
+
+- Rate limits hold across the cluster. A queue's `rateLimitMax` per `rateLimitIntervalMs` is a
+  token bucket in the database (`rate_limit_buckets`, per tenant and queue), and a claim takes its
+  token in the transaction that leases the job, so ten workers share one limit instead of getting
+  ten. This replaces the per-process limit noted further down. A throttled claim returns no job
+  and the worker backs off as when a queue is empty. `BrokerOptions.rateLimiter` still works, as an
+  extra per-process limit, but is deprecated.
+- Job groups: `enqueue({ group })` (at most 128 characters, no NUL; `--group` in the CLI, `group`
+  in the API). A queue's ready jobs are taken in turns across its groups, the group served longest
+  ago first; priority and order apply inside a group. Per-group limits as queue settings:
+  `groupConcurrency` and `groupRateLimitMax` per `groupRateLimitIntervalMs`. A group at a limit is
+  passed over, never the queue. `GET /v1/queues/:name/groups`, `conveyor groups <queue>`,
+  `Conveyor.listGroups()` and `TenantStore.listGroups()` list a queue's groups.
+- Priority aging: with the queue setting `agingMs`, a job ready for that long is taken before
+  fresher ones, oldest first, within its group's turn and limits. Releasing a leased job in such a
+  queue moves its `run_at` on by the time it was leased, so the lease doesn't count as waiting.
+- Queue settings unset are left out of responses. `queue.update` audit entries carry `changes`
+  (each changed setting, old and new; new column `audit_log.changes`), shown by `conveyor audit`.
+  `TenantStore.updateQueues()` changes several queues in one transaction.
+- Settings export and import: `conveyor queues-export` / `queues-import`,
+  `Conveyor.exportQueueSettings()` / `importQueueSettings()` (checked as a whole, all or nothing).
+- Metrics: `conveyor_jobs_claimed_aged_total`, `conveyor_claims_throttled_total` and
+  `conveyor_claims_group_skipped_total{reason}` (the last two counted in memory and written every
+  10 s). The `job.claimed` event has `aged: true` when the job was taken because it had aged;
+  webhook bodies carry `data.group` when a job has one.
+- Costs: a claim naming no rate-limited, grouped or aging queue runs the statements it ran before.
+  Grouped queues cost a claim more with many groups (see the benchmark in docs/fairness.md); on
+  PostgreSQL, claims of a rate-limited, grouped, group-limited or aging queue take its lock
+  exclusively, so they run one at a time per queue. Upgrading rebuilds the claim index of `jobs`
+  (migration 14); rollback scripts to version 12 are in `scripts/rollback/`.
+
 Tenants (schema version 11, both backends): every job, dependency edge, queue setting, schedule,
 webhook, flow verdict and API token belongs to a tenant; existing rows are the `default` tenant's.
 The HTTP API and the CLI work per tenant (see below); a deployment that never creates a second

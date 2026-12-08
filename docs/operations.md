@@ -182,6 +182,11 @@ passed by a few labels when new queues appear at the same moment.
 `conveyor_queue_jobs{queue,state}`, `conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`,
 `conveyor_event_consumer_backlog*`.
 
+**Fairness** (docs/fairness.md): `conveyor_jobs_claimed_aged_total` is folded from the event log
+like the job counters. `conveyor_claims_throttled_total` and
+`conveyor_claims_group_skipped_total{reason}` are counted in memory by every process that claims
+and written to the database every 10 s, so they cover workers too and can lag by up to 10 s.
+
 **Per-process metrics** describe the serve being scraped (these you can sum):
 `conveyor_webhook_attempts_total{outcome}`, `conveyor_event_streams`,
 `conveyor_event_stream_bytes_total`, `conveyor_event_streams_closed_slow_total`.

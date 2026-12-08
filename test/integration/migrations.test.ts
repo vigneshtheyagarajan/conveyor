@@ -316,7 +316,7 @@ describe("migrations", () => {
   });
 
   it("has one entry per schema version, ending at the version every backend shares", () => {
-    expect(LATEST).toBe(12);
+    expect(LATEST).toBe(17);
     expect(LATEST).toBe(SCHEMA_VERSION);
     for (const m of MIGRATIONS) expect(m.trim().length).toBeGreaterThan(0);
   });

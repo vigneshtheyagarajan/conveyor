@@ -405,6 +405,74 @@ UPDATE {{schema}}.flow_events SET dispatched_at = at WHERE dispatched_at IS NULL
 DROP INDEX {{schema}}.idx_flow_events_pending;
 `,
   },
+  {
+    // Cluster-wide rate limits (SQLite migration 13, docs/fairness.md): a rate-limited queue's
+    // token bucket, read and written by claimNext under the queue's exclusive advisory lock.
+    version: 13,
+    name: "rate limit buckets",
+    sql: `
+CREATE TABLE {{schema}}.rate_limit_buckets (
+  queue text COLLATE "C" NOT NULL,
+  tokens double precision NOT NULL,
+  refilled_at bigint NOT NULL,
+  tenant_id text COLLATE "C" NOT NULL CONSTRAINT rate_limit_buckets_tenant_id_not_empty CHECK (tenant_id <> ''),
+  PRIMARY KEY (tenant_id, queue)
+);
+`,
+  },
+  {
+    // Job groups and fair claiming (SQLite migration 14, docs/fairness.md). The claim index
+    // (waiting jobs only, as before) gets group_key after the queue.
+    version: 14,
+    name: "job groups",
+    sql: `
+ALTER TABLE {{schema}}.jobs ADD COLUMN group_key text COLLATE "C" NOT NULL DEFAULT '';
+DROP INDEX {{schema}}.idx_jobs_claim;
+CREATE INDEX idx_jobs_claim ON {{schema}}.jobs (tenant_id, queue, group_key, priority DESC, run_at, id) WHERE state = 'waiting';
+CREATE TABLE {{schema}}.job_groups (
+  queue text COLLATE "C" NOT NULL,
+  group_key text COLLATE "C" NOT NULL,
+  turn bigint NOT NULL,
+  tenant_id text COLLATE "C" NOT NULL CONSTRAINT job_groups_tenant_id_not_empty CHECK (tenant_id <> ''),
+  PRIMARY KEY (tenant_id, queue, group_key)
+);
+CREATE INDEX idx_job_groups_turn ON {{schema}}.job_groups (tenant_id, queue, turn);
+`,
+  },
+  {
+    // Per-group limits (SQLite migration 15, docs/fairness.md). The claim index holds waiting jobs
+    // only here, so a group's running jobs are counted through an index of their own: grouped
+    // running jobs only, so that no other job pays for it.
+    version: 15,
+    name: "per-group limits",
+    sql: `
+ALTER TABLE {{schema}}.queues
+  ADD COLUMN group_concurrency bigint NOT NULL DEFAULT 0,
+  ADD COLUMN group_rate_limit_max bigint NOT NULL DEFAULT 0,
+  ADD COLUMN group_rate_limit_interval_ms bigint NOT NULL DEFAULT 0;
+ALTER TABLE {{schema}}.job_groups
+  ADD COLUMN served_at bigint,
+  ADD COLUMN tokens double precision,
+  ADD COLUMN refilled_at bigint;
+CREATE INDEX idx_jobs_group_active ON {{schema}}.jobs (tenant_id, queue, group_key) WHERE state = 'active' AND group_key <> '';
+`,
+  },
+  {
+    // Priority aging (SQLite migration 16, docs/fairness.md). The setting only: no index.
+    version: 16,
+    name: "priority aging",
+    sql: `
+ALTER TABLE {{schema}}.queues ADD COLUMN aging_ms bigint NOT NULL DEFAULT 0;
+`,
+  },
+  {
+    // What a queue.update changed, in its audit entry (SQLite migration 17).
+    version: 17,
+    name: "audited queue changes",
+    sql: `
+ALTER TABLE {{schema}}.audit_log ADD COLUMN changes text;
+`,
+  },
 ]);
 
 /** Where the runner records applied migrations (the same columns as SQLite's). */

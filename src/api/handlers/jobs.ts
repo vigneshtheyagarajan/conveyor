@@ -1,3 +1,4 @@
+import { MAX_GROUP_LENGTH } from "../../core/conveyor.js";
 import { ValidationError } from "../../core/errors.js";
 import type { DependencyInput, EnqueueRequest, JobState } from "../../core/types.js";
 import { JOB_STATES } from "../../core/types.js";
@@ -31,6 +32,7 @@ export function parseEnqueue(raw: unknown): EnqueueRequest {
     maxAttempts: int(o, "maxAttempts", { min: 1, max: 100 }),
     timeoutMs: int(o, "timeoutMs", { min: 0 }),
     uniqueKey: str(o, "uniqueKey", { max: 256 }),
+    group: str(o, "group", { max: MAX_GROUP_LENGTH }),
     backoff,
     // Checked by Conveyor: ids or {jobId, onFailure}.
     dependsOn: (o.dependsOn ?? undefined) as DependencyInput[] | undefined,

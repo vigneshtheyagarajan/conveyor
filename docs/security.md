@@ -192,12 +192,16 @@ Recorded: token create, rotate and revoke; tenant create, suspend, resume and qu
 webhook create, secret rotation and delete; schedule create, update and delete; queue pause,
 resume and settings changes. Each entry has the actor (a tenant's token id or a system token's
 id, `cli`, or `library` for code calling the library directly), the tenant, the action, the
-target's id, the time and the request id.
+target's id, the time and the request id. A `queue.update` entry also has `changes`: each queue
+setting it changed, with its old and new value (limits, the rate limit, the per-group limits,
+priority aging; `null` for one that is unset), for example
+`{"agingMs": {"from": null, "to": 600000}}`. No other entry has it.
 
 - Each entry is written **in the same transaction as the change**: a change that fails or doesn't
   happen leaves no entry, and a recorded change did happen.
-- **No secrets, signatures or payloads.** The table has no column for them. Token secrets never
-  reach the store anyway.
+- **No secrets, signatures or payloads.** The table has no column for them: `changes` holds only
+  queue settings (numbers and `null`), never a job's payload or a token or webhook secret. Token
+  secrets never reach the store anyway.
 - **Append-only, enforced by the database** on both backends: a trigger refuses any update, and
   another refuses any delete of an entry at or after the retention cutoff (`audit_retention`, one
   row). The retention sweep, in one transaction, moves the cutoff forward (a trigger keeps it from
@@ -231,7 +235,9 @@ target's id, the time and the request id.
   only. Positions are one global order, so a tenant sees gaps in them: that leaks, at most, how
   many events other tenants wrote between two of its own, not what they are. The metrics folder is
   the one consumer that reads every tenant's events (a system consumer, `tenant_id = ''`).
-- **Rate limits are per process**, per tenant and queue, not global.
+- **Rate limits, group turns, per-group limits and aging** are per tenant and queue, kept in the
+  database and shared by every process: no two tenants share a bucket or a turn, whatever their
+  queues and groups are called.
 - **Cross-tenant dependency edges** are refused twice: by the store (its parent lookup binds the
   tenant) and by the database (a trigger on `job_dependencies` refuses an edge whose child or
   parent belongs to another tenant). Other cross-table tenant links (history, deliveries) have no

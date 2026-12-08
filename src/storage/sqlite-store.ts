@@ -9,6 +9,7 @@ import type {
   DependencyEdge,
   FailurePolicy,
   FlowOutcome,
+  GroupStatus,
   Job,
   JobEvent,
   JobFilter,
@@ -34,6 +35,20 @@ import {
   checkClaim,
   checkFlow,
   checkStorable,
+  countClaim,
+  newClaimSeen,
+  newClaimStats,
+  type ClaimSeen,
+  queueChanges,
+  bestCandidate,
+  byteOrder,
+  groupPage,
+  firstOpenGroup,
+  groupLimitsOf,
+  toGroupHead,
+  type ClaimCandidate,
+  type GroupHeadRow,
+  type GroupLimits,
   errorText,
   decideChild,
   decideRelease,
@@ -87,6 +102,7 @@ import {
   type ClaimDeliveriesParams,
   type ClaimParams,
   type ClaimResult,
+  type ClaimStats,
   type ConsumeResult,
   type ConsumerWrites,
   type EventConsumer,
@@ -142,6 +158,16 @@ const DUE_DELIVERY = `d.status = 'pending' AND COALESCE(d.next_attempt_at, 0) <=
 /** A transition's result before its events are recorded. */
 type Changed = Omit<TransitionResult, "events">;
 
+/**
+ * The tokens in a rate-limited queue's bucket at `?` (now), refilled from its settings: q is the
+ * queue's row, b its rate_limit_buckets row (none: a full bucket). NULL for a queue without a
+ * rate limit. Refill: elapsed time (never negative, so a clock behind refilled_at adds nothing)
+ * times max / interval, capped at max. See docs/fairness.md.
+ */
+const BUCKET_TOKENS = `CASE WHEN q.rate_limit_max <= 0 OR q.rate_limit_interval_ms <= 0 THEN NULL
+     WHEN b.tokens IS NULL THEN q.rate_limit_max
+     ELSE min(q.rate_limit_max, b.tokens + max(0, ? - b.refilled_at) * 1.0 * q.rate_limit_max / q.rate_limit_interval_ms) END`;
+
 const sqlList = (states: JobState[]) => states.map((st) => `'${st}'`).join(", ");
 const UNFINISHED_SQL = sqlList(UNFINISHED_STATES);
 const FAILED_SQL = sqlList(FAILED_STATES);
@@ -166,6 +192,9 @@ class SqliteConnection {
   private statements = new Map<string, StatementSync>();
   /** True while tx() runs its function: the only time events may be written (recordEvents). */
   private writing = false;
+
+  /** What this process's claims ran into (SystemStore.claimStats), counted by every tenant's view. */
+  readonly claimStats: ClaimStats = newClaimStats();
 
   constructor(readonly db: DatabaseSync) {}
 
@@ -424,6 +453,14 @@ class SqliteConnection {
 export class SqliteStore implements SystemStore {
   /** One writer at a time: positions are given on insert, in commit order. */
   readonly positionsOnInsert = true;
+  get claimStats(): ClaimStats {
+    return this.c.claimStats;
+  }
+
+  async addMetricSamples(samples: MetricSample[]): Promise<void> {
+    // No queue labels here to cap (the claim counts have none); the cap applies as everywhere.
+    this.c.tx(() => this.c.addMetricSamples({ samples, maxQueues: Number.MAX_SAFE_INTEGER }));
+  }
   readonly db: DatabaseSync;
   private readonly c: SqliteConnection;
   private readonly views = new Map<TenantId, SqliteTenantStore>();
@@ -1185,8 +1222,8 @@ class SqliteTenantStore implements TenantStore {
       `INSERT INTO jobs (id, queue, name, payload, state, priority, attempts, max_attempts, backoff,
         timeout_ms, run_at, created_at, updated_at, started_at, finished_at, worker_id, lease_token,
         lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key,
-        terminated_by, tenant_id, traceparent)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        terminated_by, tenant_id, traceparent, group_key)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       job.id,
       job.queue,
       job.name,
@@ -1215,6 +1252,7 @@ class SqliteTenantStore implements TenantStore {
       job.terminatedBy ?? null,
       this.tenantId,
       job.traceparent ?? null,
+      job.group ?? "",
     );
   }
 
@@ -1324,15 +1362,80 @@ class SqliteTenantStore implements TenantStore {
     return row?.t == null ? null : Number(row.t);
   }
 
+  async listGroups(queue: string, page: { after?: string; limit?: number; now: number }): Promise<Page<GroupStatus>> {
+    const limit = Math.min(Math.max(page.limit ?? 50, 1), MAX_PAGE);
+    const after = page.after ?? "";
+    // The next limit + 1 names after `after` from each source: groups served before, and groups
+    // with jobs waiting or running (stepping through the claim index, one probe per group).
+    const keys = this.all(
+      "SELECT group_key FROM job_groups WHERE tenant_id = ? AND queue = ? AND group_key > ? ORDER BY group_key LIMIT ?",
+      this.tenantId,
+      queue,
+      after,
+      limit + 1,
+    ).map((r) => s(r.group_key));
+    for (const state of ["waiting", "active"]) keys.push(...this.nextGroups(queue, state, after, limit + 1));
+    const shown = [...new Set(keys)].sort(byteOrder).slice(0, limit + 1);
+    if (shown.length === 0) return { items: [], nextCursor: null };
+    const placeholders = shown.map(() => "?").join(", ");
+    const counts = this.all(
+      `SELECT group_key, 'waiting' AS state, count(*) AS n FROM jobs
+        WHERE tenant_id = ? AND queue = ? AND state = 'waiting' AND group_key IN (${placeholders}) GROUP BY group_key
+       UNION ALL
+       SELECT group_key, 'active' AS state, count(*) AS n FROM jobs
+        WHERE tenant_id = ? AND queue = ? AND state = 'active' AND group_key IN (${placeholders}) GROUP BY group_key`,
+      this.tenantId,
+      queue,
+      ...shown,
+      this.tenantId,
+      queue,
+      ...shown,
+    );
+    const rows = this.all(
+      `SELECT group_key, served_at, tokens, refilled_at FROM job_groups WHERE tenant_id = ? AND queue = ? AND group_key IN (${placeholders})`,
+      this.tenantId,
+      queue,
+      ...shown,
+    );
+    const settings = await this.getQueue(queue);
+    return groupPage(shown, limit, counts, rows, settings && groupLimitsOf(settings), page.now);
+  }
+
+  /** Up to `limit` names of groups (not '') with jobs in `state` in a queue, after `after`, in order: one probe of the claim index each. */
+  private nextGroups(queue: string, state: string, after: string, limit: number): string[] {
+    return this.all(
+      `WITH RECURSIVE g(k, n) AS (
+         SELECT (SELECT group_key FROM jobs WHERE tenant_id = ? AND queue = ? AND state = ? AND group_key > ? ORDER BY group_key LIMIT 1), 1
+         UNION ALL
+         SELECT (SELECT j.group_key FROM jobs j WHERE j.tenant_id = ? AND j.queue = ? AND j.state = ? AND j.group_key > g.k ORDER BY j.group_key LIMIT 1), g.n + 1
+           FROM g WHERE g.k IS NOT NULL AND g.n < ?)
+       SELECT k FROM g WHERE k IS NOT NULL`,
+      this.tenantId,
+      queue,
+      state,
+      after,
+      this.tenantId,
+      queue,
+      state,
+      limit,
+    ).map((r) => s(r.k));
+  }
+
   async claimNext(p: ClaimParams): Promise<ClaimResult | undefined> {
     checkClaim(p);
     // A cheap look without the write lock first, so that idle workers polling empty (or full,
     // or paused) queues don't queue up for it. Only a hint: the decision is made again below,
-    // inside the transaction, where nothing can change under it.
-    if (this.pickClaimable(p) === undefined) return undefined;
-    return this.tx(() => {
-      const id = this.pickClaimable(p);
-      if (id === undefined) return undefined;
+    // inside the transaction, where nothing can change under it. What a claim ran into is
+    // counted once, in memory (claimStats): from the look that ended it.
+    let seen = newClaimSeen();
+    if (this.claimable(p, seen) === undefined) {
+      countClaim(this.c.claimStats, this.tenantId, seen, false);
+      return undefined;
+    }
+    seen = newClaimSeen();
+    const claimed = this.tx(() => {
+      const pick = this.claimable(p, seen);
+      if (pick === undefined) return undefined;
       const row = this.get(
         `UPDATE jobs SET state = 'active', attempts = attempts + 1, worker_id = ?, lease_token = ?,
            lease_expires_at = ?, started_at = ?, updated_at = ?, progress = 0
@@ -1343,42 +1446,290 @@ class SqliteTenantStore implements TenantStore {
         p.leaseExpiresAt,
         p.now,
         p.now,
-        id,
+        pick.id,
         this.tenantId,
       );
       // Can't happen while the transaction holds the write lock; the state check is a second
       // line of defence.
       if (!row) return undefined;
       const job = toJob(row);
+      // The job's queue pays one token, read above under the same write lock.
+      const tokens = pick.tokens.get(job.queue);
+      if (tokens !== undefined) this.takeToken(job.queue, tokens, p.now);
+      // Its group has had its turn: the queue's other groups with ready jobs come before it again.
+      // With a group rate limit, it also pays one of its group's tokens (read above, under the lock).
+      if (pick.turn) this.recordTurn(job.queue, job.group ?? "", p.now, pick.turn.tokens);
       this.insertEventRow(job.id, "claimed", { workerId: p.workerId, attempt: job.attempts }, p.now);
-      return { job, events: this.recordEvents({ kind: "claim", job, workerId: p.workerId, at: p.now }) };
+      return { job, events: this.recordEvents({ kind: "claim", job, workerId: p.workerId, at: p.now, aged: pick.aged }) };
     });
+    countClaim(this.c.claimStats, this.tenantId, seen, claimed !== undefined);
+    return claimed;
   }
 
-  /** The id of the job claimNext would lease right now, if any. */
-  private pickClaimable(p: ClaimParams): string | undefined {
-    const queues = [...new Set(p.queues)].filter((q) => !p.exclude?.includes(q) && this.hasRoom(q));
-    if (queues.length === 0) return undefined;
+  /**
+   * The id of the job claimNext would lease right now, if any; the tokens of the rate-limited
+   * queues it looked in; and whether the job was taken in its group's turn (inTurn).
+   *
+   * A queue with grouped jobs waiting offers the next job of the group whose turn it is
+   * (groupHead); the other queues, as before groups, their best job (they have only ungrouped
+   * jobs waiting: group_key = '' changes nothing but lets the claim index give the order). A
+   * queue with aging on offers its oldest aged job instead, if it has one (of the group whose turn
+   * it is, in a grouped queue). The best of those (bestCandidate: aged first, oldest first; then
+   * by priority, then run_at, then id) is the one.
+   */
+  private claimable(p: ClaimParams, seen: ClaimSeen): { id: string; tokens: Map<string, number>; turn?: { tokens?: number }; aged: boolean } | undefined {
+    const tokens = new Map<string, number>();
+    const limits = new Map<string, GroupLimits>();
+    const aging = new Map<string, number>();
+    const throttled: string[] = [];
+    const queues = [...new Set(p.queues)].filter((q) => !p.exclude?.includes(q) && this.hasRoom(q, p.now, tokens, limits, aging, throttled));
+    const found = queues.length === 0 ? undefined : this.pickClaimable(queues, p, tokens, limits, aging, seen);
+    // Nothing to take, and a queue was left out for its rate limit: throttled, if it had jobs due.
+    if (!found && throttled.length > 0) seen.throttled = this.anyDue(throttled, p.now);
+    return found;
+  }
+
+  /** Whether any of `queues` has a due waiting job (for the throttled-claims count only). */
+  private anyDue(queues: string[], now: number): boolean {
     const placeholders = queues.map(() => "?").join(", ");
+    return this.get(`SELECT 1 AS x FROM jobs WHERE tenant_id = ? AND state = 'waiting' AND queue IN (${placeholders}) AND run_at <= ? LIMIT 1`, this.tenantId, ...queues, now) !== undefined;
+  }
+
+  /** claimable's choice among the queues that have room. */
+  private pickClaimable(
+    queues: string[],
+    p: ClaimParams,
+    tokens: Map<string, number>,
+    limits: Map<string, GroupLimits>,
+    aging: Map<string, number>,
+    seen: ClaimSeen,
+  ): { id: string; tokens: Map<string, number>; turn?: { tokens?: number }; aged: boolean } | undefined {
+    const grouped = new Set(queues.filter((q) => this.hasGroups(q)));
+    const plain = queues.filter((q) => !grouped.has(q));
+    const candidates: (ClaimCandidate & { groupTokens?: number })[] = [];
+    if (plain.length > 0) {
+      const placeholders = plain.map(() => "?").join(", ");
+      const row = this.get(
+        `SELECT id, priority, run_at FROM jobs
+          WHERE tenant_id = ? AND queue IN (${placeholders}) AND state = 'waiting' AND run_at <= ? AND group_key = ''
+          ORDER BY priority DESC, run_at ASC, id ASC
+          LIMIT 1`,
+        this.tenantId,
+        ...plain,
+        p.now,
+      );
+      if (row) candidates.push({ id: String(row.id), priority: Number(row.priority), runAt: Number(row.run_at), inTurn: false });
+      // Aging: a plain queue's oldest aged job, if it has one, comes before its best job.
+      for (const queue of plain) {
+        const agingMs = aging.get(queue);
+        const aged = agingMs === undefined ? undefined : this.agedHead(queue, "", p.now - agingMs);
+        if (aged) candidates.push({ ...aged, inTurn: false, aged: true });
+      }
+    }
+    for (const queue of grouped) {
+      const queueLimits = limits.get(queue);
+      let head: { id: string; priority: number; runAt: number; group?: string } | undefined;
+      let groupTokens: number | undefined;
+      if (queueLimits) {
+        // Per-group limits: the first group in turn order that is not at one of them.
+        const open = firstOpenGroup(this.groupHeadsLimited(queue, p.now), queueLimits, p.now, seen.skipped);
+        head = open?.head;
+        groupTokens = open?.tokens;
+      } else {
+        head = this.groupHead(queue, p.now);
+      }
+      if (!head) continue;
+      // Aging: the group whose turn it is offers its oldest aged job, if it has one.
+      const agingMs = aging.get(queue);
+      if (agingMs !== undefined) {
+        const group = head.group ?? s(this.get("SELECT group_key FROM jobs WHERE id = ? AND tenant_id = ?", head.id, this.tenantId)!.group_key);
+        const aged = this.agedHead(queue, group, p.now - agingMs);
+        if (aged) {
+          candidates.push({ ...aged, inTurn: true, aged: true, groupTokens });
+          continue;
+        }
+      }
+      candidates.push({ id: head.id, priority: head.priority, runAt: head.runAt, inTurn: true, groupTokens });
+    }
+    const best = bestCandidate(candidates);
+    return best ? { id: best.id, tokens, aged: best.aged === true, ...(best.inTurn ? { turn: { tokens: best.groupTokens } } : {}) } : undefined;
+  }
+
+  /**
+   * Priority aging: the oldest job of a queue's group ('' for jobs without one) that was ready
+   * (run_at) at or before `cutoff` (now - agingMs), if any. The claim index orders each priority
+   * level by run_at, so the oldest job is the first job of one of the levels: this steps through
+   * the group's levels (one probe each) and takes the oldest of their first jobs. No index on
+   * ready time is needed (docs/fairness.md).
+   */
+  private agedHead(queue: string, group: string, cutoff: number): { id: string; priority: number; runAt: number } | undefined {
     const row = this.get(
-      `SELECT id FROM jobs
-        WHERE tenant_id = ? AND queue IN (${placeholders}) AND state = 'waiting' AND run_at <= ?
-        ORDER BY priority DESC, run_at ASC, id ASC
+      `WITH RECURSIVE lv(p) AS (
+         SELECT (SELECT priority FROM jobs WHERE tenant_id = ? AND queue = ? AND state = 'waiting' AND group_key = ? ORDER BY priority DESC LIMIT 1)
+         UNION ALL
+         SELECT (SELECT j.priority FROM jobs j WHERE j.tenant_id = ? AND j.queue = ? AND j.state = 'waiting' AND j.group_key = ? AND j.priority < lv.p
+                  ORDER BY j.priority DESC LIMIT 1)
+           FROM lv WHERE lv.p IS NOT NULL)
+       SELECT h.id, h.priority, h.run_at
+         FROM lv
+         JOIN jobs h ON h.id = (SELECT j.id FROM jobs j
+                                 WHERE j.tenant_id = ? AND j.queue = ? AND j.state = 'waiting' AND j.group_key = ? AND j.priority = lv.p
+                                 ORDER BY j.run_at ASC, j.id ASC LIMIT 1)
+        WHERE h.run_at <= ?
+        ORDER BY h.run_at ASC, h.id ASC
         LIMIT 1`,
       this.tenantId,
-      ...queues,
-      p.now,
+      queue,
+      group,
+      this.tenantId,
+      queue,
+      group,
+      this.tenantId,
+      queue,
+      group,
+      cutoff,
     );
-    return row ? String(row.id) : undefined;
+    return row ? { id: String(row.id), priority: Number(row.priority), runAt: Number(row.run_at) } : undefined;
   }
 
-  /** Whether a queue may start another job: not paused, and below its concurrency limit (0 = none). */
-  private hasRoom(queue: string): boolean {
-    const q = this.get("SELECT paused, concurrency FROM queues WHERE tenant_id = ? AND name = ?", this.tenantId, queue);
+  /** Whether a queue has grouped jobs waiting (one probe of the claim index). */
+  private hasGroups(queue: string): boolean {
+    return this.get("SELECT 1 AS x FROM jobs WHERE tenant_id = ? AND queue = ? AND state = 'waiting' AND group_key > '' LIMIT 1", this.tenantId, queue) !== undefined;
+  }
+
+  /**
+   * The next job of a grouped queue: from the group that was served longest ago (never: first),
+   * among those with a job due at `now`, its best job. Ties (groups never served) go to the best
+   * job. Jobs without a group are one more group (''). One probe of the claim index per group
+   * with jobs waiting (the recursive part steps from one group to the next).
+   */
+  private groupHead(queue: string, now: number): { id: string; priority: number; runAt: number } | undefined {
+    const row = this.get(
+      `WITH RECURSIVE g(k) AS (
+         SELECT (SELECT group_key FROM jobs WHERE tenant_id = ? AND queue = ? AND state = 'waiting' ORDER BY group_key LIMIT 1)
+         UNION ALL
+         SELECT (SELECT j.group_key FROM jobs j WHERE j.tenant_id = ? AND j.queue = ? AND j.state = 'waiting' AND j.group_key > g.k ORDER BY j.group_key LIMIT 1)
+           FROM g WHERE g.k IS NOT NULL)
+       SELECT h.id, h.priority, h.run_at
+         FROM g
+         JOIN jobs h ON h.id = (SELECT j.id FROM jobs j
+                                 WHERE j.tenant_id = ? AND j.queue = ? AND j.state = 'waiting' AND j.group_key = g.k AND j.run_at <= ?
+                                 ORDER BY j.priority DESC, j.run_at ASC, j.id ASC LIMIT 1)
+         LEFT JOIN job_groups t ON t.tenant_id = ? AND t.queue = ? AND t.group_key = g.k
+        ORDER BY t.turn IS NOT NULL, t.turn, h.priority DESC, h.run_at ASC, h.id ASC
+        LIMIT 1`,
+      this.tenantId,
+      queue,
+      this.tenantId,
+      queue,
+      this.tenantId,
+      queue,
+      now,
+      this.tenantId,
+      queue,
+    );
+    return row ? { id: String(row.id), priority: Number(row.priority), runAt: Number(row.run_at) } : undefined;
+  }
+
+  /**
+   * The groups of a queue with per-group limits (under the write lock): like groupHead, but every
+   * group with a job due, in turn order, with how many of its jobs are active and its bucket, for
+   * firstOpenGroup to pass over the groups at a limit. Jobs without a group ('') are not counted:
+   * no group limit applies to them.
+   */
+  private groupHeadsLimited(queue: string, now: number): GroupHeadRow[] {
+    return this.all(
+      `WITH RECURSIVE g(k) AS (
+         SELECT (SELECT group_key FROM jobs WHERE tenant_id = ? AND queue = ? AND state = 'waiting' ORDER BY group_key LIMIT 1)
+         UNION ALL
+         SELECT (SELECT j.group_key FROM jobs j WHERE j.tenant_id = ? AND j.queue = ? AND j.state = 'waiting' AND j.group_key > g.k ORDER BY j.group_key LIMIT 1)
+           FROM g WHERE g.k IS NOT NULL)
+       SELECT h.id, h.priority, h.run_at, g.k AS group_key, t.tokens, t.refilled_at,
+              CASE WHEN g.k = '' THEN 0
+                   ELSE (SELECT count(*) FROM jobs a WHERE a.tenant_id = ? AND a.queue = ? AND a.state = 'active' AND a.group_key = g.k) END AS active
+         FROM g
+         JOIN jobs h ON h.id = (SELECT j.id FROM jobs j
+                                 WHERE j.tenant_id = ? AND j.queue = ? AND j.state = 'waiting' AND j.group_key = g.k AND j.run_at <= ?
+                                 ORDER BY j.priority DESC, j.run_at ASC, j.id ASC LIMIT 1)
+         LEFT JOIN job_groups t ON t.tenant_id = ? AND t.queue = ? AND t.group_key = g.k
+        ORDER BY t.turn IS NOT NULL, t.turn, h.priority DESC, h.run_at ASC, h.id ASC`,
+      this.tenantId,
+      queue,
+      this.tenantId,
+      queue,
+      this.tenantId,
+      queue,
+      this.tenantId,
+      queue,
+      now,
+      this.tenantId,
+      queue,
+    ).map(toGroupHead);
+  }
+
+  /**
+   * A grouped queue served `group` at `now` (under the write lock): it goes to the back of the
+   * queue's turns. `tokens`: the group's tokens before this claim, if it has a rate limit; one
+   * is taken.
+   */
+  private recordTurn(queue: string, group: string, now: number, tokens?: number): void {
+    const next = Number(this.get("SELECT coalesce(max(turn), 0) + 1 AS n FROM job_groups WHERE tenant_id = ? AND queue = ?", this.tenantId, queue)!.n);
+    this.run(
+      `INSERT INTO job_groups (queue, group_key, turn, served_at, tokens, refilled_at, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (tenant_id, queue, group_key) DO UPDATE SET turn = excluded.turn, served_at = excluded.served_at,
+         tokens = coalesce(excluded.tokens, tokens),
+         refilled_at = CASE WHEN excluded.tokens IS NULL THEN refilled_at ELSE max(coalesce(refilled_at, excluded.refilled_at), excluded.refilled_at) END`,
+      queue,
+      group,
+      next,
+      now,
+      tokens === undefined ? null : tokens - 1,
+      tokens === undefined ? null : now,
+      this.tenantId,
+    );
+  }
+
+  /**
+   * Whether a queue may start another job at `now`: not paused, below its concurrency limit
+   * (0 = none), and, with a rate limit, holding at least one token. A rate-limited queue's tokens
+   * are put in `tokens`.
+   */
+  private hasRoom(queue: string, now: number, tokens: Map<string, number>, limits: Map<string, GroupLimits>, aging: Map<string, number>, throttled: string[]): boolean {
+    const q = this.get(
+      `SELECT q.paused, q.concurrency, ${BUCKET_TOKENS} AS tokens,
+              q.group_concurrency, q.group_rate_limit_max, q.group_rate_limit_interval_ms, q.aging_ms
+         FROM queues q LEFT JOIN rate_limit_buckets b ON b.tenant_id = q.tenant_id AND b.queue = q.name
+        WHERE q.tenant_id = ? AND q.name = ?`,
+      now,
+      this.tenantId,
+      queue,
+    );
     if (!q) return true; // never configured: defaults, no limits
     if (Number(q.paused) === 1) return false;
+    const groupLimits = groupLimitsOf({ groupConcurrency: Number(q.group_concurrency), groupRateLimitMax: Number(q.group_rate_limit_max), groupRateLimitIntervalMs: Number(q.group_rate_limit_interval_ms) });
+    if (groupLimits) limits.set(queue, groupLimits);
+    if (Number(q.aging_ms) > 0) aging.set(queue, Number(q.aging_ms));
+    if (q.tokens !== null) {
+      if (Number(q.tokens) < 1) {
+        throttled.push(queue);
+        return false;
+      }
+      tokens.set(queue, Number(q.tokens));
+    }
     const limit = Number(q.concurrency);
     return limit <= 0 || this.activeIn(queue) < limit;
+  }
+
+  /** Write a queue's bucket after a claim took one of its `available` tokens at `now` (under the write lock). */
+  private takeToken(queue: string, available: number, now: number): void {
+    this.run(
+      `INSERT INTO rate_limit_buckets (queue, tokens, refilled_at, tenant_id) VALUES (?, ?, ?, ?)
+       ON CONFLICT (tenant_id, queue) DO UPDATE SET tokens = excluded.tokens, refilled_at = max(refilled_at, excluded.refilled_at)`,
+      queue,
+      available - 1,
+      now,
+      this.tenantId,
+    );
   }
 
   // Lease calls: each changes the job only while it is active and still holds the caller's
@@ -1601,14 +1952,23 @@ class SqliteTenantStore implements TenantStore {
     });
   }
 
-  /** Hand the job back untouched: it keeps its place, and the claim's attempt is returned. */
+  /**
+   * Hand the job back untouched: it keeps its place, and the claim's attempt is returned. In a
+   * queue with priority aging, its ready time (run_at) moves forward by the time it was leased:
+   * the time it spent with a worker doesn't count as waiting, so it doesn't come back aged
+   * (docs/fairness.md). It keeps the waiting it had before it was claimed.
+   */
   async releaseLease(id: string, leaseToken: string, now: number): Promise<TransitionResult | undefined> {
     return this.tx(() => {
       const workerId = this.get("SELECT worker_id FROM jobs WHERE id = ? AND state = 'active' AND lease_token = ? AND tenant_id = ?", id, leaseToken, this.tenantId)?.worker_id;
       const res = this.run(
         `UPDATE jobs SET state = 'waiting', updated_at = ?, worker_id = NULL, lease_token = NULL,
-           lease_expires_at = NULL, attempts = MAX(attempts - 1, 0)
+           lease_expires_at = NULL, attempts = MAX(attempts - 1, 0),
+           run_at = CASE WHEN started_at IS NOT NULL
+                          AND (SELECT q.aging_ms FROM queues q WHERE q.tenant_id = jobs.tenant_id AND q.name = jobs.queue) > 0
+                         THEN run_at + max(0, ? - started_at) ELSE run_at END
          WHERE id = ? AND state = 'active' AND lease_token = ? AND tenant_id = ?`,
+        now,
         now,
         id,
         leaseToken,
@@ -1814,43 +2174,57 @@ class SqliteTenantStore implements TenantStore {
    * Only the patched columns are written.
    */
   async updateQueue(name: string, patch: QueuePatch, now: number, audit?: AuditInput): Promise<QueueUpdate> {
-    return this.tx(() => {
-      const row = this.get("SELECT * FROM queues WHERE tenant_id = ? AND name = ?", this.tenantId, name);
-      const before = row ? toQueue(row) : undefined;
-      const after = mergeQueueSettings(before ?? defaultQueue(name, now), patch, now);
-      const keys = patchedKeys(patch);
-      if (!before) {
-        this.run(
-          `INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, tenant_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          name,
-          after.paused ? 1 : 0,
-          after.concurrency,
-          after.rateLimitMax,
-          after.rateLimitIntervalMs,
-          after.defaultMaxAttempts,
-          after.createdAt,
-          after.updatedAt,
-          this.tenantId,
-        );
-      } else {
-        const sets = [...keys.map((k) => `${QUEUE_COLUMNS[k]} = ?`), "updated_at = ?"];
-        const values = keys.map((k) => (k === "paused" ? (after.paused ? 1 : 0) : after[k]));
-        this.run(`UPDATE queues SET ${sets.join(", ")} WHERE name = ? AND tenant_id = ?`, ...values, now, name, this.tenantId);
-      }
-      if (audit) this.writeAudit(audit);
-      return { before, after, events: this.recordEvents({ kind: "queue-update", tenantId: this.tenantId, before, after, patch, at: now }) };
-    });
+    return this.tx(() => this.applyQueueUpdate(name, patch, now, audit));
+  }
+
+  /** Several queues' settings in one transaction: all of them are changed, or (on any error) none. */
+  async updateQueues(updates: { name: string; patch: QueuePatch }[], now: number, audit?: Omit<AuditInput, "targetId" | "changes">): Promise<QueueUpdate[]> {
+    return this.tx(() => updates.map((u) => this.applyQueueUpdate(u.name, u.patch, now, audit && { ...audit, targetId: u.name })));
+  }
+
+  /** updateQueue's work, inside the caller's transaction. */
+  private applyQueueUpdate(name: string, patch: QueuePatch, now: number, audit?: AuditInput): QueueUpdate {
+    const row = this.get("SELECT * FROM queues WHERE tenant_id = ? AND name = ?", this.tenantId, name);
+    const before = row ? toQueue(row) : undefined;
+    const after = mergeQueueSettings(before ?? defaultQueue(name, now), patch, now);
+    const keys = patchedKeys(patch);
+    if (!before) {
+      this.run(
+        `INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, tenant_id,
+           group_concurrency, group_rate_limit_max, group_rate_limit_interval_ms, aging_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        name,
+        after.paused ? 1 : 0,
+        after.concurrency,
+        after.rateLimitMax,
+        after.rateLimitIntervalMs,
+        after.defaultMaxAttempts,
+        after.createdAt,
+        after.updatedAt,
+        this.tenantId,
+        after.groupConcurrency ?? 0,
+        after.groupRateLimitMax ?? 0,
+        after.groupRateLimitIntervalMs ?? 0,
+        after.agingMs ?? 0,
+      );
+    } else {
+      const sets = [...keys.map((k) => `${QUEUE_COLUMNS[k]} = ?`), "updated_at = ?"];
+      // A per-group limit or aging that was cleared is absent from `after`: 0 in its column.
+      const values = keys.map((k) => (k === "paused" ? (after.paused ? 1 : 0) : (after[k] ?? 0)));
+      this.run(`UPDATE queues SET ${sets.join(", ")} WHERE name = ? AND tenant_id = ?`, ...values, now, name, this.tenantId);
+    }
+    if (audit) this.writeAudit(audit.action === "queue.update" ? { ...audit, changes: queueChanges(before, after, patch) } : audit);
+    return { before, after, events: this.recordEvents({ kind: "queue-update", tenantId: this.tenantId, before, after, patch, at: now }) };
   }
 
   async listQueues(): Promise<QueueSettings[]> {
     // include queues that only exist implicitly via jobs
     const rows = this.all(
       `SELECT q.name, q.paused, q.concurrency, q.rate_limit_max, q.rate_limit_interval_ms, q.default_max_attempts,
-              q.created_at, q.updated_at
+              q.created_at, q.updated_at, q.group_concurrency, q.group_rate_limit_max, q.group_rate_limit_interval_ms, q.aging_ms
          FROM queues q WHERE q.tenant_id = ?
        UNION ALL
-       SELECT j.queue AS name, 0, 0, 0, 0, 3, MIN(j.created_at), MIN(j.created_at)
+       SELECT j.queue AS name, 0, 0, 0, 0, 3, MIN(j.created_at), MIN(j.created_at), 0, 0, 0, 0
          FROM jobs j
         WHERE j.tenant_id = ? AND NOT EXISTS (SELECT 1 FROM queues q WHERE q.tenant_id = j.tenant_id AND q.name = j.queue)
         GROUP BY j.queue
@@ -2295,7 +2669,7 @@ class SqliteTenantStore implements TenantStore {
   /** The audit entry of a change made in the caller's transaction. */
   private writeAudit(a: AuditInput): void {
     this.run(
-      "INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id, changes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       this.tenantId,
       a.actor.kind,
       a.actor.tokenId,
@@ -2303,6 +2677,7 @@ class SqliteTenantStore implements TenantStore {
       a.targetId,
       a.at,
       a.actor.requestId,
+      a.changes ? JSON.stringify(a.changes) : null,
     );
   }
 

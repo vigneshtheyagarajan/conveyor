@@ -7,10 +7,12 @@ import { tempDir } from "../helpers.js";
 import { sqliteFileSpec } from "../store-specs.js";
 import { describeStoreContract, makeJob, makeSchedule, T } from "./store-contract.js";
 import { describeTenantContract } from "./tenant-contract.js";
+import { describeFairnessContract } from "./fairness-contract.js";
 import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
 describeStoreContract(sqliteFileSpec);
 describeTenantContract(sqliteFileSpec);
+describeFairnessContract(sqliteFileSpec);
 
 describe("SqliteStore on a file", () => {
   let tmp: ReturnType<typeof tempDir>;

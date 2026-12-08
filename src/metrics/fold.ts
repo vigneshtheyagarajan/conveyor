@@ -35,6 +35,21 @@ export const METRICS = {
     type: "counter",
   },
   flows: { name: "conveyor_flows_finished_total", help: "Flow verdicts recorded, by event", type: "counter" },
+  claimsThrottled: {
+    name: "conveyor_claims_throttled_total",
+    help: "Claims that got no job because a queue they named was out of rate-limit tokens (with jobs due); counted by each process, added every few seconds",
+    type: "counter",
+  },
+  claimsGroupSkipped: {
+    name: "conveyor_claims_group_skipped_total",
+    help: "Claims that passed over a group at its per-group limit, by reason (concurrency, rate); counted by each process, added every few seconds",
+    type: "counter",
+  },
+  agedClaims: {
+    name: "conveyor_jobs_claimed_aged_total",
+    help: "Jobs claimed because they had aged (priority aging: ready for at least their queue's agingMs), ahead of higher priorities",
+    type: "counter",
+  },
   wait: {
     name: "conveyor_job_wait_seconds",
     help: "Queue wait: from when a job was due (its enqueue, or the run time it was given) to when a worker started it, by queue",
@@ -89,20 +104,23 @@ export function observe(m: FoldedMetric, tenantId: TenantId, queue: string, seco
 interface JobData {
   job: { queue: string; runAt: number; startedAt: number | null; finishedAt: number | null; terminatedBy: string | null };
   blockedMs?: number;
+  /** job.claimed: taken because it had aged. */
+  aged?: boolean;
 }
 
 /** What one event changes. */
 export function foldEvent(e: StoredEvent): MetricSample[] {
   if (e.type === "flow.completed" || e.type === "flow.failed") return [counter(METRICS.flows, e.tenantId, "", `event="${e.type}"`)];
   if (!e.type.startsWith("job.")) return [];
-  const { job, blockedMs } = e.data as unknown as JobData;
+  const { job, blockedMs, aged } = e.data as unknown as JobData;
   const q = job.queue;
   const t = e.tenantId;
   switch (e.type) {
     case "job.enqueued":
       return [counter(METRICS.enqueued, t, q)];
     case "job.claimed":
-      return job.startedAt === null ? [] : observe(METRICS.wait, t, q, (job.startedAt - job.runAt) / 1000);
+      // Aged claims carry no queue label: a count for the whole tenant.
+      return [...(job.startedAt === null ? [] : observe(METRICS.wait, t, q, (job.startedAt - job.runAt) / 1000)), ...(aged ? [counter(METRICS.agedClaims, t, "")] : [])];
     case "job.completed":
       return [counter(METRICS.completed, t, q), ...(job.startedAt !== null && job.finishedAt !== null ? observe(METRICS.duration, t, q, (job.finishedAt - job.startedAt) / 1000) : [])];
     case "job.failed":

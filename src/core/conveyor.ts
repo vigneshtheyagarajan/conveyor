@@ -17,6 +17,7 @@ import type {
   Job,
   LinkedJob,
   JobFilter,
+  GroupStatus,
   Page,
   QueueSettings,
   QueueStats,
@@ -29,6 +30,7 @@ import { systemClock, type Clock } from "../util/clock.js";
 import { jobId } from "../util/ids.js";
 import { DEFAULT_BACKOFF } from "../util/backoff.js";
 import { checkJsonSize, NAME_PATTERN } from "../util/validate.js";
+import { importedQueue, parseSettingsImport, settingsExport, type QueueSettingsExport, type QueueSettingsImportResult } from "./queue-settings-transfer.js";
 import { normalizeTraceparent } from "../util/traceparent.js";
 
 export interface ConveyorOptions {
@@ -43,6 +45,8 @@ export interface ConveyorOptions {
 }
 
 const MAX_PRIORITY = 1000;
+/** Longest job group (EnqueueOptions.group). */
+export const MAX_GROUP_LENGTH = 128;
 
 export { MAX_DEPENDENCIES, MAX_FLOW_JOBS } from "./flow.js";
 
@@ -248,6 +252,8 @@ export class Conveyor {
       terminatedBy: null,
       // Kept only if valid: an invalid traceparent is ignored, not an error.
       traceparent: normalizeTraceparent(req.traceparent),
+      // Absent, not empty, for a job without a group: such a job is exactly what it was before groups.
+      ...(req.group ? { group: req.group } : {}),
     };
   }
 
@@ -496,6 +502,38 @@ export class Conveyor {
     return this.updateQueue(name, { paused: false }, actor);
   }
 
+  /**
+   * This tenant's fairness settings (each queue's rate limit, per-group limits and aging; 0 for
+   * unset), as `conveyor queues-export` writes them. Configuration only: no runtime state.
+   */
+  async exportQueueSettings(): Promise<QueueSettingsExport> {
+    return settingsExport(this.tenant, await this.store.listQueues(), this.clock.now());
+  }
+
+  /**
+   * Apply a settings export to this tenant's queues (docs/fairness.md, "Moving settings"). The file
+   * is checked first (ValidationError naming the field), then every queue is written in one
+   * transaction with one queue.update audit entry each: all of it, or (on any refusal) nothing.
+   * Returns what changed in each queue, and which settings it overwrote.
+   */
+  async importQueueSettings(doc: unknown, actor: AuditActor = LIBRARY_ACTOR): Promise<QueueSettingsImportResult> {
+    const updates = parseSettingsImport(doc);
+    const now = this.clock.now();
+    const results = updates.length === 0 ? [] : await this.store.updateQueues(updates, now, { actor, action: "queue.update", at: now });
+    for (const r of results) this.publish(r.events);
+    return { tenant: this.tenant, queues: results.map((r, i) => importedQueue(updates[i]!.name, r.before, r.after, updates[i]!.patch)) };
+  }
+
+  /**
+   * One page of a queue's groups: for each, its jobs waiting and running, whether it is at its
+   * group concurrency or rate limit now, and when it was last served (docs/fairness.md). At most
+   * `limit` (default 50, at most 500); `cursor` is the previous page's nextCursor.
+   */
+  async listGroups(queue: string, page: { cursor?: string; limit?: number } = {}): Promise<Page<GroupStatus>> {
+    if (!NAME_PATTERN.test(queue)) throw new ValidationError("invalid queue name");
+    return this.store.listGroups(queue, { after: page.cursor, limit: page.limit, now: this.clock.now() });
+  }
+
   async queueStats(name: string): Promise<QueueStats> {
     const settings = await this.queueSettings(name);
     return {
@@ -553,6 +591,10 @@ export class Conveyor {
     }
     // PostgreSQL can't store NUL in text, so no backend accepts it.
     if (req.uniqueKey?.includes("\0")) throw new ValidationError("uniqueKey must not contain NUL characters");
+    if (req.group !== undefined) {
+      if (typeof req.group !== "string" || req.group.length > MAX_GROUP_LENGTH) throw new ValidationError(`group must be a string of at most ${MAX_GROUP_LENGTH} characters`);
+      if (req.group.includes("\0")) throw new ValidationError("group must not contain NUL characters");
+    }
     checkJsonSize(req.payload, "payload", this.config.maxPayloadBytes);
     return { req: out, deps: parseDependencies(req.dependsOn) };
   }

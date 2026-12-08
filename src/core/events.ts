@@ -122,7 +122,7 @@ export class EventBus {
  */
 export type DomainEvent =
   | (JobEventBase & { type: "job.enqueued" | "job.completed" | "job.cancelled" | "job.reaped" | "job.promoted" })
-  | (JobEventBase & { type: "job.claimed"; workerId: string })
+  | (JobEventBase & { type: "job.claimed"; workerId: string; /** Priority aging: taken because it had aged (docs/fairness.md); absent otherwise. */ aged?: true })
   | (JobEventBase & { type: "job.released"; workerId: string | null })
   | (JobEventBase & { type: "job.failed" | "job.dead"; error: string })
   | (JobEventBase & { type: "job.retrying"; error: string; delayMs: number })

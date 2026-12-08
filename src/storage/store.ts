@@ -18,6 +18,7 @@ import type {
   AuditAction,
   AuditEntry,
   AuditInput,
+  GroupStatus,
 } from "../core/types.js";
 import { JOB_STATES, type Unscoped } from "../core/types.js";
 import type { RecordedEvent } from "../core/events.js";
@@ -32,7 +33,10 @@ export interface ClaimParams {
   leaseToken: string;
   leaseExpiresAt: number;
   now: number;
-  /** Queues to leave out of this claim (e.g. out of rate-limit tokens in this process). */
+  /**
+   * Queues to leave out of this claim (e.g. out of tokens of an extra per-process limiter). Rate
+   * limits themselves need nothing here: claimNext enforces them.
+   */
   exclude?: string[];
 }
 
@@ -173,6 +177,22 @@ export interface ClaimResult extends Recorded {
   job: Job;
 }
 
+/** What one tenant's claims in this process ran into, since these counts were last taken. */
+export interface ClaimCounts {
+  /** Claims that got no job while a queue they named was out of rate-limit tokens, with jobs due. */
+  throttled: number;
+  /** Claims that passed over at least one group at its per-group limit, by the limit. */
+  groupSkipped: { concurrency: number; rate: number };
+}
+
+/**
+ * Counts of what this process's claims ran into, by tenant, kept in memory: counting them in the
+ * database would be a write on every claim, and a throttled poll writes nothing at all. A
+ * ClaimStatsFlusher adds them to metric_samples every few seconds and starts them again from 0
+ * (docs/fairness.md, src/metrics/claim-stats.ts).
+ */
+export type ClaimStats = Map<TenantId, ClaimCounts>;
+
 /** The delayed jobs promoteDelayed made waiting. */
 export interface PromoteResult extends Recorded {
   jobs: Job[];
@@ -183,7 +203,9 @@ export interface FireResult extends Recorded {
 }
 
 /** The queue settings updateQueue can change. Only the given ones are written. */
-export type QueuePatch = Partial<Pick<QueueSettings, "concurrency" | "rateLimitMax" | "rateLimitIntervalMs" | "defaultMaxAttempts" | "paused">>;
+export type QueuePatch = Partial<
+  Pick<QueueSettings, "concurrency" | "rateLimitMax" | "rateLimitIntervalMs" | "defaultMaxAttempts" | "paused" | "groupConcurrency" | "groupRateLimitMax" | "groupRateLimitIntervalMs" | "agingMs">
+>;
 
 /** A queue's settings before and after updateQueue (before: undefined if it had none stored). */
 export interface QueueUpdate extends Recorded {
@@ -212,7 +234,7 @@ export interface StoredEvent {
  * (tables, columns, constraints) in every backend, so a migration that changes it is added to each
  * backend's list in the same change, and this number goes up by one. `migrate()` returns it.
  */
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 17;
 
 /** A reader of the event log that keeps its place in the log (its cursor) in the database. */
 export interface EventConsumer {
@@ -379,11 +401,22 @@ export interface TenantStore {
   countActive(queue: string): Promise<number>;
   oldestWaiting(queue: string): Promise<number | null>;
   /**
+   * A queue's groups (jobs without a group are not one here), in byte order of their names: those
+   * with jobs waiting or running, and those served before. One page of at most `limit` (default
+   * 50, at most MAX_PAGE) after the group `after`; nextCursor is the last group's name. The
+   * limit flags are as a claim at `now` would see them. The work is bounded by the page: at most
+   * limit + 1 groups are looked at from each source (one index probe each), then counted.
+   */
+  listGroups(queue: string, page: { after?: string; limit?: number; now: number }): Promise<Page<GroupStatus>>;
+  /**
    * Lease the next job for a worker, atomically: picks the best waiting, due job in `queues`
-   * (highest priority, then earliest run_at, then id), skipping paused queues and queues at
-   * their concurrency limit, activates it, counts the attempt and records a "claimed" event.
-   * Safe against concurrent claims from any number of connections and processes: a job is
-   * leased to one worker at a time and a queue never exceeds its concurrency limit.
+   * (highest priority, then earliest run_at, then id), skipping paused queues, queues at
+   * their concurrency limit and queues with a rate limit and less than one token at `now`,
+   * activates it, counts the attempt, takes one token from its queue's bucket (if the queue has a
+   * rate limit) and records a "claimed" event. Safe against concurrent claims from any number of
+   * connections and processes: a job is leased to one worker at a time, a queue never exceeds its
+   * concurrency limit, and its rate limit holds for all of them together (the buckets are in the
+   * database: rate_limit_buckets, docs/fairness.md). A claim that leases nothing takes no token.
    */
   claimNext(params: ClaimParams): Promise<ClaimResult | undefined>;
 
@@ -447,6 +480,12 @@ export interface TenantStore {
 
   // queues
   getQueue(name: string): Promise<QueueSettings | undefined>;
+  /**
+   * Several queues' settings, as updateQueue each, in one transaction: every update is checked and
+   * written, or, if any is refused, none is (and no audit entry or event is written). With `audit`,
+   * one entry per queue (its targetId the queue's name, its changes what changed).
+   */
+  updateQueues(updates: { name: string; patch: QueuePatch }[], now: number, audit?: Omit<AuditInput, "targetId" | "changes">): Promise<QueueUpdate[]>;
   /**
    * Change a queue's settings in one transaction: read the current ones (the defaults if none are
    * stored) under a lock, apply `patch`, check the result (mergeQueueSettings in shared.ts, so
@@ -573,6 +612,10 @@ export interface SystemStore {
    * where sequenceEvents must give them after commit (PostgreSQL), so a sequencer has to run.
    */
   readonly positionsOnInsert: boolean;
+  /** What this process's claims ran into (every tenant's views count here), not yet flushed. */
+  readonly claimStats: ClaimStats;
+  /** Add increments to metric_samples (each for its tenant), in one transaction (ClaimStatsFlusher). */
+  addMetricSamples(samples: MetricSample[]): Promise<void>;
   /**
    * Optional: be told as soon as another process (or connection) has written events, so a
    * sequencer needn't wait for its next poll. Undefined where the backend can't (or LISTEN is off).

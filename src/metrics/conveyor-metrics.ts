@@ -5,6 +5,7 @@ import { JOB_STATES } from "../core/types.js";
 import { MetricsRegistry } from "./registry.js";
 import { renderSamples, type MetricSample } from "./fold.js";
 import { MetricsFolder } from "./folder.js";
+import { flushClaimStats } from "./claim-stats.js";
 
 /**
 /**
@@ -38,6 +39,9 @@ export function conveyorMetrics(
   let folded: MetricSample[] = [];
   reg.collect(async () => {
     await folder.fold();
+    // This process's claim counts (docs/fairness.md): written now, so a scrape shows its own
+    // claims at once; other processes write theirs every few seconds (ClaimStatsFlusher).
+    await flushClaimStats(conveyor.system).catch(() => undefined);
     folded = await conveyor.store.listMetricSamples();
   });
   reg.section(() => renderSamples(folded));
