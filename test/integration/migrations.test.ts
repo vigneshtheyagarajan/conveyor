@@ -69,6 +69,8 @@ const EXPECTED_OLD_JOB: Job = {
   backoff: { type: "fixed", delayMs: 250 },
   timeoutMs: 3000,
   runAt: T + 1000,
+  expiresAt: null,
+  expireAfterMs: null,
   createdAt: T - 5000,
   updatedAt: T - 10,
   startedAt: T - 100,
@@ -316,7 +318,7 @@ describe("migrations", () => {
   });
 
   it("has one entry per schema version, ending at the version every backend shares", () => {
-    expect(LATEST).toBe(12);
+    expect(LATEST).toBe(13);
     expect(LATEST).toBe(SCHEMA_VERSION);
     for (const m of MIGRATIONS) expect(m.trim().length).toBeGreaterThan(0);
   });
@@ -626,6 +628,34 @@ describe("migrations", () => {
         expect(rowsAfter[i]).toMatchObject({ ...r, traceparent: null });
       }
       expect(store.db.prepare("SELECT COUNT(*) AS n FROM events").get()).toEqual({ n: 0 });
+    });
+
+    // Migration 13 (job deadlines) adds a nullable column and a partial index: every job an older
+    // version wrote keeps all its values, has no deadline, and is not in the index.
+    it("upgrades a version-12 database: jobs gain an empty deadline, queues no default one, everything else is kept, and the deadline index starts empty", async () => {
+      const file = tmp.file();
+      const old = createAtVersion(file, 12);
+      seed(old, 12);
+      const before = schemaOf(old);
+      const rowsBefore = old.prepare("SELECT * FROM jobs ORDER BY id").all() as Record<string, unknown>[];
+      const queuesBefore = old.prepare("SELECT * FROM queues ORDER BY tenant_id, name").all() as Record<string, unknown>[];
+      old.close();
+      store = new SqliteStore(file);
+      expect(await store.migrate()).toBe(13);
+      const after = schemaOf(store.db);
+      const added = after.filter((o) => !before.some((b) => b.name === o.name)).map((o) => `${String(o.type)} ${String(o.name)}`);
+      // (schema_migrations: a database made by createAtVersion has only PRAGMA user_version, like one an older release left.)
+      expect(added).toEqual(["index idx_jobs_expired", "index idx_jobs_expiring", "table schema_migrations"]);
+      expect(before.filter((b) => !after.some((o) => o.name === b.name))).toEqual([]);
+      const rowsAfter = store.db.prepare("SELECT * FROM jobs ORDER BY id").all() as Record<string, unknown>[];
+      expect(rowsAfter).toEqual(rowsBefore.map((r) => ({ ...r, expires_at: null, expire_after_ms: null })));
+      expect(queuesBefore.length).toBeGreaterThan(0);
+      expect(store.db.prepare("SELECT * FROM queues ORDER BY tenant_id, name").all()).toEqual(queuesBefore.map((q) => ({ ...q, default_expire_after_ms: 0 })));
+      expect(store.db.prepare("SELECT COUNT(*) AS n FROM jobs INDEXED BY idx_jobs_expiring WHERE state IN ('waiting', 'delayed') AND expires_at IS NOT NULL").get()).toEqual({ n: 0 });
+      // The upgraded database takes deadlines like a new one.
+      const conveyor = new Conveyor({ store, clock: new ManualClock(T) });
+      const job = await conveyor.enqueue({ queue: "emails", name: "send", expireAfterMs: 10 });
+      expect((await store.expireOverdue(T + 10, 10)).jobs.map((t) => t.job.id)).toEqual([job.id]);
     });
 
     it("refuses a database whose applied migration was edited since, changing nothing", async () => {

@@ -29,6 +29,7 @@ export const METRICS = {
   failed: { name: "conveyor_jobs_failed_total", help: "Job attempts that failed (reaped ones included), by queue", type: "counter" },
   dead: { name: "conveyor_jobs_dead_total", help: "Jobs moved to the dead state, by queue", type: "counter" },
   reaped: { name: "conveyor_jobs_reaped_total", help: "Jobs whose lease expired, by queue", type: "counter" },
+  expired: { name: "conveyor_jobs_expired_total", help: "Jobs whose deadline passed before they started (expired without running), by queue", type: "counter" },
   cancelledByDependency: {
     name: "conveyor_jobs_cancelled_by_dependency_total",
     help: "Jobs cancelled without running because a dependency failed or was cancelled, by queue",
@@ -111,6 +112,8 @@ export function foldEvent(e: StoredEvent): MetricSample[] {
       return [counter(METRICS.dead, t, q)];
     case "job.reaped":
       return [counter(METRICS.reaped, t, q)];
+    case "job.expired":
+      return [counter(METRICS.expired, t, q)];
     case "job.unblocked":
       return observe(METRICS.blocked, t, q, (blockedMs ?? 0) / 1000);
     case "job.cancelled":

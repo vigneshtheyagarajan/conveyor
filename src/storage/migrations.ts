@@ -493,6 +493,31 @@ export const MIGRATIONS: string[] = [
   -- Only the old way of delivering verdicts looked for undelivered ones.
   DROP INDEX idx_flow_events_pending;
   `,
+  // 13 - job deadlines (expiry)
+  //
+  // expires_at: no attempt of the job starts at or after it (NULL: no deadline). The claim checks
+  // it in its own statements; the expiry sweep finds a tenant's overdue jobs through
+  // idx_jobs_expiring, which holds only jobs that have a deadline and could still be claimed, so
+  // it stays small and the sweep never scans the table. expire_after_ms: a relative deadline, from
+  // which every transition that makes the job runnable sets expires_at (NULL: the deadline, if
+  // any, is absolute). queues.default_expire_after_ms: the relative deadline of jobs enqueued
+  // without their own (0: none), copied onto each job. idx_jobs_expired counts a tenant's expired
+  // jobs for its usage (like idx_jobs_unfinished). audit_log.details: the old and new values of
+  // the changes that record them (a queue's default deadline, a retry's new deadline), JSON; NULL
+  // for every other entry. Existing jobs have no deadline, so the new indexes start empty. Appended
+  // last, as PostgreSQL's migration 13 does (export/import compares column lists).
+  `
+  ALTER TABLE jobs ADD COLUMN expires_at INTEGER;
+  ALTER TABLE jobs ADD COLUMN expire_after_ms INTEGER;
+  ALTER TABLE queues ADD COLUMN default_expire_after_ms INTEGER NOT NULL DEFAULT 0;
+  CREATE INDEX idx_jobs_expiring ON jobs (tenant_id, expires_at, id) WHERE state IN ('waiting', 'delayed') AND expires_at IS NOT NULL;
+  CREATE INDEX idx_jobs_expired ON jobs (tenant_id) WHERE state = 'expired';
+  ALTER TABLE audit_log ADD COLUMN details TEXT;
+  -- Retention deletes expired jobs like completed and cancelled ones: its index covers them. (An
+  -- index can't be altered: dropped and created again, which reads the table once.)
+  DROP INDEX idx_jobs_finished;
+  CREATE INDEX idx_jobs_finished ON jobs (tenant_id, finished_at, id) WHERE state IN ('completed', 'cancelled', 'expired');
+  `,
 ];
 
 const NAMES = [
@@ -508,6 +533,7 @@ const NAMES = [
   "token expiry and rotation, webhook secret rotation",
   "tenants",
   "event log",
+  "job deadlines",
 ];
 
 /** MIGRATIONS as the runner takes them, read at call time (tests append to MIGRATIONS). */

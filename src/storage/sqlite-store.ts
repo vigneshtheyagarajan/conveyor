@@ -33,7 +33,7 @@ import { SQLITE_SCHEMA_MIGRATIONS, sqliteMigrations } from "./migrations.js";
 import {
   checkClaim,
   checkFlow,
-  checkStorable,
+  storableJob,
   errorText,
   decideChild,
   decideRelease,
@@ -52,6 +52,16 @@ import {
   type Transition,
   dependencyNotFound,
   FAILED_STATES,
+  EXPIRABLE_STATES,
+  RETAINED_STATES,
+  RETRYABLE_STATES,
+  retryDeadline,
+  retriedExpiresAt,
+  queueUpdateAudit,
+  retryAudit,
+  auditDetails,
+  deadlineUsageOf,
+  type RetryDeadline,
   MAX_PAGE,
   retryFailedDependency,
   retryKeyHeld,
@@ -101,6 +111,7 @@ import {
   type InsertOptions,
   type InsertResult,
   type PromoteResult,
+  type ExpireResult,
   type QueuePatch,
   type QueueUpdate,
   type StoredEvent,
@@ -117,7 +128,7 @@ import {
   webhookConsumer,
   Credential,
 } from "./store.js";
-import { isTenantId, NO_QUOTAS, QUOTA_NAMES, type NewTenant, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus, type TenantUsage } from "../core/tenant.js";
+import { isTenantId, NO_QUOTAS, QUOTA_NAMES, USAGE_COUNT_CAP, type NewTenant, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus, type TenantUsage } from "../core/tenant.js";
 import { TenantGate } from "./tenant-gate.js";
 
 type Row = Record<string, SQLInputValue>;
@@ -145,6 +156,16 @@ type Changed = Omit<TransitionResult, "events">;
 const sqlList = (states: JobState[]) => states.map((st) => `'${st}'`).join(", ");
 const UNFINISHED_SQL = sqlList(UNFINISHED_STATES);
 const FAILED_SQL = sqlList(FAILED_STATES);
+/** The states idx_jobs_expiring covers, written as its WHERE is, so that the planner can use it. */
+const EXPIRABLE_SQL = sqlList(EXPIRABLE_STATES);
+/** The finished states retention deletes (idx_jobs_finished's WHERE). */
+const RETAINED_SQL = sqlList(RETAINED_STATES);
+/**
+ * In the statement that makes a job runnable: a relative deadline counted from its parameter (when
+ * the job becomes runnable; NULL while it is blocked, which has no deadline yet), an absolute one
+ * left as it is. See "Deadlines" in shared.ts.
+ */
+const DEADLINE_FROM = "expires_at = CASE WHEN expire_after_ms IS NULL THEN expires_at ELSE ? + expire_after_ms END";
 
 export interface SqliteStoreOptions {
   /** Busy timeout for concurrent writers (other processes). */
@@ -726,7 +747,29 @@ export class SqliteStore implements SystemStore {
   }
 
   /**
-   * Retention: deletes completed and cancelled jobs. Dead jobs are kept for inspection, and so is
+   * The expiry sweep across active tenants, in one transaction, a fair share each (see
+   * SystemStore.expireOverdue). The tenants come from the registry's read (listTenants); every
+   * statement after it is one tenant's (its view's), and checks again that the tenant is active.
+   */
+  async expireOverdue(now: number, limit: number): Promise<ExpireResult> {
+    const tenants = (await this.listTenants()).filter((t) => t.status === "active").map((t) => t.id);
+    return this.tx(() => {
+      const due = tenants.map((id) => this.view(id)).filter((v) => v.hasOverdue(now));
+      const share = tenantShare(limit, due.length);
+      const result: Omit<ExpireResult, "events"> = { jobs: [], dependents: [], flowOutcomes: [] };
+      for (const v of due) {
+        const r = v.expireDue(now, share);
+        result.jobs.push(...r.jobs);
+        result.dependents.push(...r.dependents);
+        result.flowOutcomes.push(...r.flowOutcomes);
+      }
+      result.jobs.sort((a, b) => a.job.expiresAt! - b.job.expiresAt! || (a.job.id < b.job.id ? -1 : 1));
+      return { ...result, events: this.c.recordEvents({ kind: "expire", ...result, at: now }) };
+    });
+  }
+
+  /**
+   * Retention: deletes completed, cancelled and expired jobs (RETAINED_STATES). Dead jobs are kept for inspection, and so is
    * any job with an unfinished dependent, which may still read its result or state.
    */
   async deleteFinishedBefore(ts: number, limit: number): Promise<number> {
@@ -734,7 +777,7 @@ export class SqliteStore implements SystemStore {
       // Fair between tenants, like promoteDelayed: each active tenant with expired jobs gets its share.
       const tenants = this.all(
         `SELECT t.id FROM tenants t WHERE t.status = 'active'
-            AND EXISTS (SELECT 1 FROM jobs j WHERE j.tenant_id = t.id AND j.state IN ('completed', 'cancelled') AND j.finished_at < ?)
+            AND EXISTS (SELECT 1 FROM jobs j WHERE j.tenant_id = t.id AND j.state IN (${RETAINED_SQL}) AND j.finished_at < ?)
           ORDER BY t.id`,
         ts,
       );
@@ -744,7 +787,7 @@ export class SqliteStore implements SystemStore {
         const res = this.run(
           `DELETE FROM jobs WHERE id IN (
              SELECT j.id FROM jobs j
-              WHERE j.tenant_id = ? AND j.state IN ('completed', 'cancelled') AND j.finished_at < ?
+              WHERE j.tenant_id = ? AND j.state IN (${RETAINED_SQL}) AND j.finished_at < ?
                 AND NOT EXISTS (SELECT 1 FROM job_dependencies d JOIN jobs c ON c.id = d.child_id AND c.tenant_id = d.tenant_id
                                  WHERE d.parent_id = j.id AND d.tenant_id = j.tenant_id AND c.state IN (${UNFINISHED_SQL}))
               ORDER BY j.finished_at, j.id LIMIT ?)`,
@@ -1039,8 +1082,8 @@ class SqliteTenantStore implements TenantStore {
     return { ...changed, events: this.recordEvents(t) };
   }
 
-  async insertJob(job: Unscoped<Job>): Promise<RecordedEvent[]> {
-    checkStorable(job);
+  async insertJob(input: Unscoped<Job>): Promise<RecordedEvent[]> {
+    const job = storableJob(input);
     return this.tx(() => {
       this.insertJobRow(job);
       this.enforce(JOB_QUOTAS, job.createdAt);
@@ -1078,7 +1121,7 @@ class SqliteTenantStore implements TenantStore {
     dependencies: DependencyEdge[],
     checkKeys: boolean,
   ): { stored: Job[]; inserted: Job[]; settled: JobTransition[] } {
-    jobs.forEach(checkStorable);
+    jobs = jobs.map(storableJob);
     const notInserted = new Set<string>();
     const stored = jobs.map((job) => {
       const holder =
@@ -1185,8 +1228,8 @@ class SqliteTenantStore implements TenantStore {
       `INSERT INTO jobs (id, queue, name, payload, state, priority, attempts, max_attempts, backoff,
         timeout_ms, run_at, created_at, updated_at, started_at, finished_at, worker_id, lease_token,
         lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key,
-        terminated_by, tenant_id, traceparent)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        terminated_by, tenant_id, traceparent, expires_at, expire_after_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       job.id,
       job.queue,
       job.name,
@@ -1215,6 +1258,8 @@ class SqliteTenantStore implements TenantStore {
       job.terminatedBy ?? null,
       this.tenantId,
       job.traceparent ?? null,
+      job.expiresAt ?? null,
+      job.expireAfterMs ?? null,
     );
   }
 
@@ -1336,7 +1381,7 @@ class SqliteTenantStore implements TenantStore {
       const row = this.get(
         `UPDATE jobs SET state = 'active', attempts = attempts + 1, worker_id = ?, lease_token = ?,
            lease_expires_at = ?, started_at = ?, updated_at = ?, progress = 0
-         WHERE id = ? AND state = 'waiting' AND tenant_id = ?
+         WHERE id = ? AND state = 'waiting' AND (expires_at IS NULL OR expires_at > ?) AND tenant_id = ?
          RETURNING *`,
         p.workerId,
         p.leaseToken,
@@ -1344,6 +1389,7 @@ class SqliteTenantStore implements TenantStore {
         p.now,
         p.now,
         id,
+        p.now,
         this.tenantId,
       );
       // Can't happen while the transaction holds the write lock; the state check is a second
@@ -1363,10 +1409,12 @@ class SqliteTenantStore implements TenantStore {
     const row = this.get(
       `SELECT id FROM jobs
         WHERE tenant_id = ? AND queue IN (${placeholders}) AND state = 'waiting' AND run_at <= ?
+          AND (expires_at IS NULL OR expires_at > ?)
         ORDER BY priority DESC, run_at ASC, id ASC
         LIMIT 1`,
       this.tenantId,
       ...queues,
+      p.now,
       p.now,
     );
     return row ? String(row.id) : undefined;
@@ -1436,11 +1484,12 @@ class SqliteTenantStore implements TenantStore {
     return this.tx(() => {
       const res = this.run(
         `UPDATE jobs SET state = 'delayed', run_at = ?, last_error = ?, updated_at = ?,
-           worker_id = NULL, lease_token = NULL, lease_expires_at = NULL
+           worker_id = NULL, lease_token = NULL, lease_expires_at = NULL, ${DEADLINE_FROM}
          WHERE id = ? AND state = 'active' AND lease_token = ? AND tenant_id = ?`,
         runAt,
         error,
         now,
+        runAt, // the retry is due: a relative deadline counts from then
         id,
         leaseToken,
         this.tenantId,
@@ -1494,10 +1543,12 @@ class SqliteTenantStore implements TenantStore {
     });
   }
 
-  async retryJob(id: string, now: number): Promise<TransitionResult | undefined> {
+  async retryJob(id: string, now: number, given?: RetryDeadline, audit?: AuditInput): Promise<TransitionResult | undefined> {
     return this.tx(() => {
       const before = this.jobRow(id);
-      if (!before || !FAILED_STATES.includes(before.state)) return undefined;
+      if (!before || !RETRYABLE_STATES.includes(before.state)) return undefined;
+      // Its deadline when it comes back (refused, changing nothing, if an absolute one has passed).
+      const deadline = retryDeadline(before, given, now);
       const parents = this.parentRows(id);
       // A job never runs without a dependency it was created with.
       const missing = parents.filter((p) => p.state === null).map((p) => p.id);
@@ -1510,11 +1561,15 @@ class SqliteTenantStore implements TenantStore {
       const state: JobState = parents.some((p) => UNFINISHED_STATES.includes(p.state!)) ? "blocked" : "waiting";
       this.run(
         `UPDATE jobs SET state = ?, run_at = ?, updated_at = ?, finished_at = NULL, worker_id = NULL,
-           lease_token = NULL, lease_expires_at = NULL, attempts = 0, terminated_by = NULL
+           lease_token = NULL, lease_expires_at = NULL, attempts = 0, terminated_by = NULL,
+           expire_after_ms = ?, expires_at = ?
          WHERE id = ? AND state = ? AND tenant_id = ?`,
         state,
         now,
         now,
+        deadline.expireAfterMs,
+        // Relative: runnable from now if waiting; blocked: none until it is released.
+        retriedExpiresAt(deadline, state, now),
         id,
         before.state,
         this.tenantId,
@@ -1523,6 +1578,7 @@ class SqliteTenantStore implements TenantStore {
       const changed = this.transitioned(id, before.state, this.reviveDependents(id, now));
       // A retried job (and the dependents it revives) is unfinished again: it counts.
       this.enforce(["maxUnfinishedJobs"], now);
+      if (audit) this.writeAudit(retryAudit(audit, before, changed.job));
       return this.withEvents(changed, { kind: "retry", ...changed, at: now });
     });
   }
@@ -1545,9 +1601,10 @@ class SqliteTenantStore implements TenantStore {
         if (child.uniqueKey !== null && this.holderOfKey(child.queue, child.uniqueKey)) continue;
         this.run(
           `UPDATE jobs SET state = 'blocked', updated_at = ?, finished_at = NULL, terminated_by = NULL,
-             last_error = NULL, attempts = 0
+             last_error = NULL, attempts = 0, ${DEADLINE_FROM}
            WHERE id = ? AND state = 'cancelled' AND tenant_id = ?`,
           now,
+          null, // blocked again: no relative deadline until it is released
           childId,
           this.tenantId,
         );
@@ -1583,11 +1640,12 @@ class SqliteTenantStore implements TenantStore {
           )
         : this.changed(
             `UPDATE jobs SET state = 'delayed', run_at = ?, last_error = ?, updated_at = ?,
-               worker_id = NULL, lease_token = NULL, lease_expires_at = NULL
+               worker_id = NULL, lease_token = NULL, lease_expires_at = NULL, ${DEADLINE_FROM}
              ${sameLease}`,
             p.retryAt,
             p.error,
             p.now,
+            p.retryAt, // the retry is due: a relative deadline counts from then
             p.id,
             p.leaseToken,
             p.leaseExpiresAt,
@@ -1607,9 +1665,10 @@ class SqliteTenantStore implements TenantStore {
       const workerId = this.get("SELECT worker_id FROM jobs WHERE id = ? AND state = 'active' AND lease_token = ? AND tenant_id = ?", id, leaseToken, this.tenantId)?.worker_id;
       const res = this.run(
         `UPDATE jobs SET state = 'waiting', updated_at = ?, worker_id = NULL, lease_token = NULL,
-           lease_expires_at = NULL, attempts = MAX(attempts - 1, 0)
+           lease_expires_at = NULL, attempts = MAX(attempts - 1, 0), ${DEADLINE_FROM}
          WHERE id = ? AND state = 'active' AND lease_token = ? AND tenant_id = ?`,
         now,
+        now, // runnable again from now: a relative deadline counts from then
         id,
         leaseToken,
         this.tenantId,
@@ -1619,6 +1678,79 @@ class SqliteTenantStore implements TenantStore {
       const changed = this.transitioned(id, "active", []);
       return this.withEvents(changed, { kind: "release", job: changed.job, workerId: workerId == null ? null : s(workerId), at: now });
     });
+  }
+
+  async countOverdue(now: number): Promise<Record<string, number>> {
+    const rows = this.all(
+      `SELECT queue, COUNT(*) AS n FROM jobs WHERE tenant_id = ? AND state IN (${EXPIRABLE_SQL}) AND expires_at <= ? GROUP BY queue ORDER BY queue`,
+      this.tenantId,
+      now,
+    );
+    return Object.fromEntries(rows.map((r) => [s(r.queue), Number(r.n)]));
+  }
+
+  async expireOverdue(now: number, limit: number): Promise<ExpireResult> {
+    return this.tx(() => {
+      const changed = this.expireDue(now, limit);
+      return { ...changed, events: this.recordEvents({ kind: "expire", ...changed, at: now }) };
+    });
+  }
+
+  /**
+   * Whether this tenant is active and has a job the expiry sweep would take at `now` (one lookup
+   * in idx_jobs_expiring). For the sweep across tenants, inside its transaction.
+   */
+  hasOverdue(now: number): boolean {
+    const row = this.get(
+      `SELECT 1 AS due FROM jobs j
+        WHERE j.tenant_id = ? AND j.state IN (${EXPIRABLE_SQL}) AND j.expires_at <= ?
+          AND EXISTS (SELECT 1 FROM tenants t WHERE t.id = j.tenant_id AND t.status = 'active')
+        LIMIT 1`,
+      this.tenantId,
+      now,
+    );
+    return row !== undefined;
+  }
+
+  /**
+   * The expiry's work in this tenant, inside the caller's transaction (expireOverdue, or the sweep
+   * across tenants): up to `limit` waiting or delayed jobs whose deadline is at or before `now`,
+   * earliest first, through idx_jobs_expiring (the states are written as in its WHERE, and
+   * `expires_at <= ?` implies its `expires_at IS NOT NULL`, so the planner uses it). Each goes to
+   * expired with a history entry; then their dependents are settled (an expired dependency failed)
+   * and the verdicts that decides are recorded. Nothing, if the tenant is not active (the statement
+   * checks it: the sweep read the registry before it began).
+   */
+  expireDue(now: number, limit: number): Omit<ExpireResult, "events"> {
+    const due = this.all(
+      `SELECT j.id, j.state FROM jobs j
+        WHERE j.tenant_id = ? AND j.state IN (${EXPIRABLE_SQL}) AND j.expires_at <= ?
+          AND EXISTS (SELECT 1 FROM tenants t WHERE t.id = j.tenant_id AND t.status = 'active')
+        ORDER BY j.expires_at, j.id LIMIT ?`,
+      this.tenantId,
+      now,
+      limit,
+    );
+    const jobs: JobTransition[] = [];
+    for (const r of due) {
+      const from = s(r.state) as JobState;
+      // Under the write lock nothing changed since the read; the state is checked again anyway.
+      const row = this.get(
+        "UPDATE jobs SET state = 'expired', finished_at = ?, updated_at = ? WHERE id = ? AND state = ? AND tenant_id = ? RETURNING *",
+        now,
+        now,
+        s(r.id),
+        from,
+        this.tenantId,
+      );
+      if (!row) continue;
+      const job = toJob(row);
+      this.insertEventRow(job.id, "expired", { previousState: from, expiresAt: job.expiresAt }, now);
+      jobs.push({ job, from, cause: null });
+    }
+    const dependents = jobs.flatMap((t) => this.settleDependents(t.job.id, now));
+    const flowOutcomes = this.recordFlowOutcomes([...jobs, ...dependents].map((t) => t.job.id), now);
+    return { jobs, dependents, flowOutcomes };
   }
 
   /**
@@ -1648,7 +1780,7 @@ class SqliteTenantStore implements TenantStore {
     if (this.get("SELECT 1 AS x FROM flow_events WHERE flow_id = ? AND tenant_id = ?", flowId, this.tenantId)) return undefined;
     const r = this.get(
       `SELECT MIN(CASE WHEN state = 'dead' THEN id END) AS dead_id,
-              MIN(CASE WHEN state = 'cancelled' THEN id END) AS cancelled_id,
+              MIN(CASE WHEN state IN ('cancelled', 'expired') THEN id END) AS cancelled_id,
               SUM(CASE WHEN state = 'completed' THEN 0 ELSE 1 END) AS not_completed
          FROM jobs WHERE flow_id = ? AND tenant_id = ?`,
       flowId,
@@ -1726,11 +1858,14 @@ class SqliteTenantStore implements TenantStore {
     const blocked = this.get("SELECT run_at, updated_at FROM jobs WHERE id = ? AND tenant_id = ?", childId, this.tenantId)!;
     const blockedSince = Number(blocked.updated_at);
     const release = decideRelease(Number(blocked.run_at), blockedSince, now);
+    // Runnable from now (its last dependency settled), or from its run time if that is later: a
+    // relative deadline counts from then, set in this statement.
     this.run(
-      "UPDATE jobs SET state = ?, run_at = ?, updated_at = ? WHERE id = ? AND state = 'blocked' AND tenant_id = ?",
+      `UPDATE jobs SET state = ?, run_at = ?, updated_at = ?, ${DEADLINE_FROM} WHERE id = ? AND state = 'blocked' AND tenant_id = ?`,
       release.state,
       release.runAt,
       now,
+      release.runAt,
       childId,
       this.tenantId,
     );
@@ -1821,8 +1956,8 @@ class SqliteTenantStore implements TenantStore {
       const keys = patchedKeys(patch);
       if (!before) {
         this.run(
-          `INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, tenant_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, tenant_id, default_expire_after_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           name,
           after.paused ? 1 : 0,
           after.concurrency,
@@ -1832,13 +1967,15 @@ class SqliteTenantStore implements TenantStore {
           after.createdAt,
           after.updatedAt,
           this.tenantId,
+          after.defaultExpireAfterMs ?? 0,
         );
       } else {
         const sets = [...keys.map((k) => `${QUEUE_COLUMNS[k]} = ?`), "updated_at = ?"];
-        const values = keys.map((k) => (k === "paused" ? (after.paused ? 1 : 0) : after[k]));
+        const values = keys.map((k) => (k === "paused" ? (after.paused ? 1 : 0) : k === "defaultExpireAfterMs" ? (after.defaultExpireAfterMs ?? 0) : after[k]!));
         this.run(`UPDATE queues SET ${sets.join(", ")} WHERE name = ? AND tenant_id = ?`, ...values, now, name, this.tenantId);
       }
-      if (audit) this.writeAudit(audit);
+      const entry = queueUpdateAudit(audit, before, after, patch);
+      if (entry) this.writeAudit(entry);
       return { before, after, events: this.recordEvents({ kind: "queue-update", tenantId: this.tenantId, before, after, patch, at: now }) };
     });
   }
@@ -1847,10 +1984,10 @@ class SqliteTenantStore implements TenantStore {
     // include queues that only exist implicitly via jobs
     const rows = this.all(
       `SELECT q.name, q.paused, q.concurrency, q.rate_limit_max, q.rate_limit_interval_ms, q.default_max_attempts,
-              q.created_at, q.updated_at
+              q.default_expire_after_ms, q.created_at, q.updated_at
          FROM queues q WHERE q.tenant_id = ?
        UNION ALL
-       SELECT j.queue AS name, 0, 0, 0, 0, 3, MIN(j.created_at), MIN(j.created_at)
+       SELECT j.queue AS name, 0, 0, 0, 0, 3, 0, MIN(j.created_at), MIN(j.created_at)
          FROM jobs j
         WHERE j.tenant_id = ? AND NOT EXISTS (SELECT 1 FROM queues q WHERE q.tenant_id = j.tenant_id AND q.name = j.queue)
         GROUP BY j.queue
@@ -1928,7 +2065,7 @@ class SqliteTenantStore implements TenantStore {
   }
 
   async fireSchedule(p: FireScheduleParams): Promise<FireResult> {
-    checkStorable(p.job);
+    p = { ...p, job: storableJob(p.job) };
     return this.tx(() => {
       // Still this slot? Another scheduler may have fired it, or the schedule was disabled,
       // retimed or deleted since it was read. Either way, not ours to fire.
@@ -2289,13 +2426,26 @@ class SqliteTenantStore implements TenantStore {
       webhooks: this.count("maxWebhooks", now),
       tokens: this.count("maxTokens", now),
       enqueuesLastMinute: this.count("maxEnqueuePerMinute", now),
+      ...this.deadlineUsage(),
     };
+  }
+
+  /**
+   * Expired jobs (idx_jobs_expired) and jobs that can still expire (idx_jobs_expiring), each only
+   * when there are some, and each counted up to USAGE_COUNT_CAP (a bounded read: see deadlineUsageOf).
+   */
+  private deadlineUsage(): Pick<TenantUsage, "expiredJobs" | "jobsWithDeadline" | "deadlineCountsCapped"> {
+    const expired = Number(this.get("SELECT COUNT(*) AS n FROM (SELECT 1 FROM jobs WHERE tenant_id = ? AND state = 'expired' LIMIT ?)", this.tenantId, USAGE_COUNT_CAP + 1)?.n ?? 0);
+    const withDeadline = Number(
+      this.get(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM jobs WHERE tenant_id = ? AND state IN (${EXPIRABLE_SQL}) AND expires_at IS NOT NULL LIMIT ?)`, this.tenantId, USAGE_COUNT_CAP + 1)?.n ?? 0,
+    );
+    return deadlineUsageOf(expired, withDeadline);
   }
 
   /** The audit entry of a change made in the caller's transaction. */
   private writeAudit(a: AuditInput): void {
     this.run(
-      "INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       this.tenantId,
       a.actor.kind,
       a.actor.tokenId,
@@ -2303,6 +2453,7 @@ class SqliteTenantStore implements TenantStore {
       a.targetId,
       a.at,
       a.actor.requestId,
+      auditDetails(a),
     );
   }
 

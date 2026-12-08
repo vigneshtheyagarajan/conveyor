@@ -20,6 +20,8 @@ export interface ConveyorEvents {
   "job.released": [job: Job, workerId: string | null];
   /** A delayed job's run time came: it is waiting now. */
   "job.promoted": [job: Job];
+  /** A waiting or delayed job's deadline passed before it started: it is expired and will never run. */
+  "job.expired": [job: Job];
   /** In-process only: never written to the event log (progress changes too often for that). */
   "job.progress": [job: Job, progress: number];
   "queue.paused": [queue: string, tenantId: TenantId];
@@ -121,7 +123,7 @@ export class EventBus {
  * job.progress is recorded.
  */
 export type DomainEvent =
-  | (JobEventBase & { type: "job.enqueued" | "job.completed" | "job.cancelled" | "job.reaped" | "job.promoted" })
+  | (JobEventBase & { type: "job.enqueued" | "job.completed" | "job.cancelled" | "job.reaped" | "job.promoted" | "job.expired" })
   | (JobEventBase & { type: "job.claimed"; workerId: string })
   | (JobEventBase & { type: "job.released"; workerId: string | null })
   | (JobEventBase & { type: "job.failed" | "job.dead"; error: string })
@@ -207,6 +209,7 @@ export const ALL_EVENTS: EventName[] = [
   "job.reaped",
   "job.released",
   "job.promoted",
+  "job.expired",
   "job.progress",
   "queue.paused",
   "queue.resumed",

@@ -10,6 +10,8 @@ export interface MaintenanceOptions {
   janitorIntervalMs?: number;
   /** How often the dependency safety net runs. */
   reconcileIntervalMs?: number;
+  /** How often jobs whose deadline passed before they started are marked expired. Default 1000. */
+  expireIntervalMs?: number;
   /** How often the event log is pruned and checked (backlog, row cap). Default 60000. */
   eventLogIntervalMs?: number;
   batchSize?: number;
@@ -20,7 +22,8 @@ export interface MaintenanceOptions {
 }
 
 // reaper: expired leases -> delayed (retry with backoff) or dead, promoter: delayed -> waiting,
-// janitor: retention for completed and cancelled jobs (dead jobs are kept),
+// expirer: waiting or delayed jobs past their deadline -> expired (the claim refuses them anyway),
+// janitor: retention for completed, cancelled and expired jobs (dead jobs are kept),
 // reconciler: safety net for blocked jobs whose dependencies have settled,
 // event log: retention of processed events, and warnings about backlogs and the row cap
 // (every tenant's: the log is one, with one order)
@@ -58,6 +61,7 @@ export class Maintenance {
     this.every(this.opts.reaperIntervalMs ?? cfg.reaperIntervalMs, () => this.reap());
     this.every(this.opts.promoteIntervalMs ?? 500, () => this.promote());
     this.every(this.opts.reconcileIntervalMs ?? 5_000, () => this.reconcile());
+    this.every(this.opts.expireIntervalMs ?? 1_000, () => this.expireOverdue());
     if (cfg.retentionMs > 0) {
       this.every(this.opts.janitorIntervalMs ?? 60_000, () => this.cleanup());
     }
@@ -146,6 +150,21 @@ export class Maintenance {
   async promote(): Promise<number> {
     const { system, clock } = this.conveyor;
     const { jobs, events } = await system.promoteDelayed(clock.now(), this.opts.batchSize ?? 500);
+    this.conveyor.publish(events);
+    return jobs.length;
+  }
+
+  /**
+   * Mark expired the waiting and delayed jobs whose deadline has passed (one bounded batch, fair
+   * between tenants; see Store.expireOverdue), and publish a job.expired for each, then what that
+   * did to their dependents. A claim never takes such a job even before this runs: this is what
+   * makes them visible as expired, releases their unique keys and settles their dependents.
+   * Returns how many jobs expired.
+   */
+  async expireOverdue(): Promise<number> {
+    const { system, clock } = this.conveyor;
+    const { jobs, events } = await system.expireOverdue(clock.now(), this.opts.batchSize ?? 500);
+    if (jobs.length) this.logger.info("jobs expired before they started", { count: jobs.length });
     this.conveyor.publish(events);
     return jobs.length;
   }

@@ -25,6 +25,8 @@ function job(id: string, over: Partial<Job> = {}): Job {
     backoff: null,
     timeoutMs: 0,
     runAt: T,
+    expiresAt: null,
+    expireAfterMs: null,
     createdAt: T,
     updatedAt: T,
     startedAt: null,
@@ -174,6 +176,25 @@ describe("eventsFor", () => {
     ]);
   });
 
+  it("expire: one job.expired per job (from waiting or delayed, no cause), then their dependents, then verdicts", () => {
+    const events = eventsFor({
+      kind: "expire",
+      jobs: [dep(job("a", { state: "expired" }), "delayed", null), dep(job("b", { state: "expired" }), "waiting", null)],
+      dependents: [dep(job("c", { state: "cancelled" }), "blocked", "a"), dep(job("d"), "blocked", "b", 3)],
+      flowOutcomes: [verdict("f", "flow.failed")],
+      at: T,
+    });
+    expect(shape(events)).toEqual([
+      ["job.expired", "a", "delayed", null],
+      ["job.expired", "b", "waiting", null],
+      ["job.cancelled", "c", "blocked", "a"],
+      ["job.unblocked", "d", "blocked", "b"],
+      ["flow.failed", "f"],
+    ]);
+    expect(busArgs(events[0]!)).toEqual([job("a", { state: "expired" })]);
+    expect(eventsFor({ kind: "expire", jobs: [], dependents: [], flowOutcomes: [], at: T })).toEqual([]);
+  });
+
   it("reconcile: the jobs the sweep settled, then verdicts", () => {
     expect(shape(eventsFor({ kind: "reconcile", jobs: [dep(job("a"), "blocked", null, 9)], flowOutcomes: [], at: T }))).toEqual([["job.unblocked", "a", "blocked", null]]);
   });
@@ -214,11 +235,12 @@ describe("eventsFor", () => {
       "retry",
       "release",
       "promote",
+      "expire",
       "reconcile",
       "schedule-fire",
       "queue-update",
     ];
-    expect(new Set(kinds).size).toBe(14);
+    expect(new Set(kinds).size).toBe(15);
   });
 });
 

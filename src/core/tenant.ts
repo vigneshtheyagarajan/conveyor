@@ -68,4 +68,20 @@ export interface TenantUsage {
   webhooks: number;
   tokens: number;
   enqueuesLastMinute: number;
+  /**
+   * Jobs that expired (not open: they count toward no quota). Present only when there are some, so
+   * a tenant that doesn't use deadlines sees the usage it always has.
+   */
+  expiredJobs?: number;
+  /** Waiting and delayed jobs with a deadline: the ones that can still expire. Present only when there are some. */
+  jobsWithDeadline?: number;
+  /**
+   * The deadline counts are counted up to USAGE_COUNT_CAP (1000), so that the usage view reads a
+   * bounded number of index entries however many such jobs there are: present (true) when one of
+   * them reached it, and then means "at least 1000".
+   */
+  deadlineCountsCapped?: true;
 }
+
+/** The most expired jobs, and jobs with a deadline, the usage view counts (see TenantUsage.deadlineCountsCapped). */
+export const USAGE_COUNT_CAP = 1000;

@@ -83,12 +83,19 @@ What moves: jobs in every state (blocked ones too) with their history, dependenc
 flow verdicts, queues, schedules, webhooks, webhook deliveries and API tokens. Ids, timestamps,
 attempts, unique keys, leases and schedules' next run times are kept exactly; new history
 entries are numbered after the highest imported one. A flow that was half done carries on where
-it was, and a schedule fires its next slot.
+it was, and a schedule fires its next slot. Job deadlines move as stored (`expires_at`,
+`expire_after_ms`, expired jobs, queues' `default_expire_after_ms`, audit entries' `details`); a
+job whose deadline passed before the import arrives waiting (or delayed) as it was, the claim
+refuses it, and the first sweep expires it.
 
 How it checks itself:
 
 - `import` refuses a schema that isn't empty, and an export of another schema version (migrate
   the SQLite database first, then export again).
+- It refuses deadline data Conveyor can't have written (an expired job without a deadline or with
+  a worker; a relative deadline not after the run time of a waiting or delayed job, missing, or
+  already counted on a blocked one; a negative or fractional `expire_after_ms`; a queue default
+  below 0; audit details that aren't JSON), naming the row, and imports nothing.
 - Everything is written in one transaction, with every table locked against other writers. Any
   failure part-way (a damaged or truncated file, a row PostgreSQL can't store) rolls it all back:
   the target stays empty.

@@ -1,4 +1,4 @@
-import type { ApiToken, AuditEntry, Flow, Job, LinkedJob, Schedule, Webhook, WebhookDelivery } from "../core/types.js";
+import type { ApiToken, AuditEntry, Flow, Job, LinkedJob, QueueSettings, Schedule, Webhook, WebhookDelivery } from "../core/types.js";
 import type { Tenant } from "../core/tenant.js";
 
 const iso = (ms: number | null) => (ms == null ? null : new Date(ms).toISOString());
@@ -23,6 +23,9 @@ export function jobView(j: Job) {
     terminatedBy: j.terminatedBy,
     timeoutMs: j.timeoutMs,
     runAt: iso(j.runAt),
+    // Only for a job that has a deadline: a job without one looks as it did before deadlines.
+    ...(j.expireAfterMs !== null ? { expireAfterMs: j.expireAfterMs } : {}),
+    ...(j.expiresAt !== null ? { expiresAt: iso(j.expiresAt) } : {}),
     createdAt: iso(j.createdAt),
     startedAt: iso(j.startedAt),
     finishedAt: iso(j.finishedAt),
@@ -30,6 +33,15 @@ export function jobView(j: Job) {
     leaseExpiresAt: iso(j.leaseExpiresAt),
     traceparent: j.traceparent,
   };
+}
+
+/**
+ * A queue's settings (and stats) as the API shows them: defaultExpireAfterMs only when a queue has
+ * a default deadline (0: none), so a queue without one looks as it did before deadlines.
+ */
+export function queueView<Q extends QueueSettings>(q: Q): Omit<Q, "defaultExpireAfterMs"> & { defaultExpireAfterMs?: number } {
+  const { defaultExpireAfterMs, ...rest } = q;
+  return (defaultExpireAfterMs ?? 0) > 0 ? { ...rest, defaultExpireAfterMs } : rest;
 }
 
 /** A job at the other end of a dependency edge. */
@@ -114,5 +126,6 @@ export function tenantView(t: Tenant) {
 
 /** An audit entry: ids only (token id, never a secret; no bodies). */
 export function auditView(e: AuditEntry) {
-  return { id: e.id, tenantId: e.tenantId, actor: e.actor, action: e.action, targetId: e.targetId, at: iso(e.at), requestId: e.requestId };
+  // details only for the actions that record old and new values: the others look as they always have.
+  return { id: e.id, tenantId: e.tenantId, actor: e.actor, action: e.action, targetId: e.targetId, at: iso(e.at), requestId: e.requestId, ...(e.details !== undefined ? { details: e.details } : {}) };
 }

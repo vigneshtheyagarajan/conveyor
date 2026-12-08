@@ -327,7 +327,7 @@ export class EventStreams {
   }
 }
 
-/** `types` (comma list: "*", event types, or prefixes ending in "*") and `queue` (comma list). */
+/** `types` (comma list: "*", event types, or prefixes ending in "*"), `queue` and `jobId` (comma lists). */
 function parseFilter(query: URLSearchParams): EventFilter {
   const list = (name: string) =>
     (query.get(name) ?? "")
@@ -342,7 +342,10 @@ function parseFilter(query: URLSearchParams): EventFilter {
   }
   const queues = list("queue");
   for (const q of queues) if (!NAME_PATTERN.test(q)) throw new ValidationError(`invalid queue name ${q}`);
-  return { events: events.length > 0 ? events : ["*"], queues };
+  const jobIds = list("jobId");
+  if (jobIds.length > 100) throw new ValidationError("jobId can list at most 100 jobs");
+  for (const id of jobIds) if (id.length > 128) throw new ValidationError(`invalid job id ${id.slice(0, 20)}...`);
+  return { events: events.length > 0 ? events : ["*"], queues, ...(jobIds.length > 0 ? { jobIds } : {}) };
 }
 
 /** Last-Event-Id (sent by EventSource when it reconnects) wins over ?after. */

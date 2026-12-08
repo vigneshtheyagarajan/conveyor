@@ -22,6 +22,7 @@ import type {
 import { JOB_STATES, type Unscoped } from "../core/types.js";
 import type { RecordedEvent } from "../core/events.js";
 import type { MetricSample } from "../metrics/fold.js";
+import type { RetryDeadline } from "./shared.js";
 import type { NewTenant, Tenant, TenantId, TenantQuotas, TenantStatus, TenantUsage } from "../core/tenant.js";
 import type { MigrationStatus } from "./migrate.js";
 import type { Json } from "../util/json.js";
@@ -178,12 +179,22 @@ export interface PromoteResult extends Recorded {
   jobs: Job[];
 }
 
+/** What an expiry sweep (expireOverdue) changed. */
+export interface ExpireResult extends Recorded {
+  /** The jobs it expired (each with the state it left: waiting or delayed), deadline first. */
+  jobs: JobTransition[];
+  /** Their dependents, settled by their policies (an expired dependency counts as failed). */
+  dependents: JobTransition[];
+  /** Verdicts of the flows those dependents finished. */
+  flowOutcomes: FlowOutcome[];
+}
+
 export interface FireResult extends Recorded {
   outcome: FireOutcome;
 }
 
 /** The queue settings updateQueue can change. Only the given ones are written. */
-export type QueuePatch = Partial<Pick<QueueSettings, "concurrency" | "rateLimitMax" | "rateLimitIntervalMs" | "defaultMaxAttempts" | "paused">>;
+export type QueuePatch = Partial<Pick<QueueSettings, "concurrency" | "rateLimitMax" | "rateLimitIntervalMs" | "defaultMaxAttempts" | "defaultExpireAfterMs" | "paused">>;
 
 /** A queue's settings before and after updateQueue (before: undefined if it had none stored). */
 export interface QueueUpdate extends Recorded {
@@ -212,7 +223,7 @@ export interface StoredEvent {
  * (tables, columns, constraints) in every backend, so a migration that changes it is added to each
  * backend's list in the same change, and this number goes up by one. `migrate()` returns it.
  */
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 /** A reader of the event log that keeps its place in the log (its cursor) in the database. */
 export interface EventConsumer {
@@ -382,6 +393,9 @@ export interface TenantStore {
    * Lease the next job for a worker, atomically: picks the best waiting, due job in `queues`
    * (highest priority, then earliest run_at, then id), skipping paused queues and queues at
    * their concurrency limit, activates it, counts the attempt and records a "claimed" event.
+   * A job whose deadline (expiresAt) is at or before `now` is never claimed: the statement that
+   * picks the job and the one that activates it both check it, whether or not the expiry sweep
+   * has run.
    * Safe against concurrent claims from any number of connections and processes: a job is
    * leased to one worker at a time and a queue never exceeds its concurrency limit.
    */
@@ -424,15 +438,36 @@ export interface TenantStore {
    */
   cancelJob(id: string, now: number): Promise<TransitionResult | undefined>;
   /**
-   * dead | cancelled -> waiting (or blocked, for a job with dependencies), attempts reset.
-   * Dependents cancelled because of this job come back as blocked, transitively. Throws a
-   * ConflictError if one of the job's own `fail` dependencies is still dead or cancelled, or if
-   * another unfinished job holds the job's queue and unique key. Undefined if the job doesn't
-   * exist or is not dead or cancelled.
+   * dead | cancelled | expired -> waiting (or blocked, while a dependency is unfinished), attempts
+   * reset. Dependents cancelled because of this job come back as blocked, transitively. The job's
+   * deadline: `deadline` if given (none, when both are null), otherwise its own (retryDeadline in
+   * shared.ts): a relative one counts again from when it becomes runnable; a past absolute one is a
+   * ConflictError. Throws a ConflictError if one of the job's own `fail` dependencies is still dead,
+   * cancelled or expired, if another unfinished job holds the job's queue and unique key, and a
+   * QuotaExceededError at the tenant's maxUnfinishedJobs; a refused retry changes nothing.
+   * Undefined if the job doesn't exist or is in another state. `audit` (given with a new deadline:
+   * job.deadline) is written in the same transaction, with the job's deadline before and after.
    */
-  retryJob(id: string, now: number): Promise<TransitionResult | undefined>;
+  retryJob(id: string, now: number, deadline?: RetryDeadline, audit?: AuditInput): Promise<TransitionResult | undefined>;
   /** active (holding `leaseToken`) -> waiting without counting the claim: attempts goes down by one (not below 0). */
   releaseLease(id: string, leaseToken: string, now: number): Promise<TransitionResult | undefined>;
+  /**
+   * waiting | delayed -> expired, for up to `limit` of this tenant's jobs whose deadline
+   * (expiresAt) is at or before `now`, earliest deadline first, found through an index (never a
+   * scan of the table). In one transaction: each job's state, finished_at and history entry
+   * ("expired"), its dependents settled by their policies, the verdicts that decides, and one
+   * job.expired per job followed by the dependents' events. Jobs without a deadline, and jobs in
+   * any other state (an active job claimed before its deadline runs on) are never touched.
+   * PostgreSQL: a job another transaction holds (being claimed, cancelled) is skipped, not waited
+   * for; the claim's own deadline check decides it. Nothing changes if the tenant is suspended.
+   */
+  expireOverdue(now: number, limit: number): Promise<ExpireResult>;
+  /**
+   * This tenant's waiting and delayed jobs whose deadline is at or before `now` (overdue, not swept
+   * yet), by queue: what the claim refuses and the next sweep will expire. Read through
+   * idx_jobs_expiring, which holds only jobs with a deadline, so it costs the overdue rows only.
+   */
+  countOverdue(now: number): Promise<Record<string, number>>;
 
   // Flow verdicts. Every transition that finishes a flow job (or cancels a flow) records the
   // flow's verdict, if it decides one, in its own transaction. The primary key on the flow id
@@ -451,7 +486,8 @@ export interface TenantStore {
    * Change a queue's settings in one transaction: read the current ones (the defaults if none are
    * stored) under a lock, apply `patch`, check the result (mergeQueueSettings in shared.ts, so
    * checks that compare settings see the current values), write only the patched columns, and the
-   * audit entry. queue.paused or queue.resumed is recorded when `paused` is patched and changes.
+   * audit entry (queueUpdateAudit in shared.ts: with the default deadline's old and new value when
+   * the patch sets it; none when that is all it sets and it didn't change). queue.paused or queue.resumed is recorded when `paused` is patched and changes.
    * Throws a ValidationError, changing nothing, for settings that don't make sense.
    */
   updateQueue(name: string, patch: QueuePatch, now: number, audit?: AuditInput): Promise<QueueUpdate>;
@@ -708,7 +744,14 @@ export interface SystemStore {
    */
   promoteDelayed(now: number, limit: number): Promise<PromoteResult>;
   /**
-   * Deletes completed and cancelled jobs finished before `ts`, except those with a dependent that
+   * The expiry sweep: TenantStore.expireOverdue across active tenants, in one transaction. Fair
+   * between tenants like promoteDelayed: each active tenant with overdue jobs gets an equal share
+   * of `limit` (tenantShare). The tenants are read from the registry (listTenants); every job
+   * statement is its tenant's, and checks again that the tenant is active.
+   */
+  expireOverdue(now: number, limit: number): Promise<ExpireResult>;
+  /**
+   * Deletes completed, cancelled and expired jobs finished before `ts`, except those with a dependent that
    * is unfinished. Dead jobs are kept. Fair between tenants, like promoteDelayed.
    */
   deleteFinishedBefore(ts: number, limit: number): Promise<number>;

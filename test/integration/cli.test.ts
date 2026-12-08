@@ -376,7 +376,7 @@ describe("jobs, job, cancel, retry", () => {
       expect(res).toEqual({
         code: 1,
         stdout: "",
-        stderr: `error: --state must be one of blocked, delayed, waiting, active, completed, dead, cancelled; got "${args[2]}"\nrun \`conveyor --help\` for usage\n`,
+        stderr: `error: --state must be one of blocked, delayed, waiting, active, completed, dead, cancelled, expired; got "${args[2]}"\nrun \`conveyor --help\` for usage\n`,
       });
     }
     expect((await cli("jobs", "--state", "waiting", "--json")).code).toBe(0);
@@ -398,7 +398,7 @@ describe("jobs, job, cancel, retry", () => {
   it("cancels and retries with --json", async () => {
     await cli("enqueue", "q", "x");
     const [job] = await jobs();
-    expect(await cli("retry", job!.id, "--json")).toMatchObject({ code: 1, stderr: "error: only dead or cancelled jobs can be retried (job is waiting)\n" });
+    expect(await cli("retry", job!.id, "--json")).toMatchObject({ code: 1, stderr: "error: only dead, cancelled or expired jobs can be retried (job is waiting)\n" });
     expect(JSON.parse((await cli("cancel", job!.id, "--json")).stdout)).toMatchObject({ id: job!.id, state: "cancelled" });
     expect(await cli("cancel", job!.id, "--json")).toMatchObject({ code: 1, stderr: `error: job ${job!.id} is already cancelled\n` });
     expect(JSON.parse((await cli("retry", job!.id, "--json")).stdout)).toMatchObject({ id: job!.id, state: "waiting" });
@@ -431,7 +431,7 @@ describe("jobs, job, cancel, retry", () => {
     for (const [args, stderr] of [
       [["cancel", "nope"], "error: job nope not found\n"],
       [["retry", "nope"], "error: job nope not found\n"],
-      [["retry", job!.id], "error: only dead or cancelled jobs can be retried (job is waiting)\n"],
+      [["retry", job!.id], "error: only dead, cancelled or expired jobs can be retried (job is waiting)\n"],
     ] as const) {
       expect(await cli(...args, ...extra)).toEqual({ code: 1, stdout: "", stderr });
     }
@@ -476,7 +476,7 @@ describe("queues", () => {
     await withStore(async (s) => {
       await s.insertJob({
         id: "dead-1", queue: "q", name: "x", payload: null, state: "dead", priority: 0, attempts: 3, maxAttempts: 3, backoff: null,
-        timeoutMs: 0, runAt: 0, createdAt: 0, updatedAt: 0, startedAt: 0, finishedAt: 1, workerId: null, leaseToken: null,
+        timeoutMs: 0, runAt: 0, expiresAt: null, expireAfterMs: null, createdAt: 0, updatedAt: 0, startedAt: 0, finishedAt: 1, workerId: null, leaseToken: null,
         leaseExpiresAt: null, progress: 0, result: null, lastError: "boom", uniqueKey: null, scheduleId: null,
         flowId: null, flowKey: null, terminatedBy: null, traceparent: null,
       });
@@ -720,7 +720,7 @@ describe("tenants and --tenant", () => {
 function makeCliJob(id: string, state: "completed" | "dead"): Job {
   return {
     tenantId: DEFAULT_TENANT, id, queue: "q", name: "x", payload: null, state, priority: 0, attempts: 1, maxAttempts: 1, backoff: null,
-    timeoutMs: 0, runAt: 0, createdAt: 0, updatedAt: 0, startedAt: 0, finishedAt: 1, workerId: null, leaseToken: null,
+    timeoutMs: 0, runAt: 0, expiresAt: null, expireAfterMs: null, createdAt: 0, updatedAt: 0, startedAt: 0, finishedAt: 1, workerId: null, leaseToken: null,
     leaseExpiresAt: null, progress: 0, result: null, lastError: null, uniqueKey: null, scheduleId: null,
     flowId: null, flowKey: null, terminatedBy: null, traceparent: null,
   };
@@ -820,5 +820,105 @@ describe("dependencies and flows", () => {
     for (const text of ["flow-submit <file.json>", "flow <id>", "flow-cancel <id>", "--depends-on id,id", "--on-failure fail|ignore|continue"]) {
       expect(help).toContain(text);
     }
+  });
+});
+
+describe("deadlines", () => {
+  const FUTURE = "2099-01-31T12:00:00Z";
+  const expiredJob = (id: string, expiresAt: number): Job => ({ ...makeCliJob(id, "dead"), state: "expired", attempts: 0, expiresAt });
+
+  it("enqueue --expire-after: a duration (0: none); a job without a deadline prints no deadline fields", async () => {
+    const job = JSON.parse((await cli("enqueue", "q", "x", "--expire-after", "30m", "--json")).stdout);
+    expect(job).toMatchObject({ state: "waiting", expireAfterMs: 1_800_000, expiresAt: job.createdAt + 1_800_000 });
+    const plain = JSON.parse((await cli("enqueue", "q", "x", "--json")).stdout);
+    const off = JSON.parse((await cli("enqueue", "q", "x", "--expire-after", "0", "--json")).stdout);
+    for (const j of [plain, off]) {
+      expect(j).not.toHaveProperty("expiresAt");
+      expect(j).not.toHaveProperty("expireAfterMs");
+    }
+    expect(await cli("enqueue", "q", "x", "--expire-after", "10")).toEqual({
+      code: 1,
+      stdout: "",
+      stderr: 'error: --expire-after must be a number followed by s, m, h or d (e.g. 30d), got "10"\nrun `conveyor --help` for usage\n',
+    });
+  });
+
+  it("enqueue --expires-at: an ISO time", async () => {
+    const res = await cli("enqueue", "q", "x", "--expires-at", FUTURE);
+    expect(res).toMatchObject({ code: 0, stdout: expect.stringMatching(/^enqueued \S+ \(waiting\)\n$/) });
+    expect((await jobs())[0]).toMatchObject({ expiresAt: Date.parse(FUTURE), expireAfterMs: null });
+  });
+
+  it("both options, a deadline in the past, or one that isn't a time: a clear error, and nothing stored", async () => {
+    const usage = "\nrun `conveyor --help` for usage\n";
+    for (const [args, message] of [
+      [["--expire-after", "5m", "--expires-at", FUTURE], "error: give --expire-after or --expires-at, not both"],
+      [["--expires-at", "2020-01-01T00:00:00Z"], "error: --expires-at must be in the future, got 2020-01-01T00:00:00.000Z"],
+      [["--expires-at", "soon"], 'error: --expires-at must be an ISO-8601 time (e.g. 2030-01-31T12:00:00Z), got "soon"'],
+    ] as const) {
+      expect(await cli("enqueue", "q", "x", ...args)).toEqual({ code: 1, stdout: "", stderr: message + usage });
+    }
+    expect(await jobs()).toEqual([]);
+  });
+
+  it("retry --expires-at / --expire-after: a new deadline for an expired job (needed once its own has passed)", async () => {
+    await withStore(async (s) => void (await s.insertJob(expiredJob("late", 1_000))));
+    expect(await cli("retry", "late")).toEqual({
+      code: 1,
+      stdout: "",
+      stderr: `error: job late can't be retried: its deadline (${new Date(1_000).toISOString()}) has passed; give a new --expire-after or --expires-at with the retry\n`,
+    });
+    expect(JSON.parse((await cli("retry", "late", "--expires-at", FUTURE, "--json")).stdout)).toMatchObject({ state: "waiting", attempts: 0, expiresAt: Date.parse(FUTURE) });
+    await cli("cancel", "late");
+    const again = JSON.parse((await cli("retry", "late", "--expire-after", "5m", "--json")).stdout);
+    expect(again).toMatchObject({ state: "waiting", expireAfterMs: 300_000 });
+    expect(again.expiresAt - again.updatedAt).toBe(300_000);
+    expect(await cli("retry", "late", "--expire-after", "5m", "--expires-at", FUTURE)).toMatchObject({ code: 1, stderr: expect.stringContaining("give --expire-after or --expires-at, not both") });
+  });
+
+  it("plain errors: a deadline before the run time, one too far, a missing job; and --help lists every deadline option", async () => {
+    const soon = new Date(Date.now() + 60_000).toISOString();
+    expect((await cli("enqueue", "q", "x", "--delay", "3600000", "--expires-at", soon)).stderr).toBe("error: --expires-at must be later than now and than the job's run time\n");
+    for (const [args, message] of [
+      [["enqueue", "q", "x", "--expire-after", "40000d"], 'error: --expire-after must be at most 36525d (100 years), got "40000d"'],
+      [["queue-set", "q", "--default-expire-after", "40000d"], 'error: --default-expire-after must be at most 36525d (100 years), got "40000d"'],
+    ] as const) {
+      expect(await cli(...args)).toEqual({ code: 1, stdout: "", stderr: `${message}\nrun \`conveyor --help\` for usage\n` });
+    }
+    expect(await cli("retry", "nope", "--expire-after", "5m")).toEqual({ code: 1, stdout: "", stderr: "error: job nope not found\n" });
+    expect(await jobs()).toEqual([]);
+    const help = (await cli("--help")).stdout;
+    for (const line of ["[--expire-after duration | --expires-at time]", "retry <id> [--expire-after duration | --expires-at time]", "[--default-expire-after duration]", "cancelled or expired"]) expect(help).toContain(line);
+  });
+
+  it("jobs --state expired lists the expired jobs", async () => {
+    await withStore(async (s) => {
+      await s.insertJob(expiredJob("late", 1_000));
+      await s.insertJob({ ...makeCliJob("done", "completed"), state: "completed" });
+    });
+    expect(JSON.parse((await cli("jobs", "--state", "expired", "--json")).stdout).items.map((j: Job) => [j.id, j.state])).toEqual([["late", "expired"]]);
+    expect((await cli("jobs", "--state", "expired")).stdout).toMatch(/^ID\s+QUEUE\s+NAME\s+STATE.*\nlate\s+q\s+x\s+expired/);
+  });
+
+  it("audits a new default deadline and a retry's new deadline as the CLI, with the old and new values", async () => {
+    await withStore(async (s) => void (await s.insertJob(expiredJob("late", 1_000))));
+    await cli("queue-set", "q", "--default-expire-after", "10m");
+    await cli("queue-set", "q", "--default-expire-after", "10m"); // unchanged: no entry
+    await cli("retry", "late", "--expires-at", FUTURE);
+    const audit = await withStore(async (s) => (await s.listAudit({ limit: 10 })).items.map((e) => [e.action, e.targetId, e.actor.kind, e.details]).reverse());
+    expect(audit).toEqual([
+      ["queue.deadline", "q", "cli", { defaultExpireAfterMs: { from: 0, to: 600_000 } }],
+      ["job.deadline", "late", "cli", { from: { expireAfterMs: null, expiresAt: 1_000 }, to: { expireAfterMs: null, expiresAt: Date.parse(FUTURE) } }],
+    ]);
+  });
+
+  it("queue-set --default-expire-after sets the queue's default; 0 clears it, and the queue prints as before", async () => {
+    const set = JSON.parse((await cli("queue-set", "q", "--default-expire-after", "10m", "--json")).stdout);
+    expect(set).toMatchObject({ name: "q", defaultExpireAfterMs: 600_000 });
+    expect(JSON.parse((await cli("enqueue", "q", "x", "--json")).stdout)).toMatchObject({ expireAfterMs: 600_000 });
+    const cleared = JSON.parse((await cli("queue-set", "q", "--default-expire-after", "0", "--json")).stdout);
+    expect(cleared).not.toHaveProperty("defaultExpireAfterMs");
+    expect(JSON.parse((await cli("queues", "--json")).stdout)[0]).not.toHaveProperty("defaultExpireAfterMs");
+    expect(JSON.parse((await cli("enqueue", "q", "x", "--json")).stdout)).not.toHaveProperty("expireAfterMs");
   });
 });

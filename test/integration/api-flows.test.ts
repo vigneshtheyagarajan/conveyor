@@ -58,7 +58,7 @@ describe("POST /v1/flows", () => {
     expect(res.status).toBe(201);
     expect(Object.keys(res.body).sort()).toEqual(["counts", "edges", "id", "jobs", "outcome", "status"]);
     expect(res.body).toMatchObject({ id: expect.stringMatching(/^[0-9a-f-]{36}$/), status: "running", outcome: null });
-    expect(res.body.counts).toEqual({ blocked: 2, delayed: 1, waiting: 0, active: 0, completed: 0, dead: 0, cancelled: 0 });
+    expect(res.body.counts).toEqual({ blocked: 2, delayed: 1, waiting: 0, active: 0, completed: 0, dead: 0, cancelled: 0, expired: 0 });
     const jobs = res.body.jobs as Record<string, unknown>[];
     // resize waits only for a job outside the flow, so it is ready as early as fetch and comes
     // first, as it was given first.

@@ -46,6 +46,7 @@ const JOB_EVENTS = [
   "job.retrying",
   "job.dead",
   "job.cancelled",
+  "job.expired",
 ] as const satisfies readonly EventName[];
 
 const FLOW_EVENTS = ["flow.completed", "flow.failed"] as const satisfies readonly EventName[];
@@ -550,10 +551,17 @@ export function deliveryBody(e: StoredEvent, flows: Map<string, Job[]>): string 
       },
     });
   }
-  const { job } = e.data as unknown as { job: Job };
+  // The snapshot the event recorded; its deadline fields are there only for a job that has one.
+  const { job } = e.data as unknown as { job: Partial<Job> & Pick<Job, "id" | "queue" | "name" | "state" | "attempts" | "lastError"> };
+  const deadline = {
+    ...(job.expiresAt !== undefined && job.expiresAt !== null ? { expiresAt: iso(job.expiresAt) } : {}),
+    ...(job.expireAfterMs !== undefined && job.expireAfterMs !== null ? { expireAfterMs: job.expireAfterMs } : {}),
+    // Why it ended: the only way a job expires is its deadline passing before it started.
+    ...(e.type === "job.expired" ? { reason: "deadline_passed" } : {}),
+  };
   return JSON.stringify({
     ...base,
-    data: { id: job.id, queue: job.queue, name: job.name, state: job.state, attempts: job.attempts, result: job.result ?? null, lastError: job.lastError },
+    data: { id: job.id, queue: job.queue, name: job.name, state: job.state, attempts: job.attempts, result: job.result ?? null, lastError: job.lastError, ...deadline },
   });
 }
 

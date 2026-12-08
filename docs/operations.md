@@ -12,7 +12,7 @@ context, and every setting. [architecture.md](architecture.md) explains how thes
 | HTTP API, including `GET /v1/events` and `/metrics` | yes | – | – |
 | Runs jobs | – (HTTP workers lease through its API) | yes | – |
 | Scheduler (cron schedules) | yes | – | – |
-| Maintenance: reaper, promoter, janitor, reconcile sweep, event log retention and warnings | yes | yes | – |
+| Maintenance: reaper, promoter, expiry sweep, janitor, reconcile sweep, event log retention and warnings | yes | yes | – |
 | Event sequencer (PostgreSQL: gives committed events their positions) | yes | yes | – |
 | Webhook delivery (fan-out and sending) | **yes** | – | – |
 | Metrics folding (the job counters and histograms) | **yes** | – | – |
@@ -44,7 +44,7 @@ and there is no sequencer.
 
 Every change to a job, a queue or a flow records its events in the `events` table: `job.enqueued`,
 `job.claimed`, `job.completed`, `job.failed`, `job.retrying`, `job.dead`, `job.cancelled`,
-`job.reaped`, `job.unblocked`, `job.released`, `job.promoted`, `queue.paused`, `queue.resumed`,
+`job.expired`, `job.reaped`, `job.unblocked`, `job.released`, `job.promoted`, `queue.paused`, `queue.resumed`,
 `schedule.fired`, `flow.completed`, `flow.failed` (not `job.progress`, which stays in-process).
 A simple job makes three (enqueued, claimed, completed); each retry adds a few. An event row is
 the job's state as JSON (no payload; the result on `job.completed`), typically under a kilobyte.
@@ -99,7 +99,7 @@ the folded metrics don't count what was deleted in between.
 ## Webhook delivery
 
 A webhook subscribes to event types (`job.enqueued`, `job.completed`, `job.failed`,
-`job.retrying`, `job.dead`, `job.cancelled`, `flow.completed`, `flow.failed`, or `*`) and
+`job.retrying`, `job.dead`, `job.cancelled`, `job.expired`, `flow.completed`, `flow.failed`, or `*`) and
 optionally to queues. `serve` fans each new event out to the webhooks that want it (a pending
 delivery each, written in the transaction that moves the webhook's cursor) and sends what is due.
 
@@ -163,7 +163,7 @@ They are in the database, so they survive restarts and don't reset when a serve 
 
 | Metric | Type | Labels |
 | --- | --- | --- |
-| `conveyor_jobs_enqueued_total` (a retry counts again), `conveyor_jobs_completed_total`, `conveyor_jobs_failed_total` (attempts), `conveyor_jobs_dead_total`, `conveyor_jobs_reaped_total`, `conveyor_jobs_cancelled_by_dependency_total` | counter | `queue` |
+| `conveyor_jobs_enqueued_total` (a retry counts again), `conveyor_jobs_completed_total`, `conveyor_jobs_failed_total` (attempts), `conveyor_jobs_dead_total`, `conveyor_jobs_reaped_total`, `conveyor_jobs_cancelled_by_dependency_total`, `conveyor_jobs_expired_total` (from `job.expired`) | counter | `queue` |
 | `conveyor_flows_finished_total` | counter | `event` |
 | `conveyor_job_wait_seconds`: from due (enqueue or run time) to start | histogram | `queue` |
 | `conveyor_job_duration_seconds`: from start to completion | histogram | `queue` |
@@ -179,7 +179,7 @@ queues first seen after that are counted under `queue="other"`. On PostgreSQL th
 passed by a few labels when new queues appear at the same moment.
 
 **Gauges** are read from the database at scrape time, so they are also the same in every serve:
-`conveyor_queue_jobs{queue,state}`, `conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`,
+`conveyor_queue_jobs{queue,state}`, `conveyor_jobs_overdue{queue}`, `conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`,
 `conveyor_event_consumer_backlog*`.
 
 **Per-process metrics** describe the serve being scraped (these you can sum):
@@ -200,6 +200,37 @@ refused. Then:
   new span id.
 
 Conveyor doesn't record spans itself. Queue and flow-verdict events have no trace.
+
+## Job deadlines (expiry)
+
+A job enqueued with `expireAfterMs` (counted from when it becomes runnable) or `expiresAt` (a time)
+must start by then, or it is never run: see [Expiry](architecture.md#expiry-job-deadlines) for the
+rules. What an operator sees and sets:
+
+- **Queue defaults.** `PUT /v1/queues/:name {"defaultExpireAfterMs": 3600000}` or `conveyor
+  queue-set <q> --default-expire-after 1h` gives jobs enqueued without a deadline of their own
+  one; `0` clears it. The default is copied onto each job when it is enqueued: changing it never
+  changes queued jobs. Queue bodies show `defaultExpireAfterMs` only while it is set.
+- **The sweep.** Every process that runs maintenance (`serve` and each worker) marks overdue
+  waiting and delayed jobs `expired` every second, up to 500 a pass, a fair share per tenant, and
+  publishes a `job.expired` for each. Claims refuse overdue jobs whether or not it has run. A
+  suspended tenant's jobs are left alone until it is active again.
+- **The janitor.** Expired jobs are deleted after `CONVEYOR_RETENTION_MS` (counted from when they
+  expired), like completed and cancelled ones, and not while a job that depends on them is
+  unfinished. No setting of their own.
+- **Usage.** `GET /v1/usage` (and `conveyor tenants usage`) adds `expiredJobs` and
+  `jobsWithDeadline` (waiting and delayed jobs that can still expire) when there are some, each
+  counted up to 1,000 (`deadlineCountsCapped: true` past that). Expired jobs count toward no quota;
+  retrying one counts it again and is refused when `maxUnfinishedJobs` is full.
+- **Audit.** `queue.deadline` (a queue's default set or cleared) and `job.deadline` (a retry with
+  a new deadline) entries carry `details` with the old and new values; the sweep writes none.
+- **Metrics.** `conveyor_jobs_expired_total{queue}` (folded from the event log, like the other
+  counters) and `conveyor_jobs_overdue{queue}` (overdue jobs the sweep hasn't reached yet, read at
+  scrape time). A rising `conveyor_jobs_overdue` means the sweep isn't keeping up, and each claim on
+  that queue reads past those jobs until it does (see [Bounded work](architecture.md#bounded-work)).
+- **Export and import** carry deadlines, expired jobs, queue defaults and audit details as stored;
+  a job whose deadline passed before the import is imported as it was and expires on the first
+  sweep. Deadline data Conveyor can't have written is refused, importing nothing.
 
 ## Moving SQLite to PostgreSQL
 
@@ -232,7 +263,7 @@ variable.
 | `CONVEYOR_HEARTBEAT_MS` | `10000` | worker | lease renewal interval |
 | `CONVEYOR_REAPER_INTERVAL_MS` | `5000` | serve, worker | how often expired leases are reaped |
 | `CONVEYOR_SCHEDULER_INTERVAL_MS` | `1000` | serve | cron schedule check |
-| `CONVEYOR_RETENTION_MS` | 7 days | serve, worker | finished jobs kept this long (dead jobs always kept); `0`: keep all |
+| `CONVEYOR_RETENTION_MS` | 7 days | serve, worker | finished jobs (completed, cancelled, expired) kept this long after they finished (dead jobs always kept); `0`: keep all |
 | `CONVEYOR_MAX_PAYLOAD_BYTES` | `262144` | all | largest job payload |
 | `CONVEYOR_EVENT_RETENTION_MS` | 7 days | serve, worker | processed events kept this long; `0`: keep (the row cap still applies) |
 | `CONVEYOR_EVENT_MAX_ROWS` | `1000000` | serve, worker | row cap on processed events; `0`: none |

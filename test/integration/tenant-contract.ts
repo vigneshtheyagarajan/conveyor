@@ -71,6 +71,8 @@ async function seed(store: Store, tenant: TenantId, p: "a" | "b"): Promise<void>
   await v.insertJob(job({ id: `${p}-active`, queue: "work", state: "active", leaseToken: `${p}-lease`, leaseExpiresAt: T + 1000, attempts: 1, workerId: "w", startedAt: T }));
   await v.insertJob(job({ id: `${p}-dead`, queue: "work", state: "dead", attempts: 3, maxAttempts: 3, finishedAt: T, lastError: "boom" }));
   await v.insertJob(job({ id: `${p}-delayed`, queue: "work", state: "delayed", runAt: T + 60_000 }));
+  // Overdue at T: A's deadline is earlier, so a sweep that leaked across tenants would take it first.
+  await v.insertJob(job({ id: `${p}-overdue`, queue: "work", runAt: T + older - 1, expiresAt: T + older }));
   await v.insertFlow({
     id: `${p}-flow`,
     jobs: [job({ id: `${p}-f1`, queue: "flows", flowId: `${p}-flow`, flowKey: "one" }), job({ id: `${p}-f2`, queue: "flows", state: "blocked", flowId: `${p}-flow`, flowKey: "two" })],
@@ -126,6 +128,10 @@ const CASES: Record<MethodName, (b: TenantStore) => Promise<unknown>> = {
   cancelJob: (b) => b.cancelJob("a-parent", T + 5),
   retryJob: (b) => b.retryJob("a-dead", T + 5),
   releaseLease: (b) => b.releaseLease("a-active", "a-lease", T + 5),
+  // one job: A's overdue job has the earlier deadline
+  expireOverdue: (b) => b.expireOverdue(T + 5, 1),
+  // both tenants have an overdue job in "work": B counts its own only
+  countOverdue: (b) => b.countOverdue(T + 5),
   // flow verdicts
   getFlowOutcome: (b) => b.getFlowOutcome("a-vflow"),
   // history
@@ -394,6 +400,61 @@ export function describeTenantContract(spec: StoreSpec): void {
       expect(await a.store.listEvents()).toEqual([]);
       expect((await b.store.listEvents()).map((e) => e.tenantId)).toEqual(expect.arrayContaining([B]));
       expect((await b.store.listEvents()).every((e) => e.tenantId === B)).toBe(true);
+    });
+
+    it("deadlines stay in their tenant: a sweep, a claim refusal, a retry of an expired job and the expired counts of one never touch the other's", async () => {
+      const { store, clock, a, b, brokerB } = await twoTenants();
+      // The same queue and the same deadline in both (job ids are global: each has its own).
+      const ja = await a.enqueue({ queue: "emails", name: "x", expiresAt: T + 1_000 });
+      const jb = await b.enqueue({ queue: "emails", name: "x", expiresAt: T + 1_000 });
+      clock.advance(1_000);
+      // B's claim refuses its own overdue job, and never reaches A's.
+      expect(await brokerB.claim(["emails"], "wb")).toBeUndefined();
+      expect(await b.store.countOverdue(clock.now())).toEqual({ emails: 1 });
+      expect(await a.store.countOverdue(clock.now())).toEqual({ emails: 1 });
+      // B's sweep expires B's job only.
+      expect((await b.store.expireOverdue(clock.now(), 100)).jobs.map((t) => t.job.id)).toEqual([jb.id]);
+      expect((await a.getJob(ja.id)).state).toBe("waiting");
+      expect([(await a.store.countJobs("emails")).expired, (await b.store.countJobs("emails")).expired]).toEqual([0, 1]);
+      expect((await a.store.usage(clock.now())).expiredJobs).toBeUndefined();
+      expect(await b.store.usage(clock.now())).toMatchObject({ expiredJobs: 1 });
+      await a.store.expireOverdue(clock.now(), 100);
+      // A's expired job is, to B, a job that doesn't exist: the same error, and nothing changes.
+      const aBefore = await a.getJob(ja.id);
+      const refusal = (id: string) => b.retry(id, { expiresAt: T + 60_000 }).then(() => new Error("retried"), (e: Error) => e);
+      const missing = await refusal("no-such-job");
+      const foreign = await refusal(ja.id);
+      expect([foreign.constructor, foreign.message]).toEqual([missing.constructor, missing.message.replace("no-such-job", ja.id)]);
+      expect(await b.store.retryJob(ja.id, clock.now(), { expireAfterMs: null, expiresAt: T + 60_000 })).toBeUndefined();
+      expect(await a.getJob(ja.id)).toEqual(aBefore);
+      expect((await b.store.listAudit({ limit: 100 })).items).toEqual([]);
+      // A retries its own; B's stays expired.
+      expect((await a.retry(ja.id, { expiresAt: T + 60_000 })).state).toBe("waiting");
+      expect((await b.getJob(jb.id)).state).toBe("expired");
+      expect((await a.store.listAudit({ limit: 100 })).items.map((e) => [e.action, e.targetId, e.tenantId])).toEqual([["job.deadline", ja.id, A]]);
+      expect((await b.store.listAudit({ limit: 100 })).items).toEqual([]);
+      expect(await store.forTenant(B).countOverdue(clock.now())).toEqual({});
+    });
+
+    it("a suspended tenant's sweep and deadline changes are refused (tenant_unavailable), changing nothing", async () => {
+      const { store, clock, a } = await twoTenants();
+      const expired = await a.enqueue({ queue: "emails", name: "x", expiresAt: T + 10 });
+      const overdue = await a.enqueue({ queue: "emails", name: "y", expiresAt: T + 20 });
+      clock.advance(10);
+      await a.store.expireOverdue(clock.now(), 100);
+      clock.advance(10);
+      await store.setTenantStatus(A, "suspended", T);
+      const before = await snapshot(store, A);
+      const refused = new TenantUnavailableError(A, "suspended");
+      await expect(a.store.expireOverdue(clock.now(), 100)).rejects.toThrow(refused);
+      await expect(a.enqueue({ queue: "emails", name: "z", expireAfterMs: 1_000 })).rejects.toThrow(refused);
+      await expect(a.retry(expired.id, { expiresAt: T + 60_000 })).rejects.toThrow(refused);
+      await expect(a.updateQueue("emails", { defaultExpireAfterMs: 5_000 })).rejects.toThrow(refused);
+      // The sweep across tenants leaves its overdue job alone.
+      expect((await store.expireOverdue(clock.now(), 100)).jobs).toEqual([]);
+      expect(await snapshot(store, A)).toEqual(before);
+      await store.setTenantStatus(A, "active", T);
+      expect((await store.expireOverdue(clock.now(), 100)).jobs.map((t) => t.job.id)).toEqual([overdue.id]);
     });
 
     it("a tenant that doesn't exist or is suspended is refused, and the sweeps leave a suspended tenant's rows alone", async () => {

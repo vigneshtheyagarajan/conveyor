@@ -405,6 +405,24 @@ UPDATE {{schema}}.flow_events SET dispatched_at = at WHERE dispatched_at IS NULL
 DROP INDEX {{schema}}.idx_flow_events_pending;
 `,
   },
+  {
+    // Job deadlines (SQLite migration 13). Adding a nullable column without a default changes no
+    // row. The index holds only jobs with a deadline that could still be claimed (none, at first),
+    // but building it reads the table once while writes to jobs wait: on a very large jobs table,
+    // run `conveyor migrate` at a quiet time.
+    version: 13,
+    name: "job deadlines",
+    sql: `
+ALTER TABLE {{schema}}.jobs ADD COLUMN expires_at bigint, ADD COLUMN expire_after_ms bigint;
+ALTER TABLE {{schema}}.queues ADD COLUMN default_expire_after_ms bigint NOT NULL DEFAULT 0;
+CREATE INDEX idx_jobs_expiring ON {{schema}}.jobs (tenant_id, expires_at, id) WHERE state IN ('waiting', 'delayed') AND expires_at IS NOT NULL;
+CREATE INDEX idx_jobs_expired ON {{schema}}.jobs (tenant_id) WHERE state = 'expired';
+ALTER TABLE {{schema}}.audit_log ADD COLUMN details text;
+-- Retention deletes expired jobs like completed and cancelled ones: its index covers them.
+DROP INDEX {{schema}}.idx_jobs_finished;
+CREATE INDEX idx_jobs_finished ON {{schema}}.jobs (tenant_id, finished_at, id) WHERE state IN ('completed', 'cancelled', 'expired');
+`,
+  },
 ]);
 
 /** Where the runner records applied migrations (the same columns as SQLite's). */

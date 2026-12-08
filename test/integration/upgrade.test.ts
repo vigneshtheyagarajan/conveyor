@@ -205,7 +205,7 @@ describe.each(backends)("upgrading from schema version 9 (the last release) on $
       expect((await cli(["migrate", ...b.cli.args], b.cli.env)).code).toBe(0);
     } else {
       const status = await old.migrationStatus();
-      expect({ version: status.version, pending: status.pending.map((m) => m.version) }).toEqual({ version: 9, pending: [10, 11, 12] });
+      expect({ version: status.version, pending: status.pending.map((m) => m.version) }).toEqual({ version: 9, pending: [10, 11, 12, 13] });
       expect(await old.migrate()).toBe(SCHEMA_VERSION);
     }
     if (b.name !== "PGlite") await old.close();
@@ -220,13 +220,14 @@ describe.each(backends)("upgrading from schema version 9 (the last release) on $
     vi.unstubAllEnvs();
   });
 
-  it("migrate --status and --dry-run show the three new steps before anything is changed", () => {
+  it("migrate --status and --dry-run show the four new steps before anything is changed", () => {
     if (!b.cli) return; // PGlite has no CLI; its pending steps are checked in beforeAll
-    expect(statusOut).toContain("schema version 9, this release: 12");
-    expect(statusOut).toMatch(/pending:\n\s+10 {2}token expiry and rotation, webhook secret rotation\s+[0-9a-f]{64}\n\s+11 {2}tenants\s+[0-9a-f]{64}\n\s+12 {2}event log\s+[0-9a-f]{64}/);
+    expect(statusOut).toContain("schema version 9, this release: 13");
+    expect(statusOut).toMatch(/pending:\n\s+10 {2}token expiry and rotation, webhook secret rotation\s+[0-9a-f]{64}\n\s+11 {2}tenants\s+[0-9a-f]{64}\n\s+12 {2}event log\s+[0-9a-f]{64}\n\s+13 {2}job deadlines\s+[0-9a-f]{64}/);
     expect(dryRunOut).toMatch(/-- migration 10 \(token expiry and rotation, webhook secret rotation\), sha256 [0-9a-f]{64}/);
     expect(dryRunOut).toMatch(/-- migration 11 \(tenants\), sha256 [0-9a-f]{64}/);
     expect(dryRunOut).toMatch(/-- migration 12 \(event log\), sha256 [0-9a-f]{64}/);
+    expect(dryRunOut).toMatch(/-- migration 13 \(job deadlines\), sha256 [0-9a-f]{64}/);
     for (const step of ["CREATE TABLE", "tenants", "system_tokens", "audit_log", "tenant_id", "max_unfinished_jobs"]) expect(dryRunOut).toContain(step);
   });
 
@@ -285,5 +286,11 @@ describe("docs/upgrading.md", () => {
     expect(doc).toContain(`| PostgreSQL | \`${PG_MIGRATIONS.find((m) => m.version === 11)!.checksum}\` |`);
     expect(doc).toContain(`| SQLite | \`${checksumOf(MIGRATIONS[11]!)}\` |`);
     expect(doc).toContain(`| PostgreSQL | \`${PG_MIGRATIONS.find((m) => m.version === 12)!.checksum}\` |`);
+  });
+
+  it("names this release's checksums of migration 13 (job deadlines), which a database migrated with an earlier build doesn't have", () => {
+    const doc = readFileSync(new URL("../../docs/upgrading.md", import.meta.url), "utf8");
+    expect(doc).toContain(`| SQLite | \`${checksumOf(MIGRATIONS[12]!)}\` |`);
+    expect(doc).toContain(`| PostgreSQL | \`${PG_MIGRATIONS.find((m) => m.version === 13)!.checksum}\` |`);
   });
 });

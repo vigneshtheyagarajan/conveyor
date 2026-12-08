@@ -23,6 +23,7 @@ export function conveyorMetrics(
   const global = opts.global ?? true;
   const folder = opts.folder ?? new MetricsFolder(conveyor);
   const depth = reg.gauge("conveyor_queue_jobs", "Jobs by queue and state (including blocked: waiting for dependencies)");
+  const overdue = reg.gauge("conveyor_jobs_overdue", "Waiting and delayed jobs past their deadline that the expiry sweep hasn't marked expired yet (the claim refuses them), by queue");
   const logRows = reg.gauge("conveyor_event_log_rows", "Events in the event log");
   const logUnsequenced = reg.gauge("conveyor_event_log_unsequenced", "Events waiting for their position (PostgreSQL)");
   const logLastPosition = reg.gauge("conveyor_event_log_last_position", "The last position given in the event log");
@@ -77,6 +78,12 @@ export function conveyorMetrics(
       backlog.set({ consumer: c.name }, c.backlog);
       backlogAge.set({ consumer: c.name }, c.oldestUnprocessedAt === null ? 0 : Math.max(0, now - c.oldestUnprocessedAt) / 1000);
     }
+  });
+
+  reg.collect(async () => {
+    // Through the partial expiry index: only jobs with a deadline, and of those only the overdue ones.
+    overdue.reset();
+    for (const [queue, n] of Object.entries(await conveyor.store.countOverdue(conveyor.clock.now()))) overdue.set({ queue }, n);
   });
 
   reg.collect(async () => {

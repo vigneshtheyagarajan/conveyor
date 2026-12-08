@@ -6,11 +6,15 @@ import type { Json } from "../util/json.js";
  * `blocked`: waiting for its dependencies to finish. Not claimable; it moves to `waiting` or
  * `delayed` once every dependency has settled, or to `cancelled` when one fails under the
  * `fail` policy.
+ *
+ * `expired`: its deadline (`expiresAt`) passed while it was waiting or delayed, so it was never
+ * started again and never will be. Terminal, and a failure for its dependents (like dead and
+ * cancelled).
  */
-export type JobState = "blocked" | "delayed" | "waiting" | "active" | "completed" | "dead" | "cancelled";
+export type JobState = "blocked" | "delayed" | "waiting" | "active" | "completed" | "dead" | "cancelled" | "expired";
 
-export const JOB_STATES: JobState[] = ["blocked", "delayed", "waiting", "active", "completed", "dead", "cancelled"];
-export const TERMINAL_STATES: JobState[] = ["completed", "dead", "cancelled"];
+export const JOB_STATES: JobState[] = ["blocked", "delayed", "waiting", "active", "completed", "dead", "cancelled", "expired"];
+export const TERMINAL_STATES: JobState[] = ["completed", "dead", "cancelled", "expired"];
 /** States a job can still leave: everything that is not terminal. */
 export const UNFINISHED_STATES: JobState[] = JOB_STATES.filter((s) => !TERMINAL_STATES.includes(s));
 
@@ -52,7 +56,11 @@ export interface LinkedJob {
  */
 export type FlowDependencyInput = string | { key: string; onFailure?: FailurePolicy } | { jobId: string; onFailure?: FailurePolicy };
 
-/** One job of a flow. Flow jobs can't have a uniqueKey. */
+/**
+ * One job of a flow. Flow jobs can't have a uniqueKey. They can have a deadline: one that expires
+ * fails the flow with reason "cancelled", naming the expired job (the verdict table knows only
+ * dead and cancelled).
+ */
 export interface FlowJobInput extends Omit<EnqueueRequest, "dependsOn" | "uniqueKey"> {
   /** Names the job within the flow, for other jobs' dependsOn. */
   key: string;
@@ -123,6 +131,23 @@ export interface Job {
   timeoutMs: number;
   /** Earliest time the job may run (ms since epoch). */
   runAt: number;
+  /**
+   * Deadline (ms since epoch): no attempt of the job starts at or after it. A job still waiting
+   * or delayed then is never claimed, and the expiry sweep marks it `expired`. An attempt that
+   * started before it runs to its end. Null: no deadline (none was given, or it is relative and
+   * the job is blocked: see expireAfterMs).
+   */
+  expiresAt: number | null;
+  /**
+   * A relative deadline: the job must start within this many ms of becoming runnable. The store
+   * sets expiresAt from it in the same transaction that makes the job runnable: when it is
+   * inserted waiting (from then) or delayed (from its run time), when its last dependency settles
+   * (from then, or its run time if later), and when it comes back for another attempt (a retry:
+   * from when the retry is due; a released lease or a manual retry: from then). A blocked job has
+   * no deadline, so one whose dependencies never finish never expires. Null: the deadline, if any,
+   * is absolute (expiresAt as given) and never moves.
+   */
+  expireAfterMs: number | null;
   createdAt: number;
   updatedAt: number;
   startedAt: number | null;
@@ -155,6 +180,17 @@ export interface EnqueueOptions {
   maxAttempts?: number;
   backoff?: BackoffStrategy;
   timeoutMs?: number;
+  /**
+   * Relative deadline: the job must start within this many ms of becoming runnable, or it expires
+   * without running (see Job.expireAfterMs). Default: the queue's defaultExpireAfterMs. 0: no
+   * deadline, whatever the queue's default. Not together with expiresAt.
+   */
+  expireAfterMs?: number;
+  /**
+   * Absolute deadline (ms since epoch); it never moves. Overrides the queue's default. Must be
+   * later than now and than the job's run time. Not together with expireAfterMs.
+   */
+  expiresAt?: number;
   uniqueKey?: string;
   scheduleId?: string;
   /**
@@ -196,6 +232,12 @@ export interface QueueSettings {
   rateLimitMax: number;
   rateLimitIntervalMs: number;
   defaultMaxAttempts: number;
+  /**
+   * The relative deadline (Job.expireAfterMs) of jobs enqueued without one of their own. Present
+   * only when a queue has one (setting it to 0 clears it), so a queue without looks as it always
+   * has. Copied onto each job when it is enqueued, so changing it leaves queued jobs as they are.
+   */
+  defaultExpireAfterMs?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -355,6 +397,10 @@ export const AUDIT_ACTIONS = [
   "queue.pause",
   "queue.resume",
   "queue.update",
+  /** A queue's default deadline (defaultExpireAfterMs) set or cleared on its own; details: its old and new value. */
+  "queue.deadline",
+  /** A job retried with a new deadline; details: its deadline before and after. */
+  "job.deadline",
 ] as const;
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 
@@ -362,9 +408,11 @@ export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 export interface AuditInput {
   actor: AuditActor;
   action: AuditAction;
-  /** The changed thing's id (token, tenant, webhook, schedule id, or queue name). */
+  /** The changed thing's id (token, tenant, webhook, schedule id, queue name, or job id). */
   targetId: string;
   at: number;
+  /** Old and new values, where the action records them (queue.deadline, job.deadline). */
+  details?: Json;
 }
 
 /** One audit log row. */
@@ -376,6 +424,8 @@ export interface AuditEntry {
   targetId: string;
   at: number;
   requestId: string | null;
+  /** Old and new values, for the actions that record them; absent for the others. */
+  details?: Json;
 }
 
 /** Code using the library directly, with no token (the default actor). */

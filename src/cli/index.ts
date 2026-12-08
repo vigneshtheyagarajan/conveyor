@@ -36,10 +36,17 @@ Server
 Jobs
   enqueue <queue> <name> [--payload json] [--delay ms] [--priority n] [--unique key]
           [--depends-on id,id] [--on-failure fail|ignore|continue] [--traceparent value]
+          [--expire-after duration | --expires-at time]
+                                        start deadline: from when the job becomes runnable (0:
+                                        none, even if the queue has a default), or an ISO time
   jobs [--queue q] [--state s] [--limit n]
+                                        s: blocked, delayed, waiting, active, completed, dead,
+                                        cancelled or expired
   job <id>                              show a job and its history
   cancel <id>
-  retry <id>
+  retry <id> [--expire-after duration | --expires-at time]
+                                        requeue a dead, cancelled or expired job; a new deadline
+                                        replaces its own (needed once an --expires-at has passed)
 
 Flows
   flow-submit <file.json>               submit a flow ({"jobs": [...]}); - reads stdin
@@ -57,6 +64,7 @@ Queues
   queues                                list queues with counts
   pause <queue> | resume <queue>
   queue-set <queue> [--concurrency n] [--rate-max n] [--rate-interval ms] [--max-attempts n]
+            [--default-expire-after duration]   deadline of jobs enqueued without one (0 clears it)
   dlq <queue> [--retry]                 list (or retry) dead jobs
 
 Schedules
@@ -139,6 +147,9 @@ async function run(argv: string[]): Promise<number> {
       "rate-max": { type: "string" },
       "rate-interval": { type: "string" },
       "max-attempts": { type: "string" },
+      "expire-after": { type: "string" },
+      "expires-at": { type: "string" },
+      "default-expire-after": { type: "string" },
       retry: { type: "boolean", default: false },
       status: { type: "boolean", default: false },
       out: { type: "string" },
@@ -260,7 +271,7 @@ async function run(argv: string[]): Promise<number> {
 
       case "enqueue": {
         const [queue, name] = args;
-        const job = await conveyor.enqueue({
+        const job = await inFlagTerms(conveyor.enqueue({
           queue: need(queue, "queue"),
           name: need(name, "job name"),
           payload: values.payload ? JSON.parse(values.payload) : null,
@@ -274,7 +285,8 @@ async function run(argv: string[]): Promise<number> {
             .map((jobId) => ({ jobId, onFailure: (values["on-failure"] ?? "fail") as FailurePolicy })),
           // W3C trace context for the job; an invalid value is ignored (the job has none).
           ...(values.traceparent !== undefined ? { traceparent: values.traceparent } : {}),
-        });
+          ...deadlineOptions(values),
+        }));
         print(json ? job : `enqueued ${job.id} (${job.state})`, json);
         return 0;
       }
@@ -311,7 +323,7 @@ async function run(argv: string[]): Promise<number> {
       }
 
       case "retry": {
-        const job = await conveyor.retry(need(args[0], "job id"));
+        const job = await inFlagTerms(conveyor.retry(need(args[0], "job id"), deadlineOptions(values), CLI_ACTOR));
         print(json ? job : "requeued", json);
         return 0;
       }
@@ -368,9 +380,10 @@ async function run(argv: string[]): Promise<number> {
             rateLimitMax: num("rate-max", { min: 0 }),
             rateLimitIntervalMs: num("rate-interval", { min: 0 }),
             defaultMaxAttempts: num("max-attempts", { min: 1 }),
+            defaultExpireAfterMs: deadlineDuration(values["default-expire-after"], "--default-expire-after"),
           }).filter(([, v]) => v !== undefined),
         );
-        print(await conveyor.updateQueue(need(args[0], "queue"), patch, CLI_ACTOR), json);
+        print(await inFlagTerms(conveyor.updateQueue(need(args[0], "queue"), patch, CLI_ACTOR)), json);
         return 0;
       }
 
@@ -780,6 +793,47 @@ function duration(value: string | undefined, flag: string): number | undefined {
   const m = /^(\d{1,9})([smhd])$/.exec(value.trim());
   if (!m) throw new UsageError(`${flag} must be a number followed by s, m, h or d (e.g. 30d), got "${value}"`);
   return Number(m[1]) * DURATION_UNITS[m[2]!]!;
+}
+
+/**
+ * An error of a deadline call with the library's names of the settings replaced by the options'
+ * (expiresAt: --expires-at, ...), so that the message says what to change on the command line.
+ * Its type is kept (a refusal is still a conflict or a validation error).
+ */
+async function inFlagTerms<T>(call: Promise<T>): Promise<T> {
+  try {
+    return await call;
+  } catch (err) {
+    if (err instanceof Error) {
+      err.message = err.message
+        .replace(/\bdefaultExpireAfterMs\b/g, "--default-expire-after")
+        .replace(/\bexpireAfterMs\b/g, "--expire-after")
+        .replace(/\bexpiresAt\b/g, "--expires-at");
+    }
+    throw err;
+  }
+}
+
+/** A deadline duration option: a duration ("90s", "15m", "12h", "30d"), or 0 for none. */
+function deadlineDuration(value: string | undefined, flag: string): number | undefined {
+  if (value?.trim() === "0") return 0;
+  const ms = duration(value, flag);
+  // The longest deadline Conveyor takes (MAX_DELAY_MS), said in the option's own units.
+  if (ms !== undefined && ms > 36_525 * DURATION_UNITS.d!) throw new UsageError(`${flag} must be at most 36525d (100 years), got "${value}"`);
+  return ms;
+}
+
+/** --expire-after or --expires-at, as enqueue and retry take them (checked: one of them, a time to come). */
+function deadlineOptions(values: { "expire-after"?: string; "expires-at"?: string }): { expireAfterMs?: number; expiresAt?: number } {
+  const after = values["expire-after"];
+  const at = values["expires-at"];
+  if (after !== undefined && at !== undefined) throw new UsageError("give --expire-after or --expires-at, not both");
+  if (after !== undefined) return { expireAfterMs: deadlineDuration(after, "--expire-after")! };
+  if (at === undefined) return {};
+  const expiresAt = Date.parse(at);
+  if (Number.isNaN(expiresAt)) throw new UsageError(`--expires-at must be an ISO-8601 time (e.g. 2030-01-31T12:00:00Z), got "${at}"`);
+  if (expiresAt <= Date.now()) throw new UsageError(`--expires-at must be in the future, got ${new Date(expiresAt).toISOString()}`);
+  return { expiresAt };
 }
 
 /** Parse an integer option strictly: "abc", "", "1.5" and "1e3" are errors, not NaN or 0. */

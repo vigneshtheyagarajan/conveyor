@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { jobView, scheduleView, tokenView, webhookView } from "../../src/api/serialize.js";
+import { jobView, queueView, scheduleView, tokenView, webhookView } from "../../src/api/serialize.js";
 import type { ApiToken, Job, Schedule, Webhook } from "../../src/core/types.js";
 import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
@@ -19,6 +19,8 @@ const job: Job = {
   backoff: { type: "fixed", delayMs: 10 },
   timeoutMs: 0,
   runAt: T,
+  expiresAt: null,
+  expireAfterMs: null,
   createdAt: T,
   updatedAt: T,
   startedAt: T,
@@ -61,6 +63,27 @@ describe("jobView", () => {
         "startedAt", "finishedAt", "workerId", "leaseExpiresAt", "flowId", "flowKey", "terminatedBy", "traceparent",
       ].sort(),
     );
+  });
+});
+
+describe("deadlines in views", () => {
+  it("jobView shows expireAfterMs and expiresAt (ISO) only for a job that has them", () => {
+    expect(jobView({ ...job, expireAfterMs: 5_000, expiresAt: T + 5_000 })).toMatchObject({ expireAfterMs: 5_000, expiresAt: "2026-01-05T12:00:05.000Z" });
+    const absolute = jobView({ ...job, expiresAt: T + 5_000 });
+    expect(absolute).toMatchObject({ expiresAt: "2026-01-05T12:00:05.000Z" });
+    expect(absolute).not.toHaveProperty("expireAfterMs");
+    // A relative deadline of a blocked job: the duration, no time yet.
+    const blocked = jobView({ ...job, state: "blocked", expireAfterMs: 5_000 });
+    expect(blocked).toMatchObject({ expireAfterMs: 5_000 });
+    expect(blocked).not.toHaveProperty("expiresAt");
+  });
+
+  it("queueView shows defaultExpireAfterMs only when the queue has one (not 0)", () => {
+    const q = { name: "q", paused: false, concurrency: 0, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, defaultExpireAfterMs: 0, createdAt: T, updatedAt: T };
+    expect(queueView(q)).toEqual({ name: "q", paused: false, concurrency: 0, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, createdAt: T, updatedAt: T });
+    expect(queueView({ ...q, defaultExpireAfterMs: 60_000 })).toEqual({ ...q, defaultExpireAfterMs: 60_000 });
+    // Stats keep their counts.
+    expect(queueView({ ...q, counts: { waiting: 1 } })).toMatchObject({ counts: { waiting: 1 } });
   });
 });
 

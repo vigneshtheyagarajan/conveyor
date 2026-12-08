@@ -139,8 +139,8 @@ describe("row mappers", () => {
     ["strings and true/false", "5", true],
     ["bigints", 5n, true],
   ])("reads integers and booleans given as %s", (_label, five, yes) => {
-    const q = toQueue({ name: "q", paused: yes, concurrency: five, rate_limit_max: five, rate_limit_interval_ms: five, default_max_attempts: five, created_at: five, updated_at: five });
-    expect(q).toEqual({ name: "q", paused: true, concurrency: 5, rateLimitMax: 5, rateLimitIntervalMs: 5, defaultMaxAttempts: 5, createdAt: 5, updatedAt: 5 });
+    const q = toQueue({ name: "q", paused: yes, concurrency: five, rate_limit_max: five, rate_limit_interval_ms: five, default_max_attempts: five, default_expire_after_ms: five, created_at: five, updated_at: five });
+    expect(q).toEqual({ name: "q", paused: true, concurrency: 5, rateLimitMax: 5, rateLimitIntervalMs: 5, defaultMaxAttempts: 5, defaultExpireAfterMs: 5, createdAt: 5, updatedAt: 5 });
     expect(toQueue({ ...q, paused: yes === 1 ? 0 : false }).paused).toBe(false);
     expect(toWebhook({ id: "w", url: "u", secret: "s", events: "[]", queues: "[]", enabled: yes, created_at: five, tenant_id: "default" }).enabled).toBe(true);
   });

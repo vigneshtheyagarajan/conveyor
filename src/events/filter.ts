@@ -9,6 +9,11 @@ export interface EventFilter {
   events: string[];
   /** Queues; empty: every queue. A flow verdict matches if any of the flow's jobs is in one. */
   queues: string[];
+  /**
+   * Job ids (the event stream's `jobId`; webhooks have none): only events about these jobs (their
+   * event's jobId; a flow verdict's is the job it names). Absent or empty: every job.
+   */
+  jobIds?: string[];
 }
 
 /** Thrown by eventMatches for a flow event whose jobs weren't loaded (see loadFlows). */
@@ -33,6 +38,7 @@ export function typeMatches(patterns: string[], type: string): boolean {
  */
 export function eventMatches(filter: EventFilter, e: StoredEvent, flows: Map<string, Job[]>): boolean {
   if (!typeMatches(filter.events, e.type)) return false;
+  if (filter.jobIds?.length && (e.jobId === null || !filter.jobIds.includes(e.jobId))) return false;
   if (filter.queues.length === 0) return true;
   if (isFlowEvent(e.type)) {
     const jobs = flows.get(e.flowId!);
