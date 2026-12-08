@@ -51,6 +51,7 @@ interface TableSpec {
 export const TABLES: TableSpec[] = [
   { name: "tenants", key: ["id"], booleans: [], seeded: { column: "id", values: ["default"] } },
   { name: "queues", key: ["tenant_id", "name"], booleans: ["paused"] },
+  { name: "group_limits", key: ["tenant_id", "queue", "concurrency_key"], booleans: [] },
   { name: "webhooks", key: ["id"], booleans: ["enabled"] },
   { name: "api_tokens", key: ["id"], booleans: [] },
   { name: "system_tokens", key: ["id"], booleans: [] },

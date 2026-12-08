@@ -79,11 +79,11 @@ Secrets start with `cvy_`. Scopes:
 
 | Scope | Allows |
 | --- | --- |
-| `jobs:read` | reading jobs, flows, queues, schedules, usage |
+| `jobs:read` | reading jobs, flows, queues, schedules, usage, concurrency group limits and what full groups hold back, and why a job hasn't started (`/v1/jobs/:id/explain`) |
 | `jobs:write` | enqueueing, cancelling and retrying jobs and flows, triggering schedules |
 | `workers` | the lease protocol (`/v1/leases`, heartbeat, progress, complete, fail, release) |
 | `metrics` | `GET /metrics` |
-| `admin` | all of the above, plus queue settings, schedules, webhooks, tokens and the tenant's audit log |
+| `admin` | all of the above, plus queue settings, concurrency group limits (set, remove), schedules, webhooks, tokens and the tenant's audit log |
 
 **System tokens** belong to no tenant and have no scopes. They manage tenants (`/v1/tenants`:
 create, list, suspend, resume, quotas, usage), mint tenant tokens, and read the whole audit log.
@@ -157,12 +157,15 @@ log; any other value is replaced by a generated id.
 | tenant ids | 1-63 of `a-z 0-9 _ -`, starting with a letter or digit |
 | bulk enqueue, flow jobs, dependencies per job | 1000 each |
 | queues per claim | 1-100 |
+| concurrency keys (jobs, schedules, group limits, the job list filter) | 1-256 characters, no NUL |
+| a group's `limit` | a whole number from 1 to 2^53 - 1 |
+| held-back view (`/v1/queues/:name/held`) | at most 500 groups (`limit`), each counted up to 100,000 waiting jobs (`countCap`) |
 | webhook queues, URL length | 100, 2048 characters |
 | page size | 500 |
 
 ## Cursors
 
-List cursors (`nextCursor` of `/v1/jobs`, `/dependencies`, `/dependents` and `/v1/audit`) are
+List cursors (`nextCursor` of `/v1/jobs`, `/dependencies`, `/dependents`, `/v1/group-limits` and `/v1/audit`) are
 opaque and signed with HMAC-SHA256. They are bound to the caller (a tenant, or the system), the
 list and its filters. A cursor from another tenant, another list, other filters, an edited cursor
 or a raw id gets `400`. The key is `CONVEYOR_CURSOR_SECRET` (at least 32 characters). Without it,
@@ -190,9 +193,11 @@ tokens.
 
 Recorded: token create, rotate and revoke; tenant create, suspend, resume and quota changes;
 webhook create, secret rotation and delete; schedule create, update and delete; queue pause,
-resume and settings changes. Each entry has the actor (a tenant's token id or a system token's
+resume and settings changes; concurrency group limits set and removed. Each entry has the actor (a tenant's token id or a system token's
 id, `cli`, or `library` for code calling the library directly), the tenant, the action, the
-target's id, the time and the request id.
+target's id, the time and the request id, and for a group limit a `detail`: its key and its limit
+before and after (values of a setting, never secrets or bodies; shown by `GET /v1/audit` and
+`conveyor audit`).
 
 - Each entry is written **in the same transaction as the change**: a change that fails or doesn't
   happen leaves no entry, and a recorded change did happen.
@@ -225,7 +230,11 @@ target's id, the time and the request id.
   jobs, flows and webhook deliveries only (the folded samples carry the tenant of the event they
   came from). The log-wide and process-wide gauges (the event log's size, consumer backlogs, open
   streams, the process's counters) are shown to the server's own tenant (`default`) only, because
-  they describe the whole installation. A system token has no metrics.
+  they describe the whole installation. A system token has no metrics. The concurrency group
+  gauges (`conveyor_group_*`) are the tenant's own groups, read in its tenant (`groupGauges`, in the
+  tenant contract); their `key` label is the job's key as given, so a `metrics` token sees the keys
+  of the tenant's limited groups (what `GET /v1/group-limits` shows a `jobs:read` token). Keep
+  secrets and personal data out of keys, or give the `metrics` token only to whoever may see them.
 - **The event log is tenant-scoped**: every event carries its tenant (never empty, never changed),
   and a tenant's webhooks, `GET /v1/events` streams and consumers receive that tenant's events
   only. Positions are one global order, so a tenant sees gaps in them: that leaks, at most, how
@@ -237,7 +246,16 @@ target's id, the time and the request id.
   parent belongs to another tenant). Other cross-table tenant links (history, deliveries) have no
   database guard of their own: they carry no tenant and reach it through their job or webhook.
 - **The SQL audit** (`scripts/sql-audit.ts`) reads the stores' SQL with patterns, not a SQL parser.
-  It is a check, not a proof.
+  It is a check, not a proof. It doesn't list `group_limits` among the tenant tables yet, so the
+  statements that touch only that table are reported as binding the tenant without their tenant
+  condition being checked; every one of them binds `tenant_id`, and the tenant contract
+  (`tenant-contract.ts`, every backend) and `api-tenants.test.ts` check that another tenant's group
+  limits behave exactly like ones that don't exist.
+- **Concurrency groups are per tenant.** A limit, a job's key and the held-back view belong to the
+  token's tenant: the same queue and key in another tenant is another group, with its own limit and
+  counts. The group routes take the key as a query parameter, validated like a job's key (a path
+  couldn't carry every character a key may have: the server refuses backslashes and `.`/`..`
+  segments). The held-back view shows counts of the caller's own waiting jobs only.
 - **Quota checks serialize a tenant's writes** on PostgreSQL while a relevant quota is set (per
   tenant; other tenants are unaffected), and read the tenant's row on every job insert.
 

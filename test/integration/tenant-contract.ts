@@ -32,7 +32,7 @@ import { makeDelivery, makeJob, makeQueue, makeSchedule, makeToken, makeWebhook,
 
 export const A = tenantId("acme");
 export const B = tenantId("bravo");
-const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "events", "event_consumers", "metric_samples"];
+const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "events", "event_consumers", "metric_samples", "group_limits"];
 
 type MethodName = Exclude<keyof TenantStore, "tenantId">;
 
@@ -84,6 +84,12 @@ async function seed(store: Store, tenant: TenantId, p: "a" | "b"): Promise<void>
   await v.insertWebhook(makeWebhook({ tenantId: tenant, id: `${p}-hook` }));
   await v.insertDelivery(makeDelivery(`${p}-hook`, { id: `${p}-delivery` }));
   await v.insertToken(makeToken({ tenantId: tenant, id: `${p}-token`, name: "ops", hash: `${p}-hash` }));
+  // One group both tenants limit (differently), and one only this tenant has, full (its one job
+  // running) and holding a job back.
+  await v.setGroupLimit("emails", "shared", p === "a" ? 7 : 2, T);
+  await v.setGroupLimit("emails", `only-${p}`, 1, T);
+  await v.insertJob(job({ id: `${p}-grouped-running`, queue: "emails", concurrencyKey: `only-${p}`, state: "active", leaseToken: `${p}-glease`, attempts: 1, startedAt: T }));
+  await v.insertJob(job({ id: `${p}-grouped-held`, queue: "emails", concurrencyKey: `only-${p}` }));
 }
 
 /** An audit entry as the API would write it (a tenant admin's token). */
@@ -135,6 +141,16 @@ const CASES: Record<MethodName, (b: TenantStore) => Promise<unknown>> = {
   getQueue: (b) => b.getQueue("emails"),
   updateQueue: async (b) => (await b.updateQueue("emails", { paused: true }, T + 5)).after,
   listQueues: (b) => b.listQueues(),
+  // concurrency group limits (A has "shared" and "only-a" in "emails")
+  setGroupLimit: (b) => b.setGroupLimit("emails", "only-a", 9, T + 5),
+  getGroupLimit: (b) => b.getGroupLimit("emails", "only-a"),
+  listGroupLimits: (b) => b.listGroupLimits({ queue: "emails", limit: 500 }),
+  deleteGroupLimit: (b) => b.deleteGroupLimit("emails", "only-a", T + 5),
+  heldGroups: (b) => b.heldGroups("emails", { limit: 500 }),
+  groupGauges: (b) => b.groupGauges({ limit: 1000, countCap: 100 }),
+  countGroupActive: (b) => b.countGroupActive("emails", "only-a"),
+  // A's job, by id: B's view places it among B's own jobs only (where it isn't).
+  waitingAhead: (b) => b.waitingAhead({ id: "a-only", queue: "emails" }, T + 5, 100),
   // schedules
   insertSchedule: (b) => b.insertSchedule(makeSchedule({ tenantId: B, id: "b-s3", name: "only-a" })),
   updateSchedule: (b) => b.updateSchedule("a-schedule", { enabled: false, updatedAt: T + 5 }, audit("schedule.update", "a-schedule")),
@@ -186,7 +202,7 @@ async function snapshot(store: Store, tenant: TenantId) {
   // The log's ids, uids and positions depend on what else was written: compared by content, in order.
   out.events = await raw(store, `SELECT type, job_id, queue, flow_id, order_key, data, at, traceparent, tenant_id FROM {events} WHERE tenant_id = '${tenant}' ORDER BY id`);
   // Audit ids, like history ids, depend on what else was written.
-  out.audit_log = await raw(store, `SELECT tenant_id, actor_kind, token_id, action, target_id, at, request_id FROM {audit_log} WHERE tenant_id = '${tenant}' ORDER BY id`);
+  out.audit_log = await raw(store, `SELECT tenant_id, actor_kind, token_id, action, target_id, at, request_id, detail FROM {audit_log} WHERE tenant_id = '${tenant}' ORDER BY id`);
   // History ids depend on what else was written: compared by order, not value.
   out.job_events = await raw(store, `SELECT e.job_id, e.type, e.data, e.at FROM {job_events} e JOIN {jobs} j ON j.id = e.job_id WHERE j.tenant_id = '${tenant}' ORDER BY e.id`);
   out.webhook_deliveries = await raw(store, `SELECT d.* FROM {webhook_deliveries} d JOIN {webhooks} w ON w.id = d.webhook_id WHERE w.tenant_id = '${tenant}' ORDER BY d.id`);

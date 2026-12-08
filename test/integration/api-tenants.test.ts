@@ -213,6 +213,10 @@ describe("another tenant's ids are exactly as missing as ids that don't exist", 
     const schedule = (await api.req("POST", "/v1/schedules", { ...B, body: { name: "s", queue: "q", jobName: "x", cron: "0 * * * *" } })).body;
     const hook = (await api.req("POST", "/v1/webhooks", { ...B, body: { url: "http://127.0.0.1:9/h", events: ["*"] } })).body;
     const token = (await api.req("POST", "/v1/tokens", { ...B, body: { name: "t", scopes: ["jobs:read"] } })).body;
+    // A concurrency group: its key is the "id" (a query parameter), and a job of it.
+    const groupKey = "customer-7";
+    await api.req("PUT", `/v1/queues/q/group-limit?key=${groupKey}`, { ...B, body: { limit: 3 } });
+    await api.req("POST", "/v1/jobs", { ...B, body: { queue: "q", name: "x", concurrencyKey: groupKey } });
     expect([job.id, leased.id, lease.leaseToken, flow.id, schedule.id, hook.id, token.id].every(Boolean)).toBe(true);
     const before = await snapshot(BRAVO);
 
@@ -220,6 +224,7 @@ describe("another tenant's ids are exactly as missing as ids that don't exist", 
     const cases: [method: string, path: (id: string) => string, id: string, body?: unknown][] = [
       ["GET", (id) => `/v1/jobs/${id}`, job.id],
       ["GET", (id) => `/v1/jobs/${id}/events`, job.id],
+      ["GET", (id) => `/v1/jobs/${id}/explain`, job.id],
       ["GET", (id) => `/v1/jobs/${id}/dependencies`, job.id],
       ["GET", (id) => `/v1/jobs/${id}/dependents`, job.id],
       ["POST", (id) => `/v1/jobs/${id}/cancel`, job.id],
@@ -243,6 +248,10 @@ describe("another tenant's ids are exactly as missing as ids that don't exist", 
       ["DELETE", (id) => `/v1/webhooks/${id}`, hook.id],
       ["POST", (id) => `/v1/tokens/${id}/rotate`, token.id],
       ["DELETE", (id) => `/v1/tokens/${id}`, token.id],
+      ["GET", (id) => `/v1/queues/q/group-limit?key=${id}`, groupKey],
+      ["DELETE", (id) => `/v1/queues/q/group-limit?key=${id}`, groupKey],
+      ["PUT", (id) => `/v1/queues/q/group-limit?key=${id}`, groupKey, { limit: 1 }],
+      ["GET", (id) => `/v1/jobs?concurrencyKey=${id}`, groupKey],
     ];
     for (const [method, path, theirs, body] of cases) {
       const send = async (id: string, token: string) => {
@@ -268,6 +277,8 @@ describe("another tenant's ids are exactly as missing as ids that don't exist", 
       schedules: await get("/v1/schedules"),
       webhooks: await get("/v1/webhooks"),
       tokens: (await get("/v1/tokens")).items.map((x: { id: string; revokedAt: string | null; replacedBy: string | null }) => [x.id, x.revokedAt, x.replacedBy]),
+      groupLimits: await get("/v1/group-limits"),
+      held: await get("/v1/queues/q/held"),
     };
   }
 });
@@ -310,5 +321,37 @@ describe("cursors are opaque, and bound to the tenant and the query", () => {
       const res = await api.req("GET", path, as(token));
       expect({ token, path, status: res.status, body: res.body }).toEqual({ token, path, status: 400, body: refused });
     }
+  });
+
+  it("a group limit list's cursor is bound the same way: tenant, list and queue filter", async () => {
+    for (const t of ["acme-admin", "bravo-admin"]) for (const key of ["a", "b"]) await api.req("PUT", `/v1/queues/q/group-limit?key=${key}`, { ...as(t), body: { limit: 1 } });
+    const first = await api.req("GET", "/v1/group-limits?queue=q&limit=1", as("acme-admin"));
+    const cursor = encodeURIComponent(first.body.nextCursor as string);
+    expect((await api.req("GET", `/v1/group-limits?queue=q&limit=1&cursor=${cursor}`, as("acme-admin"))).body.items).toMatchObject([{ concurrencyKey: "b" }]);
+    const refused = errorBody("validation_error", INVALID_CURSOR);
+    for (const [token, path] of [
+      ["bravo-admin", `/v1/group-limits?queue=q&limit=1&cursor=${cursor}`],
+      ["acme-admin", `/v1/group-limits?limit=1&cursor=${cursor}`],
+      ["acme-admin", `/v1/jobs?queue=q&cursor=${cursor}`],
+    ] as const) {
+      const res = await api.req("GET", path, as(token));
+      expect({ path, status: res.status, body: res.body }).toEqual({ path, status: 400, body: refused });
+    }
+  });
+});
+
+describe("concurrency groups are per tenant", () => {
+  it("the same queue and key in two tenants: separate limits, separate lists, separate held-back counts", async () => {
+    await api.req("PUT", "/v1/queues/q/group-limit?key=k", { ...as("acme-admin"), body: { limit: 1 } });
+    await api.req("PUT", "/v1/queues/q/group-limit?key=k", { ...as("bravo-admin"), body: { limit: 5 } });
+    for (const t of ["acme-admin", "bravo-admin"]) for (let i = 0; i < 3; i++) await api.req("POST", "/v1/jobs", { ...as(t), body: { queue: "q", name: "x", concurrencyKey: "k" } });
+    for (const t of ["acme-worker", "bravo-worker"]) for (let i = 0; i < 3; i++) await api.req("POST", "/v1/leases", { ...as(t), body: { queues: ["q"], workerId: t } });
+    expect((await api.req("GET", "/v1/queues/q/group-limit?key=k", as("acme-admin"))).body).toMatchObject({ limit: 1 });
+    expect((await api.req("GET", "/v1/group-limits", as("bravo-admin"))).body.items).toMatchObject([{ queue: "q", concurrencyKey: "k", limit: 5 }]);
+    // acme's group is full (1 running, 2 held); bravo's has room (3 running of 5).
+    expect((await api.req("GET", "/v1/queues/q/held", as("acme-admin"))).body.groups).toEqual([{ concurrencyKey: "k", limit: 1, active: 1, waiting: 2, waitingCapped: false }]);
+    expect((await api.req("GET", "/v1/queues/q/held", as("bravo-admin"))).body.groups).toEqual([]);
+    expect((await api.req("DELETE", "/v1/queues/q/group-limit?key=k", as("acme-admin"))).status).toBe(204);
+    expect((await api.req("GET", "/v1/queues/q/group-limit?key=k", as("bravo-admin"))).body).toMatchObject({ limit: 5 });
   });
 });

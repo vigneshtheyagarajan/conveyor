@@ -2,6 +2,83 @@
 
 ## Unreleased
 
+Renamed: a concurrency group's `maxActive` is now `limit`, everywhere it is shown or taken: the
+group-limit routes (`{"limit": n}`; responses, the held-back view's groups), the `group.limit_set`
+and `group.limit_removed` data (`limit`, `previousLimit`; was `maxActive`, `previousMaxActive`), the
+explain route's `group_full` details, the CLI (`group-limit-set <q> <key> <limit>`, the `LIMIT`
+column, `--json`, and the audit detail `limit 2 -> 5`), and the TypeScript types (`GroupLimit`,
+`HeldGroup`, `GroupGauge`: `.limit`). Deprecated, for one release: `PUT` still accepts
+`{"maxActive": n}` (answered with a `conveyor-deprecation` header; both names with different values
+is a 400), and `/metrics` emits `conveyor_group_max_active` next to the new `conveyor_group_limit`
+(same values); both go in the next minor release. Events already in the log are read with the new
+names (the log isn't rewritten). No migration: the column keeps its name. See docs/upgrading.md.
+
+New: concurrency groups (schema version 13, migration 13 on both backends; see
+docs/concurrency-groups.md). A job can be enqueued with a `concurrencyKey` (1-256 characters, no
+NUL; absent or `null` is no group), kept for the life of the job (a retry keeps it) and shown in
+its events' job snapshot when set; `Job` has `concurrencyKey` (null for every existing job). A group's limit
+(`GroupLimit`: tenant, queue, key, `maxActive` from 1; now `limit`, see "Renamed" above) is stored in the new `group_limits` table
+through `setGroupLimit`, `getGroupLimit`, `listGroupLimits` and `deleteGroupLimit` on `TenantStore`,
+and on `SystemStore` with a tenant id. Claims enforce them: a job whose group is full is never
+leased, on every backend and across processes (on PostgreSQL claims of a group, and limit changes,
+take an advisory lock per group), and the claim passes over such jobs to the next claimable one, so a
+full group never blocks its queue. Jobs without a key are claimed as before. While a group is full,
+each claim of its queue examines the group's waiting jobs ahead of the first claimable one (measured:
+about 4 buffers per held job on PostgreSQL; docs/concurrency-groups.md#cost). (The HTTP API and the
+CLI take and show keys and limits: see the entry below.) `conveyor export`/`import` carry both. Breaking for
+`Store` implementations: the four methods are required, and job rows must carry `concurrency_key`
+(a row without the column is an error, so a key can't be dropped silently). Upgrading: migration 13
+adds a nullable column (no rewrite) and a partial index on `jobs`, which on PostgreSQL blocks
+writes to `jobs` while it is built.
+
+Concurrency groups over HTTP and the CLI (schema version 15). Routes: `GET /v1/group-limits?queue=`
+(paged, signed cursors), `GET|PUT|DELETE /v1/queues/:name/group-limit?key=` (`{"maxActive": n}`, now `{"limit": n}`;
+reading needs jobs:read, changing admin, as the queue settings) and `GET /v1/queues/:name/held`
+(each full group with its waiting jobs counted, at most `limit` groups and `countCap` per group;
+it reads the queue's running jobs with a key and the full groups' waiting jobs only, through the new
+partial index `idx_jobs_group_waiting`). `concurrencyKey` on `POST /v1/jobs`, `/bulk` and
+`/v1/flows`, in every job's JSON (a new field of the job view), as a `GET /v1/jobs` filter, and on
+schedules (a new field of the schedule view; `schedules.concurrency_key`; `PATCH` with `null` removes
+it), whose jobs are enqueued with it. The audit view has `detail` (null but for group limits). CLI:
+`group-limit-set`, `group-limit`, `group-limits`, `group-limit-rm`, `held`, `--concurrency-key` on
+`enqueue`, `jobs` and `schedule-add`, and a `detail` column in `audit`. `Conveyor.getGroupLimit`,
+`listGroupLimits` and `heldBack`; `TenantStore.heldGroups`. Breaking (unreleased API):
+`listGroupLimits` takes a filter (`{ queue?, cursor?, limit? }`) and its cursor is opaque (a queue
+and a key); `Schedule` and `JobFilter` have `concurrencyKey`. Migration 15 adds a nullable column to
+`schedules` (no rewrite) and a partial index on `jobs` (on PostgreSQL blocking writes to `jobs`
+while it is built).
+
+Concurrency groups, continued (schema version 14). `Conveyor.setGroupLimit(queue, key, maxActive,
+actor?)` and `deleteGroupLimit(queue, key, actor?)` set and remove limits with an audit entry
+(`group_limit.set`, `group_limit.delete`; the queue as target) whose new `detail` holds the key and
+the limit before and after (`AuditEntry.detail`, null for other actions; migration 14 adds
+`audit_log.detail`, no rewrite). New events `group.limit_set` (the limit, and the one before, or
+null) and `group.limit_removed` (the limit removed), recorded in the change's transaction: in the
+event log and `GET /v1/events`, deliverable to webhooks (`data`: `queue`, `concurrencyKey`,
+`maxActive`, `previousMaxActive`; now `limit`, `previousLimit`), and on the `EventBus`. Idle workers find a held job as soon as
+it may run: woken in-process when a job with a key leaves `active` or a limit is raised or removed,
+and on PostgreSQL across processes by a NOTIFY sent then (only for a group with a limit, or a limit
+raised or removed). Breaking (unreleased API): `TenantStore.setGroupLimit` and `deleteGroupLimit`
+take `now` and an optional `AuditInput` and return `{ before, after, events }` and
+`{ removed, events }` (was the limit, and a boolean); the `SystemStore` ones likewise. Webhooks can
+now list up to 11 event types (10 and `*`).
+
+Concurrency groups, visibility (no migration; schema version stays 15). A job's `concurrencyKey`
+is in every job event's snapshot (the event log, `GET /v1/events`) and in job webhook bodies'
+`data`, only when the job has one: a job without a key gets exactly the snapshot and body it had
+before. New scrape-time gauges `conveyor_group_jobs{queue,key,state}` (`active`; `waiting`
+counted up to 1,000), `conveyor_group_max_active{queue,key}` (now `conveyor_group_limit`, the old name kept for one release) and `conveyor_group_metrics_truncated`:
+only groups with a limit, at most `CONVEYOR_METRICS_MAX_GROUPS` (new setting, default 50, 0-1000,
+`0` turns them off) per tenant, full groups first; a scrape reads the running jobs with a key and
+the chosen groups' jobs through the group indexes, never a queue's whole backlog. "Why hasn't my job
+started?": `Conveyor.explainJob(id)`, `GET /v1/jobs/:id/explain` (jobs:read) and `conveyor explain
+<id>` give the reasons a claim would skip the job, in the claim's order, with stable codes
+(`finished`, `running`, `lease_expired`, `blocked`, `delayed`, `retry_backoff`, `promotion_due`,
+`queue_paused`, `queue_full`, `group_full`, `jobs_ahead` (up to 1,000), `ready`, and the notes
+`rate_limit` and `workers`), whether each blocks, and whether the job is claimable now. Breaking for
+`Store` implementations (unreleased API): `TenantStore` has `groupGauges`, `countGroupActive` and
+`waitingAhead`.
+
 Tenants (schema version 11, both backends): every job, dependency edge, queue setting, schedule,
 webhook, flow verdict and API token belongs to a tenant; existing rows are the `default` tenant's.
 The HTTP API and the CLI work per tenant (see below); a deployment that never creates a second

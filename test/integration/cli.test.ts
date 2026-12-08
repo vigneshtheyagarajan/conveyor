@@ -289,7 +289,7 @@ describe("export", () => {
     const out = tmp.file("dump.jsonl");
     const res = await cli("export", "--out", out);
     expect(res.code).toBe(0);
-    expect(res.stderr).toMatch(/^exported \d+ rows from .*: tenants 1, queues 0, webhooks 0, api_tokens 0, system_tokens 0, schedules 0, jobs 2, job_dependencies 0, job_events 3,/);
+    expect(res.stderr).toMatch(/^exported \d+ rows from .*: tenants 1, queues 0, group_limits 0, webhooks 0, api_tokens 0, system_tokens 0, schedules 0, jobs 2, job_dependencies 0, job_events 3,/);
     expect(res.stderr).toContain("warning: 1 job was active (leased to a worker of the old database) when exported");
     const lines = readFileSync(out, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     expect(lines[0]).toMatchObject({ format: "conveyor-export", formatVersion: 1, schemaVersion: MIGRATIONS.length, source: "sqlite" });
@@ -477,7 +477,7 @@ describe("queues", () => {
       await s.insertJob({
         id: "dead-1", queue: "q", name: "x", payload: null, state: "dead", priority: 0, attempts: 3, maxAttempts: 3, backoff: null,
         timeoutMs: 0, runAt: 0, createdAt: 0, updatedAt: 0, startedAt: 0, finishedAt: 1, workerId: null, leaseToken: null,
-        leaseExpiresAt: null, progress: 0, result: null, lastError: "boom", uniqueKey: null, scheduleId: null,
+        leaseExpiresAt: null, progress: 0, result: null, lastError: "boom", uniqueKey: null, concurrencyKey: null, scheduleId: null,
         flowId: null, flowKey: null, terminatedBy: null, traceparent: null,
       });
     });
@@ -721,7 +721,7 @@ function makeCliJob(id: string, state: "completed" | "dead"): Job {
   return {
     tenantId: DEFAULT_TENANT, id, queue: "q", name: "x", payload: null, state, priority: 0, attempts: 1, maxAttempts: 1, backoff: null,
     timeoutMs: 0, runAt: 0, createdAt: 0, updatedAt: 0, startedAt: 0, finishedAt: 1, workerId: null, leaseToken: null,
-    leaseExpiresAt: null, progress: 0, result: null, lastError: null, uniqueKey: null, scheduleId: null,
+    leaseExpiresAt: null, progress: 0, result: null, lastError: null, uniqueKey: null, concurrencyKey: null, scheduleId: null,
     flowId: null, flowKey: null, terminatedBy: null, traceparent: null,
   };
 }
@@ -820,5 +820,86 @@ describe("dependencies and flows", () => {
     for (const text of ["flow-submit <file.json>", "flow <id>", "flow-cancel <id>", "--depends-on id,id", "--on-failure fail|ignore|continue"]) {
       expect(help).toContain(text);
     }
+  });
+});
+
+describe("concurrency groups", () => {
+  it("enqueue --concurrency-key gives a job its key; jobs --concurrency-key lists a group's jobs", async () => {
+    expect((await cli("enqueue", "q", "x", "--concurrency-key", "customer:1")).code).toBe(0);
+    await cli("enqueue", "q", "x", "--concurrency-key", "customer:2");
+    await cli("enqueue", "q", "x");
+    expect((await jobs()).map((j) => j.concurrencyKey).sort()).toEqual(["customer:1", "customer:2", null].sort());
+    const listed = JSON.parse((await cli("jobs", "--concurrency-key", "customer:1", "--json")).stdout);
+    expect(listed.items.map((j: { concurrencyKey: string }) => j.concurrencyKey)).toEqual(["customer:1"]);
+    expect(await cli("enqueue", "q", "x", "--concurrency-key", "")).toMatchObject({ code: 1, stderr: "error: concurrencyKey must be 1-256 characters\n" });
+  });
+
+  it("schedule-add --concurrency-key gives the schedule's jobs the key", async () => {
+    const res = await cli("schedule-add", "nightly", "--queue", "q", "--job", "x", "--cron", "0 3 * * *", "--concurrency-key", "api:stripe", "--json");
+    expect(JSON.parse(res.stdout)).toMatchObject({ name: "nightly", concurrencyKey: "api:stripe" });
+  });
+
+  it("group-limit-set, group-limit, group-limits and group-limit-rm; each change is in the audit log with its values", async () => {
+    expect(await cli("group-limit-set", "emails", "customer:1", "2")).toMatchObject({ code: 0, stdout: 'emails "customer:1": limit 2 (at most 2 at once)\n' });
+    await cli("group-limit-set", "emails", "customer:1", "5");
+    await cli("group-limit-set", "other", "a", "1");
+    const shown = JSON.parse((await cli("group-limit", "emails", "customer:1", "--json")).stdout);
+    expect(shown).toMatchObject({ queue: "emails", concurrencyKey: "customer:1", limit: 5 });
+    const table = (await cli("group-limits")).stdout.trimEnd().split("\n");
+    expect(table[0]).toMatch(/^QUEUE\s+CONCURRENCYKEY\s+LIMIT\s+UPDATEDAT$/);
+    expect(table.slice(1).map((l) => l.split(/\s+/).slice(0, 3).join(" "))).toEqual(["emails customer:1 5", "other a 1"]);
+    expect(JSON.parse((await cli("group-limits", "--queue", "other", "--json")).stdout).items).toMatchObject([{ queue: "other", concurrencyKey: "a" }]);
+    // Paged: the next page from the cursor the first one names.
+    const first = JSON.parse((await cli("group-limits", "--limit", "1", "--json")).stdout);
+    const second = JSON.parse((await cli("group-limits", "--limit", "1", "--cursor", first.nextCursor, "--json")).stdout);
+    expect(second.items).toMatchObject([{ queue: "other", concurrencyKey: "a" }]);
+    expect(await cli("group-limit-rm", "emails", "customer:1")).toMatchObject({ code: 0, stdout: "removed\n" });
+    expect(await cli("group-limit", "emails", "customer:1")).toMatchObject({ code: 1, stderr: 'error: queue emails has no limit for concurrency key "customer:1"\n' });
+    expect(await cli("group-limit-rm", "emails", "customer:1")).toMatchObject({ code: 1 });
+    // The audit log shows who, and the values before and after.
+    const audit = (await cli("audit")).stdout.trimEnd().split("\n");
+    expect(audit[0]).toMatch(/REQUESTID\s+DETAIL$/);
+    expect(audit.filter((l) => l.includes("group_limit."))).toEqual([
+      expect.stringMatching(/cli .*group_limit\.delete\s+emails\s+.*"customer:1": limit 5 -> none$/),
+      expect.stringMatching(/group_limit\.set\s+other\s+.*"a": limit none -> 1$/),
+      expect.stringMatching(/group_limit\.set\s+emails\s+.*"customer:1": limit 2 -> 5$/),
+      expect.stringMatching(/group_limit\.set\s+emails\s+.*"customer:1": limit none -> 2$/),
+    ]);
+    const auditJson = JSON.parse((await cli("audit", "--json", "--action", "group_limit.delete")).stdout);
+    expect(auditJson).toMatchObject([{ action: "group_limit.delete", target: "emails", detail: { concurrencyKey: "customer:1", before: 5, after: null } }]);
+  });
+
+  it("refuses bad limits and missing arguments", async () => {
+    expect(await cli("group-limit-set", "emails", "k", "0")).toMatchObject({ code: 1, stderr: expect.stringContaining("limit must be >= 1") });
+    expect(await cli("group-limit-set", "emails", "k")).toMatchObject({ code: 1, stderr: expect.stringContaining("limit is required") });
+    expect(await cli("group-limit-set", "bad queue", "k", "1")).toMatchObject({ code: 1, stderr: "error: invalid queue name\n" });
+    expect(await cli("held")).toMatchObject({ code: 1, stderr: expect.stringContaining("queue is required") });
+  });
+
+  it("explain says why a job hasn't started: blocking reasons (*) then notes (-); --json gives codes and numbers", async () => {
+    await cli("group-limit-set", "emails", "k", "1");
+    await cli("enqueue", "emails", "x", "--concurrency-key", "k");
+    await withStore((s) => s.claimNext({ queues: ["emails"], workerId: "w", leaseToken: "t", leaseExpiresAt: Date.now() + 60_000, now: Date.now() }));
+    const held = JSON.parse((await cli("enqueue", "emails", "x", "--concurrency-key", "k", "--json")).stdout);
+    const out = (await cli("explain", held.id)).stdout.trimEnd().split("\n");
+    expect(out).toEqual([`job ${held.id}: waiting in queue emails, concurrency key "k" (held back)`, expect.stringMatching(/^\* Its concurrency group \(queue emails, key "k"\) is full: 1 of 1 running\./)]);
+    const e = JSON.parse((await cli("explain", held.id, "--json")).stdout);
+    expect(e).toMatchObject({ jobId: held.id, claimable: false, reasons: [{ code: "group_full", blocking: true, details: { active: 1, limit: 1 } }] });
+    const plain = JSON.parse((await cli("enqueue", "other", "x", "--json")).stdout);
+    expect((await cli("explain", plain.id)).stdout).toMatch(new RegExp(`^job ${plain.id}: waiting in queue other \\(claimable\\)\n- Nothing holds the job back`));
+    expect(await cli("explain", "nope")).toMatchObject({ code: 1 });
+    expect(await cli("explain")).toMatchObject({ code: 1, stderr: expect.stringContaining("job id is required") });
+  });
+
+  it("held shows a queue's full groups and what each holds back", async () => {
+    await cli("group-limit-set", "emails", "full", "1");
+    for (let i = 0; i < 3; i++) await cli("enqueue", "emails", "x", "--concurrency-key", "full");
+    await withStore((s) => s.claimNext({ queues: ["emails"], workerId: "w", leaseToken: "t", leaseExpiresAt: Date.now() + 60_000, now: Date.now() }));
+    const out = (await cli("held", "emails")).stdout.trimEnd().split("\n");
+    expect(out[0]).toMatch(/^CONCURRENCYKEY\s+LIMIT\s+ACTIVE\s+WAITING$/);
+    expect(out[1]).toMatch(/^full\s+1\s+1\s+2$/);
+    expect((await cli("held", "emails", "--count-cap", "1")).stdout).toMatch(/full\s+1\s+1\s+1\+/);
+    expect(JSON.parse((await cli("held", "emails", "--json")).stdout)).toEqual({ queue: "emails", groups: [{ concurrencyKey: "full", limit: 1, active: 1, waiting: 2, waitingCapped: false }], truncated: false });
+    expect((await cli("held", "other")).stdout).toBe("no full groups\n");
   });
 });

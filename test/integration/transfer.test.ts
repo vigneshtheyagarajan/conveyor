@@ -41,6 +41,7 @@ async function everything(root: Store) {
     deliveries: await store.listDeliveries("hook-1", 100),
     pending: await root.findPendingDeliveries(100),
     tokens: await store.listTokens(),
+    groupLimits: await store.listGroupLimits({ queue: "grouped", limit: 500 }),
   };
 }
 
@@ -133,6 +134,13 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
     expect(await target.forTenant(DEFAULT_TENANT).getJob(made.waiting.id)).toMatchObject({ uniqueKey: "user:1", priority: 7, payload: { ünïcode: "✓", n: [1, 2.5] } });
     expect(await target.forTenant(DEFAULT_TENANT).getJob(made.running.id)).toMatchObject({ state: "active", leaseToken: made.lease.token, attempts: 1 });
     expect(await target.forTenant(DEFAULT_TENANT).getSchedule(made.schedule.id)).toEqual(made.schedule);
+    // Concurrency groups: the job's key, and the limits.
+    expect(await target.forTenant(DEFAULT_TENANT).getJob(made.grouped.id)).toMatchObject({ state: "waiting", concurrencyKey: "customer:ä" });
+    expect((await target.forTenant(DEFAULT_TENANT).listGroupLimits({ queue: "grouped" })).items.map((l) => [l.concurrencyKey, l.limit, l.createdAt])).toEqual([
+      ["api:stripe", 5, T + 1],
+      ["customer:ä", 2, T],
+    ]);
+    expect(report.tables.find((tb) => tb.table === "group_limits")).toMatchObject({ ok: true, target: { rows: 2 } });
   });
 
   it("goes on numbering history after the highest id imported", async () => {
@@ -244,7 +252,7 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
     const jobs = header.tables.find((tb: { name: string }) => tb.name === "jobs");
     jobs.columns = [...jobs.columns].reverse();
     const reordered = [JSON.stringify(header), ...lines.slice(1)].join("\n");
-    await expect(importPostgres(target, fromString(reordered))).rejects.toThrow(/^table jobs has columns id, queue, .* in the target but traceparent, tenant_id, terminated_by, .* in the export$/);
+    await expect(importPostgres(target, fromString(reordered))).rejects.toThrow(/^table jobs has columns id, queue, .* in the target but concurrency_key, traceparent, tenant_id, terminated_by, .* in the export$/);
     expect(onlySeeded(await tableCounts(target))).toBe(true);
     // --verify-only doesn't migrate: against a schema that doesn't exist, the versions differ.
     const empty = await open();

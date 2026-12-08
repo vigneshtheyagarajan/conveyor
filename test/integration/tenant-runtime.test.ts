@@ -72,6 +72,8 @@ describe("events", () => {
     await b.cancelFlow(doomed.id); // flow.failed
     const schedule = await new Scheduler(b).create({ name: "s", queue: "q", jobName: "x", cron: "* * * * *" });
     await new Scheduler(b).trigger(schedule.id); // schedule.fired
+    await b.setGroupLimit("q", "k", 1); // group.limit_set
+    await b.deleteGroupLimit("q", "k"); // group.limit_removed
 
     expect([...seen.keys()].sort()).toEqual([...ALL_EVENTS].sort());
     for (const [event, calls] of seen) for (const args of calls) expect(eventTenant(event, args as never), event).toBe(B);

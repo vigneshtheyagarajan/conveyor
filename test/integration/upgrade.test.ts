@@ -205,7 +205,7 @@ describe.each(backends)("upgrading from schema version 9 (the last release) on $
       expect((await cli(["migrate", ...b.cli.args], b.cli.env)).code).toBe(0);
     } else {
       const status = await old.migrationStatus();
-      expect({ version: status.version, pending: status.pending.map((m) => m.version) }).toEqual({ version: 9, pending: [10, 11, 12] });
+      expect({ version: status.version, pending: status.pending.map((m) => m.version) }).toEqual({ version: 9, pending: [10, 11, 12, 13, 14, 15] });
       expect(await old.migrate()).toBe(SCHEMA_VERSION);
     }
     if (b.name !== "PGlite") await old.close();
@@ -220,14 +220,19 @@ describe.each(backends)("upgrading from schema version 9 (the last release) on $
     vi.unstubAllEnvs();
   });
 
-  it("migrate --status and --dry-run show the three new steps before anything is changed", () => {
+  it("migrate --status and --dry-run show the six new steps before anything is changed", () => {
     if (!b.cli) return; // PGlite has no CLI; its pending steps are checked in beforeAll
-    expect(statusOut).toContain("schema version 9, this release: 12");
-    expect(statusOut).toMatch(/pending:\n\s+10 {2}token expiry and rotation, webhook secret rotation\s+[0-9a-f]{64}\n\s+11 {2}tenants\s+[0-9a-f]{64}\n\s+12 {2}event log\s+[0-9a-f]{64}/);
+    expect(statusOut).toContain("schema version 9, this release: 15");
+    expect(statusOut).toMatch(
+      /pending:\n\s+10 {2}token expiry and rotation, webhook secret rotation\s+[0-9a-f]{64}\n\s+11 {2}tenants\s+[0-9a-f]{64}\n\s+12 {2}event log\s+[0-9a-f]{64}\n\s+13 {2}concurrency groups\s+[0-9a-f]{64}\n\s+14 {2}audit details\s+[0-9a-f]{64}\n\s+15 {2}schedule keys and held jobs\s+[0-9a-f]{64}/,
+    );
     expect(dryRunOut).toMatch(/-- migration 10 \(token expiry and rotation, webhook secret rotation\), sha256 [0-9a-f]{64}/);
     expect(dryRunOut).toMatch(/-- migration 11 \(tenants\), sha256 [0-9a-f]{64}/);
     expect(dryRunOut).toMatch(/-- migration 12 \(event log\), sha256 [0-9a-f]{64}/);
-    for (const step of ["CREATE TABLE", "tenants", "system_tokens", "audit_log", "tenant_id", "max_unfinished_jobs"]) expect(dryRunOut).toContain(step);
+    expect(dryRunOut).toMatch(/-- migration 13 \(concurrency groups\), sha256 [0-9a-f]{64}/);
+    expect(dryRunOut).toMatch(/-- migration 14 \(audit details\), sha256 [0-9a-f]{64}/);
+    expect(dryRunOut).toMatch(/-- migration 15 \(schedule keys and held jobs\), sha256 [0-9a-f]{64}/);
+    for (const step of ["CREATE TABLE", "tenants", "system_tokens", "audit_log", "tenant_id", "max_unfinished_jobs", "group_limits", "concurrency_key"]) expect(dryRunOut).toContain(step);
   });
 
   it("leaves every existing row as it was, in the default tenant", async () => {
@@ -240,6 +245,9 @@ describe.each(backends)("upgrading from schema version 9 (the last release) on $
     expect(await upgraded.listTenants()).toEqual([{ id: "default", name: "Default", status: "active", createdAt: expect.any(Number), updatedAt: expect.any(Number), quotas: NO_QUOTAS }]);
     expect(await upgraded.listSystemTokens()).toEqual([]);
     expect((await upgraded.listAudit({})).items).toEqual([]);
+    // Migration 13: no existing job is in a concurrency group, and no group has a limit.
+    expect(Number((await raw(upgraded, "SELECT count(*) AS n FROM {jobs} WHERE concurrency_key IS NOT NULL"))[0]!.n)).toBe(0);
+    expect(Number((await raw(upgraded, "SELECT count(*) AS n FROM {group_limits}"))[0]!.n)).toBe(0);
   });
 
   it("keeps the old tokens working, as default-tenant tokens with their scopes", async () => {
@@ -275,6 +283,10 @@ describe.each(backends)("upgrading from schema version 9 (the last release) on $
     // No quota applies: enqueueing in bulk is as before.
     expect(await conveyor.enqueueBulk(Array.from({ length: 50 }, () => ({ queue: "bulk", name: "x" })))).toHaveLength(50);
     expect(await upgraded.tenantUsage(DEFAULT_TENANT, clock.now())).toMatchObject({ tokens: 2, webhooks: 1, schedules: 1 });
+    // Concurrency groups work on the upgraded schema: a job keeps its key, a limit is stored.
+    const grouped = await conveyor.enqueue({ queue: "q", name: "send", concurrencyKey: "customer:1" });
+    expect((await conveyor.getJob(grouped.id)).concurrencyKey).toBe("customer:1");
+    expect(await conveyor.setGroupLimit("q", "customer:1", 2)).toMatchObject({ tenantId: DEFAULT_TENANT, limit: 2 });
   });
 });
 

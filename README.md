@@ -11,6 +11,7 @@ TypeScript and backed by SQLite.
 - **Unique jobs**: `uniqueKey` stops the same job being queued twice.
 - **Job dependencies and flows**: a job can wait for other jobs, and a whole graph of jobs can be submitted at once; failures and cancellations propagate by policy.
 - **Queue controls**: pause and resume, global concurrency limits, token-bucket rate limits (per process, see below).
+- **Concurrency groups**: `concurrencyKey` puts a job in a group of its queue (one customer, one outside API); a group's limit caps how many of its jobs run at once, across processes, and a full group never blocks the rest of its queue.
 - **Webhooks**: job lifecycle events, signed with HMAC-SHA256, with delivery history.
 - **HTTP API** with scoped API tokens, including a worker protocol so workers can be written in any language.
 - **Prometheus metrics**, structured JSON logs, and a `conveyor` command-line tool.
@@ -87,6 +88,7 @@ Jobs can depend on other jobs; see [Dependencies and flows](#dependencies-and-fl
 | Dependency | A job that must finish before another can run. The waiting job is `blocked`. |
 | Reaper | Ends leases that expired (crashed or stalled worker). This counts as a failed attempt: the job is retried after its backoff, or goes to dead once it has no attempts left. Safe to run in any number of processes. |
 | Schedule | A cron expression that enqueues a job each time it fires. |
+| Concurrency group | A queue's jobs with the same `concurrencyKey`, per tenant. Its limit (`PUT /v1/queues/:name/group-limit?key=...`) caps how many of them run at once; a claim passes over a full group's jobs to the next one. See [docs/concurrency-groups.md](docs/concurrency-groups.md). |
 
 Delivery is **at-least-once**. Write idempotent handlers. See [docs/architecture.md](docs/architecture.md).
 
@@ -100,6 +102,7 @@ Delivery is **at-least-once**. Write idempotent handlers. See [docs/architecture
 | `backoff` | exponential 1s → 10m, jitter | `{type: "fixed"|"linear"|"exponential", ...}`; each delay setting is at most 100 years |
 | `timeoutMs` | `0` (none) | Per-attempt limit, at most 2147483647 ms (about 24.8 days, the longest a timer can wait). The handler's signal aborts; the failure is recorded, and the retry can start, only once the handler has stopped |
 | `uniqueKey` | – | 1-256 characters, no NUL. Return the existing job while one with this key is unfinished (in the same queue; enforced by the database, across processes). A dead or cancelled job can't be retried while a newer job holds its key. A `blocked` job holds its key too |
+| `concurrencyKey` | – (`null`: none) | 1-256 characters, no NUL. The job's concurrency group in its queue: while the group's limit of running jobs is reached, its other jobs wait and the queue's other jobs run. Kept across retries |
 | `dependsOn` | – | Job ids (or `{jobId, onFailure}`) that must finish first; at most 1000. The job is `blocked` until they have |
 
 Times are whole milliseconds. `delayMs`, `runAt`, `timeoutMs`, the `backoff` settings and
@@ -310,17 +313,18 @@ and `GET /v1/tenants/:id/usage` the same for any tenant, for system tokens.
 
 **Audit log.** Token create, rotate and revoke; tenant create, suspend, resume and quota changes;
 webhook create, secret rotation and delete; schedule create, update and delete; queue pause,
-resume and settings changes are recorded with who made them (the token's id, never its secret,
+resume and settings changes; concurrency group limits set and removed are recorded with who made them (the token's id, never its secret,
 or `cli`), the tenant, the action, the target's id, the time and the request's `x-request-id`. Each
 entry is written in the same transaction as its change, so a change that fails or doesn't happen
-leaves none. No secrets, signatures or payloads are logged. `GET /v1/audit` lists the log newest
+leaves none. No secrets, signatures or payloads are logged. A group limit's entry has a `detail`:
+its key and its limit before and after (`null`: none); other entries' `detail` is `null`. `GET /v1/audit` lists the log newest
 first with the same opaque cursors: a tenant's admin token sees its own tenant's, a system token
 every tenant's (or one's, with `?tenant=`). Entries are kept for `CONVEYOR_AUDIT_RETENTION_MS`
 (90 days by default; `0` keeps them).
 `/metrics` is per tenant: a token reads its own tenant's job, flow and webhook metrics (the log-wide gauges and process counters only the server's own tenant, `default`, sees). Event streams, webhooks and event consumers are per tenant too: they receive their tenant's events only, and the positions of a tenant's events have gaps where other tenants' events are.
 
-**Cursors** (`nextCursor` of `GET /v1/jobs`, `/v1/jobs/:id/dependencies` and
-`/v1/jobs/:id/dependents`) are opaque and signed. They are bound to the tenant, the list and its
+**Cursors** (`nextCursor` of `GET /v1/jobs`, `/v1/jobs/:id/dependencies`,
+`/v1/jobs/:id/dependents`, `/v1/group-limits` and `/v1/audit`) are opaque and signed. They are bound to the tenant, the list and its
 filters. One used by another tenant, on another list, with other filters, edited, or a raw job id,
 gets `400`; `limit` may change between pages. Without `CONVEYOR_CURSOR_SECRET` (32+ characters)
 each server process signs with its own key, so a cursor only works on the server that issued it
@@ -358,10 +362,11 @@ anything else is replaced by a generated id.
 | GET | `/metrics` | metrics |
 | POST | `/v1/jobs` | jobs:write |
 | POST | `/v1/jobs/bulk` | jobs:write |
-| GET | `/v1/jobs?queue=&state=&name=&cursor=&limit=` | jobs:read |
+| GET | `/v1/jobs?queue=&state=&name=&scheduleId=&concurrencyKey=&cursor=&limit=` | jobs:read |
 | GET | `/v1/jobs/:id` | jobs:read |
 | GET | `/v1/jobs/:id/events` | jobs:read |
 | GET | `/v1/jobs/:id/dependencies` · `/dependents?cursor=&limit=` | jobs:read |
+| GET | `/v1/jobs/:id/explain` (why the job hasn't started: see below) | jobs:read |
 | POST | `/v1/flows` | jobs:write |
 | GET | `/v1/flows/:id` | jobs:read |
 | POST | `/v1/flows/:id/cancel` | jobs:write |
@@ -372,6 +377,11 @@ anything else is replaced by a generated id.
 | PUT | `/v1/queues/:name` | admin |
 | POST | `/v1/queues/:name/pause` · `/resume` | admin |
 | POST | `/v1/queues/:name/retry-dead` | jobs:write |
+| GET | `/v1/group-limits?queue=&cursor=&limit=` (every queue's limits, or one queue's) | jobs:read |
+| GET | `/v1/queues/:name/group-limit?key=` | jobs:read |
+| PUT | `/v1/queues/:name/group-limit?key=` (`{"limit": n}`, n at least 1) | admin |
+| DELETE | `/v1/queues/:name/group-limit?key=` | admin |
+| GET | `/v1/queues/:name/held?limit=&countCap=` (the queue's full groups and the waiting jobs each holds back) | jobs:read |
 | POST | `/v1/leases` | workers |
 | POST | `/v1/jobs/:id/heartbeat` · `/progress` · `/complete` · `/fail` · `/release` | workers |
 | GET/POST | `/v1/schedules` | jobs:read / admin |
@@ -395,6 +405,34 @@ anything else is replaced by a generated id.
 
 Errors use one shape: `{"error": {"code": "validation_error", "message": "..."}}`.
 
+**Concurrency groups.** A group is a queue and a key; the key is the `key` query parameter of the
+`group-limit` routes (URL-encoded), not a path segment, because a key may hold any character but
+NUL (`/`, `\`, `..` included), which a path can't carry here. A limit is
+`{"queue", "concurrencyKey", "limit", "createdAt", "updatedAt"}` (`limit`: how many of the group's
+jobs may run at once); `GET` of a group without one, and `DELETE` of it, are `404`. The field's
+earlier name is still accepted by `PUT` for one release, with a `conveyor-deprecation` response
+header (see [docs/upgrading.md](docs/upgrading.md)); sending both names with different values is a
+`400`. `POST /v1/jobs`, `/v1/jobs/bulk` and `/v1/flows` take a
+`concurrencyKey` per job, every job's JSON shows it, and schedules take one for the jobs they enqueue
+(`PATCH` with `"concurrencyKey": null` removes it). `GET /v1/queues/:name/held` answers
+`{"queue", "groups": [{"concurrencyKey", "limit", "active", "waiting", "waitingCapped"}], "truncated"}`:
+the groups whose running jobs are at their limit, at most `?limit=` groups (default 50, at most 500), each
+with its waiting jobs counted up to `countCap` (default 10,000, at most 100,000; `waitingCapped`:
+there are at least that many). It reads only the queue's running jobs with a key and those groups'
+waiting jobs, never the queue's whole backlog (see [docs/concurrency-groups.md](docs/concurrency-groups.md)).
+
+**Why hasn't my job started?** `GET /v1/jobs/:id/explain` (CLI: `conveyor explain <id>`) answers
+`{"jobId", "state", "queue", "concurrencyKey", "claimable", "reasons": [{"code", "message",
+"blocking", "details"}], "checkedAt"}`. The reasons follow the checks a claim makes, in its order:
+the job's state (`finished`, `running`, `lease_expired`, `blocked` with its unfinished dependencies,
+`delayed`, `retry_backoff`, `promotion_due`), then for a waiting job its queue (`queue_paused`,
+`queue_full`), its group (`group_full`, with the running count and the limit) and the waiting jobs a
+claim takes first (`jobs_ahead`, counted up to 1,000), or `ready`. `blocking` says whether the
+reason alone stops a claim; `claimable` is true when none does. Two notes are never guesses:
+`rate_limit` (rate limits are kept in each process's memory, so Conveyor can't see whether a worker
+is waiting for a token) and `workers` (no registry says which workers claim which queues). The
+`code`s are stable; the messages are for people. It is a snapshot: the facts can change right after.
+
 Limits: a claim (`POST /v1/leases`) names 1 to 100 valid queue names; a result is at most
 `CONVEYOR_MAX_RESULT_BYTES` of JSON (400 otherwise: the job stays leased, so the worker can fail
 it); error text is cut to 8 KiB (marked `[truncated]`); a schedule's payload is held to
@@ -406,8 +444,9 @@ creating a schedule with the same name at once get one 201 and one 409.
 ### Webhook signatures
 
 Webhooks can subscribe to `job.enqueued`, `job.completed`, `job.failed`,
-`job.retrying`, `job.dead`, `job.cancelled`, `flow.completed` and `flow.failed`, or `*` for
-all of them.
+`job.retrying`, `job.dead`, `job.cancelled`, `flow.completed`, `flow.failed`, `group.limit_set`
+and `group.limit_removed` (a concurrency group's limit set or changed, or removed; see
+[docs/concurrency-groups.md](docs/concurrency-groups.md)), or `*` for all of them.
 
 Each delivery carries `conveyor-signature: t=<unix>,v1=<hex>`, where `v1` is the lowercase hex
 HMAC-SHA256 of `"<t>.<raw body>"` using the webhook secret. Verify it with
@@ -442,8 +481,9 @@ receivers, set `CONVEYOR_WEBHOOK_ALLOW_PRIVATE=true`.
 
 `GET /v1/events` streams the event log as Server-Sent Events: each message's `id` is the event's
 position in the log, `event` its type (every recorded event: `job.*`, `queue.*`,
-`schedule.fired`, `flow.*`; not `job.progress`), and `data` the event as stored (JSON: `id`,
-`position`, `type`, `at`, `jobId`, `queue`, `flowId`, `traceparent`, `data`). Authenticate with the
+`schedule.fired`, `flow.*`, `group.*`; not `job.progress`), and `data` the event as stored (JSON: `id`,
+`position`, `type`, `at`, `jobId`, `queue`, `flowId`, `traceparent`, `data`; a job event's `data.job`
+has `concurrencyKey` only if the job has one). Authenticate with the
 `Authorization` header (tokens in URLs aren't accepted), so use a fetch-based SSE client rather
 than the browser's `EventSource`:
 
@@ -479,7 +519,9 @@ once: a `serve` that dies after sending but before recording the answer is follo
 send of the same delivery. Every delivery of an event (retries, a takeover, a redelivery) has the
 same event id, in the `conveyor-event-id` header and as `id` in the body, so a receiver can drop
 repeats. The body also has the event's `position` in the event log (it increases with every
-event), its `event` type and `createdAt`.
+event), its `event` type and `createdAt`. A job event's `data` is the job's `id`, `queue`, `name`,
+`state`, `attempts`, `result` and `lastError`, plus its `concurrencyKey` if it has one (a job without
+a key gets exactly the body it always had).
 
 A failed attempt (not 2xx, a network error, or no answer within `CONVEYOR_WEBHOOK_TIMEOUT_MS`) is
 retried after `CONVEYOR_WEBHOOK_RETRY_BASE_MS` (2 s), then twice as long each time, with jitter,
@@ -519,8 +561,15 @@ At most `CONVEYOR_METRICS_MAX_QUEUES` (100) queues get their own `queue` label; 
 queues seen after that are counted under `queue="other"`.
 
 Gauges are read from the database at scrape time: `conveyor_queue_jobs{queue,state}`,
-`conveyor_webhook_deliveries{status}`, `conveyor_event_log_*` and
-`conveyor_event_consumer_backlog*`. A few describe the serve process itself:
+`conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`,
+`conveyor_event_consumer_backlog*`, and for concurrency groups with a limit
+`conveyor_group_jobs{queue,key,state}` (`state` `active`, or `waiting` counted up to 1,000),
+`conveyor_group_limit{queue,key}` and `conveyor_group_metrics_truncated`. At most
+`CONVEYOR_METRICS_MAX_GROUPS` (50) groups per tenant get series, full groups first, then the
+others in queue and key order; `conveyor_group_metrics_truncated` is 1 when some were left out
+(`0` turns the group metrics off). The `key` label is the job's key as given: keep keys free of
+secrets, and mind the series count (three per group, and one more in this release: the limit's
+metric under its earlier name, kept for one release; see [docs/upgrading.md](docs/upgrading.md)). A few describe the serve process itself:
 `conveyor_webhook_attempts_total{outcome}` (attempts it made), `conveyor_event_streams`,
 `conveyor_event_stream_bytes_total` and `conveyor_event_streams_closed_slow_total`.
 
@@ -539,16 +588,20 @@ trace.
 conveyor migrate | serve | worker
 conveyor enqueue <queue> <name> [--payload json] [--delay ms] [--priority n] [--unique key]
                  [--depends-on id,id] [--on-failure fail|ignore|continue] [--traceparent value]
+                 [--concurrency-key key]
 conveyor flow-submit <file.json | -> | flow <id> | flow-cancel <id>
-conveyor jobs [--queue q] [--state s] | job <id> | cancel <id> | retry <id>
+conveyor jobs [--queue q] [--state s] [--concurrency-key key] | job <id> | cancel <id> | retry <id>
+conveyor explain <id>                     (why the job hasn't started: what holds it back)
 conveyor queues | pause <q> | resume <q> | queue-set <q> [...] | dlq <q> [--retry]
-conveyor schedules | schedule-add <name> --queue q --job j --cron "expr" [--tz zone] | schedule-rm <id>
+conveyor group-limit-set <q> <key> <limit> | group-limit <q> <key> | group-limit-rm <q> <key>
+conveyor group-limits [--queue q] [--limit n] [--cursor c] | held <q> [--limit n] [--count-cap n]
+conveyor schedules | schedule-add <name> --queue q --job j --cron "expr" [--tz zone] [--concurrency-key key] | schedule-rm <id>
 conveyor token-create <name> --scopes a,b [--expires-in 30d] | tokens | token-revoke <id>
 conveyor token-rotate <id> [--grace 1h] [--expires-in 30d]
 conveyor tenants [list] | tenants create <id> [--name n] [quota options] | tenants suspend <id> | tenants resume <id>
 conveyor tenants quota <id> [--max-jobs n] [--max-schedules n] [--max-webhooks n] [--max-tokens n]
                  [--max-enqueue-rate n]     (a number, or unlimited) | tenants usage <id>
-conveyor audit [--tenant id] [--limit n] [--action name]
+conveyor audit [--tenant id] [--limit n] [--action name]       (with each change's detail: a group's limit before -> after)
 conveyor tokens create <name> --scopes a,b [--tenant id] | tokens create <name> --system
 conveyor tokens [list] [--tenant id | --system] | tokens revoke <id> [--tenant id | --system]
 ```
@@ -582,6 +635,7 @@ Environment variables (see `.env.example`):
 | `CONVEYOR_EVENT_BACKLOG_WARN_MS` | 10 minutes. Warn when an event consumer's oldest unprocessed event is older than this (with only workers running, nothing consumes), or when events wait this long for their position. `0`: never |
 | `CONVEYOR_STREAM_MAX_CONNECTIONS` / `CONVEYOR_STREAM_MAX_BUFFER_BYTES` / `CONVEYOR_STREAM_HEARTBEAT_MS` | `100` / `1048576` / `15000`. Event streams (`GET /v1/events`) per serve process, the unsent bytes after which a stream's client counts as too slow and is disconnected, and the heartbeat interval |
 | `CONVEYOR_METRICS_MAX_QUEUES` | `100`. Queues that get their own `queue` label in the folded metrics; later ones are counted as `queue="other"` (see [Metrics and tracing](#metrics-and-tracing)) |
+| `CONVEYOR_METRICS_MAX_GROUPS` | `50` (at most 1000). Concurrency groups with a limit that get `conveyor_group_*` series, per tenant, full groups first; `0`: no group metrics |
 | `CONVEYOR_MAX_PAYLOAD_BYTES` | `262144` |
 | `CONVEYOR_MAX_RESULT_BYTES` | `262144`: the largest result a job may complete with |
 | `CONVEYOR_INSECURE_DISABLE_AUTH` | `false`. Development only: no API authentication. Refused unless `CONVEYOR_HOST` is a loopback address |

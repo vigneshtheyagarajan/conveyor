@@ -14,6 +14,7 @@ import { Scheduler } from "../../src/scheduler/scheduler.js";
 import { connectPostgresStore, PostgresStore } from "../../src/storage/postgres/postgres-store.js";
 import { SqliteStore } from "../../src/storage/sqlite-store.js";
 import type { Store } from "../../src/storage/store.js";
+import { writeGroupEventsAsBeforeRename } from "../raw-sql.js";
 import { WebhookDispatcher } from "../../src/webhooks/dispatcher.js";
 import { pgliteSpec, postgresSpec, sqliteFileSpec, TEST_DATABASE_URL, type StoreHarness, type StoreSpec } from "../store-specs.js";
 
@@ -268,6 +269,45 @@ for (const spec of specs) {
         ["job.completed", lease.job.id],
         ["flow.completed", flow.id],
         ["queue.paused", "emails"],
+      ]);
+    });
+
+    it("a job in a concurrency group: its key in the job of its events; a job without one has none", async () => {
+      const { conveyor, base } = await serve();
+      const s = await stream(base, "/v1/events?after=0&types=job.enqueued");
+      const keyed = await conveyor.enqueue({ queue: "q", name: "x", concurrencyKey: "customer:1" });
+      const plain = await conveyor.enqueue({ queue: "q", name: "x" });
+      await s.until(() => s.events().length === 2);
+      const jobs = s.events().map((m) => (JSON.parse(m.data!) as { data: { job: Record<string, unknown> } }).data.job);
+      expect(jobs.map((j) => [j.id, j.concurrencyKey])).toEqual([[keyed.id, "customer:1"], [plain.id, undefined]]);
+      expect("concurrencyKey" in jobs[1]!).toBe(false);
+    });
+
+    it("shows a concurrency group's limit set and removed, filtered by type (group.*) and queue", async () => {
+      const { conveyor, base } = await serve();
+      const s = await stream(base, "/v1/events?after=0&types=group.*&queue=emails");
+      await conveyor.setGroupLimit("emails", "k", 2);
+      await conveyor.setGroupLimit("other", "k", 2);
+      await conveyor.deleteGroupLimit("emails", "k");
+      await s.until(() => s.events().length === 2);
+      await new Promise((r) => setTimeout(r, 100));
+      expect(s.events().map((m) => [m.event, JSON.parse(m.data!).queue, JSON.parse(m.data!).data])).toEqual([
+        ["group.limit_set", "emails", { queue: "emails", concurrencyKey: "k", limit: 2, previousLimit: null }],
+        ["group.limit_removed", "emails", { queue: "emails", concurrencyKey: "k", limit: null, previousLimit: 2 }],
+      ]);
+    });
+
+    it("replays group events stored before the rename (maxActive, previousMaxActive) with today's names", async () => {
+      const { conveyor, base } = await serve();
+      await conveyor.setGroupLimit("emails", "k", 2);
+      await conveyor.deleteGroupLimit("emails", "k");
+      await sequenced(2);
+      await writeGroupEventsAsBeforeRename(store);
+      const s = await stream(base, "/v1/events?after=0&types=group.*");
+      await s.until(() => s.events().length === 2);
+      expect(s.events().map((m) => JSON.parse(m.data!).data)).toEqual([
+        { queue: "emails", concurrencyKey: "k", limit: 2, previousLimit: null },
+        { queue: "emails", concurrencyKey: "k", limit: null, previousLimit: 2 },
       ]);
     });
 

@@ -80,6 +80,7 @@ const EXPECTED_OLD_JOB: Job = {
   result: null,
   lastError: "first try failed",
   uniqueKey: null,
+  concurrencyKey: null,
   scheduleId: null,
   flowId: null,
   flowKey: null,
@@ -193,6 +194,10 @@ function seed(db: DatabaseSync, version: number) {
     });
     db.prepare("UPDATE webhooks SET previous_secret = 'whsec_old', previous_secret_expires_at = ? WHERE id = 'hook-1'").run(T + 1000);
   }
+  if (version >= 13) {
+    insertRow(db, "jobs", { ...OLD_JOB, id: "job-grouped", state: "waiting", concurrency_key: "customer:1" });
+    insertRawRow(db, "group_limits", { queue: "emails", concurrency_key: "customer:1", max_active: 2, created_at: T - 7000, updated_at: T - 6000, tenant_id: "default" });
+  }
 }
 
 /** Check that everything seed(version) wrote reads back correctly through the Store. */
@@ -234,6 +239,8 @@ async function expectSeededData(store: SqliteStore, version: number) {
       timezone: "Europe/London",
       enabled: true,
       overlap: "skip",
+      // Migration 15: no schedule made before it gives its jobs a key.
+      concurrencyKey: null,
       nextRunAt: T + 3_600_000,
       lastRunAt: T - 82_800_000,
       lastJobId: "job-old",
@@ -299,6 +306,17 @@ async function expectSeededData(store: SqliteStore, version: number) {
     expect(await store.forTenant(DEFAULT_TENANT).getJob("job-child")).toMatchObject({ state: "blocked", flowId: "flow-1", flowKey: "child", terminatedBy: null });
     expect(await store.forTenant(DEFAULT_TENANT).listDependencies("job-child")).toEqual([{ jobId: "job-old", onFailure: "continue" }]);
   }
+  if (version >= 13) {
+    expect(await store.forTenant(DEFAULT_TENANT).getJob("job-grouped")).toMatchObject({ state: "waiting", concurrencyKey: "customer:1" });
+    expect(await store.forTenant(DEFAULT_TENANT).getGroupLimit("emails", "customer:1")).toEqual({
+      tenantId: DEFAULT_TENANT,
+      queue: "emails",
+      concurrencyKey: "customer:1",
+      limit: 2,
+      createdAt: T - 7000,
+      updatedAt: T - 6000,
+    });
+  }
 }
 
 describe("migrations", () => {
@@ -316,7 +334,7 @@ describe("migrations", () => {
   });
 
   it("has one entry per schema version, ending at the version every backend shares", () => {
-    expect(LATEST).toBe(12);
+    expect(LATEST).toBe(15);
     expect(LATEST).toBe(SCHEMA_VERSION);
     for (const m of MIGRATIONS) expect(m.trim().length).toBeGreaterThan(0);
   });
@@ -360,7 +378,7 @@ describe("migrations", () => {
         store = new SqliteStore(file);
         await store.migrate();
 
-        const job: Job = { ...EXPECTED_OLD_JOB, id: "job-new", uniqueKey: "k", scheduleId: "s" };
+        const job: Job = { ...EXPECTED_OLD_JOB, id: "job-new", uniqueKey: "k", concurrencyKey: "g", scheduleId: "s" };
         await store.forTenant(DEFAULT_TENANT).insertJob(job);
         await store.forTenant(DEFAULT_TENANT).appendJobEvent("job-new", "enqueued", null, T);
         expect(await store.migrate()).toBe(LATEST);
@@ -626,6 +644,78 @@ describe("migrations", () => {
         expect(rowsAfter[i]).toMatchObject({ ...r, traceparent: null });
       }
       expect(store.db.prepare("SELECT COUNT(*) AS n FROM events").get()).toEqual({ n: 0 });
+    });
+
+    // Migration 13 (concurrency groups) only adds: a column every existing job has empty (no
+    // group), the index of active grouped jobs, and the empty group_limits table with its guards.
+    it("upgrades a version-12 database: jobs gain an empty concurrency key, group_limits is added empty, nothing else changes", async () => {
+      const file = tmp.file();
+      const old = createAtVersion(file, 12);
+      seed(old, 12);
+      const before = schemaOf(old);
+      const rowsBefore = old.prepare("SELECT * FROM jobs ORDER BY id").all() as Record<string, unknown>[];
+      old.close();
+      store = new SqliteStore(file);
+      await store.migrate();
+      const after = schemaOf(store.db);
+      const notIn = (a: Record<string, unknown>[], b: Record<string, unknown>[]) =>
+        a.filter((o) => !b.some((x) => JSON.stringify(x) === JSON.stringify(o))).map((o) => `${String(o.type)} ${String(o.name)}`);
+      expect(notIn(after as Record<string, unknown>[], before as Record<string, unknown>[])).toEqual([
+        "index idx_jobs_group_active",
+        "index idx_jobs_group_waiting", // migration 15
+        "table audit_log", // migration 14's new column
+        "table group_limits",
+        "table jobs", // with its new column
+        "table schedules", // migration 15's new column
+        "table schema_migrations", // the runner's own (the version-12 file was written without it)
+        "trigger group_limits_tenant_immutable",
+        "trigger group_limits_tenant_required",
+      ]);
+      // (audit_log and schedules too: migrations 14 and 15 give them a column.)
+      expect(notIn(before as Record<string, unknown>[], after as Record<string, unknown>[])).toEqual(["table audit_log", "table jobs", "table schedules"]);
+      expect(userVersion(store.db)).toBe(LATEST);
+      const rowsAfter = store.db.prepare("SELECT * FROM jobs ORDER BY id").all();
+      expect(rowsAfter).toEqual(rowsBefore.map((r) => ({ ...r, concurrency_key: null })));
+      expect(store.db.prepare("SELECT COUNT(*) AS n FROM group_limits").get()).toEqual({ n: 0 });
+      await expectSeededData(store, 12);
+    });
+
+    // Migration 14 (audit details) only adds audit_log.detail: existing entries keep every value, with no detail.
+    it("upgrades a version-13 database: audit entries keep their values and gain an empty detail, nothing else changes", async () => {
+      const file = tmp.file();
+      const old = createAtVersion(file, 13);
+      seed(old, 13);
+      insertRawRow(old, "audit_log", { tenant_id: "default", actor_kind: "cli", token_id: null, action: "queue.pause", target_id: "emails", at: T - 100, request_id: "r-1" });
+      const before = schemaOf(old);
+      old.close();
+      store = new SqliteStore(file);
+      await store.migrate();
+      const after = schemaOf(store.db);
+      const changed = after.filter((o) => !before.some((x) => JSON.stringify(x) === JSON.stringify(o))).map((o) => `${String(o.type)} ${String(o.name)}`);
+      expect(changed).toEqual(["index idx_jobs_group_waiting", "table audit_log", "table schedules", "table schema_migrations"]); // (and migration 15's)
+      expect((await store.listAudit({})).items).toEqual([
+        { id: expect.any(String), tenantId: DEFAULT_TENANT, actor: { kind: "cli", tokenId: null }, action: "queue.pause", targetId: "emails", at: T - 100, requestId: "r-1", detail: null },
+      ]);
+      await expectSeededData(store, 13);
+    });
+
+    // Migration 15 only adds schedules.concurrency_key (empty: no existing schedule gives a key) and
+    // the index of waiting jobs with a key.
+    it("upgrades a version-14 database: schedules gain an empty concurrency key, and the waiting-group index is added", async () => {
+      const file = tmp.file();
+      const old = createAtVersion(file, 14);
+      seed(old, 14);
+      const before = schemaOf(old);
+      const schedulesBefore = old.prepare("SELECT * FROM schedules ORDER BY id").all() as Record<string, unknown>[];
+      old.close();
+      store = new SqliteStore(file);
+      await store.migrate();
+      const after = schemaOf(store.db);
+      const changed = after.filter((o) => !before.some((x) => JSON.stringify(x) === JSON.stringify(o))).map((o) => `${String(o.type)} ${String(o.name)}`);
+      expect(changed).toEqual(["index idx_jobs_group_waiting", "table schedules", "table schema_migrations"]);
+      expect(store.db.prepare("SELECT * FROM schedules ORDER BY id").all()).toEqual(schedulesBefore.map((r) => ({ ...r, concurrency_key: null })));
+      expect((await store.forTenant(DEFAULT_TENANT).getSchedule("sched-1"))?.concurrencyKey).toBeNull();
+      await expectSeededData(store, 14);
     });
 
     it("refuses a database whose applied migration was edited since, changing nothing", async () => {

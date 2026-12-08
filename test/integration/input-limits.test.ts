@@ -155,7 +155,8 @@ describe("webhook registration", () => {
   it.each<[string, Record<string, unknown>, string]>([
     ["a URL over 2048 characters", { url: `https://example.test/${"a".repeat(2040)}` }, "url must be at most 2048 characters"],
     ["a repeated event", { events: ["job.completed", "job.completed"] }, "events must not repeat an event"],
-    ["more events than exist", { events: [...Array(9).fill("job.completed"), "*"] }, "events can list at most 9 events"],
+    // 10 events can be delivered (job, flow and group events), and "*": at most 11 entries.
+    ["more events than exist", { events: [...Array(11).fill("job.completed"), "*"] }, "events can list at most 11 events"],
     ["more than 100 queues", { queues: queues(101) }, "queues can list at most 100 queues"],
     ["an invalid queue name", { queues: ["ok", "not ok"] }, 'invalid queue name "not ok"'],
     ["a repeated queue", { queues: ["a", "a"] }, "queues must not repeat a queue"],
@@ -178,5 +179,45 @@ describe("JSON that can't be stored", () => {
     const res = await api.req("POST", "/v1/jobs", { body: `{"queue":"q","name":"x","payload":${deep}}` });
     expect(res.status).toBe(400);
     expect(res.body.error.message).toBe("payload can't be stored as JSON: nested too deeply");
+  });
+});
+
+describe("concurrency keys and group limits", () => {
+  const K256 = "k".repeat(256);
+  const K257 = "k".repeat(257);
+  const group = (key: string) => `/v1/queues/q/group-limit?key=${encodeURIComponent(key)}`;
+
+  it("a key of 256 characters is accepted everywhere a key is given; 257 is a 400 everywhere", async () => {
+    api = await startApi();
+    expect((await api.req("POST", "/v1/jobs", { body: { queue: "q", name: "x", concurrencyKey: K256 } })).status).toBe(201);
+    expect((await api.req("PUT", group(K256), { body: { limit: 1 } })).status).toBe(200);
+    expect((await api.req("POST", "/v1/schedules", { body: { name: "s", queue: "q", jobName: "x", cron: "* * * * *", concurrencyKey: K256 } })).status).toBe(201);
+    expect((await api.req("GET", `/v1/jobs?concurrencyKey=${K256}`)).body.items).toHaveLength(1);
+    for (const [method, path, body] of [
+      ["POST", "/v1/jobs", { queue: "q", name: "x", concurrencyKey: K257 }],
+      ["PUT", group(K257), { limit: 1 }],
+      ["GET", group(K257), undefined],
+      ["DELETE", group(K257), undefined],
+      ["POST", "/v1/schedules", { name: "t", queue: "q", jobName: "x", cron: "* * * * *", concurrencyKey: K257 }],
+      ["GET", `/v1/jobs?concurrencyKey=${K257}`, undefined],
+    ] as const) {
+      const res = await api.req(method, path, { body });
+      expect({ method, path: path.slice(0, 40), status: res.status }).toEqual({ method, path: path.slice(0, 40), status: 400 });
+      expect(res.body.error.message).toMatch(/(concurrencyKey|key) must be 1-256 characters/);
+    }
+  });
+
+  it("limit goes up to the largest safe integer; the held-back view's limit to 500 and count cap to 100,000; a list page to 500", async () => {
+    api = await startApi();
+    expect((await api.req("PUT", group("k"), { body: { limit: Number.MAX_SAFE_INTEGER } })).body.limit).toBe(Number.MAX_SAFE_INTEGER);
+    expect((await api.req("PUT", group("k"), { body: { limit: Number.MAX_SAFE_INTEGER + 1 } })).status).toBe(400);
+    expect((await api.req("GET", "/v1/queues/q/held?limit=500&countCap=100000")).status).toBe(200);
+    expect((await api.req("GET", "/v1/queues/q/held?limit=501")).status).toBe(400);
+    expect((await api.req("GET", "/v1/queues/q/held?countCap=100001")).status).toBe(400);
+    expect((await api.req("GET", `/v1/queues/q/held?limit=${"9".repeat(16)}`)).status).toBe(400);
+    for (let i = 0; i < 501; i++) await api.conveyor.setGroupLimit("q", `k${String(i).padStart(3, "0")}`, 1);
+    const page = await api.req("GET", "/v1/group-limits?limit=100000");
+    expect(page.body.items).toHaveLength(500);
+    expect(page.body.nextCursor).not.toBeNull();
   });
 });

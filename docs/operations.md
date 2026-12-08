@@ -42,10 +42,11 @@ and there is no sequencer.
 
 ## The event log
 
-Every change to a job, a queue or a flow records its events in the `events` table: `job.enqueued`,
-`job.claimed`, `job.completed`, `job.failed`, `job.retrying`, `job.dead`, `job.cancelled`,
-`job.reaped`, `job.unblocked`, `job.released`, `job.promoted`, `queue.paused`, `queue.resumed`,
-`schedule.fired`, `flow.completed`, `flow.failed` (not `job.progress`, which stays in-process).
+Every change to a job, a queue, a flow or a concurrency group's limit records its events in the
+`events` table: `job.enqueued`, `job.claimed`, `job.completed`, `job.failed`, `job.retrying`,
+`job.dead`, `job.cancelled`, `job.reaped`, `job.unblocked`, `job.released`, `job.promoted`,
+`queue.paused`, `queue.resumed`, `schedule.fired`, `flow.completed`, `flow.failed`,
+`group.limit_set`, `group.limit_removed` (not `job.progress`, which stays in-process).
 A simple job makes three (enqueued, claimed, completed); each retry adds a few. An event row is
 the job's state as JSON (no payload; the result on `job.completed`), typically under a kilobyte.
 
@@ -99,7 +100,8 @@ the folded metrics don't count what was deleted in between.
 ## Webhook delivery
 
 A webhook subscribes to event types (`job.enqueued`, `job.completed`, `job.failed`,
-`job.retrying`, `job.dead`, `job.cancelled`, `flow.completed`, `flow.failed`, or `*`) and
+`job.retrying`, `job.dead`, `job.cancelled`, `flow.completed`, `flow.failed`, `group.limit_set`,
+`group.limit_removed`, or `*`) and
 optionally to queues. `serve` fans each new event out to the webhooks that want it (a pending
 delivery each, written in the transaction that moves the webhook's cursor) and sends what is due.
 
@@ -182,6 +184,22 @@ passed by a few labels when new queues appear at the same moment.
 `conveyor_queue_jobs{queue,state}`, `conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`,
 `conveyor_event_consumer_backlog*`.
 
+**Concurrency group gauges** (also at scrape time, per tenant): `conveyor_group_jobs{queue,key,state}`
+(`active`, and `waiting` counted up to 1,000: a value of 1,000 means at least that many),
+`conveyor_group_limit{queue,key}` (the limit), and `conveyor_group_metrics_truncated` (1 when
+the tenant has more group limits than got series). Only groups with a limit are shown, at most
+`CONVEYOR_METRICS_MAX_GROUPS` (50) of them: every full group first (running at or above its limit),
+then the others in queue and key order, so a full group is never the one left out unless more than
+that many are full. Three series per group: 50 groups are 150 series per tenant (200 in this
+release, which also emits the limit under its earlier metric name for one release: see
+[upgrading.md](upgrading.md)). The scrape reads
+the tenant's running jobs with a key, the chosen groups' limits by key, and each chosen group's
+waiting jobs up to the cap through the group indexes, so at most 50 × 1,000 waiting entries
+whatever the backlog; it never scans the queues (measured in docs/concurrency-groups.md, "Metrics").
+A group is full when `conveyor_group_jobs{state="active"} >= ignoring(state) conveyor_group_limit`;
+alert when that holds for long while its `conveyor_group_jobs{state="waiting"}` grows. `key` is the job's key
+as given, visible to whoever can scrape the tenant's metrics: don't put secrets in keys.
+
 **Per-process metrics** describe the serve being scraped (these you can sum):
 `conveyor_webhook_attempts_total{outcome}`, `conveyor_event_streams`,
 `conveyor_event_stream_bytes_total`, `conveyor_event_streams_closed_slow_total`.
@@ -245,3 +263,4 @@ variable.
 | `CONVEYOR_STREAM_MAX_BUFFER_BYTES` | `1048576` | serve | unsent bytes before a slow stream is closed |
 | `CONVEYOR_STREAM_HEARTBEAT_MS` | `15000` | serve | event stream heartbeat |
 | `CONVEYOR_METRICS_MAX_QUEUES` | `100` | serve | queues with their own metrics label; the rest are `other` |
+| `CONVEYOR_METRICS_MAX_GROUPS` | `50` | serve | concurrency groups with `conveyor_group_*` series per tenant (0-1000; `0`: none), full ones first |

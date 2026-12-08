@@ -16,6 +16,7 @@ import { ManualClock } from "../../src/util/clock.js";
 import { EVENT_ID_HEADER, WebhookDispatcher, type FetchLike, type WebhookInput } from "../../src/webhooks/dispatcher.js";
 import { SIGNATURE_HEADER, verify } from "../../src/webhooks/signing.js";
 import { memoryLogger } from "../helpers.js";
+import { writeGroupEventsAsBeforeRename } from "../raw-sql.js";
 import { pgliteSpec, postgresSpec, sqliteFileSpec, TEST_DATABASE_URL, type StoreHarness, type StoreSpec } from "../store-specs.js";
 import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 
@@ -189,6 +190,56 @@ for (const spec of specs) {
         // Nothing more to send, however often it looks.
         await pump();
         expect(calls).toHaveLength(1);
+      });
+
+      it("a job in a concurrency group: its key in every job event's body; a job without one gets the body it always had", async () => {
+        await hook({ events: ["job.enqueued", "job.completed"] });
+        const keyed = await conveyor.enqueue({ queue: "q", name: "send", concurrencyKey: "customer:1", priority: 1 });
+        const plain = await conveyor.enqueue({ queue: "q", name: "send" });
+        for (let i = 0; i < 2; i++) {
+          const lease = (await broker.claim(["q"], "w"))!;
+          await broker.complete(lease.job.id, lease.token, null);
+        }
+        await pump();
+        const data = bodies().map((b) => [b.event, b.data]);
+        expect(data).toEqual([
+          ["job.enqueued", { id: keyed.id, queue: "q", name: "send", state: "waiting", attempts: 0, result: null, lastError: null, concurrencyKey: "customer:1" }],
+          ["job.enqueued", { id: plain.id, queue: "q", name: "send", state: "waiting", attempts: 0, result: null, lastError: null }],
+          ["job.completed", { id: keyed.id, queue: "q", name: "send", state: "completed", attempts: 1, result: null, lastError: null, concurrencyKey: "customer:1" }],
+          ["job.completed", { id: plain.id, queue: "q", name: "send", state: "completed", attempts: 1, result: null, lastError: null }],
+        ]);
+      });
+
+      it("delivers a concurrency group's limit set, changed and removed, with the queue, key and values, filtered by queue like the rest", async () => {
+        await hook({ events: ["group.limit_set", "group.limit_removed"], queues: ["q"] });
+        await hook({ url: "https://example.test/elsewhere", events: ["*"], queues: ["other"] });
+        await conveyor.setGroupLimit("q", "customer:1", 2);
+        await conveyor.setGroupLimit("q", "customer:1", 5);
+        await conveyor.deleteGroupLimit("q", "customer:1");
+        await pump();
+        expect(calls.map((c) => [c.url, c.headers["conveyor-event"]])).toEqual([
+          ["https://example.test/hook", "group.limit_set"],
+          ["https://example.test/hook", "group.limit_set"],
+          ["https://example.test/hook", "group.limit_removed"],
+        ]);
+        expect(bodies().map((b) => b.data)).toEqual([
+          { queue: "q", concurrencyKey: "customer:1", limit: 2, previousLimit: null },
+          { queue: "q", concurrencyKey: "customer:1", limit: 5, previousLimit: 2 },
+          { queue: "q", concurrencyKey: "customer:1", limit: null, previousLimit: 5 },
+        ]);
+      });
+
+      it("group events stored before the rename (maxActive, previousMaxActive) are delivered with today's names", async () => {
+        await hook({ events: ["group.limit_set", "group.limit_removed"] });
+        await conveyor.setGroupLimit("q", "customer:1", 2);
+        await conveyor.deleteGroupLimit("q", "customer:1");
+        await writeGroupEventsAsBeforeRename(store);
+        await pump();
+        expect(bodies().map((b) => b.data)).toEqual([
+          { queue: "q", concurrencyKey: "customer:1", limit: 2, previousLimit: null },
+          { queue: "q", concurrencyKey: "customer:1", limit: null, previousLimit: 2 },
+        ]);
+        expect(calls.some((c) => c.body.includes("maxActive"))).toBe(false);
       });
 
       it("sends a new webhook only events after its creation", async () => {

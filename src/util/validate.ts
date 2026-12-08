@@ -1,6 +1,6 @@
 import { ValidationError } from "../core/errors.js";
 
-type Obj = Record<string, unknown>;
+export type Obj = Record<string, unknown>;
 
 export function asObject(value: unknown, name = "body"): Obj {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
@@ -53,6 +53,21 @@ export function strArray(o: Obj, key: string): string[] | undefined {
 }
 
 export const NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
+
+/** Longest concurrency key, in UTF-16 code units (string length), like a unique key. */
+export const MAX_CONCURRENCY_KEY_LENGTH = 256;
+
+/**
+ * Throws a ValidationError unless `key` is a valid concurrency key: a string of 1 to
+ * MAX_CONCURRENCY_KEY_LENGTH characters without NUL (PostgreSQL can't store NUL in text, so no
+ * backend accepts it).
+ */
+export function checkConcurrencyKey(key: unknown, name = "concurrencyKey"): string {
+  if (typeof key !== "string") throw new ValidationError(`${name} must be a string`);
+  if (key.length === 0 || key.length > MAX_CONCURRENCY_KEY_LENGTH) throw new ValidationError(`${name} must be 1-${MAX_CONCURRENCY_KEY_LENGTH} characters`);
+  if (key.includes("\0")) throw new ValidationError(`${name} must not contain NUL characters`);
+  return key;
+}
 
 /** The most queues one claim (POST /v1/leases, Broker.claim, a Worker) may name. */
 export const MAX_CLAIM_QUEUES = 100;

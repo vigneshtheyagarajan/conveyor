@@ -19,6 +19,7 @@ import { registerTenantRoutes } from "./handlers/tenants.js";
 import { registerFlowRoutes } from "./handlers/flows.js";
 import { registerJobRoutes } from "./handlers/jobs.js";
 import { registerQueueRoutes } from "./handlers/queues.js";
+import { registerGroupRoutes } from "./handlers/groups.js";
 import { registerWorkerRoutes } from "./handlers/workers.js";
 import { Router, tenantOf, type HandlerResult, type RequestContext, type TenantServices } from "./router.js";
 
@@ -103,6 +104,7 @@ export class ApiServer {
     registerJobRoutes(this.router);
     registerFlowRoutes(this.router);
     registerQueueRoutes(this.router);
+    registerGroupRoutes(this.router);
     registerWorkerRoutes(this.router);
     registerScheduleRoutes(this.router);
     registerWebhookRoutes(this.router);

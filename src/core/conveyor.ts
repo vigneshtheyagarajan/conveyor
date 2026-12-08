@@ -14,6 +14,8 @@ import type {
   Flow,
   FlowOutcome,
   FlowRequest,
+  GroupLimit,
+  HeldBack,
   Job,
   LinkedJob,
   JobFilter,
@@ -21,14 +23,16 @@ import type {
   QueueSettings,
   QueueStats,
 } from "./types.js";
-import { FAILURE_POLICIES, LIBRARY_ACTOR, type AuditActor } from "./types.js";
+import { FAILURE_POLICIES, LIBRARY_ACTOR, UNFINISHED_STATES, type AuditActor } from "./types.js";
+import { explainWait, type WaitExplanation } from "./explain.js";
 import { assertUpToDate } from "../storage/migrate.js";
-import type { InsertOptions, JobTransition, QueuePatch, SystemStore, TenantStore } from "../storage/store.js";
+import type { GroupLimitFilter, InsertOptions, JobTransition, QueuePatch, SystemStore, TenantStore } from "../storage/store.js";
+import { MAX_HELD_COUNT, MAX_PAGE as MAX_HELD_GROUPS } from "../storage/shared.js";
 import { DEFAULT_TENANT, type TenantId } from "./tenant.js";
 import { systemClock, type Clock } from "../util/clock.js";
 import { jobId } from "../util/ids.js";
 import { DEFAULT_BACKOFF } from "../util/backoff.js";
-import { checkJsonSize, NAME_PATTERN } from "../util/validate.js";
+import { checkConcurrencyKey, checkJsonSize, NAME_PATTERN } from "../util/validate.js";
 import { normalizeTraceparent } from "../util/traceparent.js";
 
 export interface ConveyorOptions {
@@ -45,6 +49,9 @@ export interface ConveyorOptions {
 const MAX_PRIORITY = 1000;
 
 export { MAX_DEPENDENCIES, MAX_FLOW_JOBS } from "./flow.js";
+
+/** How far explainJob counts the waiting jobs ahead of a job (more: "at least" this many). */
+export const EXPLAIN_AHEAD_CAP = 1000;
 
 /** Largest page of GET /v1/jobs/:id/dependencies. */
 const MAX_DEPENDENCY_PAGE = 500;
@@ -242,6 +249,7 @@ export class Conveyor {
       result: null,
       lastError: null,
       uniqueKey: req.uniqueKey ?? null,
+      concurrencyKey: req.concurrencyKey ?? null,
       scheduleId: req.scheduleId ?? null,
       flowId: null,
       flowKey: null,
@@ -488,6 +496,83 @@ export class Conveyor {
     return after;
   }
 
+  /**
+   * Set a concurrency group's limit: at most `limit` of the queue's jobs with this key active at
+   * once (docs/concurrency-groups.md). One store call: the limit, its audit entry (group_limit.set,
+   * with the limit before and after) and group.limit_set, in one transaction; the event is published
+   * once it has committed. Raising a limit wakes the queue's idle workers (here through the event;
+   * other processes, on PostgreSQL, through the store).
+   */
+  async setGroupLimit(queue: string, concurrencyKey: string, limit: number, actor: AuditActor = LIBRARY_ACTOR): Promise<GroupLimit> {
+    const now = this.clock.now();
+    const { after, events } = await this.store.setGroupLimit(queue, concurrencyKey, limit, now, { actor, action: "group_limit.set", targetId: queue, at: now });
+    this.publish(events);
+    return after;
+  }
+
+  /**
+   * Remove a concurrency group's limit (the group is unlimited then), with its audit entry
+   * (group_limit.delete, with the limit it had) and group.limit_removed, which wakes the queue's idle
+   * workers. Returns the limit removed, or undefined if the group had none (nothing is recorded).
+   */
+  async deleteGroupLimit(queue: string, concurrencyKey: string, actor: AuditActor = LIBRARY_ACTOR): Promise<GroupLimit | undefined> {
+    checkGroupOf(queue, concurrencyKey);
+    const now = this.clock.now();
+    const { removed, events } = await this.store.deleteGroupLimit(queue, concurrencyKey, now, { actor, action: "group_limit.delete", targetId: queue, at: now });
+    this.publish(events);
+    return removed;
+  }
+
+  /**
+   * Why a job hasn't started (or what it is doing): its facts read now, each bounded (the job, its
+   * queue's settings and running count, its group's limit and running count, its unfinished
+   * dependencies, and its place among the queue's waiting jobs, counted up to EXPLAIN_AHEAD_CAP),
+   * explained by explainWait (core/explain.ts). A snapshot: things can change right after.
+   */
+  async explainJob(id: string): Promise<WaitExplanation> {
+    const job = await this.getJob(id);
+    const now = this.clock.now();
+    const waiting = job.state === "waiting";
+    const key = job.concurrencyKey;
+    return explainWait({
+      job,
+      now,
+      queue: waiting ? await this.store.getQueue(job.queue) : undefined,
+      queueActive: waiting ? await this.store.countActive(job.queue) : 0,
+      group: waiting && key !== null ? { limit: await this.store.getGroupLimit(job.queue, key), active: await this.store.countGroupActive(job.queue, key) } : null,
+      unfinishedDependencies:
+        job.state === "blocked"
+          ? (await this.store.listDependencyJobs(id)).filter((l) => UNFINISHED_STATES.includes(l.job.state)).map((l) => ({ jobId: l.job.id, onFailure: l.onFailure, state: l.job.state }))
+          : [],
+      ahead: waiting && job.runAt <= now ? await this.store.waitingAhead(job, now, EXPLAIN_AHEAD_CAP) : null,
+    });
+  }
+
+  /** A concurrency group's limit; undefined if the group has none. */
+  async getGroupLimit(queue: string, concurrencyKey: string): Promise<GroupLimit | undefined> {
+    checkGroupOf(queue, concurrencyKey);
+    return this.store.getGroupLimit(queue, concurrencyKey);
+  }
+
+  /** Group limits, one queue's or every queue's, a page at a time (see TenantStore.listGroupLimits). */
+  async listGroupLimits(filter: GroupLimitFilter = {}): Promise<Page<GroupLimit>> {
+    if (filter.queue !== undefined && !NAME_PATTERN.test(filter.queue)) throw new ValidationError("invalid queue name");
+    return this.store.listGroupLimits(filter);
+  }
+
+  /**
+   * What a queue's full concurrency groups hold back: each full group (its running jobs at or above
+   * its limit) with its waiting jobs counted, up to `countCap`; at most `limit` groups, in key
+   * order. Reads only the groups' indexes, never every waiting job (see TenantStore.heldGroups).
+   */
+  async heldBack(queue: string, opts: { limit?: number; countCap?: number } = {}): Promise<HeldBack> {
+    if (!NAME_PATTERN.test(queue)) throw new ValidationError("invalid queue name");
+    for (const [name, v, max] of [["limit", opts.limit, MAX_HELD_GROUPS], ["countCap", opts.countCap, MAX_HELD_COUNT]] as const) {
+      if (v !== undefined && (!Number.isSafeInteger(v) || v < 1 || v > max)) throw new ValidationError(`${name} must be a whole number from 1 to ${max}`);
+    }
+    return this.store.heldGroups(queue, opts);
+  }
+
   pause(name: string, actor?: AuditActor) {
     return this.updateQueue(name, { paused: true }, actor);
   }
@@ -553,9 +638,17 @@ export class Conveyor {
     }
     // PostgreSQL can't store NUL in text, so no backend accepts it.
     if (req.uniqueKey?.includes("\0")) throw new ValidationError("uniqueKey must not contain NUL characters");
+    // null, like absent, is no group.
+    if (req.concurrencyKey !== undefined && req.concurrencyKey !== null) checkConcurrencyKey(req.concurrencyKey);
     checkJsonSize(req.payload, "payload", this.config.maxPayloadBytes);
     return { req: out, deps: parseDependencies(req.dependsOn) };
   }
+}
+
+/** A group's queue and key as every group call takes them: a valid queue name, and a valid key. */
+function checkGroupOf(queue: string, concurrencyKey: string): void {
+  if (typeof queue !== "string" || !NAME_PATTERN.test(queue)) throw new ValidationError("invalid queue name");
+  checkConcurrencyKey(concurrencyKey);
 }
 
 function parseDependencies(raw: DependencyInput[] | undefined): { jobId: string; onFailure: FailurePolicy }[] {

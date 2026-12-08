@@ -405,6 +405,51 @@ UPDATE {{schema}}.flow_events SET dispatched_at = at WHERE dispatched_at IS NULL
 DROP INDEX {{schema}}.idx_flow_events_pending;
 `,
   },
+  {
+    // Concurrency groups (SQLite migration 13; docs/concurrency-groups.md). The key column is
+    // nullable without a default, so adding it doesn't rewrite jobs; building the partial index
+    // reads jobs once and blocks writes to it meanwhile. group_limits is new, so its tenant_id is
+    // NOT NULL from the start (no default to drop), with the same check and trigger as the tables
+    // of migration 11. Keys and queue names compare in byte order ("C"), as in SQLite.
+    version: 13,
+    name: "concurrency groups",
+    sql: `
+ALTER TABLE {{schema}}.jobs ADD COLUMN concurrency_key text COLLATE "C";
+CREATE INDEX idx_jobs_group_active ON {{schema}}.jobs (tenant_id, queue, concurrency_key)
+  WHERE state = 'active' AND concurrency_key IS NOT NULL;
+CREATE TABLE {{schema}}.group_limits (
+  queue text COLLATE "C" NOT NULL,
+  concurrency_key text COLLATE "C" NOT NULL CHECK (concurrency_key <> ''),
+  max_active bigint NOT NULL CHECK (max_active >= 1),
+  created_at bigint NOT NULL,
+  updated_at bigint NOT NULL,
+  tenant_id text COLLATE "C" NOT NULL CONSTRAINT group_limits_tenant_id_not_empty CHECK (tenant_id <> ''),
+  PRIMARY KEY (tenant_id, queue, concurrency_key)
+);
+CREATE TRIGGER group_limits_tenant_immutable BEFORE UPDATE OF tenant_id ON {{schema}}.group_limits
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.tenant_id_immutable();
+`,
+  },
+  {
+    // Audit details (SQLite migration 14): the values an audited change changed, as JSON. Nullable
+    // without a default: no rewrite, and no row is updated (the append-only trigger isn't involved).
+    version: 14,
+    name: "audit details",
+    sql: `
+ALTER TABLE {{schema}}.audit_log ADD COLUMN detail text;
+`,
+  },
+  {
+    // Schedule keys and held jobs (SQLite migration 15). The column is nullable without a default
+    // (no rewrite); building the partial index reads jobs once and blocks writes to it meanwhile.
+    version: 15,
+    name: "schedule keys and held jobs",
+    sql: `
+ALTER TABLE {{schema}}.schedules ADD COLUMN concurrency_key text COLLATE "C";
+CREATE INDEX idx_jobs_group_waiting ON {{schema}}.jobs (tenant_id, queue, concurrency_key)
+  WHERE state = 'waiting' AND concurrency_key IS NOT NULL;
+`,
+  },
 ]);
 
 /** Where the runner records applied migrations (the same columns as SQLite's). */

@@ -10,7 +10,7 @@ export const T = Date.UTC(2026, 0, 5, 12, 0, 0);
 /**
  * A SQLite database with one of everything, made through Conveyor: jobs in every state (a
  * blocked flow job among them), history, dependencies, a finished flow with its verdict, queues,
- * a schedule, webhooks, deliveries and tokens. Returns what the tests look for afterwards.
+ * a schedule, a job in a concurrency group with its group's limit, webhooks, deliveries and tokens. Returns what the tests look for afterwards.
  */
 export async function richSource(file: string) {
   const store = new SqliteStore(file);
@@ -44,6 +44,10 @@ export async function richSource(file: string) {
   const running = await conveyor.enqueue({ queue: "run", name: "x" });
   const lease = (await broker.claim(["run"], "old-worker"))!;
   const schedule = await new Scheduler(conveyor).create({ name: "nightly", queue: "sched", jobName: "report", cron: "* * * * *", payload: { p: 1 } });
+  // A job in a concurrency group (in a queue no worker of the tests runs), its group's limit and another group's.
+  const grouped = await conveyor.enqueue({ queue: "grouped", name: "x", concurrencyKey: "customer:ä" });
+  await conveyor.store.setGroupLimit("grouped", "customer:ä", 2, T);
+  await conveyor.store.setGroupLimit("grouped", "api:stripe", 5, T + 1);
   await conveyor.store.insertWebhook({ id: "hook-1", url: "https://example.test/h", secret: "s3cret", events: ["*"], queues: [], enabled: true, createdAt: T, previousSecret: "old-s3cret", previousSecretExpiresAt: T + 86_400_000 });
   await conveyor.store.insertWebhook({ id: "hook-2", url: "https://example.test/off", secret: "x", events: ["job.dead"], queues: ["q"], enabled: false, createdAt: T, previousSecret: null, previousSecretExpiresAt: null });
   await conveyor.store.insertDelivery({ id: "del-1", webhookId: "hook-1", event: "job.completed", body: "{}", status: "pending", attempts: 1, lastStatusCode: 503, lastError: "HTTP 503", nextAttemptAt: T + 5, createdAt: T, updatedAt: T, eventUid: null, orderKey: null, seq: null, traceparent: null });
@@ -59,6 +63,6 @@ export async function richSource(file: string) {
   await store.pruneEvents(T + 10 ** 9, 4, 0);
   const eventLog = await store.eventLogStats();
   await store.close();
-  return { waiting, delayed, flow, done, doomed, dependent, running, lease, schedule, eventLog };
+  return { waiting, delayed, flow, done, doomed, dependent, running, lease, schedule, grouped, eventLog };
 }
 

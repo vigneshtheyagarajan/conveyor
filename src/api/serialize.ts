@@ -1,5 +1,6 @@
-import type { ApiToken, AuditEntry, Flow, Job, LinkedJob, Schedule, Webhook, WebhookDelivery } from "../core/types.js";
+import type { ApiToken, AuditEntry, Flow, GroupLimit, Job, LinkedJob, Schedule, Webhook, WebhookDelivery } from "../core/types.js";
 import type { Tenant } from "../core/tenant.js";
+import type { WaitExplanation } from "../core/explain.js";
 
 const iso = (ms: number | null) => (ms == null ? null : new Date(ms).toISOString());
 
@@ -17,6 +18,7 @@ export function jobView(j: Job) {
     result: j.result,
     lastError: j.lastError,
     uniqueKey: j.uniqueKey,
+    concurrencyKey: j.concurrencyKey,
     scheduleId: j.scheduleId,
     flowId: j.flowId,
     flowKey: j.flowKey,
@@ -112,7 +114,20 @@ export function tenantView(t: Tenant) {
   return { id: t.id, name: t.name, status: t.status, quotas: t.quotas, createdAt: iso(t.createdAt), updatedAt: iso(t.updatedAt) };
 }
 
-/** An audit entry: ids only (token id, never a secret; no bodies). */
+/**
+ * An audit entry: ids only (token id, never a secret; no bodies), and the values a change of
+ * settings changed (`detail`: a group limit's key and its limit before and after; null otherwise).
+ */
 export function auditView(e: AuditEntry) {
-  return { id: e.id, tenantId: e.tenantId, actor: e.actor, action: e.action, targetId: e.targetId, at: iso(e.at), requestId: e.requestId };
+  return { id: e.id, tenantId: e.tenantId, actor: e.actor, action: e.action, targetId: e.targetId, at: iso(e.at), requestId: e.requestId, detail: e.detail };
+}
+
+/** Why a job hasn't started (core/explain.ts), with its time as ISO-8601. */
+export function explanationView(e: WaitExplanation) {
+  return { ...e, checkedAt: iso(e.checkedAt) };
+}
+
+/** A concurrency group's limit (its tenant is the token's: left out, like the other views). */
+export function groupLimitView(l: GroupLimit) {
+  return { queue: l.queue, concurrencyKey: l.concurrencyKey, limit: l.limit, createdAt: iso(l.createdAt), updatedAt: iso(l.updatedAt) };
 }

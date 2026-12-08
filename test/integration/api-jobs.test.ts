@@ -39,6 +39,7 @@ describe("POST /v1/jobs", () => {
       result: null,
       lastError: null,
       uniqueKey: "user:1",
+      concurrencyKey: null,
       scheduleId: null,
       flowId: null,
       flowKey: null,

@@ -17,7 +17,7 @@ import { SqliteStore } from "../storage/sqlite-store.js";
 import { createSystemToken, createToken, revokeToken, rotateToken } from "../api/auth.js";
 import { NotFoundError, ValidationError } from "../core/errors.js";
 import { DEFAULT_TENANT, tenantId, type TenantId, type TenantQuotas } from "../core/tenant.js";
-import { AUDIT_ACTIONS, type AuditAction, type AuditActor, type AuditInput } from "../core/types.js";
+import { AUDIT_ACTIONS, type AuditAction, type AuditActor, type AuditDetail, type AuditInput } from "../core/types.js";
 import { HandlerRegistry } from "../worker/handlers.js";
 import { Worker } from "../worker/worker.js";
 import { EventSequencer } from "../events/sequencer.js";
@@ -36,8 +36,11 @@ Server
 Jobs
   enqueue <queue> <name> [--payload json] [--delay ms] [--priority n] [--unique key]
           [--depends-on id,id] [--on-failure fail|ignore|continue] [--traceparent value]
-  jobs [--queue q] [--state s] [--limit n]
+          [--concurrency-key key]
+  jobs [--queue q] [--state s] [--concurrency-key key] [--limit n]
   job <id>                              show a job and its history
+  explain <id>                          why a job hasn't started (or what it is doing): what
+                                        holds it back, in the order a claim checks it
   cancel <id>
   retry <id>
 
@@ -59,9 +62,21 @@ Queues
   queue-set <queue> [--concurrency n] [--rate-max n] [--rate-interval ms] [--max-attempts n]
   dlq <queue> [--retry]                 list (or retry) dead jobs
 
+Concurrency groups (a queue's jobs with the same --concurrency-key; see docs/concurrency-groups.md)
+  group-limit-set <queue> <key> <limit> at most <limit> of the group's jobs run at once (1 or more)
+  group-limit <queue> <key>             show a group's limit
+  group-limits [--queue q] [--limit n] [--cursor c]
+                                        list limits (every queue's, or one's), in key order
+  group-limit-rm <queue> <key>          remove a group's limit (the group is unlimited then)
+  held <queue> [--limit n] [--count-cap n]
+                                        the queue's full groups and how many waiting jobs each
+                                        holds back (at most --limit groups, default 50; counted up
+                                        to --count-cap, default 10000)
+
 Schedules
   schedules
   schedule-add <name> --queue q --job name --cron "expr" [--tz zone] [--payload json] [--skip-overlap]
+               [--concurrency-key key]
   schedule-rm <id>
 
 Tenants (every job, queue, schedule, webhook and token belongs to one; existing data is "default")
@@ -162,6 +177,9 @@ async function run(argv: string[]): Promise<number> {
       "max-tokens": { type: "string" },
       "max-enqueue-rate": { type: "string" },
       action: { type: "string" },
+      "concurrency-key": { type: "string" },
+      cursor: { type: "string" },
+      "count-cap": { type: "string" },
     },
   });
 
@@ -274,6 +292,7 @@ async function run(argv: string[]): Promise<number> {
             .map((jobId) => ({ jobId, onFailure: (values["on-failure"] ?? "fail") as FailurePolicy })),
           // W3C trace context for the job; an invalid value is ignored (the job has none).
           ...(values.traceparent !== undefined ? { traceparent: values.traceparent } : {}),
+          ...(values["concurrency-key"] !== undefined ? { concurrencyKey: values["concurrency-key"] } : {}),
         });
         print(json ? job : `enqueued ${job.id} (${job.state})`, json);
         return 0;
@@ -286,6 +305,7 @@ async function run(argv: string[]): Promise<number> {
         const page = await conveyor.listJobs({
           queue: values.queue,
           state: values.state as JobState | undefined,
+          concurrencyKey: values["concurrency-key"],
           limit: num("limit", { min: 1 }) ?? 20,
         });
         print(json ? page : table(page.items as never, ["id", "queue", "name", "state", "attempts", "runAt", "lastError"]), json);
@@ -301,6 +321,17 @@ async function run(argv: string[]): Promise<number> {
           print(cliJson(job), false);
           print(table(events as never, ["at", "type", "data"]), false);
         }
+        return 0;
+      }
+
+      case "explain": {
+        const e = await conveyor.explainJob(need(args[0], "job id"));
+        const lines = [
+          `job ${e.jobId}: ${e.state} in queue ${e.queue}${e.concurrencyKey === null ? "" : `, concurrency key ${JSON.stringify(e.concurrencyKey)}`}${e.state === "waiting" ? (e.claimable ? " (claimable)" : " (held back)") : ""}`,
+          // Blocking reasons first (*), then notes (-).
+          ...e.reasons.map((r) => `${r.blocking ? "*" : "-"} ${r.message}`),
+        ];
+        print(json ? e : lines.join("\n"), json);
         return 0;
       }
 
@@ -387,6 +418,45 @@ async function run(argv: string[]): Promise<number> {
         return 0;
       }
 
+      case "group-limit-set": {
+        const [queue, key, given] = args;
+        const limit = int(need(given, "limit"), "limit", { min: 1 })!;
+        const set = await conveyor.setGroupLimit(need(queue, "queue"), need(key, "concurrency key"), limit, CLI_ACTOR);
+        print(json ? set : `${set.queue} ${JSON.stringify(set.concurrencyKey)}: limit ${set.limit} (at most ${set.limit} at once)`, json);
+        return 0;
+      }
+
+      case "group-limit": {
+        const [queue, key] = args;
+        const limit = await conveyor.getGroupLimit(need(queue, "queue"), need(key, "concurrency key"));
+        if (!limit) throw new NotFoundError(`queue ${queue} has no limit for concurrency key ${JSON.stringify(key)}`);
+        print(json ? limit : table([limit] as never, ["queue", "concurrencyKey", "limit", "createdAt", "updatedAt"]), json);
+        return 0;
+      }
+
+      case "group-limits": {
+        const page = await conveyor.listGroupLimits({ queue: values.queue, cursor: values.cursor, limit: num("limit", { min: 1 }) ?? 50 });
+        const more = page.nextCursor === null ? "" : `\n(more: --cursor '${page.nextCursor}')`;
+        print(json ? page : table(page.items as never, ["queue", "concurrencyKey", "limit", "updatedAt"]) + more, json);
+        return 0;
+      }
+
+      case "group-limit-rm": {
+        const [queue, key] = args;
+        const removed = await conveyor.deleteGroupLimit(need(queue, "queue"), need(key, "concurrency key"), CLI_ACTOR);
+        if (!removed) throw new NotFoundError(`queue ${queue} has no limit for concurrency key ${JSON.stringify(key)}`);
+        print(json ? removed : "removed", json);
+        return 0;
+      }
+
+      case "held": {
+        const held = await conveyor.heldBack(need(args[0], "queue"), { limit: num("limit", { min: 1 }), countCap: num("count-cap", { min: 1 }) });
+        const rows = held.groups.map((g) => ({ ...g, waiting: g.waitingCapped ? `${g.waiting}+` : g.waiting }));
+        const note = held.truncated ? "\n(more full groups than shown: raise --limit)" : "";
+        print(json ? held : held.groups.length === 0 ? "no full groups" : table(rows as never, ["concurrencyKey", "limit", "active", "waiting"]) + note, json);
+        return 0;
+      }
+
       case "schedules": {
         const list = await new Scheduler(conveyor).list();
         print(json ? list : table(list as never, ["id", "name", "cron", "timezone", "queue", "jobName", "enabled", "nextRunAt"]), json);
@@ -402,6 +472,7 @@ async function run(argv: string[]): Promise<number> {
           timezone: values.tz,
           payload: values.payload ? JSON.parse(values.payload) : null,
           overlap: values["skip-overlap"] ? "skip" : "allow",
+          ...(values["concurrency-key"] !== undefined ? { concurrencyKey: values["concurrency-key"] } : {}),
         }, CLI_ACTOR);
         print(json ? s : `created ${s.id}; next run ${new Date(s.nextRunAt).toISOString()}`, json);
         return 0;
@@ -478,6 +549,8 @@ async function run(argv: string[]): Promise<number> {
         const action = values.action as AuditAction | undefined;
         if (action !== undefined && !AUDIT_ACTIONS.includes(action)) throw new UsageError(`--action must be one of ${AUDIT_ACTIONS.join(", ")}; got "${action}"`);
         const page = await store.listAudit({ tenantId: tenant, action, limit: num("limit", { min: 1 }) ?? 50 });
+        // detail: the values a change of settings changed (a group limit's key, its limit before -> after).
+        const detailText = (d: AuditDetail | null) => (d === null ? null : `${JSON.stringify(d.concurrencyKey)}: limit ${d.before ?? "none"} -> ${d.after ?? "none"}`);
         const rows = page.items.map((e) => ({
           id: e.id,
           at: new Date(e.at).toISOString(),
@@ -486,8 +559,9 @@ async function run(argv: string[]): Promise<number> {
           action: e.action,
           target: e.targetId,
           requestId: e.requestId,
+          detail: json ? e.detail : detailText(e.detail),
         }));
-        print(json ? rows : table(rows, ["id", "at", "actor", "tokenId", "action", "target", "requestId"]), json);
+        print(json ? rows : table(rows, ["id", "at", "actor", "tokenId", "action", "target", "requestId", "detail"]), json);
         return 0;
       }
 

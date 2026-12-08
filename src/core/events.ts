@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import type { FlowOutcome, Job, JobState } from "./types.js";
+import type { FlowOutcome, GroupLimit, Job, JobState } from "./types.js";
 import type { TenantId } from "./tenant.js";
 
 export interface ConveyorEvents {
@@ -31,13 +31,20 @@ export interface ConveyorEvents {
    */
   "flow.completed": [outcome: FlowOutcome];
   "flow.failed": [outcome: FlowOutcome];
+  /**
+   * A concurrency group's limit was set or changed: the limit as it is now, and the group's limit
+   * before (null: it had none).
+   */
+  "group.limit_set": [limit: GroupLimit, previousLimit: number | null];
+  /** A concurrency group's limit was removed (the group is unlimited now): the limit it had. */
+  "group.limit_removed": [limit: GroupLimit];
 }
 
 export type EventName = keyof ConveyorEvents;
 
 /**
  * The tenant an event is about. Every event carries it: job events in their job, flow events in
- * their verdict, queue and schedule events as their last argument.
+ * their verdict, group events in their limit, queue and schedule events as their last argument.
  */
 export function eventTenant<E extends EventName>(event: E, args: ConveyorEvents[E]): TenantId {
   const a = args as unknown[];
@@ -129,7 +136,9 @@ export type DomainEvent =
   | (JobEventBase & { type: "job.unblocked"; blockedMs: number })
   | { type: "queue.paused" | "queue.resumed"; queue: string; tenantId: TenantId; at: number }
   | { type: "schedule.fired"; scheduleId: string; job: Job; at: number }
-  | { type: "flow.completed" | "flow.failed"; outcome: FlowOutcome; at: number };
+  | { type: "flow.completed" | "flow.failed"; outcome: FlowOutcome; at: number }
+  | { type: "group.limit_set"; limit: GroupLimit; previous: number | null; at: number }
+  | { type: "group.limit_removed"; limit: GroupLimit; at: number };
 
 /** Job events (DomainEvent) with what each one adds to the job: see eventRow for their data. */
 export type JobDomainEvent = Extract<DomainEvent, { job: Job; from: unknown }>;
@@ -186,6 +195,10 @@ export function busArgs(event: DomainEvent): unknown[] {
     case "flow.completed":
     case "flow.failed":
       return [event.outcome];
+    case "group.limit_set":
+      return [event.limit, event.previous];
+    case "group.limit_removed":
+      return [event.limit];
     default:
       return [event.job];
   }
@@ -213,6 +226,8 @@ export const ALL_EVENTS: EventName[] = [
   "schedule.fired",
   "flow.completed",
   "flow.failed",
+  "group.limit_set",
+  "group.limit_removed",
 ];
 
 /** The tenant a domain event is about: its job's, its verdict's, or (queue events) its own. */
@@ -224,6 +239,9 @@ export function domainEventTenant(event: DomainEvent): TenantId {
     case "flow.completed":
     case "flow.failed":
       return event.outcome.tenantId;
+    case "group.limit_set":
+    case "group.limit_removed":
+      return event.limit.tenantId;
     default:
       return event.job.tenantId;
   }

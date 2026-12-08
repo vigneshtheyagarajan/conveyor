@@ -9,6 +9,7 @@ import { MAX_TIMER_MS } from "../util/limits.js";
 import { claimQueues } from "../util/validate.js";
 import type { QueueWatch } from "../storage/store.js";
 import type { TenantId } from "../core/tenant.js";
+import type { Job } from "../core/types.js";
 import type { HandlerRegistry, JobContext } from "./handlers.js";
 
 export interface WorkerOptions {
@@ -118,18 +119,33 @@ export class Worker {
     if (this.state !== "idle") throw new Error(`worker is ${this.state}`);
     this.state = "running";
     // Wake every idle loop when there may be new work: a job enqueued into, unblocked in, or a
-    // resume of, one of our queues. Each loop tries to claim; those that find nothing go back to
-    // sleep. (These are in-process events: work appearing through another process is found by
-    // polling.)
+    // resume of, one of our queues; or a held job of a concurrency group that may now run: a job
+    // with a key left its slot (completed, retrying, dead, cancelled, released; the reaper's too,
+    // which ends in retrying or dead), or a group's limit was raised or removed. Each loop tries to
+    // claim; those that find nothing go back to sleep. Nothing is read to decide: a wake-up is a
+    // hint. (These are in-process events: work appearing through another process is found by
+    // polling, or on PostgreSQL through the store's wake-ups below.)
     // Only this worker's tenant's events: another tenant's queue of the same name is not ours.
     const events = this.broker.conveyor.events.forTenant(this.broker.conveyor.tenant);
     const wakeFor = (queue: string) => {
       if (this.opts.queues.includes(queue)) for (const wake of [...this.idleLoops]) wake();
     };
+    const slotFreed = (job: Job) => {
+      if (job.concurrencyKey !== null) wakeFor(job.queue);
+    };
     this.unsubscribe = [
       events.on("job.enqueued", (job) => wakeFor(job.queue)),
       events.on("job.unblocked", (job) => wakeFor(job.queue)),
       events.on("queue.resumed", (queue) => wakeFor(queue)),
+      events.on("job.completed", (job) => slotFreed(job)),
+      events.on("job.retrying", (job) => slotFreed(job)),
+      events.on("job.dead", (job) => slotFreed(job)),
+      events.on("job.cancelled", (job) => slotFreed(job)),
+      events.on("job.released", (job) => slotFreed(job)),
+      events.on("group.limit_set", (limit, previous) => {
+        if (previous !== null && limit.limit > previous) wakeFor(limit.queue);
+      }),
+      events.on("group.limit_removed", (limit) => wakeFor(limit.queue)),
     ];
     // From other processes, where the store can tell (PostgreSQL's LISTEN/NOTIFY): a hint to
     // look, for one of our queues, or for all of them after the store's connection came back

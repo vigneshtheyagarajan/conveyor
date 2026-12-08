@@ -30,6 +30,7 @@ const job: Job = {
   result: null,
   lastError: null,
   uniqueKey: "u",
+  concurrencyKey: null,
   flowId: null,
   flowKey: null,
   terminatedBy: null,
@@ -57,7 +58,7 @@ describe("jobView", () => {
     expect(Object.keys(jobView(job)).sort()).toEqual(
       [
         "id", "queue", "name", "state", "payload", "priority", "attempts", "maxAttempts", "progress",
-        "result", "lastError", "uniqueKey", "scheduleId", "timeoutMs", "runAt", "createdAt",
+        "result", "lastError", "uniqueKey", "concurrencyKey", "scheduleId", "timeoutMs", "runAt", "createdAt",
         "startedAt", "finishedAt", "workerId", "leaseExpiresAt", "flowId", "flowKey", "terminatedBy", "traceparent",
       ].sort(),
     );
@@ -69,7 +70,7 @@ describe("scheduleView", () => {
     const s: Schedule = {
       tenantId: DEFAULT_TENANT,
       id: "s1", name: "nightly", queue: "q", jobName: "j", payload: null, cron: "0 0 * * *", timezone: "UTC",
-      enabled: true, overlap: "allow", nextRunAt: T, lastRunAt: null, lastJobId: null, createdAt: T, updatedAt: T,
+      enabled: true, overlap: "allow", concurrencyKey: "customer:1", nextRunAt: T, lastRunAt: null, lastJobId: null, createdAt: T, updatedAt: T,
     };
     const { tenantId: _tenant, ...columns } = s; // the API doesn't show tenants yet
     expect(scheduleView(s)).toEqual({ ...columns, nextRunAt: ISO, lastRunAt: null, createdAt: ISO, updatedAt: ISO });
