@@ -117,8 +117,8 @@ hardening) are in the changelog, and affect every deployment.
 3. See what will run, with the new release, without changing anything:
 
    ```bash
-   conveyor migrate --status     # version 9, this release 11; pending: 10 and 11, with their checksums
-   conveyor migrate --dry-run    # the SQL of migrations 10 and 11
+   conveyor migrate --status     # version 9, this release 12; pending: 10 to 12, with their checksums
+   conveyor migrate --dry-run    # the SQL of migrations 10 to 12
    ```
 
 4. Migrate: `conveyor migrate`, or let the first process do it (`CONVEYOR_AUTO_MIGRATE`, on by
@@ -128,8 +128,26 @@ hardening) are in the changelog, and affect every deployment.
    runs. Expect it to take a while on large databases.
 5. Start the new release's processes.
 
-An export made before the upgrade (schema 9, 10 or 11) can't be imported by this release. Migrate
+An export made before the upgrade (schema 9 to 11) can't be imported by this release. Migrate
 the SQLite database, then export it again.
+
+## Rolling back
+
+There are no down migrations. To go back to the previous release after migrating:
+
+1. Stop every process of this release.
+2. Restore the backup taken before migrating (the SQLite file, or the `pg_dump` of the schema).
+   Everything written since is lost: jobs enqueued, run or changed.
+3. Start the previous release's processes.
+
+Don't run the previous release on the migrated database (see step 2 of the procedure: it can't
+write to it correctly), and don't remove this release's migrations by hand (deleting rows of `schema_migrations`): the recorded history would no longer match the schema. An
+export of the migrated database can't help either: `conveyor import` takes only an export of its
+own schema version.
+
+Going back from a later build of this release to an earlier one is the same. The migration runner
+refuses a database a newer build migrated (a database at 12 is refused by a build that ends at 11,
+with an error naming the version), so the only way back is the backup.
 
 ## Development databases that must be recreated
 
@@ -296,3 +314,73 @@ history. Restoring the backup taken before the migration is still better, if not
 happened since. `test/integration/rollback.test.ts` runs the script together with the retention
 and fairness ones, and checks the schema against a fresh older one.
 
+
+## The worker registry migrations (22 to 28)
+
+They add the worker registry and label routing, and the claim rules that use them. All of them
+only **add**: no existing row changes, and no job is claimed differently until a worker registers
+or a job requires a label.
+
+| Version | Name | What it does |
+| --- | --- | --- |
+| 22 | worker registry and job labels | adds `workers` (empty; keyed by tenant and worker id) and `jobs.required_labels` (NULL for every existing job: it requires no labels and is claimed as before). On SQLite it also rebuilds the claim index `idx_jobs_claim` with the new column last, which reads the whole `jobs` table once; on PostgreSQL the column is added without rewriting the table and no index changes |
+| 23 | stale worker indexes | adds two partial indexes for the stale sweep: `idx_workers_heartbeat` (workers not yet stale, by heartbeat) and `idx_jobs_worker` (running jobs by worker). Building `idx_jobs_worker` reads `jobs` once (on PostgreSQL it blocks writes to `jobs` meanwhile); it holds only running jobs |
+| 24 | worker drain and unroutable jobs | lets a worker be `left` (drained) and adds `workers.drain_deadline`: on SQLite the `workers` table is rebuilt (it is small), on PostgreSQL its state check is replaced in place; recreates `idx_workers_heartbeat` for active and draining workers only; adds `idx_jobs_labelled` (waiting jobs that require labels), which reads `jobs` once to build (on PostgreSQL blocking writes to it meanwhile) |
+| 25 | worker details | adds `workers.name`, `version`, `host` and `concurrency` (what a worker says about itself when it registers; empty for existing rows); no rewrite |
+| 26 | worker quotas | adds `tenants.max_workers` and `max_labels_per_job` (null for every tenant: the deployment's defaults apply); no rewrite |
+| 27 | worker retention indexes | adds two partial indexes on `workers` (active workers; stale and left ones by state and age); small, as `workers` is |
+| 28 | worker list index | adds `idx_workers_state` on `workers` (tenant, state, id), for the worker list by state; small |
+
+And from the worker registry (22 to 28), nothing changes until a worker registers:
+
+- Every existing job requires no labels, and is claimed by any worker as before, at the same cost
+  (the same statements, and on PostgreSQL the same rows read: see "Bounded work" in
+  [operations.md](operations.md)).
+- A worker that doesn't register (the built-in worker without `--name` or `--label`; an HTTP worker
+  that never calls `POST /v1/workers`) claims as before. No quota limits workers or labels unless
+  set (`CONVEYOR_MAX_WORKERS` is 0, unlimited; `CONVEYOR_MAX_LABELS_PER_JOB` 32).
+- The maintenance loop of `serve` and `worker` also sweeps the registry (stale workers, finished
+  drains) and removes old stale and left workers (`CONVEYOR_WORKER_RETENTION_MS`, 7 days): with no
+  registered worker, there is nothing to do.
+- New events (`worker.*`, `job.released`) appear in the event log only once workers register. A
+  webhook subscribed to `*` receives them then.
+
+Migration 22 also rebuilds `idx_jobs_claim` (it gains `required_labels`, after the group key the
+fairness claim added), which on SQLite and PostgreSQL reads `jobs` once; 23 and 24 each build a
+partial index of `jobs`; 25 to 28 touch only `tenants` and `workers`. Expect a pause on a large
+database, as for the migrations above. Migration 22 gives `job_archive` a
+`required_labels` column (NULL), so an archived job keeps its labels when it is restored.
+
+**Rolling back.** With every process stopped and a backup taken, run the script of your backend,
+which undoes migrations 22 to 28 in one transaction (all of it, or nothing) and records the
+database as version 21:
+
+- SQLite: `sqlite3 conveyor.db < scripts/rollback/28-to-21.sqlite.sql`
+- PostgreSQL: `sed 's/{{schema}}/conveyor/g' scripts/rollback/28-to-21.postgres.sql | psql "$CONVEYOR_DATABASE_URL"`
+  (with your schema's name).
+
+It loses the registry (every worker row), the labels jobs and archived jobs require (the jobs stay,
+and are then claimed by any worker), the tenants' worker and label quotas and the worker metrics;
+`worker.*` entries stay in the audit log and the event log as history. Restoring the backup taken
+before the migration is still better, if nothing that matters happened since.
+`test/integration/rollback.test.ts` runs the script together with the batch, retention and fairness
+ones (a worker and a labelled job included), and checks the schema against a fresh version 12.
+
+**Databases migrated with an earlier build.** Migrations 22 to 28 were written during development
+and some were changed before release: a database migrated by an earlier build whose recorded
+checksum differs from this table is refused ("migration N (...) was changed after it was applied")
+by every process, and must be recreated (SQLite: delete the file or restore a copy from before;
+PostgreSQL: drop the schema). `conveyor migrate --status` shows the recorded and expected checksums.
+
+| Version | SQLite checksum | PostgreSQL checksum |
+| --- | --- | --- |
+| 22 | `44b2ad203e1a0fab7cb8134c22f887e9750c01ac7bf1bad9ad30b64f79a5a7aa` | `209c14509acf3e787597f39076555bb55e7f5c32ba33737a81416047d8b0e2d6` |
+| 23 | `7b0247c80dd33af4606b080f1a758022316c40ac5e72bed806f2976b53f45c33` | `896a05746ae8aaaa1f05dd207a7e052a2d2e5cb767ad2b6c75ddb9052110e2e1` |
+| 24 | `0c5afbee54a1475d3c0ad498215591218b747af29065b418c4f0335e3aaacba1` | `6f5e93e1b9a494cdc5b15b40bcd91c8e2373265331becb7f714a994a8d32443d` |
+| 25 | `3e24576f79b7174c9e5d3c938b666cf4d696285d2a4549bd57ce8cf73a24f3f9` | `025eea8709d790fc8af04915d54b306cde4dc8ef03a8d2a328392602077f844d` |
+| 26 | `32a8a841c805db44ab8bce66b8338abc2f952107ba612701fd92cf98d6499d85` | `e95db05a4f119bfe48fd23f27b4ac7f35b8c88aedb7e81e1004ef10646344c1e` |
+| 27 | `7387bfd5257dab9ac5768727acfa00019d1339673a9a4b0b0de1c8e7ab6ba704` | `9931108ea7a3c64827d27b0045019b0aa9c1cc60bf6973f98ccd9e3398ae7779` |
+| 28 | `3c4219b3fcec6ea1103d6c85ae027a29f70cd59f3bed2f3f4ae0a0da5ec7d799` | `7fbd1330565946a6a1d0dc68b5d7386127a101d4ef6039c8ddab89195b4d43e6` |
+
+A development database at 27 whose 22 to 27 match only needs migration 28, which `conveyor migrate`
+applies.

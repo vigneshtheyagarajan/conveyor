@@ -184,11 +184,13 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
     // and never changes (a trigger, like the rows' above); a consumer's may be empty (a system
     // consumer: the metrics folder); folded samples are per tenant (never empty).
     const EVENT_TABLES = ["event_consumers", "events", "metric_samples"];
-    // The job archive (schema version 19) and batches (schema version 21) are created with their
-    // tenant (NOT NULL, a CHECK against ''), which never changes (the same trigger as the rows above).
+    // The job archive (schema version 19), batches (21) and the worker registry (22) are created
+    // with their tenant (NOT NULL, a CHECK against ''), which for all but the registry never changes
+    // (the same trigger as the rows above); the registry is keyed by (tenant_id, id) and has none.
     const ARCHIVE_TABLES = ["job_archive"];
     const BATCH_TABLES = ["batches"];
-    const WITH_TENANT = [...TENANT_TABLES, "audit_log", ...EVENT_TABLES, "rate_limit_buckets", "job_groups", ...ARCHIVE_TABLES, ...BATCH_TABLES].sort();
+    const WORKER_TABLES = ["workers"];
+    const WITH_TENANT = [...TENANT_TABLES, "audit_log", ...EVENT_TABLES, "rate_limit_buckets", "job_groups", ...ARCHIVE_TABLES, ...BATCH_TABLES, ...WORKER_TABLES].sort();
     const NOT_EMPTY = WITH_TENANT.filter((t) => t !== "event_consumers");
     const APPEND_ONLY = "audit_log: audit_log_append_only";
     // The other guards, the same on both: the audit log's deletes only by retention (and its
@@ -214,6 +216,7 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
       expect(sqlite.primaryKeys.queues).toEqual(["tenant_id", "name"]);
       expect(sqlite.unique).toContain("schedules(tenant_id, name)");
       expect(sqlite.unique).toContain("jobs(tenant_id, queue, unique_key) partial");
+      expect(sqlite.primaryKeys.workers).toEqual(["tenant_id", "id"]);
       // No composite (or any) foreign key involves the tenant: both backends stay alike.
       expect([...sqlite.foreignKeys, ...postgres.foreignKeys].filter((fk) => fk.includes("tenant"))).toEqual([]);
     });

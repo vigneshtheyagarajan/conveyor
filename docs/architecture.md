@@ -20,17 +20,17 @@
 
 | Path | Responsibility |
 | --- | --- |
-| `src/core/conveyor.ts` | Producer API: enqueue, cancel, retry, queue settings and stats |
+| `src/core/conveyor.ts` | Producer API: enqueue, cancel, retry, queue settings and stats; the worker registry (register, heartbeat, list, drain, resume, unroutable jobs) |
 | `src/core/events.ts` | Typed in-process event bus, and the events the event log records (`DomainEvent`) |
 | `src/core/flow.ts` | Flow validation and ordering (`planFlow`), flow status |
 | `src/core/dependencies.ts` | What a running job sees of its dependencies (`dependencyResult`, `isVisibleToDependent`, `DependencyError`) |
 | `src/storage/` | `Store` interface, SQLite implementation, migrations, and the logic every backend shares (`shared.ts`: the child check, flow verdicts, flow-order validation, error texts, row mapping) |
 | `src/broker/broker.ts` | Lease protocol used by every kind of worker |
-| `src/broker/maintenance.ts` | Reaper (expired leases), promoter (delayed → waiting), janitor (retention per queue: deletes, or archives, finished jobs past their queue's limits; dead jobs are kept unless a queue sets a limit; docs/retention.md), reconcile sweep (blocked jobs whose dependencies settled) |
-| `src/worker/` | In-process worker, handler registry, worker-thread runner |
+| `src/broker/maintenance.ts` | Reaper (expired leases), worker sweep (stale workers and their jobs, finished drains, drain deadlines), promoter (delayed → waiting), janitor (retention per queue: deletes, or archives, finished jobs past their queue's limits; dead jobs are kept unless a queue sets a limit; docs/retention.md; and old stale and left workers), reconcile sweep (blocked jobs whose dependencies settled) |
+| `src/worker/` | In-process worker (optionally registered, with labels; drains when told), handler registry, worker-thread runner |
 | `src/scheduler/` | Cron parser and the scheduler that turns schedules into jobs |
 | `src/ratelimit/` | An in-memory token bucket and per-queue limiter: an optional extra, per-process limit a `Broker` can be given (deprecated). Queue rate limits, groups, group limits and aging are in the store's claim: [fairness.md](fairness.md) |
-| `src/webhooks/` | Delivery of job events and flow verdicts to HTTP endpoints, signing |
+| `src/webhooks/` | Delivery of job, batch and worker events and flow verdicts to HTTP endpoints, signing |
 | `src/api/` | Router, auth, HTTP server and route handlers |
 | `src/metrics/` | Prometheus-format metrics: the registry, metrics folded from the event log (`fold.ts`, `folder.ts`), gauges |
 | `src/cli/` | `conveyor` command |
@@ -54,6 +54,8 @@
 
  cancel(): blocked | delayed | waiting | active ──> cancelled
  retry():  dead | cancelled ──> waiting (blocked while a dependency is unfinished)
+ worker sweep: active (its registered worker stale, or past its drain deadline)
+               ──attempts left──> waiting (at once) | ──none left──> dead
 ```
 
 Every transition is applied by a store update whose `WHERE` clause repeats the state (and,
@@ -221,6 +223,121 @@ limits and priority aging; the rules, the settings and what they cost are in
 [fairness.md](fairness.md).
 Blocked jobs and the dependents of a finishing job are settled in the same transaction (see
 [Dependencies](#dependencies)).
+
+## Workers and label routing
+
+Until schema version 13 the server didn't know which workers existed: any worker could take any
+job, and a dead worker's jobs waited for their leases to run out. The worker registry adds three
+things, all opt-in for the worker: a record of each worker, label routing, and drain.
+
+**The record.** A worker registers (`POST /v1/workers`, `Conveyor.registerWorker`, or the built-in
+`Worker` given a `name` or `labels`) under an id of its choosing, in its tenant: the `workers` table
+is keyed by `(tenant_id, id)`, so the same id in two tenants is two workers. The row holds its
+labels (sorted, without duplicates), queues, state, when it registered, last heartbeat, last state
+change, a drain deadline, and what it says about itself (name, version, host, concurrency).
+Registering again under the same id replaces all that and makes it active, whatever it was. A
+worker that never registers has no row, and claims exactly as before: any job that requires no
+labels.
+
+**States.**
+
+```
+            register (any state)            drain                  no running job, and a heartbeat
+  (none) ─────────────────────────► active ─────────► draining ───── since the drain; or the deadline ──► left
+                                      ▲  ◄─────────────┘  │
+                                      │      resume        │
+                                      │                    │ no heartbeat for workerTimeoutMs
+                                      │                    ▼  (from active or draining)
+                                      └──── register ──── stale
+```
+
+Only an active worker claims. A heartbeat is accepted from an active or draining worker and
+returns its state, which is how a worker hears it was drained. A stale or left worker's heartbeat
+changes nothing (409: register again), and an unknown worker's is a 404.
+
+**Stale detection without a read-then-write race.** No step reads a worker's state and then writes
+on what it read. The heartbeat is one conditional `UPDATE` (`SET last_heartbeat_at =
+max(last_heartbeat_at, now) WHERE state IN ('active', 'draining')`, so it never moves back). The
+worker sweep, run by the maintenance loop of every `serve` and `worker` process (each
+`CONVEYOR_REAPER_INTERVAL_MS`), marks stale with an `UPDATE` whose `WHERE` is the staleness
+condition itself (`state IN ('active', 'draining') AND last_heartbeat_at < now - timeout`). On
+SQLite it runs inside `BEGIN IMMEDIATE`, which holds the only write lock, so nothing commits
+between its statements. On PostgreSQL the whole sweep is one statement: the overdue rows are
+locked as they are picked (`FOR UPDATE SKIP LOCKED`), and the `UPDATE` states the condition again,
+so a heartbeat that committed first keeps its worker, and one that comes after finds it stale and
+changes nothing. Both cannot succeed. Several sweeps at once skip each other's rows.
+
+**A stale worker's jobs** are taken back at once, in the sweep's transaction, without waiting for
+their leases: each is waiting again from now (the attempt its claim counted stays used) or dead
+with none left, its lease token is cleared (the old worker's late complete or fail is refused with
+409), and it gets a history entry, a `job.released` event with reason `worker_stale` (or `job.dead`),
+and an audit entry `job.stale_release` by the system. Dead jobs settle their dependents and flows
+as any dead job does. The running jobs are found through `idx_jobs_worker` (running jobs by
+worker), never by reading old workers.
+
+**Drain.** An operator drains a worker (`POST /v1/workers/:id/drain`, `conveyor worker-drain`): it
+is `draining`, with a deadline (`timeoutMs`, or `CONVEYOR_DRAIN_TIMEOUT_MS`). It claims nothing
+more and its running jobs go on. The sweep makes it `left` once it has no running job and has sent
+a heartbeat since the drain began (so a live worker has heard about it before it is counted gone),
+or once the deadline passes: jobs still running then are handed over like a stale worker's, with
+reason `drain_deadline` and audit `job.drain_handover`. The built-in `Worker` stops claiming when
+its heartbeat says `draining`, finishes what it runs, and stops (`worker.done`, and `conveyor
+worker` exits). `resume` puts a draining worker back to active. On PostgreSQL a claim holds its
+worker's row `FOR SHARE` until it commits, so a drain (which updates that row) either comes before
+the claim and the claim sees `draining`, or waits for the claim to commit; a draining worker the
+sweep finds with no running job really has none.
+
+**Label routing, in the claim itself.** A job may require labels (`requiredLabels`: 1-32 labels,
+each 1-63 lower case letters, digits and `_ . : = -`; stored sorted and de-duplicated, as a JSON
+array in `jobs.required_labels`, NULL when it requires none). The claim's statement checks them
+against the worker's registry row in the claim's tenant, with nothing read beforehand:
+
+- SQLite: `required_labels IS NULL OR NOT EXISTS (a required label not among the worker's)`, with
+  `json_each` on both lists, plus `NOT EXISTS (the worker's row in a state other than active)`.
+  Claims take the write lock, so no registry change slips in between.
+- PostgreSQL: a CTE reads the worker's row (`FOR SHARE`), and the pick keeps
+  `required_labels IS NULL OR required_labels::jsonb <@ (the worker's labels)`.
+
+So a job requiring labels goes only to a registered, active worker that has all of them (a worker
+may have more), and a job requiring none goes to any worker, registered or not. A job requiring
+none passes on its NULL without looking at the worker's labels: it is stored, read, claimed and
+logged as before (no `requiredLabels` key in its JSON), and costs the same (see "Bounded work" in
+[operations.md](operations.md): the same statements, and on PostgreSQL the same rows read as
+before labels existed). How many labels a job may require is the tenant quota `maxLabelsPerJob`
+(default `CONVEYOR_MAX_LABELS_PER_JOB`, at most 32); how many workers may be active or draining,
+`maxWorkers` (default `CONVEYOR_MAX_WORKERS`, unlimited). Registration counts the tenant's live
+workers in its own transaction (PostgreSQL: under a lock on the tenant's row), so concurrent
+registrations can't both take the last slot.
+
+**Unroutable jobs.** A waiting job whose labels no active worker of its tenant has waits, by
+design, until one registers. `GET /v1/unroutable-jobs` and `conveyor unroutable` list them, and
+`conveyor_unroutable_jobs` counts them. Each call looks at the newest 1000 waiting jobs that require
+labels (through `idx_jobs_labelled`), so a page can be short and still have a cursor.
+
+**Events.** `worker.registered`, `worker.draining`, `worker.resumed`, `worker.stale` and
+`worker.left` are recorded in the event log with the change that caused them (same transaction),
+like job events, and reach webhooks and the event stream (`?worker=<id>` keeps one worker's).
+Registrations, drains and resumes are audited with who did them.
+
+**Retention.** Stale and left workers stay in the table (their jobs keep `workerId`) until the
+janitor removes those older than `CONVEYOR_WORKER_RETENTION_MS` (7 days; 0: forever) that run
+nothing. Active and draining workers are never removed. Everything that reads workers goes
+through an index of the rows it can need, so old rows don't slow it down: `idx_workers_heartbeat`
+(active and draining, by heartbeat: the sweep), `idx_workers_active` (the unroutable view),
+`idx_workers_gone` (stale and left, by state and age: retention and counts), `idx_workers_state`
+(the list by state). A list filtered by label reads at most 1000 workers a call.
+
+**Known limitations.**
+
+- Labels are what a worker says it has: any token with the `workers` scope can register any
+  labels in its tenant, and nothing checks them against the machine. A worker that never
+  registers can't take labelled jobs.
+- A waiting job that requires labels nobody has sits ahead of the others in its queue: a claim
+  passes over it, reading it (SQLite reads its index entry; PostgreSQL's claim already reads every
+  waiting job of the queues it claims from, labels or not, to sort them: `queue = ANY(...)` can't
+  walk the claim index in order, which predates labels).
+- Workers are not exported by `conveyor export`: they are processes of the old database (see
+  [postgres.md](postgres.md)).
 
 ## Dependencies
 
@@ -712,10 +829,11 @@ in `schema_migrations` with the SHA-256 of their SQL. A SQLite database migrated
 release, which has only `user_version`, gets its history recorded (without applied times) the first
 time a release with the runner opens it.
 
-Both backends are at the same `SCHEMA_VERSION` (12). SQLite has its full history (migrations
-1-12); PostgreSQL starts at a baseline that creates the version-9 schema in one step, and from then
-on every migration is added to both (10: token expiry and rotation; 11: tenants; 12: the event log; `schema-parity.test.ts` compares the two
-schemas).
+Both backends are at the same `SCHEMA_VERSION` (19). SQLite has its full history (migrations
+1-19); PostgreSQL starts at a baseline that creates the version-9 schema in one step, and from then
+on every migration is added to both (10: token expiry and rotation; 11: tenants; 12: the event log;
+13-19: the worker registry and job labels, see [upgrading.md](upgrading.md);
+`schema-parity.test.ts` compares the two schemas).
 
 ### Tenants
 

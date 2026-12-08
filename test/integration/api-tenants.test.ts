@@ -137,7 +137,7 @@ describe("system tokens and /v1/tenants", () => {
       id: "charlie",
       name: "Charlie Inc.",
       status: "active",
-      quotas: { maxUnfinishedJobs: null, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: null, maxOpenBatches: null, maxJobsPerBatch: null },
+      quotas: { maxUnfinishedJobs: null, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: null, maxOpenBatches: null, maxJobsPerBatch: null, maxWorkers: null, maxLabelsPerJob: null },
       createdAt: expect.any(String),
       updatedAt: expect.any(String),
     });

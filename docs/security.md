@@ -79,11 +79,11 @@ Secrets start with `cvy_`. Scopes:
 
 | Scope | Allows |
 | --- | --- |
-| `jobs:read` | reading jobs, flows, queues, schedules, usage |
+| `jobs:read` | reading jobs, flows, queues, schedules, usage, registered workers and unroutable jobs |
 | `jobs:write` | enqueueing, cancelling and retrying jobs and flows, triggering schedules |
-| `workers` | the lease protocol (`/v1/leases`, heartbeat, progress, complete, fail, release) |
+| `workers` | the lease protocol (`/v1/leases`, heartbeat, progress, complete, fail, release), and registering a worker and its registry heartbeat (`POST /v1/workers`, `/v1/workers/:id/heartbeat`). The registry trusts the labels a worker gives: a token with this scope can register any labels in its tenant |
 | `metrics` | `GET /metrics` |
-| `admin` | all of the above, plus queue settings, schedules, webhooks, tokens and the tenant's audit log |
+| `admin` | all of the above, plus queue settings, schedules, webhooks, tokens, draining and resuming workers, and the tenant's audit log |
 
 **System tokens** belong to no tenant and have no scopes. They manage tenants (`/v1/tenants`:
 create, list, suspend, resume, quotas, usage), mint tenant tokens, and read the whole audit log.

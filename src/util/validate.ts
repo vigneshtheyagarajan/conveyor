@@ -85,3 +85,45 @@ export function checkJsonSize(value: unknown, what: string, limit: number): numb
   if (size > limit) throw new ValidationError(`${what} is ${size} bytes; limit is ${limit}`);
   return size;
 }
+
+/**
+ * A label (WorkerRecord.labels, Job.requiredLabels): lower case letters, digits and `_ . : = -`,
+ * starting with a letter or digit, at most 63 characters. Lower case only, so that "GPU" and "gpu"
+ * can't be two labels that silently never match.
+ */
+export const LABEL_PATTERN = /^[a-z0-9][a-z0-9_.:=-]{0,62}$/;
+
+/** LABEL_PATTERN in words, for error messages. */
+export const LABEL_RULE = "use 1-63 lower case letters, digits and _ . : = - (starting with a letter or digit)";
+
+/** The most labels a worker may offer, or a job require. */
+export const MAX_LABELS = 32;
+
+/** The longest worker id the registry accepts (as POST /v1/leases). */
+export const MAX_WORKER_ID = 200;
+
+/**
+ * A list of labels, checked (an array of at most `max` valid labels, MAX_LABELS by default) and
+ * in the one form they are stored in: sorted, duplicates dropped. (A job's count is a tenant
+ * quota instead: maxLabelsPerJob.)
+ */
+export function normalizeLabels(value: unknown, what = "labels", max = MAX_LABELS): string[] {
+  if (!Array.isArray(value)) throw new ValidationError(`${what} must be an array of labels`);
+  for (const l of value) {
+    if (typeof l !== "string" || !LABEL_PATTERN.test(l)) {
+      throw new ValidationError(`invalid label ${JSON.stringify(l)} in ${what}: ${LABEL_RULE}`);
+    }
+  }
+  const labels = [...new Set(value as string[])].sort();
+  if (labels.length > max) throw new ValidationError(`${what} can have at most ${max} labels, got ${labels.length}`);
+  return labels;
+}
+
+/** Throws a ValidationError for a worker id the registry can't hold: 1 to MAX_WORKER_ID characters, no NUL. */
+export function checkRegistryWorkerId(id: unknown): string {
+  if (typeof id !== "string" || id.length === 0) throw new ValidationError("worker id must be a non-empty string");
+  if (id.length > MAX_WORKER_ID) throw new ValidationError(`worker id must be at most ${MAX_WORKER_ID} characters`);
+  // PostgreSQL can't store NUL in text, so no backend accepts it.
+  if (id.includes("\0")) throw new ValidationError("worker id must not contain NUL characters");
+  return id;
+}

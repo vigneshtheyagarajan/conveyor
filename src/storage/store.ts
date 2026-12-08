@@ -25,9 +25,12 @@ import type {
   AuditEntry,
   AuditInput,
   GroupStatus,
+  NewWorker,
+  WorkerRecord,
+  WorkerStatus,
 } from "../core/types.js";
 import { JOB_STATES, type Unscoped } from "../core/types.js";
-import type { RecordedEvent } from "../core/events.js";
+import type { RecordedEvent, WorkerReleaseReason } from "../core/events.js";
 import type { MetricSample } from "../metrics/fold.js";
 import type { NewTenant, QuotaDefaults, Tenant, TenantId, TenantQuotas, TenantStatus, TenantUsage } from "../core/tenant.js";
 import type { MigrationStatus } from "./migrate.js";
@@ -36,6 +39,11 @@ import type { Json } from "../util/json.js";
 
 export interface ClaimParams {
   queues: string[];
+  /**
+   * The claiming worker. A job with requiredLabels is claimed only by a worker registered under
+   * this id (in the claim's tenant) with every one of those labels, read from the registry in the
+   * claim's own statement. An unregistered worker claims only jobs that require no labels.
+   */
   workerId: string;
   leaseToken: string;
   leaseExpiresAt: number;
@@ -246,10 +254,70 @@ export interface BatchTransition {
 /** Options of insertJobs. */
 export interface InsertOptions {
   /**
+   * The deployment's default maxLabelsPerJob (config.maxLabelsPerJob), for a tenant without its
+   * own: a job requiring more labels than the tenant's limit is refused (QuotaExceededError),
+   * and nothing of the call is stored.
+   */
+  defaults?: Partial<QuotaDefaults>;
+  /**
    * The jobs are a manual run of this schedule (Scheduler.trigger): record schedule.fired for
    * each inserted job of it, in the same transaction.
    */
   firedSchedule?: string;
+}
+
+export interface WorkerSweepParams {
+  now: number;
+  /** A worker whose last heartbeat is more than this before `now` is stale (config.workerTimeoutMs). */
+  timeoutMs: number;
+  /** The most workers changed, and the most jobs released, by one call (one batch). */
+  limit: number;
+}
+
+/** A job the worker sweep took from its worker, with what that changed. */
+export interface WorkerRelease {
+  /** The job after the release: waiting (attempts left) or dead. It keeps workerId: the worker it was taken from. */
+  job: Job;
+  from: JobState;
+  /** The worker it was taken from. */
+  workerId: string;
+  /** worker_stale: the worker stopped sending heartbeats. drain_deadline: it was draining and didn't finish by its deadline. */
+  reason: WorkerReleaseReason;
+  /** For a job that died: its dependents settled, as any dead job's are. */
+  dependents: JobTransition[];
+  flowOutcomes: FlowOutcome[];
+}
+
+/** A worker as a registry change left it, and the event the change recorded (worker.registered, ...). */
+export interface WorkerChange extends Recorded {
+  worker: WorkerRecord;
+}
+
+/** How a registration is held to the tenant's quota, and audited (TenantStore.registerWorker). */
+export interface WorkerRegisterOptions {
+  /** The deployment's default maxWorkers (config.maxWorkers), for a tenant without its own. */
+  defaults?: Partial<QuotaDefaults>;
+  audit?: AuditInput;
+}
+
+/** Which workers findWorkers returns, and the page. */
+export interface WorkerFilter {
+  state?: WorkerStatus;
+  /** Only workers that have this label. */
+  label?: string;
+  /** A worker id: the page starts after it (from nextCursor). */
+  cursor?: string;
+  limit?: number;
+}
+
+/** What one batch of the worker sweep did. */
+export interface WorkerSweep extends Recorded {
+  /** Workers this batch marked stale. */
+  stale: WorkerRecord[];
+  /** Draining workers this batch marked left: their jobs had all finished, or their deadline had passed. */
+  left: WorkerRecord[];
+  /** Jobs this batch took from stale or left workers (changed now or before), by id. */
+  released: WorkerRelease[];
 }
 
 /** The job a claim leased. */
@@ -412,7 +480,7 @@ export interface StoredEvent {
  * (tables, columns, constraints) in every backend, so a migration that changes it is added to each
  * backend's list in the same change, and this number goes up by one. `migrate()` returns it.
  */
-export const SCHEMA_VERSION = 21;
+export const SCHEMA_VERSION = 28;
 
 /** A reader of the event log that keeps its place in the log (its cursor) in the database. */
 export interface EventConsumer {
@@ -530,7 +598,7 @@ export interface TenantStore {
    * Insert one job as it is, recording job.enqueued. The database refuses a second unfinished job
    * with the same queue and unique key.
    */
-  insertJob(job: Unscoped<Job>): Promise<RecordedEvent[]>;
+  insertJob(job: Unscoped<Job>, options?: InsertOptions): Promise<RecordedEvent[]>;
   /**
    * Insert jobs, their history entries and their dependency edges in one transaction: either
    * everything is stored or nothing is.
@@ -552,7 +620,7 @@ export interface TenantStore {
    * flow jobs points to an earlier job), which also rules out cycles. Nothing is stored if any
    * check fails. Returns the jobs released at once (their dependencies had all completed).
    */
-  insertFlow(flow: NewFlow): Promise<InsertFlowResult>;
+  insertFlow(flow: NewFlow, options?: InsertOptions): Promise<InsertFlowResult>;
   /**
    * Cancel every unfinished job of a flow, and settle their dependents outside the flow, in
    * one transaction. Undefined if the flow has no jobs.
@@ -595,8 +663,113 @@ export interface TenantStore {
    * connections and processes: a job is leased to one worker at a time, a queue never exceeds its
    * concurrency limit, and its rate limit holds for all of them together (the buckets are in the
    * database: rate_limit_buckets, docs/fairness.md). A claim that leases nothing takes no token.
+   *
+   * Labels: a job with requiredLabels is passed over unless the worker (ClaimParams.workerId) is
+   * registered in this tenant with all of them. The check is a condition of the statement that
+   * picks the job, so a job the worker can't take is never leased, even for a moment. A job
+   * without requiredLabels is picked exactly as before: the registry isn't read for it.
    */
   claimNext(params: ClaimParams): Promise<ClaimResult | undefined>;
+
+  // The worker registry. Each call makes one decision in one statement: a worker's row is never
+  // read and then written, so two calls at once (a heartbeat and the sweep, say) can't undo each
+  // other. A change of a worker's state records its event (worker.registered, worker.draining,
+  // worker.resumed, worker.stale, worker.left) in the same transaction and returns it, for the
+  // caller to publish, like job changes; heartbeats record none.
+  /**
+   * Register a worker, or register it again under the same id (after a restart, or once it was
+   * found stale or left): its labels, queues and details are replaced, it is active, and its
+   * heartbeat and registration time are `now`. Labels are stored sorted, duplicates dropped.
+   * Throws a ValidationError, changing nothing, for an invalid id (1-200 characters, no NUL),
+   * label, queue or detail. A worker that takes a new slot (it wasn't active or draining) is held
+   * to the tenant's maxWorkers (its own, or `defaults.maxWorkers`), counted in the transaction:
+   * over it, QuotaExceededError and nothing changes; one already active or draining is never
+   * refused. `audit` is written with the change, in its transaction.
+   */
+  registerWorker(worker: NewWorker, now: number, opts?: WorkerRegisterOptions): Promise<WorkerChange>;
+  /**
+   * Record a worker's heartbeat at `now` (a heartbeat never moves it back in time) and return the
+   * worker, whose state tells it whether to drain. Undefined, changing nothing, for a worker that
+   * isn't registered, is stale or has left: it has to register again.
+   */
+  heartbeatWorker(id: string, now: number): Promise<WorkerRecord | undefined>;
+  /**
+   * active -> draining: the worker claims nothing more (the claim refuses it) and keeps its
+   * running jobs. `deadline`: when the jobs it still runs then are handed over (sweepWorkers);
+   * null or left out: none. A draining worker is returned as it is, with no event (its deadline
+   * unchanged: resume it and drain again to change that). Undefined, changing nothing, for a
+   * worker that isn't registered, is stale or has left.
+   */
+  drainWorker(id: string, now: number, opts?: { deadline?: number | null; audit?: AuditInput }): Promise<WorkerChange | undefined>;
+  /**
+   * draining -> active: back in service, its deadline cleared. An active worker is returned as it
+   * is, with no event. Undefined, changing nothing, for a worker that isn't registered, is stale
+   * or has left (it has to register again).
+   */
+  resumeWorker(id: string, now: number, opts?: { audit?: AuditInput }): Promise<WorkerChange | undefined>;
+  /**
+   * One batch of the worker sweep, in one transaction. Up to `limit` each: active or draining
+   * workers whose last heartbeat is more than `timeoutMs` before `now` are marked stale; draining
+   * workers (not stale) that have left are marked so: those past their drain deadline, and those
+   * with no running job that have heartbeat since the drain began (so a live worker always hears
+   * that it is draining before it is found gone); and running jobs of stale or left workers
+   * (changed by this call or before) are taken back at once, without waiting for their leases. A
+   * taken job's lease ends (its old holder's complete, fail, heartbeat and release change
+   * nothing); the attempt its claim counted stays used: with attempts left it is waiting again,
+   * from `now`; without, it is dead, and its dependents and flow are settled as for any dead job.
+   * Each worker changed gets its event (worker.stale, worker.left); each taken job a history
+   * entry, one event (job.released with its reason, or job.dead) and one audit entry
+   * (job.stale_release or job.drain_handover, by the system), all in the same transaction.
+   *
+   * No row is read and then written: which workers change and which jobs are taken is decided by
+   * the writes themselves (PostgreSQL: one statement, with the rows locked as they are picked,
+   * skipping rows another transaction holds; SQLite: conditional updates in one write
+   * transaction). A claim locks its worker's row (PostgreSQL), so a draining worker found with no
+   * running job has none, and a heartbeat that commits first keeps its worker; rows in use by
+   * another transaction are left for the next batch.
+   */
+  sweepWorkers(params: WorkerSweepParams): Promise<WorkerSweep>;
+  getWorker(id: string): Promise<WorkerRecord | undefined>;
+  /** This tenant's workers, every state, by id. */
+  listWorkers(): Promise<WorkerRecord[]>;
+  /**
+   * A page of this tenant's workers, by id, optionally of one state (read through the index of
+   * state and id: only the page) or with one label. A label is in no index, so a page with a label
+   * filter looks at the next WORKER_LABEL_SCAN workers (of the state, if given) at most: it can be
+   * short, even empty, and still have a nextCursor; the list is done when nextCursor is null.
+   */
+  findWorkers(filter: WorkerFilter): Promise<Page<WorkerRecord>>;
+  /** The jobs a worker of this tenant is running (active, leased to its id), by id; at most MAX_PAGE. */
+  listWorkerJobs(id: string): Promise<Job[]>;
+  /**
+   * This tenant's workers by state (every state, 0 for none). Active and draining are exact, read
+   * through their index; stale and left, which pile up until retention removes them, are counted
+   * through theirs up to GONE_WORKERS_COUNTED each (a bounded read whatever their number).
+   */
+  countWorkers(): Promise<Record<WorkerStatus, number>>;
+  /**
+   * Retention: remove up to `limit` stale or left workers that went so before `before` (any of
+   * them, in no particular order) and hold no running job; returns their ids. A draining or active worker is never
+   * removed. One conditional statement: a worker that registers again at the same moment is kept
+   * (PostgreSQL: its row is locked; one held by another transaction is left for the next pass).
+   * Their jobs are left as they are (they keep workerId), and nothing is recorded: no job
+   * history, no event.
+   */
+  deleteOldWorkers(before: number, limit: number): Promise<string[]>;
+  /**
+   * How many of the `limit` newest labelled waiting jobs no active worker can run (the unroutable
+   * jobs' count, bounded: read through the index of labelled waiting jobs, never the jobs table).
+   */
+  countUnroutableJobs(limit: number): Promise<number>;
+  /**
+   * Waiting jobs that no active worker can run: they require labels, and no active worker of this
+   * tenant has all of them (draining, stale and left workers don't count). Newest first, paged by
+   * `cursor` (a job id, from nextCursor). Bounded: each call examines at most UNROUTABLE_SCAN such
+   * jobs (through an index of labelled waiting jobs, never the whole jobs table), so a page can
+   * have fewer than `limit` items and still a nextCursor to go on from. A job in it is claimable
+   * by a worker that registers with its labels, at once.
+   */
+  listUnroutableJobs(page: { cursor?: string; limit?: number }): Promise<Page<Job>>;
 
   // The lease calls below only change a job that is active *and* holds `leaseToken`. They return
   // false, changing nothing, when the lease is no longer held (expired and requeued, cancelled,

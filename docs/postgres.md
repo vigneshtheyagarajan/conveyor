@@ -112,6 +112,26 @@ backoff (the attempt counts), or goes to dead if it has no attempts left. Nothin
 attempt is used and the job runs again. `export` and `import` both say how many such jobs there
 were.
 
+**Workers and labels.** Jobs keep their required labels, and tenants their worker quotas
+(`maxWorkers`, `maxLabelsPerJob`). The worker registry doesn't move: its rows are processes of the
+old database, which can't reach the new one. The imported tenants have no worker until the workers,
+started against PostgreSQL, register there; until then their waiting jobs that require labels
+wait (`conveyor unroutable` lists them), and jobs requiring none are claimed by any worker as
+usual. A job's `workerId` (and the audit log's and event log's worker entries) are kept, as
+history. The worker retention (`CONVEYOR_WORKER_RETENTION_MS`) is a setting of each deployment,
+not data: the export records the old one, and `import` says so if the new deployment's differs.
+The import refuses, importing nothing:
+
+- a job whose labels break the rules (more than 32, invalid characters or length, unsorted or
+  duplicated, an empty list): a file edited, or a database written by other means;
+- a job with more labels than its tenant's `maxLabelsPerJob` (the tenant's own quota, or the new
+  deployment's `CONVEYOR_MAX_LABELS_PER_JOB` for a tenant without one): raise the quota and import
+  again;
+- a tenant quota out of range (`maxLabelsPerJob` above 32, a negative `maxWorkers`);
+- a target schema with workers registered (a worker started against it too early): they would
+  count against the imported tenants' `maxWorkers`, and could claim jobs mid-import. Stop them,
+  drop and recreate the schema, and import again.
+
 **Rows PostgreSQL can't store fail loudly.** SQLite accepts values PostgreSQL doesn't: times with a
 fraction of a millisecond (written by releases before times were rounded), text containing NUL
 characters (error messages, before they were cleaned). The import stops at the first such row,

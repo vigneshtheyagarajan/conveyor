@@ -244,6 +244,131 @@ included. `deleteFinishedBefore` is deprecated and unchanged. `TenantStore` gain
 and `updateQueueRetention` (breaking for `Store` implementations). Migration 18 adds six nullable
 columns to `queues` and the index `idx_jobs_retention`.
 
+Rollback scripts for the worker registry (`scripts/rollback/28-to-21.*.sql`, docs/upgrading.md): they
+undo migrations 22 to 28 in one transaction; `test/integration/rollback.test.ts` chains them with the
+batch, retention and fairness ones.
+
+Workers and labels across export/import, bounded worker lists, docs (schema version 28:
+`idx_workers_state` on `workers`).
+- Export/import: jobs keep `requiredLabels` and tenants `maxWorkers`/`maxLabelsPerJob` (as
+  before); the worker registry is still not exported, and the export header now records the
+  exporting deployment's `workerRetentionMs` (`settings`, optional), which `conveyor import`
+  reports when the new deployment's differs. The import now refuses, importing nothing: a job
+  whose labels break the rules (invalid, more than 32, unsorted, duplicated, empty, not a JSON
+  list), a job with more labels than its tenant's `maxLabelsPerJob` (its own, or the target's
+  `CONVEYOR_MAX_LABELS_PER_JOB`: `importPostgres` takes `defaults`), a tenant quota out of range, a
+  header with a table this release doesn't import (such as `workers`), and a target with workers
+  registered. `ImportReport.labelledWaitingJobs`: waiting jobs that require labels, unroutable
+  until workers register with the new database (the CLI says so).
+- `findWorkers` / `GET /v1/workers` / `conveyor workers`: a page of one state goes through the new
+  index of (state, id), reading only the page however many workers of other states come first; a
+  page with a label filter looks at 1000 workers at most per call, so it can be short (even empty)
+  with a `nextCursor` (the CLI follows the cursor to fill its `--limit`, as it now does for
+  `unroutable`).
+- The built-in `Worker` refuses at construction what the registry would refuse (an invalid label,
+  a name too long...), instead of logging a failed registration at every heartbeat; so `conveyor
+  worker --label Bad` exits with the error. Errors say "worker w1 has left" (not "is left"), and an
+  invalid `--label` filter gives the label rule.
+- CLI help: the label rule and examples for every worker command. Docs: "Workers and label
+  routing" (architecture.md), "Workers" and "Bounded work" (operations.md), migrations 22-28 with
+  checksums and rolling back (upgrading.md), workers in "Moving from SQLite" (postgres.md).
+- Tests: `bounded-work.test.ts` (statements and rows read at two sizes, SQLite and PGlite),
+  `transfer-workers.test.ts`.
+
+Worker retention (schema version 27: two partial indexes on `workers`).
+- The janitor removes stale and left workers that went so more than `CONVEYOR_WORKER_RETENTION_MS`
+  ago (default 7 days; 0: never) and run nothing (`TenantStore.deleteOldWorkers`, new;
+  `Maintenance.cleanupWorkers`). Active and draining workers are never removed; their jobs stay as
+  they are, with their `workerId`, and nothing is recorded. The usage views show the setting
+  (`retention.workerRetentionMs`).
+- Old worker rows don't slow reads: the unroutable view reads active workers through their own
+  index, `countWorkers` reads stale and left workers through theirs, counted up to 10000 each
+  (the `conveyor_workers` gauge says so), and the PostgreSQL worker sweep finds the running jobs of
+  gone workers from the jobs, never by reading every gone worker.
+- Tests: races of the worker registry on a PostgreSQL server (`postgres-worker-races.test.ts`).
+
+Workers per tenant: quotas, audit and metrics (schema version 26: `tenants.max_workers`,
+`max_labels_per_job`).
+- Two tenant quotas, `maxWorkers` (registered workers active or draining) and `maxLabelsPerJob`
+  (how many labels a job may require, 0-32). Not set, each takes the deployment's default
+  (`CONVEYOR_MAX_WORKERS`, 0: unlimited; `CONVEYOR_MAX_LABELS_PER_JOB`, 32). Over either, 429
+  `quota_exceeded` and nothing changes; a worker already active or draining that registers again
+  is never refused. A job's label count is now this quota (429), not a validation error (400).
+  Usage gains `workers`; tenant settings (API, `conveyor tenants quota --max-workers
+  --max-labels-per-job`, export/import) carry both.
+- Audit: `worker.register`, `worker.drain` and `worker.resume`, with the worker id and the actor,
+  written with the change (none for a refused call or one that changed nothing).
+- Metrics: `conveyor_workers{state}`, `conveyor_unroutable_jobs` (bounded) and
+  `conveyor_worker_jobs_released_total{queue,reason}`. `job.dead` from the worker sweep carries
+  its `reason` too.
+- Store: `registerWorker`, `drainWorker` and `resumeWorker` take `audit` (and `defaults` for
+  the quota); `insertJob`/`insertJobs`/`insertFlow` take `defaults` for maxLabelsPerJob; new
+  `countWorkers` and `countUnroutableJobs`.
+
+The worker registry in the built-in Worker, the HTTP API, the event stream, webhooks and the CLI
+(schema version 25: `workers.name`, `version`, `host`, `concurrency`).
+- `Worker` takes `name`, `labels`, `version` and `registryHeartbeatMs`: with a name or labels it
+  registers when it starts, heartbeats, claims the jobs its labels allow, registers again if it
+  finds it was marked stale (or is gone), and when drained takes no new job, finishes its jobs and
+  stops (`worker.done` resolves; `conveyor worker --name/--label` then exits). Without either it
+  works as before. Worker states gain `draining` (`WorkerState`).
+- HTTP: `POST /v1/workers` (register), `POST /v1/workers/:id/heartbeat` (scope workers);
+  `GET /v1/workers`, `GET /v1/workers/:id`, `GET /v1/unroutable-jobs` (jobs:read);
+  `POST /v1/workers/:id/drain` and `/resume` (admin). Another tenant's worker is a 404.
+- Jobs: `requiredLabels` on enqueue (API, library, `conveyor enqueue --label`), in job views
+  when a job has some (a job without keeps its view as it was).
+- Events: `worker.registered`, `worker.draining`, `worker.resumed`, `worker.stale`, `worker.left`
+  are recorded in the event log with the change (and published on the EventBus), streamed, and
+  deliverable to webhooks, as is `job.released` (a subscription to `*` now gets these too). The
+  stream takes `?worker=<id>`. Job webhook bodies gain `workerId` (and `reason` for a release).
+- Store: `registerWorker`, `drainWorker` and `resumeWorker` return the worker and the events they
+  recorded (`WorkerChange`); `markStaleWorkers` is gone (`sweepWorkers` marks and records);
+  `findWorkers` and `listWorkerJobs` are new. A draining worker with no running job leaves only
+  once it has heartbeat since the drain began (so a live worker always hears it is draining).
+- CLI: `workers`, `worker-show`, `worker-drain`, `worker-resume`, `unroutable`.
+
+Drain, and workers that aren't active (schema version 24, both backends). Only an active
+registered worker can claim: the claim itself refuses a draining, stale or left one (PostgreSQL
+reads the worker's row FOR SHARE in the claim, so a drain or a state change can't commit between
+a claim's check and its commit); a worker that never registered claims as before, at the cost of
+one lookup by key in the claim. `TenantStore.drainWorker` takes an optional deadline, new
+`resumeWorker` (draining -> active) and `listUnroutableJobs` (waiting jobs whose labels no active
+worker has; paged, each call examining at most 1000 labelled waiting jobs through a new partial
+index). New worker state `left`. `releaseStaleWorkers` is now `sweepWorkers` (result: `stale`,
+`left`, `released`; `Maintenance.sweepStaleWorkers` is now `sweepWorkers`): it also marks draining
+workers left once their jobs have finished, or at their drain deadline, when the jobs still
+running are handed over like a stale worker's (attempt counted; one `job.released` event with
+`reason: "drain_deadline"` or `job.dead`, one history entry `drain_handover` and one audit entry
+`job.drain_handover` each, in the same transaction). `Conveyor.drainWorker(id, { timeoutMs })`
+(deadline default: new setting `CONVEYOR_DRAIN_TIMEOUT_MS`, 300000) and `Conveyor.resumeWorker(id)`.
+A stale or left worker can't be drained, resumed or heartbeat: it must register again.
+
+Stale workers (schema version 23, both backends). A registered worker that sends no heartbeat
+for `workerTimeoutMs` (new setting `CONVEYOR_WORKER_TIMEOUT_MS`, default 30000, longer than
+`heartbeatMs`) is marked stale by a maintenance sweep that runs every `reaperIntervalMs`, and its
+running jobs are taken back at once instead of when their leases expire
+(`TenantStore.releaseStaleWorkers`, new; `Maintenance.sweepStaleWorkers`). Each batch is one
+atomic statement on PostgreSQL (two conditional updates in one write transaction on SQLite),
+bounded, and reads nothing before writing it. The claim's attempt stays used: a job with attempts
+left is waiting again at once (it keeps `workerId`, the worker it was taken from, until claimed);
+one without goes dead, settling its dependents. Each taken job gets one event (`job.released` with
+`reason: "worker_stale"` in its data, or `job.dead`), one history entry (`stale_released`) and one
+audit entry (new action `job.stale_release`, by the system) in the same transaction. The stale
+worker's heartbeats, and its complete, fail, progress and release calls with the old lease, change
+nothing; it must register again. Migration 23 adds two partial indexes (see docs/upgrading.md).
+
+Worker registry and label routing, the storage core (schema version 22, both backends). New
+`TenantStore` methods: `registerWorker`, `heartbeatWorker`, `drainWorker`, `markStaleWorkers`,
+`getWorker`, `listWorkers` (new types `WorkerRecord`, `NewWorker`, `WorkerStatus`: `active`,
+`draining`, `stale`). A worker goes stale by one conditional UPDATE when its last heartbeat is more
+than the timeout old; a stale worker's heartbeats are refused until it registers again. Jobs can
+require labels (`Job.requiredLabels`, optional: absent for a job that requires none, so such jobs,
+their events and webhook bodies are unchanged); `claimNext` gives such a job only to a worker
+registered in the tenant with all of them, checked in the statement that picks the job. Nothing
+above the store uses this yet (enqueue options, `Worker`, HTTP API and CLI come next). Breaking for `TenantStore` implementations (new methods). The migration
+rebuilds SQLite's claim index (see docs/upgrading.md). `conveyor export` doesn't copy the
+registry: registrations are runtime state, and workers register again.
+
 Tenants (schema version 11, both backends): every job, dependency edge, queue setting, schedule,
 webhook, flow verdict and API token belongs to a tenant; existing rows are the `default` tenant's.
 The HTTP API and the CLI work per tenant (see below); a deployment that never creates a second

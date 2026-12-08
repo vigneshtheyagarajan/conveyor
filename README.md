@@ -7,12 +7,18 @@ TypeScript and backed by SQLite.
 - **Delayed jobs** and **retries** with fixed, linear or exponential backoff (with jitter).
 - **Dead jobs**: jobs that run out of attempts are kept for inspection and can be retried.
 - **Leases and heartbeats**: crashed workers' jobs are picked up again automatically.
+- **Worker registry and label routing** (opt-in): workers register with labels (e.g. `gpu`,
+  `region=eu`), and a job that requires labels runs only on an active registered worker that has
+  them all; jobs without labels run anywhere, as before. A worker that stops heartbeating is marked
+  stale and its running jobs go back at once; an operator can drain a worker (it finishes its jobs,
+  or hands them over at a deadline, and leaves). Waiting jobs no worker can run are listed as
+  unroutable. Per-tenant quotas `maxWorkers` and `maxLabelsPerJob`.
 - **Recurring jobs**: cron expressions with IANA timezones and an overlap policy.
 - **Unique jobs**: `uniqueKey` stops the same job being queued twice.
 - **Job dependencies and flows**: a job can wait for other jobs, and a whole graph of jobs can be submitted at once; failures and cancellations propagate by policy.
 - **Batches**: many jobs submitted as one unit, with per-state counts, one `batch.completed` / `batch.failed` / `batch.cancelled` event per finish, an optional callback job, whole-batch cancel and retry, and per-tenant quotas (see [Batches](#batches)).
 - **Queue controls**: pause and resume, concurrency limits and token-bucket rate limits that hold across all processes, job groups (a customer, a source) that take turns, each with its own concurrency and rate limit, and priority aging. Operators: **[docs/fairness.md](docs/fairness.md)** has the settings, the claim order, the metrics and what to check.
-- **Webhooks**: job lifecycle events, signed with HMAC-SHA256, with delivery history.
+- **Webhooks**: job, flow, batch and worker lifecycle events, signed with HMAC-SHA256, with delivery history.
 - **HTTP API** with scoped API tokens, including a worker protocol so workers can be written in any language.
 - **Prometheus metrics**, structured JSON logs, and a `conveyor` command-line tool.
 - No runtime dependencies. It uses Node's built-in `node:sqlite`.
@@ -91,6 +97,7 @@ Jobs can depend on other jobs; see [Dependencies and flows](#dependencies-and-fl
 | Job | `{queue, name, payload}` plus options. `name` selects the handler. |
 | Lease | Time-limited claim on a job by one worker, extended by heartbeats. |
 | Dependency | A job that must finish before another can run. The waiting job is `blocked`. |
+| Registered worker | A worker that told the server about itself (`POST /v1/workers`, or `conveyor worker --name/--label`): active, draining, stale (missed heartbeats: its jobs were taken back) or left. Only an active one claims; only one with all of a job's `requiredLabels` claims that job. Unregistered workers claim jobs that require no labels. See [Workers and label routing](docs/architecture.md#workers-and-label-routing). |
 | Reaper | Ends leases that expired (crashed or stalled worker). This counts as a failed attempt: the job is retried after its backoff, or goes to dead once it has no attempts left. Safe to run in any number of processes. |
 | Schedule | A cron expression that enqueues a job each time it fires. |
 
@@ -375,11 +382,15 @@ set:
 | `maxTokens` | tokens not revoked and not expired | a token is created (a rotation replaces one and isn't counted) |
 | `maxOpenBatches` | batches open or running | a batch is created (a batch that finishes at once, or is reopened by a retry, isn't refused) |
 | `maxJobsPerBatch` | jobs ever added to one batch (not its callback job, which is never refused) | a batch is created with jobs, or a job joins one |
+| `maxWorkers` | registered workers that are active or draining | a worker registers and would take a new slot (one already active or draining registering again is never refused) |
+| `maxLabelsPerJob` | labels a job requires (0-32) | a job is enqueued (singly, in bulk, in a flow) |
 
-The two batch quotas have a deployment default, used while a tenant sets none of its own (`null`
-there means "the default", not unlimited): `CONVEYOR_DEFAULT_MAX_OPEN_BATCHES` (1000) and
-`CONVEYOR_DEFAULT_MAX_JOBS_PER_BATCH` (100000), `0` for unlimited. A tenant's own value overrides
-it (`conveyor tenants quota <id> --max-open-batches n`, or `default` to clear it).
+The batch and worker quotas (`maxOpenBatches`, `maxJobsPerBatch`, `maxWorkers`, `maxLabelsPerJob`) have a deployment default,
+used while a tenant sets none of its own (`null` there means "the default", not unlimited):
+`CONVEYOR_DEFAULT_MAX_OPEN_BATCHES` (1000), `CONVEYOR_DEFAULT_MAX_JOBS_PER_BATCH` (100000),
+`CONVEYOR_MAX_WORKERS` (0: unlimited) and `CONVEYOR_MAX_LABELS_PER_JOB` (32); `0` is unlimited for
+the batch ones. A tenant's own value overrides it (`conveyor tenants quota <id> --max-open-batches n`,
+`--max-workers n`, ..., or `default` to clear it).
 
 A write that would go past a quota is refused with `429`, nothing of it stored:
 `{"error": {"code": "quota_exceeded", "message": "...", "quota": "maxUnfinishedJobs", "limit": 100}}`.
@@ -387,13 +398,16 @@ The check is made in the same transaction as the write, after it, so two writes 
 both take the last slot. A schedule whose run would go past a job quota skips that run (and logs
 it) and fires again at its next slot. `GET /v1/usage` returns the caller's tenant's quotas and its
 counts against them (`unfinishedJobs`, `schedules`, `webhooks`, `tokens`, `enqueuesLastMinute`,
-`openBatches`, `largestOpenBatch`), with `limits`: the quotas that apply (the batch quotas'
-defaults filled in); `GET /v1/tenants/:id/usage` the same for any tenant, for system tokens.
+`openBatches`, `largestOpenBatch`, `workers`), with `limits`: the quotas that apply (the defaulted
+quotas' defaults filled in), and the retention applied to its rows (`retention.workerRetentionMs`);
+`GET /v1/tenants/:id/usage` the same for any tenant, for system tokens.
 
 **Audit log.** Token create, rotate and revoke; tenant create, suspend, resume and quota changes;
 webhook create, secret rotation and delete; schedule create, update and delete; queue pause,
 resume and settings changes; batch create, close, cancel and retry (a job joining a batch isn't
-an entry of its own) are recorded with who made them (the token's id, never its secret,
+an entry of its own); worker register, drain and resume (and, by the system, each running job
+taken from a stale worker, `job.stale_release`, or handed over at a drain deadline,
+`job.drain_handover`) are recorded with who made them (the token's id, never its secret,
 or `cli`), the tenant, the action, the target's id, the time and the request's `x-request-id`. Each
 entry is written in the same transaction as its change, so a change that fails or doesn't happen
 leaves none. No secrets, signatures or payloads are logged. `GET /v1/audit` lists the log newest
@@ -402,8 +416,8 @@ every tenant's (or one's, with `?tenant=`). Entries are kept for `CONVEYOR_AUDIT
 (90 days by default; `0` keeps them).
 `/metrics` is per tenant: a token reads its own tenant's job, flow and webhook metrics (the log-wide gauges and process counters only the server's own tenant, `default`, sees). Event streams, webhooks and event consumers are per tenant too: they receive their tenant's events only, and the positions of a tenant's events have gaps where other tenants' events are.
 
-**Cursors** (`nextCursor` of `GET /v1/jobs`, `/v1/jobs/:id/dependencies` and
-`/v1/jobs/:id/dependents`) are opaque and signed. They are bound to the tenant, the list and its
+**Cursors** (`nextCursor` of `GET /v1/jobs`, `/v1/jobs/:id/dependencies`,
+`/v1/jobs/:id/dependents`, `/v1/workers` and `/v1/unroutable-jobs`) are opaque and signed. They are bound to the tenant, the list and its
 filters. One used by another tenant, on another list, with other filters, edited, or a raw job id,
 gets `400`; `limit` may change between pages. Without `CONVEYOR_CURSOR_SECRET` (32+ characters)
 each server process signs with its own key, so a cursor only works on the server that issued it
@@ -465,6 +479,12 @@ anything else is replaced by a generated id.
 | POST | `/v1/queues/:name/retry-dead` | jobs:write |
 | POST | `/v1/leases` | workers |
 | POST | `/v1/jobs/:id/heartbeat` · `/progress` · `/complete` · `/fail` · `/release` | workers |
+| POST | `/v1/workers` (`{"id", "queues", "labels", "name", "version", "host", "concurrency"}`: register) | workers |
+| POST | `/v1/workers/:id/heartbeat` (200 with `state`: `draining` means finish up; 404/409: register again) | workers |
+| GET | `/v1/workers?state=&label=&cursor=&limit=` | jobs:read |
+| GET | `/v1/workers/:id` (with the jobs it is running) | jobs:read |
+| POST | `/v1/workers/:id/drain` (`{"timeoutMs"}` or `{"deadline"}`; default `CONVEYOR_DRAIN_TIMEOUT_MS`) · `/resume` | admin |
+| GET | `/v1/unroutable-jobs?cursor=&limit=` (waiting jobs whose `requiredLabels` no active worker has) | jobs:read |
 | GET/POST | `/v1/schedules` | jobs:read / admin |
 | GET/PATCH/DELETE | `/v1/schedules/:id` | jobs:read / admin |
 | POST | `/v1/schedules/:id/trigger` | jobs:write |
@@ -485,6 +505,18 @@ anything else is replaced by a generated id.
 | GET | `/v1/audit?tenant=&cursor=&limit=` | admin, or a system token (`tenant` for system tokens only) |
 
 Errors use one shape: `{"error": {"code": "validation_error", "message": "..."}}`.
+
+Workers and labels: `POST /v1/jobs` takes `requiredLabels` (at most 32 labels of up to 63
+characters: lower case letters, digits and `_ . : = -`, e.g. `gpu` or `region=eu`); such a job
+is claimed only by a worker registered with all of them, and its views show `requiredLabels`. A
+worker in any language registers with `POST /v1/workers`, heartbeats, and claims with
+`POST /v1/leases` passing the id it registered under (`workerId`); a draining, stale or left
+worker gets nothing (204). A worker that never registers claims as before. Worker events
+(`worker.registered`, `worker.draining`, `worker.resumed`, `worker.stale`, `worker.left`) and
+`job.released` are in the event stream (`/v1/events?worker=<id>` keeps those about one worker;
+repeat `worker` for several) and can be sent to webhooks, with the worker's id in the data.
+`GET /v1/workers?label=` looks at 1000 workers a call, so a page can be short (even empty) and
+still have a `nextCursor`; `GET /v1/unroutable-jobs` likewise (1000 labelled jobs a call).
 
 Limits: a claim (`POST /v1/leases`) names 1 to 100 valid queue names; a result is at most
 `CONVEYOR_MAX_RESULT_BYTES` of JSON (400 otherwise: the job stays leased, so the worker can fail
@@ -619,8 +651,13 @@ At most `CONVEYOR_METRICS_MAX_QUEUES` (100) queues get their own `queue` label; 
 queues seen after that are counted under `queue="other"`.
 
 Gauges are read from the database at scrape time: `conveyor_queue_jobs{queue,state}`,
-`conveyor_webhook_deliveries{status}`, `conveyor_event_log_*` and
-`conveyor_event_consumer_backlog*`. A few describe the serve process itself:
+`conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`,
+`conveyor_event_consumer_backlog*`, `conveyor_workers{state}` (registered workers by state) and
+`conveyor_unroutable_jobs` (waiting jobs no active worker can run, among the 1000 newest that
+require labels; stale and left counted up to 10000 each, so a scrape reads a bounded number of
+rows however many old workers a tenant has). `conveyor_worker_jobs_released_total{queue,reason}` counts the running jobs the
+worker sweep took from stale (`worker_stale`) or drained (`drain_deadline`) workers. No metric
+has a worker's id, name or labels as a label. A few describe the serve process itself:
 `conveyor_webhook_attempts_total{outcome}` (attempts it made), `conveyor_event_streams`,
 `conveyor_event_stream_bytes_total` and `conveyor_event_streams_closed_slow_total`.
 
@@ -643,11 +680,14 @@ trace.
 ## CLI
 
 ```
-conveyor migrate | serve | worker
+conveyor migrate | serve | worker [--name n] [--label l ...] [--worker-version v]
 conveyor enqueue <queue> <name> [--payload json] [--delay ms] [--priority n] [--unique key]
                  [--depends-on id,id] [--on-failure fail|ignore|continue] [--traceparent value]
                  [--group name]
                  [--batch id]
+                 [--label key=value ...]
+conveyor workers [--state s] [--label l] [--limit n] | worker-show <id>
+conveyor worker-drain <id> [--timeout ms] | worker-resume <id> | unroutable [--limit n]
 conveyor flow-submit <file.json | -> | flow <id> | flow-cancel <id>
 conveyor batch-create [--name n] [--metadata json] [--callback-queue q --callback-name n [--callback-data json]]
 conveyor batch-show <id> | batch-list [--state s] [--limit n]
@@ -663,10 +703,31 @@ conveyor token-rotate <id> [--grace 1h] [--expires-in 30d]
 conveyor tenants [list] | tenants create <id> [--name n] [quota options] | tenants suspend <id> | tenants resume <id>
 conveyor tenants quota <id> [--max-jobs n] [--max-schedules n] [--max-webhooks n] [--max-tokens n]
                  [--max-enqueue-rate n]     (a number, or unlimited) | tenants usage <id>
+                 [--max-workers n] [--max-labels-per-job n]   (a number, or default)
 conveyor audit [--tenant id] [--limit n] [--action name]
 conveyor tokens create <name> --scopes a,b [--tenant id] | tokens create <name> --system
 conveyor tokens [list] [--tenant id | --system] | tokens revoke <id> [--tenant id | --system]
 ```
+
+Workers and labels from the CLI (a label is 1-63 lower case letters, digits and `_ . : = -`):
+
+```bash
+# a worker that registers (its id is host:pid:random; --name is for people), offering two labels:
+# it runs jobs that require any of them, or none
+conveyor worker --handlers h.js --queues render --name gpu-1 --label gpu --label region=eu
+conveyor enqueue render frame --label gpu            # only a registered worker with gpu runs it
+conveyor workers --state active --label gpu          # who can run it, with their ids
+conveyor worker-show <id>                            # a worker and the jobs it is running
+conveyor worker-drain <id> --timeout 60000           # no new jobs; it exits when done (what still runs at 60 s is handed over)
+conveyor worker-resume <id>                          # changed your mind: back in service
+conveyor unroutable                                  # waiting jobs no active worker has the labels for
+conveyor tenants quota acme --max-workers 20 --max-labels-per-job 4
+```
+
+An unknown worker is `error: worker <id> not found`; one that has stopped heartbeating (stale) or
+has left can't be drained or resumed (`error: worker <id> has left and can't be resumed: it must
+register again`: restart it). An invalid label is refused with the rule, before anything is
+written (a `worker` with one doesn't start).
 
 `--tenant <id>` picks the tenant of any command that reads or changes a tenant's jobs, queues,
 schedules or tokens (default: `default`, so existing scripts keep working). A tenant that doesn't
@@ -685,6 +746,11 @@ Environment variables (see `.env.example`):
 | `CONVEYOR_LOG_LEVEL` | `info` |
 | `CONVEYOR_LEASE_MS` | `30000` |
 | `CONVEYOR_HEARTBEAT_MS` | `10000` |
+| `CONVEYOR_WORKER_TIMEOUT_MS` | `30000` |
+| `CONVEYOR_DRAIN_TIMEOUT_MS` | `300000` |
+| `CONVEYOR_MAX_WORKERS` | `0` (unlimited). A tenant's `maxWorkers` unless it has its own |
+| `CONVEYOR_MAX_LABELS_PER_JOB` | `32` (0-32). A tenant's `maxLabelsPerJob` unless it has its own |
+| `CONVEYOR_WORKER_RETENTION_MS` | 7 days (`0`: forever). A stale or left worker running nothing is removed this long after it went so |
 | `CONVEYOR_REAPER_INTERVAL_MS` | `5000` |
 | `CONVEYOR_SCHEDULER_INTERVAL_MS` | `1000` |
 | `CONVEYOR_WEBHOOK_TIMEOUT_MS` | `5000` |
@@ -764,9 +830,11 @@ only change to an existing database.
 
 **Upgrading from the last release (schema version 9)** adds tenants (every existing row goes to
 the `default` tenant, and existing tokens keep working as its tokens) and the event log (verdicts
-not yet delivered move into it; existing webhooks are delivered from it). See
+not yet delivered move into it; existing webhooks are delivered from it), then the worker registry
+and job labels (migrations 13-19: new `workers` table and indexes, `jobs.required_labels`, NULL for
+every existing job, and two tenant quota columns; nothing changes until a worker registers). See
 [docs/upgrading.md](docs/upgrading.md) for the procedure, and for which development databases must
-be recreated because migration 11 changed before release.
+be recreated because a migration changed before release.
 
 ### Stopping
 

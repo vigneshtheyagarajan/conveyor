@@ -59,13 +59,19 @@ describe.runIf(TEST_DATABASE_URL)("moving from SQLite to PostgreSQL with the CLI
 
   it("exports, imports and verifies; a second import into the same schema is refused", async () => {
     const dump = tmp.file("dump.jsonl");
-    const exp = await run(CLI, ["export", "--db", tmp.file("old.db"), "--out", dump], {});
+    // The old deployment kept stale and left workers forever; the new one has the default (7 days).
+    const exp = await run(CLI, ["export", "--db", tmp.file("old.db"), "--out", dump], { CONVEYOR_WORKER_RETENTION_MS: "0" });
     expect(exp.code).toBe(0);
     expect(exp.stderr).toContain("exported ");
     expect(exp.stderr).toContain("warning: 1 job was active (leased to a worker of the old database) when exported");
     const imp = await run(CLI, ["import", dump], pg);
     expect({ code: imp.code, stderr: imp.stderr.split("\n")[0] }).toEqual({ code: 0, stderr: expect.stringContaining("note: 1 job was active") });
     expect(imp.stdout).toContain("imported and verified");
+    // Workers don't travel, and the retention setting is the deployment's: both said.
+    expect(imp.stderr).toContain("note: workers are not imported (they are processes of the old database): start the workers against the new one and they register there\n");
+    expect(imp.stderr).toContain(
+      "note: the old deployment kept stale and left workers forever, this one for 604800000 ms: set CONVEYOR_WORKER_RETENTION_MS to keep the old setting",
+    );
     // Every table the export carries, tenants, system tokens and the audit log included.
     for (const table of TABLES.map((t) => t.name)) {
       expect(imp.stdout).toMatch(new RegExp(`${table}\\s+\\d+\\s+\\d+\\s+[0-9a-f]{16}… same\\s+ok`));

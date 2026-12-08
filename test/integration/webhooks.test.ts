@@ -159,7 +159,7 @@ for (const spec of specs) {
           event: "job.completed",
           position: completed!.position,
           createdAt: new Date(T).toISOString(),
-          data: { id: job.id, queue: "q", name: "send", state: "completed", attempts: 1, result: { ok: true }, lastError: null },
+          data: { id: job.id, queue: "q", name: "send", state: "completed", attempts: 1, result: { ok: true }, lastError: null, workerId: "w" },
         });
         expect(call.headers).toMatchObject({
           "content-type": "application/json",
@@ -237,8 +237,8 @@ for (const spec of specs) {
           .filter((c) => c.headers["conveyor-event"] === "job.completed")
           .map((c) => JSON.parse(c.body).data);
         expect(completedBodies).toEqual([
-          { id: plain.id, queue: "q", name: "send", state: "completed", attempts: 1, result: { ok: true }, lastError: null },
-          { id: lease.job.id, queue: "q", name: "row", state: "completed", attempts: 1, result: null, lastError: null, batchId: made.batch.id },
+          { id: plain.id, queue: "q", name: "send", state: "completed", attempts: 1, result: { ok: true }, lastError: null, workerId: "w" },
+          { id: lease.job.id, queue: "q", name: "row", state: "completed", attempts: 1, result: null, lastError: null, batchId: made.batch.id, workerId: "w" },
         ]);
         // The queue-filtered webhook got the jobs of q, and no batch event (a batch has no queue).
         const toQueue = calls.filter((c) => c.url === "https://example.test/by-queue").map((c) => JSON.parse(c.body).event as string);

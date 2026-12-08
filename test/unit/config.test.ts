@@ -16,6 +16,11 @@ describe("loadConfig", () => {
       logLevel: "info",
       leaseMs: 30_000,
       heartbeatMs: 10_000,
+      workerTimeoutMs: 30_000,
+      drainTimeoutMs: 300_000,
+      maxWorkers: 0,
+      maxLabelsPerJob: 32,
+      workerRetentionMs: 7 * 24 * 60 * 60 * 1000,
       reaperIntervalMs: 5_000,
       schedulerIntervalMs: 1_000,
       webhookTimeoutMs: 5_000,
@@ -68,6 +73,11 @@ describe("loadConfig", () => {
       CONVEYOR_LOG_LEVEL: "debug",
       CONVEYOR_LEASE_MS: "60000",
       CONVEYOR_HEARTBEAT_MS: "20000",
+      CONVEYOR_WORKER_TIMEOUT_MS: "45000",
+      CONVEYOR_DRAIN_TIMEOUT_MS: "90000",
+      CONVEYOR_MAX_WORKERS: "25",
+      CONVEYOR_MAX_LABELS_PER_JOB: "8",
+      CONVEYOR_WORKER_RETENTION_MS: "0",
       CONVEYOR_REAPER_INTERVAL_MS: "1000",
       CONVEYOR_SCHEDULER_INTERVAL_MS: "500",
       CONVEYOR_WEBHOOK_TIMEOUT_MS: "2500",
@@ -116,6 +126,11 @@ describe("loadConfig", () => {
       logLevel: "debug",
       leaseMs: 60_000,
       heartbeatMs: 20_000,
+      workerTimeoutMs: 45_000,
+      drainTimeoutMs: 90_000,
+      maxWorkers: 25,
+      maxLabelsPerJob: 8,
+      workerRetentionMs: 0,
       reaperIntervalMs: 1000,
       schedulerIntervalMs: 500,
       webhookTimeoutMs: 2500,
@@ -300,6 +315,47 @@ describe("loadConfig", () => {
   // Regression (was part of KB-6): an empty CONVEYOR_DB opened a throwaway temporary SQLite
   // database and an empty CONVEYOR_HOST made the API listen on every interface. A blank
   // `CONVEYOR_DB=` line in an .env file was enough.
+  it("the worker timeout: 30 seconds by default, CONVEYOR_WORKER_TIMEOUT_MS, a positive whole number, longer than the heartbeat", () => {
+    expect(loadConfig({}).workerTimeoutMs).toBe(30_000);
+    expect(loadConfig({ CONVEYOR_WORKER_TIMEOUT_MS: "12000" }).workerTimeoutMs).toBe(12_000);
+    expect(loadConfig({ CONVEYOR_WORKER_TIMEOUT_MS: "" }).workerTimeoutMs).toBe(30_000);
+    expect(loadConfig({}, { workerTimeoutMs: 90_000 }).workerTimeoutMs).toBe(90_000);
+    for (const bad of ["0", "-1", "1.5", "30s", String(2 ** 31)]) {
+      expect(() => loadConfig({ CONVEYOR_WORKER_TIMEOUT_MS: bad }), bad).toThrow(`CONVEYOR_WORKER_TIMEOUT_MS must be an integer from 1 to ${2 ** 31 - 1}, got ${bad}`);
+    }
+    expect(() => validateConfig({ ...DEFAULT_CONFIG, workerTimeoutMs: 0 })).toThrow("workerTimeoutMs must be an integer from 1 to");
+    // A worker heartbeating on time must never look stale in between.
+    expect(() => loadConfig({ CONVEYOR_HEARTBEAT_MS: "10000", CONVEYOR_WORKER_TIMEOUT_MS: "10000" })).toThrow("heartbeatMs must be smaller than workerTimeoutMs");
+    expect(loadConfig({ CONVEYOR_HEARTBEAT_MS: "10000", CONVEYOR_WORKER_TIMEOUT_MS: "10001" }).workerTimeoutMs).toBe(10_001);
+  });
+
+  it("the drain timeout: 5 minutes by default, CONVEYOR_DRAIN_TIMEOUT_MS, a positive whole number", () => {
+    expect(loadConfig({}).drainTimeoutMs).toBe(300_000);
+    expect(loadConfig({ CONVEYOR_DRAIN_TIMEOUT_MS: "60000" }).drainTimeoutMs).toBe(60_000);
+    expect(loadConfig({ CONVEYOR_DRAIN_TIMEOUT_MS: "" }).drainTimeoutMs).toBe(300_000);
+    expect(loadConfig({}, { drainTimeoutMs: 1 }).drainTimeoutMs).toBe(1);
+    for (const bad of ["0", "-5", "2.5", "5m", String(2 ** 31)]) {
+      expect(() => loadConfig({ CONVEYOR_DRAIN_TIMEOUT_MS: bad }), bad).toThrow(`CONVEYOR_DRAIN_TIMEOUT_MS must be an integer from 1 to ${2 ** 31 - 1}, got ${bad}`);
+    }
+    expect(() => validateConfig({ ...DEFAULT_CONFIG, drainTimeoutMs: 0 })).toThrow("drainTimeoutMs must be an integer from 1 to");
+  });
+
+  it("the worker quotas' deployment defaults: CONVEYOR_MAX_WORKERS (0, unlimited) and CONVEYOR_MAX_LABELS_PER_JOB (32, at most 32)", () => {
+    expect(loadConfig({})).toMatchObject({ maxWorkers: 0, maxLabelsPerJob: 32 });
+    expect(loadConfig({ CONVEYOR_MAX_WORKERS: "3", CONVEYOR_MAX_LABELS_PER_JOB: "0" })).toMatchObject({ maxWorkers: 3, maxLabelsPerJob: 0 });
+    expect(() => loadConfig({ CONVEYOR_MAX_LABELS_PER_JOB: "33" })).toThrow("CONVEYOR_MAX_LABELS_PER_JOB must be an integer from 0 to 32, got 33");
+    expect(() => loadConfig({ CONVEYOR_MAX_WORKERS: "-1" })).toThrow("CONVEYOR_MAX_WORKERS must be a non-negative integer, got -1");
+    expect(() => validateConfig({ ...DEFAULT_CONFIG, maxLabelsPerJob: 1.5 })).toThrow("maxLabelsPerJob must be an integer from 0 to 32");
+  });
+
+  it("the worker retention: 7 days by default, CONVEYOR_WORKER_RETENTION_MS, 0 keeps them forever", () => {
+    expect(loadConfig({}).workerRetentionMs).toBe(604_800_000);
+    expect(loadConfig({ CONVEYOR_WORKER_RETENTION_MS: "0" }).workerRetentionMs).toBe(0);
+    expect(loadConfig({ CONVEYOR_WORKER_RETENTION_MS: "3600000" }).workerRetentionMs).toBe(3_600_000);
+    expect(() => loadConfig({ CONVEYOR_WORKER_RETENTION_MS: "-1" })).toThrow("CONVEYOR_WORKER_RETENTION_MS must be a non-negative integer, got -1");
+    expect(() => validateConfig({ ...DEFAULT_CONFIG, workerRetentionMs: 1.5 })).toThrow("workerRetentionMs must be a non-negative integer");
+  });
+
   it("treats an empty CONVEYOR_DB as unset", () => {
     expect(loadConfig({ CONVEYOR_DB: "" }).dbPath).toBe("./conveyor.db");
   });
@@ -316,7 +372,7 @@ describe("loadConfig", () => {
 
 describe("quotaDefaults", () => {
   it("the deployment's batch quota defaults, 0 meaning unlimited (null)", () => {
-    expect(quotaDefaults(DEFAULT_CONFIG)).toEqual({ maxOpenBatches: 1000, maxJobsPerBatch: 100000 });
+    expect(quotaDefaults(DEFAULT_CONFIG)).toEqual({ maxOpenBatches: 1000, maxJobsPerBatch: 100000, maxWorkers: null, maxLabelsPerJob: 32 });
     expect(quotaDefaults({ defaultMaxOpenBatches: 0, defaultMaxJobsPerBatch: 0 })).toEqual({ maxOpenBatches: null, maxJobsPerBatch: null });
     expect(quotaDefaults({ defaultMaxOpenBatches: 3, defaultMaxJobsPerBatch: 0 })).toEqual({ maxOpenBatches: 3, maxJobsPerBatch: null });
   });

@@ -1,5 +1,5 @@
-// The rollback scripts of the retention and fairness migrations (scripts/rollback/21-to-20, 20-to-17 and 17-to-12.*.sql, docs/upgrading.md
-// "Rolling back"): a database at version 17, with fairness data in every new table and column, rolled
+// The rollback scripts of the worker registry, retention and fairness migrations (scripts/rollback/28-to-21, 21-to-20, 20-to-17 and 17-to-12.*.sql, docs/upgrading.md
+// "Rolling back"): a database at the latest version, with fairness, worker and label data in every new table and column, rolled
 // back has exactly the schema of a fresh version 12 database, keeps its jobs and queues, and migrates
 // forward to 17 again. On SQLite, PGlite and (with CONVEYOR_TEST_DATABASE_URL) a real server.
 import { readFileSync } from "node:fs";
@@ -21,10 +21,12 @@ import { TEST_DATABASE_URL } from "../store-specs.js";
 import { T } from "./store-contract.js";
 
 const SQLITE_SCRIPT =
+  readFileSync(new URL("../../scripts/rollback/28-to-21.sqlite.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/21-to-20.sqlite.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/20-to-17.sqlite.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/17-to-12.sqlite.sql", import.meta.url), "utf8");
 const PG_SCRIPT =
+  readFileSync(new URL("../../scripts/rollback/28-to-21.postgres.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/21-to-20.postgres.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/20-to-17.postgres.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/17-to-12.postgres.sql", import.meta.url), "utf8");
@@ -49,6 +51,9 @@ async function useEverything(store: Store): Promise<void> {
   await conveyor.enqueueBulk(["a", "a", "b", undefined].map((group) => ({ queue: "emails", name: "send", ...(group ? { group } : {}) })));
   const broker = new Broker(conveyor);
   for (let i = 0; i < 3; i++) await broker.claim(["emails"], "w");
+  // The worker registry: a registered worker with labels, and a job that requires one.
+  await conveyor.registerWorker({ id: "gpu-1", labels: ["gpu"], queues: ["emails"], name: "gpu", concurrency: 2 });
+  await conveyor.enqueue({ queue: "emails", name: "render", requiredLabels: ["gpu"] });
 }
 
 /** What must survive a rollback: the jobs, and the queue settings version 12 has. */

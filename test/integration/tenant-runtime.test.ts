@@ -82,6 +82,17 @@ describe("events", () => {
     await b.cancel(off.jobs[0]!.id);
     await b.closeBatch(off.batch.id); // batch.cancelled
     await b.retryBatch(off.batch.id); // batch.retried
+    // The worker registry: registered, draining, resumed, left (drained again, heard of it, running nothing), stale.
+    await b.registerWorker({ id: "wb", labels: [], queues: ["q"] });
+    await b.drainWorker("wb");
+    await b.resumeWorker("wb");
+    await b.drainWorker("wb");
+    clock.advance(1);
+    await b.heartbeatWorker("wb");
+    await new Maintenance(b).sweepWorkers();
+    await b.registerWorker({ id: "wb2", labels: [], queues: ["q"] });
+    clock.advance(b.config.workerTimeoutMs + 1);
+    await new Maintenance(b).sweepWorkers();
 
     expect([...seen.keys()].sort()).toEqual([...ALL_EVENTS].sort());
     for (const [event, calls] of seen) for (const args of calls) expect(eventTenant(event, args as never), event).toBe(B);

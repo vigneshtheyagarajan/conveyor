@@ -1,12 +1,99 @@
 import { dependencySummary, isVisibleToDependent } from "../../core/dependencies.js";
 import { ValidationError } from "../../core/errors.js";
 import type { Json } from "../../util/json.js";
-import { asObject, bool, claimQueues, int, str } from "../../util/validate.js";
-import { tenantOf, type Router } from "../router.js";
-import { jobView } from "../serialize.js";
+import { WORKER_STATES, type WorkerStatus } from "../../core/types.js";
+import { asObject, bool, claimQueues, int, MAX_WORKER_ID, str, strArray } from "../../util/validate.js";
+import { actorOf, tenantOf, type Router } from "../router.js";
+import { jobView, workerView } from "../serialize.js";
+import { limitParam } from "./jobs.js";
 
-// Lease protocol over HTTP so workers written in any language can process jobs
+// Lease protocol over HTTP so workers written in any language can process jobs, and the worker
+// registry: a worker registers (POST /v1/workers), heartbeats (learning from the answer whether it
+// is draining), and claims with the id it registered under (POST /v1/leases: a draining, stale or
+// left worker gets nothing). An operator lists, inspects, drains and resumes workers, and lists
+// the jobs no active worker can run.
 export function registerWorkerRoutes(router: Router): void {
+  router.post(
+    "/v1/workers",
+    async (ctx) => {
+      const o = asObject(ctx.body);
+      if (o.queues === undefined || o.queues === null) throw new ValidationError("queues is required");
+      const worker = await tenantOf(ctx).conveyor.registerWorker({
+        id: str(o, "id", { required: true, max: MAX_WORKER_ID })!,
+        labels: strArray(o, "labels") ?? [],
+        queues: claimQueues(o.queues),
+        name: str(o, "name") ?? null,
+        version: str(o, "version") ?? null,
+        host: str(o, "host") ?? null,
+        concurrency: int(o, "concurrency", { min: 1, max: 10_000 }) ?? null,
+      }, actorOf(ctx));
+      return { status: 201, body: workerView(worker) };
+    },
+    "workers",
+  );
+
+  // 200 with the worker (state "draining": finish what you run, claim no more); 404 for a worker
+  // that isn't registered and 409 for one that is stale or has left: register again.
+  router.post("/v1/workers/:id/heartbeat", async (ctx) => ({ body: workerView(await tenantOf(ctx).conveyor.heartbeatWorker(ctx.params.id!)) }), "workers");
+
+  // A page of workers by id. With a label filter a page can have fewer items than asked for (even
+  // none) and still a nextCursor: each call examines a bounded number of workers (findWorkers).
+  router.get(
+    "/v1/workers",
+    async (ctx) => {
+      const { conveyor, cursors, id: tenant } = tenantOf(ctx);
+      const { query } = ctx;
+      const state = query.get("state") ?? undefined;
+      if (state !== undefined && !WORKER_STATES.includes(state as WorkerStatus)) throw new ValidationError(`unknown state ${state}; use one of ${WORKER_STATES.join(", ")}`);
+      const filter = { state: state as WorkerStatus | undefined, label: query.get("label") ?? undefined };
+      const list = { list: "workers", ...filter };
+      const page = await conveyor.listWorkers({ ...filter, cursor: cursors.take(query.get("cursor"), tenant, list), limit: limitParam(query) });
+      return { body: { items: page.items.map(workerView), nextCursor: cursors.next(tenant, list, page.nextCursor) } };
+    },
+    "jobs:read",
+  );
+
+  router.get(
+    "/v1/workers/:id",
+    async (ctx) => {
+      const { conveyor } = tenantOf(ctx);
+      const worker = await conveyor.getWorker(ctx.params.id!);
+      return { body: { ...workerView(worker), running: (await conveyor.workerJobs(worker.id)).map(jobView) } };
+    },
+    "jobs:read",
+  );
+
+  router.post(
+    "/v1/workers/:id/drain",
+    async (ctx) => {
+      const o = ctx.body === undefined || ctx.body === null ? {} : asObject(ctx.body);
+      const timeoutMs = int(o, "timeoutMs", { min: 0 });
+      const deadlineRaw = str(o, "deadline");
+      let deadline: number | undefined;
+      if (deadlineRaw !== undefined) {
+        deadline = Date.parse(deadlineRaw);
+        if (Number.isNaN(deadline)) throw new ValidationError("deadline must be an ISO-8601 timestamp");
+      }
+      return { body: workerView(await tenantOf(ctx).conveyor.drainWorker(ctx.params.id!, { timeoutMs, deadline }, actorOf(ctx))) };
+    },
+    "admin",
+  );
+
+  router.post("/v1/workers/:id/resume", async (ctx) => ({ body: workerView(await tenantOf(ctx).conveyor.resumeWorker(ctx.params.id!, actorOf(ctx))) }), "admin");
+
+  // Waiting jobs whose labels no active worker has. A page can have fewer items than asked for and
+  // still a nextCursor: each call examines a bounded number of labelled jobs.
+  router.get(
+    "/v1/unroutable-jobs",
+    async (ctx) => {
+      const { conveyor, cursors, id: tenant } = tenantOf(ctx);
+      const list = { list: "unroutable-jobs" };
+      const page = await conveyor.listUnroutableJobs({ cursor: cursors.take(ctx.query.get("cursor"), tenant, list), limit: limitParam(ctx.query) });
+      return { body: { items: page.items.map(jobView), nextCursor: cursors.next(tenant, list, page.nextCursor) } };
+    },
+    "jobs:read",
+  );
+
   router.post(
     "/v1/leases",
     async (ctx) => {

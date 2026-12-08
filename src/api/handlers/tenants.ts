@@ -1,6 +1,7 @@
 // Tenant administration (system tokens only: a tenant's token gets 403 here, and a system token
 // gets 403 on every tenant route), a tenant's usage against its quotas, and the audit log.
 // System tokens themselves are created by the CLI only.
+import type { ConveyorConfig } from "../../core/config.js";
 import { NotFoundError, ValidationError } from "../../core/errors.js";
 import { DEFAULTED_QUOTAS, effectiveQuotas, isTenantId, QUOTA_NAMES, tenantId, type DefaultedQuota, type QuotaDefaults, type Tenant, type TenantId, type TenantQuotas, type TenantStatus } from "../../core/tenant.js";
 import type { AuditInput, Scope } from "../../core/types.js";
@@ -37,14 +38,21 @@ function parseQuotas(raw: unknown): Partial<TenantQuotas> {
 }
 
 /**
- * A tenant's usage: its own quotas (null: unlimited, or for the batch quotas the deployment's
- * default), the limits that apply (its own, or the default), and its counts against them.
+ * A tenant's usage: its own quotas (null: unlimited, or for the defaulted quotas the deployment's
+ * default), the limits that apply (its own, or the default), its counts against them, and the
+ * retention the deployment applies to its rows (workerRetentionMs: how long a stale or left worker
+ * is kept; 0: forever).
  */
-function usageView(tenant: Tenant, usage: Awaited<ReturnType<SystemStore["tenantUsage"]>>, defaults: QuotaDefaults) {
-  return { tenantId: tenant.id, quotas: tenant.quotas, limits: effectiveQuotas(tenant.quotas, defaults), usage };
+function usageView(
+  tenant: Tenant,
+  usage: Awaited<ReturnType<SystemStore["tenantUsage"]>>,
+  config: Pick<ConveyorConfig, "workerRetentionMs">,
+  defaults: QuotaDefaults,
+) {
+  return { tenantId: tenant.id, quotas: tenant.quotas, limits: effectiveQuotas(tenant.quotas, defaults), usage, retention: { workerRetentionMs: config.workerRetentionMs } };
 }
 
-export function registerTenantRoutes(router: Router, system: SystemStore, clock: Clock, cursors: CursorCodec, defaults: QuotaDefaults = {}): void {
+export function registerTenantRoutes(router: Router, system: SystemStore, clock: Clock, cursors: CursorCodec, config: Pick<ConveyorConfig, "workerRetentionMs">, defaults: QuotaDefaults = {}): void {
   const get = async (id: TenantId) => {
     const t = await system.getTenant(id);
     if (!t) throw new NotFoundError(`tenant ${id} not found`);
@@ -114,7 +122,7 @@ export function registerTenantRoutes(router: Router, system: SystemStore, clock:
     "/v1/tenants/:id/usage",
     async ({ params }) => {
       const tenant = await get(pathTenant(params.id));
-      return { body: usageView(tenant, await system.tenantUsage(tenant.id, clock.now()), defaults) };
+      return { body: usageView(tenant, await system.tenantUsage(tenant.id, clock.now()), config, defaults) };
     },
     "system",
   );
@@ -124,7 +132,7 @@ export function registerTenantRoutes(router: Router, system: SystemStore, clock:
     "/v1/usage",
     async (ctx) => {
       const { id, conveyor } = tenantOf(ctx);
-      return { body: usageView(await get(id), await conveyor.store.usage(clock.now()), defaults) };
+      return { body: usageView(await get(id), await conveyor.store.usage(clock.now()), config, defaults) };
     },
     "jobs:read",
   );

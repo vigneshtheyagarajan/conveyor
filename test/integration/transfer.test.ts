@@ -242,9 +242,18 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
     // The header's column list is what the rows are read by: a different one can't be imported.
     const header = JSON.parse(lines[0]!);
     const jobs = header.tables.find((tb: { name: string }) => tb.name === "jobs");
-    jobs.columns = [...jobs.columns].reverse();
+    const asExported: string[] = [...jobs.columns];
+    // The jobs columns as both backends have them: the first ones, and the last, added by migrations 11-13.
+    expect(asExported.slice(0, 2)).toEqual(["id", "queue"]);
+    expect(asExported.slice(-4)).toEqual(["traceparent", "group_key", "batch_id", "required_labels"]);
+    jobs.columns = [...asExported].reverse();
     const reordered = [JSON.stringify(header), ...lines.slice(1)].join("\n");
-    await expect(importPostgres(target, fromString(reordered))).rejects.toThrow(/^table jobs has columns id, queue, .* in the target but batch_id, group_key, traceparent, tenant_id, terminated_by, .* in the export$/);
+    const refused = await importPostgres(target, fromString(reordered)).then(
+      () => undefined,
+      (e: unknown) => e as Error,
+    );
+    // Both lists in full: the target's (which is the source's order) and the export's reversed one.
+    expect(refused?.message).toBe(`table jobs has columns ${asExported.join(", ")} in the target but ${[...asExported].reverse().join(", ")} in the export`);
     expect(onlySeeded(await tableCounts(target))).toBe(true);
     // --verify-only doesn't migrate: against a schema that doesn't exist, the versions differ.
     const empty = await open();

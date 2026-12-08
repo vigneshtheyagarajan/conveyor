@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import type { BatchEventName, BatchFinish, BatchRetried, FlowOutcome, Job, JobState } from "./types.js";
+import type { BatchEventName, BatchFinish, BatchRetried, FlowOutcome, Job, JobState, WorkerEventType, WorkerRecord } from "./types.js";
 import type { TenantId } from "./tenant.js";
 
 export interface ConveyorEvents {
@@ -16,7 +16,12 @@ export interface ConveyorEvents {
    */
   "job.unblocked": [job: Job, blockedMs: number];
   "job.reaped": [job: Job];
-  /** A running job was handed back without using an attempt (e.g. its worker shut down). */
+  /**
+   * A running job went back to waiting: handed back by its worker without using an attempt (e.g.
+   * it shut down), or taken from its worker by the maintenance sweep (the attempt counts; the
+   * logged event's data has the reason: "worker_stale", or "drain_deadline" for a worker that had
+   * not finished draining by its deadline).
+   */
   "job.released": [job: Job, workerId: string | null];
   /** A delayed job's run time came: it is waiting now. */
   "job.promoted": [job: Job];
@@ -40,9 +45,22 @@ export interface ConveyorEvents {
   "batch.cancelled": [finish: BatchFinish];
   /** A batch's dead and cancelled jobs were retried at once (retryBatch): it runs again. */
   "batch.retried": [retry: BatchRetried];
+  /** A worker registered (or registered again). */
+  "worker.registered": [worker: WorkerRecord];
+  /** An operator drained a worker: it takes no new work. */
+  "worker.draining": [worker: WorkerRecord];
+  /** A draining worker was put back in service. */
+  "worker.resumed": [worker: WorkerRecord];
+  /** A worker sent no heartbeat within workerTimeoutMs (its running jobs are taken back). */
+  "worker.stale": [worker: WorkerRecord];
+  /** A drained worker left: its jobs had finished, or its drain deadline had passed. */
+  "worker.left": [worker: WorkerRecord];
 }
 
 export type EventName = keyof ConveyorEvents;
+
+/** Why the maintenance sweep took a running job from its worker. */
+export type WorkerReleaseReason = "worker_stale" | "drain_deadline";
 
 /**
  * The tenant an event is about. Every event carries it: job events in their job, flow events in
@@ -132,15 +150,18 @@ export class EventBus {
 export type DomainEvent =
   | (JobEventBase & { type: "job.enqueued" | "job.completed" | "job.cancelled" | "job.reaped" | "job.promoted" })
   | (JobEventBase & { type: "job.claimed"; workerId: string; /** Priority aging: taken because it had aged (docs/fairness.md); absent otherwise. */ aged?: true })
-  | (JobEventBase & { type: "job.released"; workerId: string | null })
-  | (JobEventBase & { type: "job.failed" | "job.dead"; error: string })
+  | (JobEventBase & { type: "job.released"; workerId: string | null; reason?: WorkerReleaseReason })
+  | (JobEventBase & { type: "job.failed"; error: string })
+  /** `reason`: the job died because the worker sweep took it from its worker (out of attempts). */
+  | (JobEventBase & { type: "job.dead"; error: string; reason?: WorkerReleaseReason })
   | (JobEventBase & { type: "job.retrying"; error: string; delayMs: number })
   | (JobEventBase & { type: "job.unblocked"; blockedMs: number })
   | { type: "queue.paused" | "queue.resumed"; queue: string; tenantId: TenantId; at: number }
   | { type: "schedule.fired"; scheduleId: string; job: Job; at: number }
   | { type: "flow.completed" | "flow.failed"; outcome: FlowOutcome; at: number }
   | { type: BatchEventName; batch: BatchFinish; at: number }
-  | { type: "batch.retried"; retry: BatchRetried; at: number };
+  | { type: "batch.retried"; retry: BatchRetried; at: number }
+  | { type: WorkerEventType; worker: WorkerRecord; at: number };
 
 /** Job events (DomainEvent) with what each one adds to the job: see eventRow for their data. */
 export type JobDomainEvent = Extract<DomainEvent, { job: Job; from: unknown }>;
@@ -203,10 +224,19 @@ export function busArgs(event: DomainEvent): unknown[] {
       return [event.batch];
     case "batch.retried":
       return [event.retry];
+    case "worker.registered":
+    case "worker.draining":
+    case "worker.resumed":
+    case "worker.stale":
+    case "worker.left":
+      return [event.worker];
     default:
       return [event.job];
   }
 }
+
+/** The worker events, in their order of a worker's life. */
+export const WORKER_EVENTS = ["worker.registered", "worker.draining", "worker.resumed", "worker.stale", "worker.left"] as const satisfies readonly WorkerEventType[];
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
   return typeof (value as PromiseLike<unknown> | null)?.then === "function";
@@ -234,6 +264,11 @@ export const ALL_EVENTS: EventName[] = [
   "batch.failed",
   "batch.cancelled",
   "batch.retried",
+  "worker.registered",
+  "worker.draining",
+  "worker.resumed",
+  "worker.stale",
+  "worker.left",
 ];
 
 /** The tenant a domain event is about: its job's, its verdict's, or (queue events) its own. */
@@ -251,6 +286,12 @@ export function domainEventTenant(event: DomainEvent): TenantId {
       return event.batch.tenantId;
     case "batch.retried":
       return event.retry.tenantId;
+    case "worker.registered":
+    case "worker.draining":
+    case "worker.resumed":
+    case "worker.stale":
+    case "worker.left":
+      return event.worker.tenantId;
     default:
       return event.job.tenantId;
   }

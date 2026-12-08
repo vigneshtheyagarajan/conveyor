@@ -17,6 +17,18 @@
 // every table back and compares its row count and checksum with the export's (computed from the
 // source): any difference, or any failure on the way, rolls the whole import back.
 //
+// Workers and labels: a job's required labels (jobs.required_labels) and a tenant's worker quotas
+// (maxWorkers, maxLabelsPerJob) are columns of the tables exported, so they travel with them. The
+// worker registry (the workers table) does not: its rows are live processes of the source, which
+// can't reach the target, so an imported tenant has no workers until they register with the new
+// database (its labelled waiting jobs are listed as unroutable until then). The worker retention
+// (config.workerRetentionMs) is a setting of the deployment, not data: the header records the
+// exporting process's, and the import reports it, for the target's configuration.
+// The import refuses (importing nothing) a job whose labels break the rules (LABEL_PATTERN, at most
+// MAX_LABELS, sorted, no duplicates, not empty), a tenant whose quotas are out of range, a job with
+// more labels than its tenant's maxLabelsPerJob (the file's, or the target's default), and a
+// target with workers registered (they would count against the imported tenants' maxWorkers).
+//
 // Checksums are of a canonical form of each row (values in column order; booleans as 1/0, since
 // SQLite stores them that way), in primary key order (byte order on both sides: SQLite's BINARY
 // collation, and "C" in PostgreSQL), so equal content gives equal checksums on both backends.
@@ -28,6 +40,8 @@ import { quoteIdent, type Queryable } from "./postgres/db.js";
 import type { PostgresStore } from "./postgres/postgres-store.js";
 import { SCHEMA_VERSION } from "./store.js";
 import { effectiveQuotas, NO_QUOTAS, type QuotaDefaults } from "../core/tenant.js";
+import { MAX_LABELS } from "../util/validate.js";
+import { checkQuotas, effectiveQuota, QUOTA_COLUMNS, requiredLabelsColumn, toQuotas } from "./shared.js";
 
 export const EXPORT_FORMAT = "conveyor-export";
 export const EXPORT_FORMAT_VERSION = 1;
@@ -86,6 +100,13 @@ export interface ExportHeader {
   source: "sqlite";
   exportedAt: number;
   tables: { name: string; columns: string[] }[];
+  /** The exporting deployment's settings that concern the data but aren't in it (absent: not known). */
+  settings?: ExportSettings;
+}
+
+export interface ExportSettings {
+  /** How long the registry keeps stale and left workers (config.workerRetentionMs; 0: forever). */
+  workerRetentionMs: number;
 }
 
 export interface TableSummary {
@@ -135,14 +156,22 @@ async function writeLine(out: Writable, value: unknown): Promise<void> {
  * snapshot even while other processes write. The connection must not be used for anything else
  * meanwhile (the CLI opens its own).
  */
-export async function exportSqlite(db: DatabaseSync, out: Writable, now = Date.now()): Promise<ExportFooter> {
+export async function exportSqlite(db: DatabaseSync, out: Writable, now = Date.now(), opts: { settings?: ExportSettings } = {}): Promise<ExportFooter> {
   db.exec("BEGIN");
   try {
     const schemaVersion = Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
     const tables = TABLES.map((t) => ({ name: t.name, columns: (db.prepare(`PRAGMA table_info(${t.name})`).all() as { name: string }[]).map((c) => c.name) }));
     const missing = tables.filter((t) => t.columns.length === 0).map((t) => t.name);
     if (missing.length > 0) throw new Error(`the SQLite database has no ${missing.join(", ")} table: is it a Conveyor database at schema version ${SCHEMA_VERSION}?`);
-    const header: ExportHeader = { format: EXPORT_FORMAT, formatVersion: EXPORT_FORMAT_VERSION, schemaVersion, source: "sqlite", exportedAt: now, tables };
+    const header: ExportHeader = {
+      format: EXPORT_FORMAT,
+      formatVersion: EXPORT_FORMAT_VERSION,
+      schemaVersion,
+      source: "sqlite",
+      exportedAt: now,
+      tables,
+      ...(opts.settings ? { settings: opts.settings } : {}),
+    };
     await writeLine(out, header);
     const footer: ExportFooter = { end: true, tables: {}, activeJobs: 0 };
     for (const spec of TABLES) {
@@ -182,6 +211,8 @@ export interface ImportReport {
   tables: TableCheck[];
   ok: boolean;
   activeJobs: number;
+  /** Waiting jobs that require labels: no worker has registered with the target yet, so none can claim them (they are unroutable until one does). */
+  labelledWaitingJobs: number;
 }
 
 /** An export that is consistent with itself but can't go into the target as it is (its batches); nothing was imported. */
@@ -225,6 +256,11 @@ function checkHeader(value: unknown): ExportHeader {
         (h.schemaVersion < SCHEMA_VERSION ? "migrate the SQLite database first (conveyor migrate --db ...) and export it again" : "use the release that made the export"),
     );
   }
+  const names = Array.isArray(h.tables) ? h.tables.map((t) => t?.name) : [];
+  const extra = names.filter((n) => !TABLES.some((t) => t.name === n));
+  if (extra.length > 0) throw new Error(`the export has tables this release doesn't import (${extra.join(", ")}): the file is damaged or edited`);
+  const missing = TABLES.filter((t) => !names.includes(t.name)).map((t) => t.name);
+  if (missing.length > 0) throw new Error(`the export's header has no ${missing.join(", ")} table: the file is damaged`);
   return h;
 }
 
@@ -330,10 +366,13 @@ export interface ImportOptions {
   /** Compare only: write nothing. */
   verifyOnly?: boolean;
   /**
-   * The importing deployment's defaults of the batch quotas (quotaDefaults(config)): a tenant that
-   * sets none of its own is held to these. None given: only the tenants' own quotas apply.
+   * The importing deployment's quota defaults (quotaDefaults(config): the batch quotas, maxWorkers,
+   * maxLabelsPerJob): a tenant that sets none of its own is held to these. None given: only the
+   * tenants' own quotas apply (and a job can have at most MAX_LABELS labels).
    */
   quotaDefaults?: QuotaDefaults;
+  /** The same as quotaDefaults. */
+  defaults?: QuotaDefaults;
 }
 
 export async function importPostgres(store: PostgresStore, input: Readable, opts: ImportOptions = {}): Promise<ImportReport> {
@@ -360,7 +399,17 @@ export async function importPostgres(store: PostgresStore, input: Readable, opts
     await checkColumns(tx, store.schema, header);
     if (!opts.verifyOnly) {
       // No other writer until this commits; and the target must be empty.
-      await tx.exec(`LOCK TABLE ${TABLES.map((t) => qualified(t.name)).join(", ")} IN SHARE ROW EXCLUSIVE MODE`);
+      // The worker registry too, though it isn't imported: a worker registered with the target
+      // would claim imported jobs before the import is checked, and count against the imported
+      // tenants' maxWorkers (which the file's workers, none, can't be over).
+      await tx.exec(`LOCK TABLE ${[...TABLES.map((t) => t.name), "workers"].map(qualified).join(", ")} IN SHARE ROW EXCLUSIVE MODE`);
+      const workers = (await tx.query<{ n: number }>(`SELECT count(*) AS n FROM ${qualified("workers")}`)).rows[0]!.n;
+      if (workers > 0) {
+        throw new Error(
+          `the target is not empty: ${store.schema}.workers has ${workers} rows (workers registered with it, which would count against the imported tenants' maxWorkers). ` +
+            "Stop them, and import only into an empty schema",
+        );
+      }
       for (const spec of TABLES) {
         const own = spec.seeded ? ` WHERE ${quoteIdent(spec.seeded.column)} <> ALL($1::text[])` : "";
         const n = (await tx.query<{ n: number }>(`SELECT count(*) AS n FROM ${qualified(spec.name)}${own}`, spec.seeded ? [spec.seeded.values] : [])).rows[0]!.n;
@@ -388,6 +437,55 @@ export async function importPostgres(store: PostgresStore, input: Readable, opts
     // export of an inconsistent database, or an edited file, is refused here.
     const tenants = new Set<string>();
     const tenantAt = new Map(header.tables.map((t) => [t.name, t.columns.indexOf(t.name === "tenants" ? "id" : "tenant_id")]));
+    // Each tenant's label limit (its maxLabelsPerJob, or the target's default), and each job's
+    // labels checked against it and against the rules (as a job is stored: requiredLabelsColumn).
+    const labelLimit = new Map<string, number>();
+    const quotaAt = Object.entries(QUOTA_COLUMNS).map(([name, column]) => [name, columnsOf.get("tenants")!.indexOf(column)] as const);
+    const jobColumns = columnsOf.get("jobs")!;
+    const jobIdAt = jobColumns.indexOf("id");
+    const jobStateAt = jobColumns.indexOf("state");
+    const labelsAt = jobColumns.indexOf("required_labels");
+    let labelledWaitingJobs = 0;
+    const checkTenant = (r: Value[], tenant: string) => {
+      const row = Object.fromEntries(quotaAt.filter(([, at]) => at >= 0).map(([name, at]) => [QUOTA_COLUMNS[name as keyof typeof QUOTA_COLUMNS], r[at]]));
+      const quotas = { ...NO_QUOTAS, ...toQuotas(row) };
+      try {
+        checkQuotas(quotas);
+      } catch (err) {
+        throw new Error(`tenant ${JSON.stringify(tenant)} in the export has a quota out of range (${(err as Error).message}); nothing was imported`);
+      }
+      labelLimit.set(tenant, effectiveQuota(quotas, "maxLabelsPerJob", opts.quotaDefaults ?? opts.defaults)!);
+    };
+    const checkJob = (r: Value[], tenant: string) => {
+      const stored = labelsAt >= 0 ? r[labelsAt] : null;
+      if (stored === null || stored === undefined) return;
+      const id = String(r[jobIdAt]);
+      let labels: unknown;
+      try {
+        labels = typeof stored === "string" ? JSON.parse(stored) : undefined;
+      } catch {
+        labels = undefined;
+      }
+      const bad = (why: string) => new Error(`job ${id} of tenant ${JSON.stringify(tenant)} in the export has required labels ${String(stored).slice(0, 200)}: ${why}; nothing was imported`);
+      if (!Array.isArray(labels)) throw bad("not a list of labels");
+      if (labels.length > MAX_LABELS) throw bad(`a job can require at most ${MAX_LABELS} labels`);
+      let column: string | null;
+      try {
+        column = requiredLabelsColumn({ id, requiredLabels: labels as string[] });
+      } catch (err) {
+        throw bad((err as Error).message.replace(`job ${id}: `, ""));
+      }
+      // Stored exactly as the store writes them (the claim compares these strings' elements).
+      if (column !== stored) throw bad("not in the form they are stored in (a JSON array, sorted, without duplicates)");
+      const limit = labelLimit.get(tenant) ?? MAX_LABELS;
+      if (labels.length > limit) {
+        throw new Error(
+          `job ${id} of tenant ${JSON.stringify(tenant)} in the export requires ${labels.length} labels, over the tenant's maxLabelsPerJob of ${limit} ` +
+            "(its own quota, or the target's default when it has none): raise the quota (or CONVEYOR_MAX_LABELS_PER_JOB) and import again; nothing was imported",
+        );
+      }
+      if (r[jobStateAt] === "waiting") labelledWaitingJobs++;
+    };
     for (let next = await it.next(); !next.done; next = await it.next()) {
       const line = next.value as { t?: string; r?: Value[]; end?: true };
       if (line.end) {
@@ -405,11 +503,15 @@ export async function importPostgres(store: PostgresStore, input: Readable, opts
       const at = tenantAt.get(spec.name) ?? -1;
       if (at >= 0) {
         const tenant = String(line.r[at]);
-        if (spec.name === "tenants") tenants.add(tenant);
+        if (spec.name === "tenants") {
+          tenants.add(tenant);
+          checkTenant(line.r, tenant);
+        }
         // (An event consumer of tenant '' is a system consumer: of no tenant.)
         else if (!tenants.has(tenant) && !(spec.name === "event_consumers" && tenant === "")) {
           throw new Error(`the export has a ${spec.name} row of tenant ${JSON.stringify(tenant)}, which is not among its tenants: the file is inconsistent; nothing was imported`);
         }
+        if (spec.name === "jobs") checkJob(line.r, tenant);
       }
       fileHashers.get(spec.name)!.add(line.r);
       batch.push(line.r);
@@ -437,9 +539,9 @@ export async function importPostgres(store: PostgresStore, input: Readable, opts
       const same = (a: TableSummary, b: TableSummary) => a.rows === b.rows && a.checksum === b.checksum;
       tables.push({ table: spec.name, source, file, target, ok: same(source, file) && same(source, target) });
     }
-    const report: ImportReport = { header, tables, ok: tables.every((t) => t.ok), activeJobs: footer.activeJobs };
+    const report: ImportReport = { header, tables, ok: tables.every((t) => t.ok), activeJobs: footer.activeJobs, labelledWaitingJobs };
     if (!report.ok) throw new ImportMismatch(report);
-    await checkBatches(tx, qualified, opts.quotaDefaults ?? {});
+    await checkBatches(tx, qualified, opts.quotaDefaults ?? opts.defaults ?? {});
     return report;
   };
   return opts.verifyOnly ? run(store.db) : store.db.transaction(run);

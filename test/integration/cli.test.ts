@@ -2,7 +2,8 @@
 // (serve, worker) are tested end to end in cli-e2e.test.ts.
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { main } from "../../src/cli/index.js";
+import { main, workerNotes } from "../../src/cli/index.js";
+import type { ImportReport } from "../../src/storage/transfer.js";
 import { MIGRATIONS } from "../../src/storage/migrations.js";
 import { SCHEMA_VERSION } from "../../src/storage/store.js";
 import type { Job } from "../../src/core/types.js";
@@ -601,7 +602,7 @@ describe("tenants and --tenant", () => {
     await cli("tenants", "create", "acme", "--max-jobs", "1");
     expect(await cli("tenants", "quota", "acme", "--max-schedules", "3", "--max-enqueue-rate", "100")).toMatchObject({
       code: 0,
-      stdout: "tenant acme quotas: max jobs 1, max schedules 3, max webhooks unlimited, max tokens unlimited, max enqueue rate 100/min\n",
+      stdout: "tenant acme quotas: max jobs 1, max schedules 3, max webhooks unlimited, max tokens unlimited, max enqueue rate 100/min, max workers default, max labels per job default\n",
     });
     expect((await cli("enqueue", "q", "x", "--tenant", "acme")).code).toBe(0);
     expect(await cli("enqueue", "q", "x", "--tenant", "acme")).toMatchObject({ code: 1, stderr: "error: quota maxUnfinishedJobs (1) reached\n" });
@@ -725,6 +726,174 @@ function makeCliJob(id: string, state: "completed" | "dead"): Job {
     flowId: null, flowKey: null, terminatedBy: null, traceparent: null, batchId: null,
   };
 }
+
+describe("workers and labels", () => {
+  const T0 = Date.UTC(2030, 0, 1);
+  const registerWorker = (id: string, labels: string[] = []) => withStore(async (s) => (await s.registerWorker({ id, labels, queues: ["q"], name: `${id} box` }, T0)).worker);
+
+  it("enqueue --label key=value sets the labels the job requires (repeatable); an invalid one is refused", async () => {
+    const res = await cli("enqueue", "q", "render", "--label", "gpu=true", "--label", "region=eu", "--json");
+    expect(res.code).toBe(0);
+    const job = JSON.parse(res.stdout) as Job;
+    expect(job.requiredLabels).toEqual(["gpu=true", "region=eu"]);
+    const bad = await cli("enqueue", "q", "render", "--label", "GPU=yes");
+    expect(bad.code).toBe(1);
+    expect(bad.stderr).toMatch(/invalid label "GPU=yes" in requiredLabels/);
+    expect(await jobs()).toHaveLength(1);
+  });
+
+  it("workers lists the registered workers, with --state and --label filters", async () => {
+    await registerWorker("w-a", ["gpu=true"]);
+    await registerWorker("w-b");
+    const res = await cli("workers");
+    expect(res.code).toBe(0);
+    expect(res.stdout).toMatch(/^ID\s+STATE\s+NAME\s+LABELS\s+QUEUES\s+LASTHEARTBEATAT\s+DRAINDEADLINE\n/);
+    expect(res.stdout).toContain("w-a  active  w-a box");
+    expect(res.stdout).toContain("w-b  active  w-b box");
+    const labelled = JSON.parse((await cli("workers", "--label", "gpu=true", "--json")).stdout);
+    expect(labelled.items.map((w: { id: string }) => w.id)).toEqual(["w-a"]);
+    expect((await cli("workers", "--state", "draining")).stdout.trim()).toBe("(none)");
+    expect((await cli("workers", "--state", "asleep")).stderr).toContain("state must be one of active, draining, stale, left");
+  });
+
+  it("worker-show prints a worker and the jobs it is running", async () => {
+    await registerWorker("w-a");
+    await cli("enqueue", "q", "x");
+    const claimed = await withStore(async (s) => (await s.claimNext({ queues: ["q"], workerId: "w-a", leaseToken: "t", leaseExpiresAt: Date.now() + 60_000, now: Date.now() }))!.job);
+    const res = await cli("worker-show", "w-a");
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain('"id": "w-a"');
+    expect(res.stdout).toContain('"state": "active"');
+    expect(res.stdout).toContain(claimed.id);
+    expect(JSON.parse((await cli("worker-show", "w-a", "--json")).stdout)).toMatchObject({ worker: { id: "w-a" }, running: [{ id: claimed.id }] });
+    const missing = await cli("worker-show", "nobody");
+    expect(missing.code).toBe(1);
+    expect(missing.stderr).toContain("worker nobody not found");
+  });
+
+  it("worker-drain drains a worker (deadline from --timeout, or CONVEYOR_DRAIN_TIMEOUT_MS)", async () => {
+    await registerWorker("w-a");
+    await registerWorker("w-b");
+    const res = await cli("worker-drain", "w-a", "--timeout", "5000");
+    expect(res.code).toBe(0);
+    expect(res.stdout).toMatch(/^draining; jobs still running at \d{4}-\d\d-\d\dT.* are handed over\n$/);
+    vi.stubEnv("CONVEYOR_DRAIN_TIMEOUT_MS", "120000");
+    const json = JSON.parse((await cli("worker-drain", "w-b", "--json")).stdout);
+    expect(json.drainDeadline - json.stateChangedAt).toBe(120_000);
+    expect(await withStore((s) => s.listWorkers())).toMatchObject([{ id: "w-a", state: "draining" }, { id: "w-b", state: "draining" }]);
+    expect((await cli("worker-drain", "nobody")).stderr).toContain("worker nobody not found");
+  });
+
+  it("worker-resume puts a draining worker back in service; a left one must register again", async () => {
+    await registerWorker("w-a");
+    await cli("worker-drain", "w-a");
+    const res = await cli("worker-resume", "w-a");
+    expect(res).toMatchObject({ code: 0, stdout: "resumed\n" });
+    expect((await withStore((s) => s.getWorker("w-a")))?.state).toBe("active");
+    await withStore(async (s) => {
+      await s.drainWorker("w-a", T0 + 1, { deadline: T0 + 2 });
+      await s.sweepWorkers({ now: T0 + 3, timeoutMs: 60_000, limit: 10 });
+    });
+    const refused = await cli("worker-resume", "w-a");
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("worker w-a has left and can't be resumed: it must register again");
+  });
+
+  it("plain errors: an unknown worker, one that has left, a bad label (a worker with one doesn't start)", async () => {
+    for (const cmd of ["worker-show", "worker-drain", "worker-resume"]) {
+      expect(await cli(cmd, "nobody")).toEqual({ code: 1, stdout: "", stderr: "error: worker nobody not found\n" });
+    }
+    await registerWorker("w-a");
+    await withStore(async (s) => {
+      await s.drainWorker("w-a", T0 + 1, { deadline: T0 + 2 });
+      await s.sweepWorkers({ now: T0 + 3, timeoutMs: 60_000, limit: 10 });
+    });
+    expect(await cli("worker-drain", "w-a")).toEqual({ code: 1, stdout: "", stderr: "error: worker w-a has left and can't be drained: it must register again\n" });
+    const rule = "use 1-63 lower case letters, digits and _ . : = - (starting with a letter or digit)";
+    expect(await cli("workers", "--label", "GPU")).toEqual({ code: 1, stdout: "", stderr: `error: invalid label "GPU": ${rule}\n` });
+    expect((await cli("workers", "--label", "gpu", "--label", "arm")).stderr).toBe("error: workers takes one --label\nrun `conveyor --help` for usage\n");
+    expect((await cli("enqueue", "q", "x", "--label", "gpu", "--label", "bad label")).stderr).toBe(`error: invalid label "bad label" in requiredLabels: ${rule}\n`);
+    const handlers = fileURLToPath(new URL("../fixtures/cli-handlers.mjs", import.meta.url));
+    const running = cli("worker", "--handlers", handlers, "--queues", "q", "--label", "Region=EU");
+    const settled = await Promise.race([running, new Promise((r) => setTimeout(() => r("still running"), 2000))]);
+    if (settled === "still running") {
+      process.emit("SIGINT");
+      await running;
+    }
+    expect(settled).toEqual({ code: 1, stdout: "", stderr: `error: invalid label "Region=EU" in labels: ${rule}\n` });
+    expect((await withStore((s) => s.listWorkers())).map((w) => w.id)).toEqual(["w-a"]);
+  });
+
+  it("workers --label and unroutable gather a full page across the bounded scans (over a thousand workers without the label)", async () => {
+    await withStore(async (_s, root) => {
+      root.db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2500)
+        INSERT INTO workers (id, labels, queues, state, registered_at, last_heartbeat_at, state_changed_at, tenant_id)
+        SELECT 'old-' || substr('0000' || i, -4), '[]', '["q"]', 'left', 0, 0, 0, 'default' FROM n`);
+    });
+    await registerWorker("w-gpu-1", ["gpu"]);
+    await registerWorker("w-gpu-2", ["gpu"]);
+    const res = JSON.parse((await cli("workers", "--label", "gpu", "--json")).stdout);
+    expect(res).toEqual({ items: [expect.objectContaining({ id: "w-gpu-1" }), expect.objectContaining({ id: "w-gpu-2" })], nextCursor: null });
+    expect(JSON.parse((await cli("workers", "--label", "gpu", "--limit", "1", "--json")).stdout).items.map((w: { id: string }) => w.id)).toEqual(["w-gpu-1"]);
+  });
+
+  it("import's notes about workers: none imported, labelled waiting jobs unroutable until workers register, a retention that differs", () => {
+    const report = (labelledWaitingJobs: number, workerRetentionMs?: number) =>
+      ({ header: workerRetentionMs === undefined ? {} : { settings: { workerRetentionMs } }, labelledWaitingJobs }) as unknown as ImportReport;
+    const none = "workers are not imported (they are processes of the old database): start the workers against the new one and they register there";
+    expect(workerNotes(report(0), 1_000)).toEqual([none]);
+    expect(workerNotes(report(1, 1_000), 1_000)).toEqual([`${none}. Until a worker with their labels registers, 1 waiting job requires labels no worker offers (conveyor unroutable lists them)`]);
+    expect(workerNotes(report(3, 0), 5_000)).toEqual([
+      `${none}. Until a worker with their labels registers, 3 waiting jobs require labels no worker offers (conveyor unroutable lists them)`,
+      "the old deployment kept stale and left workers forever, this one for 5000 ms: set CONVEYOR_WORKER_RETENTION_MS to keep the old setting",
+    ]);
+  });
+
+  it("unroutable lists waiting jobs whose labels no active worker has", async () => {
+    await registerWorker("w-gpu", ["gpu"]);
+    await cli("enqueue", "q", "ok", "--label", "gpu");
+    await cli("enqueue", "q", "stuck", "--label", "arm");
+    const res = await cli("unroutable");
+    expect(res.code).toBe(0);
+    expect(res.stdout).toMatch(/^ID\s+QUEUE\s+NAME\s+REQUIREDLABELS\s+RUNAT\n/);
+    expect(res.stdout).toContain('stuck  ["arm"]');
+    expect(res.stdout).not.toContain(" ok ");
+    expect(JSON.parse((await cli("unroutable", "--json")).stdout).items.map((j: Job) => j.name)).toEqual(["stuck"]);
+  });
+});
+
+describe("worker quotas and audit", () => {
+  it("tenants quota --max-workers and --max-labels-per-job (a number, or default); over the limit is a quota error; tenants usage shows the workers", async () => {
+    await cli("tenants", "create", "acme", "--max-workers", "1", "--max-labels-per-job", "1");
+    await withStore(async (_s, root) => void (await root.forTenant(tenantId("acme")).registerWorker({ id: "w1", labels: [], queues: ["q"] }, Date.now())));
+    const over = await cli("enqueue", "q", "x", "--tenant", "acme", "--label", "a", "--label", "b");
+    expect(over.code).toBe(1);
+    expect(over.stderr).toBe("error: quota maxLabelsPerJob (1) reached\n");
+    expect((await cli("enqueue", "q", "x", "--tenant", "acme", "--label", "a")).code).toBe(0);
+    const usage = await cli("tenants", "usage", "acme");
+    expect(usage.stdout).toMatch(/workers \(active or draining\)\s+1\s+1\n/);
+    expect(usage.stdout).toContain("stale and left workers are kept 604800000 ms (CONVEYOR_WORKER_RETENTION_MS)\n");
+    const set = await cli("tenants", "quota", "acme", "--max-workers", "default", "--max-labels-per-job", "4");
+    expect(set.stdout).toContain("max workers default, max labels per job 4");
+    expect((await cli("tenants", "usage", "acme")).stdout).toMatch(/workers \(active or draining\)\s+1\s+unlimited \(default\)\n/);
+    const refused = await cli("tenants", "quota", "acme", "--max-workers", "unlimited");
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("--max-workers takes a number, or default (the deployment's CONVEYOR_MAX_WORKERS)");
+    expect((await cli("tenants", "quota", "acme", "--max-labels-per-job", "33")).stderr).toContain("maxLabelsPerJob must be at most 32");
+    expect(JSON.parse((await cli("tenants", "usage", "acme", "--json")).stdout)).toMatchObject({ quotas: { maxWorkers: null, maxLabelsPerJob: 4 }, usage: { workers: 1 } });
+  });
+
+  it("worker-drain and worker-resume are audited as the CLI", async () => {
+    await withStore(async (s) => void (await s.registerWorker({ id: "w1", labels: [], queues: ["q"] }, Date.now())));
+    await cli("worker-drain", "w1");
+    await cli("worker-resume", "w1");
+    const entries = await withStore(async (s) => (await s.listAudit({ limit: 10 })).items.filter((e) => e.action.startsWith("worker.")));
+    expect(entries.map((e) => [e.action, e.targetId, e.actor])).toEqual([
+      ["worker.resume", "w1", { kind: "cli", tokenId: null }],
+      ["worker.drain", "w1", { kind: "cli", tokenId: null }],
+    ]);
+  });
+});
 
 describe("dependencies and flows", () => {
   const writeFlow = async (body: unknown, name = "flow.json") => {

@@ -1,4 +1,4 @@
-import type { ApiToken, AuditEntry, Batch, Flow, GroupStatus, Job, LinkedJob, Schedule, Webhook, WebhookDelivery } from "../core/types.js";
+import type { ApiToken, AuditEntry, Batch, Flow, GroupStatus, Job, LinkedJob, Schedule, Webhook, WebhookDelivery, WorkerRecord } from "../core/types.js";
 import type { Tenant } from "../core/tenant.js";
 
 const iso = (ms: number | null) => (ms == null ? null : new Date(ms).toISOString());
@@ -33,6 +33,26 @@ export function jobView(j: Job) {
     ...(j.group !== undefined ? { group: j.group } : {}),
     // Only for a job in a batch: every other job is shown as it always was.
     ...(j.batchId !== null ? { batchId: j.batchId } : {}),
+    // Only for a job that requires labels: a job without them looks as it always did.
+    ...(j.requiredLabels ? { requiredLabels: j.requiredLabels } : {}),
+  };
+}
+
+/** A worker of the registry (its tenant left out, as in every tenant route's view). */
+export function workerView(w: WorkerRecord) {
+  return {
+    id: w.id,
+    state: w.state,
+    labels: w.labels,
+    queues: w.queues,
+    name: w.name,
+    version: w.version,
+    host: w.host,
+    concurrency: w.concurrency,
+    registeredAt: iso(w.registeredAt),
+    lastHeartbeatAt: iso(w.lastHeartbeatAt),
+    stateChangedAt: iso(w.stateChangedAt),
+    drainDeadline: iso(w.drainDeadline),
   };
 }
 

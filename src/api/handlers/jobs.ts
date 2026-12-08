@@ -4,7 +4,7 @@ import type { DependencyInput, EnqueueRequest, JobState } from "../../core/types
 import { JOB_STATES } from "../../core/types.js";
 import { parseBackoff } from "../../util/backoff.js";
 import type { Json } from "../../util/json.js";
-import { asObject, int, str } from "../../util/validate.js";
+import { asObject, int, str, strArray } from "../../util/validate.js";
 import { tenantOf, type RequestContext, type Router } from "../router.js";
 import { jobView, linkedJobView } from "../serialize.js";
 
@@ -38,6 +38,8 @@ export function parseEnqueue(raw: unknown): EnqueueRequest {
     dependsOn: (o.dependsOn ?? undefined) as DependencyInput[] | undefined,
     // Joins that batch (POST /v1/jobs only; Conveyor refuses it anywhere else).
     ...(o.batchId !== undefined ? { batchId: str(o, "batchId", { required: true, max: 256 })! } : {}),
+    // Checked by Conveyor: at most MAX_LABELS labels, each a valid label (LABEL_PATTERN).
+    requiredLabels: strArray(o, "requiredLabels"),
   };
 }
 

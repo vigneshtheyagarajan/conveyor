@@ -32,7 +32,7 @@ import type { TenantId } from "../core/tenant.js";
 import type { Job } from "../core/types.js";
 import { eventBatchId, eventMatches, isFlowEvent, loadFlows, type EventFilter } from "../events/filter.js";
 import type { StoredEvent, TenantStore } from "../storage/store.js";
-import { NAME_PATTERN } from "../util/validate.js";
+import { checkRegistryWorkerId, NAME_PATTERN } from "../util/validate.js";
 import { tenantOf, type HandlerResult, type RequestContext } from "./router.js";
 
 export interface EventStreamsOptions {
@@ -342,7 +342,10 @@ export class EventStreams {
   }
 }
 
-/** `types` (comma list: "*", event types, or prefixes ending in "*"), `queue` (comma list) and `batch` (a batch id). */
+/**
+ * `types` (comma list: "*", event types, or prefixes ending in "*"), `queue` (comma list), `batch`
+ * (a batch id) and `worker` (repeated).
+ */
 function parseFilter(query: URLSearchParams): EventFilter {
   const list = (name: string) =>
     (query.get(name) ?? "")
@@ -360,8 +363,15 @@ function parseFilter(query: URLSearchParams): EventFilter {
   // One batch: its own events and its jobs'. (A batch id that doesn't exist, or another tenant's, matches nothing.)
   const batch = query.get("batch");
   if (batch !== null && (batch.trim() === "" || batch.length > 256)) throw new ValidationError("batch must be a batch id");
-  return { events: events.length > 0 ? events : ["*"], queues, ...(batch !== null ? { batchId: batch } : {}) };
+  // `worker`, repeated for several (a worker id may contain commas): only events about them.
+  const workers = query.getAll("worker");
+  if (workers.length > MAX_STREAM_WORKERS) throw new ValidationError(`a stream can name at most ${MAX_STREAM_WORKERS} workers`);
+  for (const w of workers) checkRegistryWorkerId(w);
+  return { events: events.length > 0 ? events : ["*"], queues, ...(batch !== null ? { batchId: batch } : {}), workers };
 }
+
+/** The most workers one stream can filter on. */
+const MAX_STREAM_WORKERS = 20;
 
 /** Last-Event-Id (sent by EventSource when it reconnects) wins over ?after. */
 function parseAfter(ctx: RequestContext): number | undefined {

@@ -2,12 +2,13 @@ import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
 import type { Broker, Lease } from "../broker/broker.js";
 import { dependencyOutput, isVisibleToDependent, type DependencyResult } from "../core/dependencies.js";
-import { LeaseLostError, UnrecoverableError } from "../core/errors.js";
+import { ConflictError, LeaseLostError, NotFoundError, UnrecoverableError } from "../core/errors.js";
 import type { Logger } from "../core/logger.js";
 import type { Json } from "../util/json.js";
 import { MAX_TIMER_MS } from "../util/limits.js";
 import { claimQueues } from "../util/validate.js";
 import type { QueueWatch } from "../storage/store.js";
+import { workerRegistration } from "../storage/shared.js";
 import type { TenantId } from "../core/tenant.js";
 import type { HandlerRegistry, JobContext } from "./handlers.js";
 import { ClaimStatsFlusher } from "../metrics/claim-stats.js";
@@ -26,9 +27,22 @@ export interface WorkerOptions {
    */
   shutdownTimeoutMs?: number;
   id?: string;
+  /**
+   * The worker registry. With a `name` or `labels`, the worker registers under its id when it
+   * starts (with these, its queues, concurrency, `version` and host), sends the registry a
+   * heartbeat every `registryHeartbeatMs` (default: heartbeatMs), and claims jobs that require
+   * its labels. When an operator drains it, it takes no new job, finishes those it runs and stops
+   * (`done` resolves). If it finds it was marked stale, or gone, it registers again. Without a
+   * name or labels it doesn't register, and claims as it always did.
+   */
+  name?: string;
+  labels?: string[];
+  version?: string;
+  registryHeartbeatMs?: number;
 }
 
-export type WorkerState = "idle" | "running" | "stopping" | "stopped";
+/** draining: told to by an operator, it takes no new job and stops once those it runs are done. */
+export type WorkerState = "idle" | "running" | "draining" | "stopping" | "stopped";
 
 export class JobTimeoutError extends Error {
   constructor(ms: number) {
@@ -76,11 +90,23 @@ export class Worker {
   private idleLoops = new Set<() => void>();
   private logger: Logger;
   private unsubscribe: (() => void)[] = [];
-  private readonly opts: Required<Omit<WorkerOptions, "id">>;
+  private readonly opts: Required<Omit<WorkerOptions, "id" | "name" | "labels" | "version" | "registryHeartbeatMs">>;
   private processedCount = 0;
   /** Writes what this process's claims ran into (throttled, groups passed over) every few seconds. */
   private claimStats?: ClaimStatsFlusher;
   private failedCount = 0;
+  /** What it registers with, if it uses the registry. */
+  private readonly registry?: { name: string | null; labels: string[]; version: string | null; heartbeatMs: number };
+  private registryTimer?: NodeJS.Timeout;
+  /** The first registration (loops wait for it before they claim). */
+  private registered?: Promise<void>;
+  /** The last registration failed: the next registry heartbeat tries again. */
+  private unregistered = false;
+  /** A registry heartbeat is under way (they don't overlap). */
+  private ticking = false;
+  private finished!: () => void;
+  /** Resolves once the worker has stopped: stop() has finished, or it drained (told to by an operator). */
+  readonly done: Promise<void> = new Promise((resolve) => (this.finished = resolve));
 
   constructor(
     private broker: Broker,
@@ -100,6 +126,14 @@ export class Worker {
       shutdownTimeoutMs: options.shutdownTimeoutMs ?? 30_000,
     };
     this.id = options.id ?? `${hostname()}:${process.pid}:${randomBytes(3).toString("hex")}`;
+    if (options.name !== undefined || options.labels !== undefined) {
+      const heartbeatMs = options.registryHeartbeatMs ?? cfg.heartbeatMs;
+      if (!Number.isSafeInteger(heartbeatMs) || heartbeatMs < 1 || heartbeatMs > MAX_TIMER_MS) throw new Error(`registryHeartbeatMs must be an integer from 1 to ${MAX_TIMER_MS}`);
+      // What the registry would refuse (a bad label, a name too long...) is refused now, not
+      // logged at every heartbeat by a worker that then claims as if unregistered.
+      const checked = workerRegistration({ id: this.id, labels: options.labels ?? [], queues: options.queues, name: options.name ?? null, version: options.version ?? null });
+      this.registry = { name: checked.name, labels: JSON.parse(checked.labels) as string[], version: checked.version, heartbeatMs };
+    }
     this.tenantId = broker.conveyor.tenant;
     this.logger = broker.conveyor.logger.child({ component: "worker", workerId: this.id, tenant: this.tenantId });
   }
@@ -114,6 +148,7 @@ export class Worker {
       running: [...this.running.values()].map((r) => r.lease.job.id),
       processed: this.processedCount,
       failed: this.failedCount,
+      registered: this.registry !== undefined,
     };
   }
 
@@ -155,6 +190,11 @@ export class Worker {
         this.logger.warn("no wake-ups from the database; finding work by polling", { err });
         return undefined;
       });
+    if (this.registry) {
+      this.registered = this.register();
+      this.registryTimer = setInterval(() => void this.registryTick(), this.registry.heartbeatMs);
+      this.registryTimer.unref();
+    }
     for (let i = 0; i < this.opts.concurrency; i++) {
       this.loops.push(this.loop(i));
     }
@@ -162,7 +202,89 @@ export class Worker {
     // /metrics then shows this process's claims too (docs/fairness.md).
     this.claimStats = new ClaimStatsFlusher(this.broker.conveyor.system, this.logger);
     this.claimStats.start();
-    this.logger.info("worker started", { queues: this.opts.queues, concurrency: this.opts.concurrency });
+    this.logger.info("worker started", { queues: this.opts.queues, concurrency: this.opts.concurrency, registered: this.registry !== undefined });
+  }
+
+  /** Register (again) in the registry. A failure is logged, and retried at the next heartbeat. */
+  private async register(): Promise<void> {
+    const r = this.registry!;
+    try {
+      await this.broker.conveyor.registerWorker({
+        id: this.id,
+        labels: r.labels,
+        queues: this.opts.queues,
+        name: r.name,
+        version: r.version,
+        host: hostname().slice(0, 255) || null,
+        concurrency: this.opts.concurrency,
+      });
+      this.unregistered = false;
+      this.logger.info("registered", { labels: r.labels, name: r.name });
+    } catch (err) {
+      this.unregistered = true;
+      this.logger.error("could not register; trying again at the next heartbeat", { err });
+    }
+  }
+
+  /**
+   * One registry heartbeat: learn whether to drain, and register again if the registry no longer
+   * has this worker active (it was found stale, or is gone). While draining, a worker that has
+   * left is done: it registers no more.
+   */
+  private async registryTick(): Promise<void> {
+    if (this.ticking || (this.state !== "running" && this.state !== "draining")) return;
+    this.ticking = true;
+    try {
+      if (this.unregistered) {
+        if (this.state === "running") await this.register();
+        return;
+      }
+      const w = await this.broker.conveyor.heartbeatWorker(this.id);
+      if (w.state === "draining") this.beginDrain();
+    } catch (err) {
+      if (!(err instanceof NotFoundError || err instanceof ConflictError)) {
+        this.logger.error("registry heartbeat failed", { err });
+      } else if (this.state === "running") {
+        this.logger.warn("the registry no longer has this worker active (stale, or gone): registering again", { reason: (err as Error).message });
+        await this.register();
+      }
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  /**
+   * Drain, as an operator asked: take no new job, finish those running (however long they take:
+   * the registry hands them over at the drain deadline), then stop. `done` resolves then.
+   */
+  private beginDrain(): void {
+    if (this.state !== "running") return;
+    this.state = "draining";
+    this.logger.info("draining: taking no new job, finishing those running", { running: this.running.size });
+    for (const wake of [...this.idleLoops]) wake();
+    void Promise.all(this.loops).then(async () => {
+      if (this.state !== "draining") return; // stop() was called meanwhile: it finishes
+      await this.finish();
+      this.logger.info("worker drained and stopped", { processed: this.processedCount });
+    });
+  }
+
+  /** The end of a run, however it ended: timers, subscriptions and the store's wake-ups go. */
+  private async finish(): Promise<void> {
+    clearInterval(this.registryTimer);
+    for (const off of this.unsubscribe) off();
+    this.unsubscribe = [];
+    await this.closeWatch();
+    await this.claimStats?.stop();
+    this.state = "stopped";
+    this.finished();
+  }
+
+  /** Stop the store's wake-ups (once, however many ways the run ends). */
+  private async closeWatch(): Promise<void> {
+    const watch = this.watch;
+    this.watch = undefined;
+    await (await watch)?.close();
   }
 
   /**
@@ -180,10 +302,12 @@ export class Worker {
   }
 
   private async shutdown(): Promise<void> {
+    if (this.state === "stopped") return; // drained and stopped already
     this.state = "stopping";
     this.stopController.abort(); // wakes every idle loop
     for (const off of this.unsubscribe) off();
-    await (await this.watch)?.close();
+    this.unsubscribe = [];
+    await this.closeWatch();
 
     const inFlight = [...this.running.values()].map((r) => r.done);
     let timer: NodeJS.Timeout | undefined;
@@ -201,13 +325,15 @@ export class Worker {
       }
     }
     await Promise.all(this.loops);
-    await this.claimStats?.stop();
-    this.state = "stopped";
+    await this.finish();
     this.logger.info("worker stopped", { processed: this.processedCount });
   }
 
   private async loop(index: number): Promise<void> {
     let idleMs = this.opts.pollMs;
+    // A registered worker claims as itself once it is registered (until then, its claims would
+    // be an unregistered worker's: no labels).
+    await this.registered;
     while (this.state === "running") {
       let lease: Lease | undefined;
       const storeWakes = this.storeWakes;

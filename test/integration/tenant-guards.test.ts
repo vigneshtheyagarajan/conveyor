@@ -117,9 +117,9 @@ describe.each(specs)("tenant guards: $name", (spec) => {
     await expect(v.insertSchedule({ ...s, id: "s2", name: "s2" })).rejects.toThrow(new QuotaExceededError("maxSchedules", 1));
     await createToken(v, "a", ["admin"], T);
     await expect(createToken(v, "b", ["admin"], T)).rejects.toThrow(new QuotaExceededError("maxTokens", 1));
-    expect(await v.usage(T)).toEqual({ unfinishedJobs: 1, schedules: 1, webhooks: 0, tokens: 1, enqueuesLastMinute: 1, openBatches: 0, largestOpenBatch: 0 });
+    expect(await v.usage(T)).toEqual({ unfinishedJobs: 1, schedules: 1, webhooks: 0, tokens: 1, enqueuesLastMinute: 1, openBatches: 0, largestOpenBatch: 0, workers: 0 });
     const updated = await store.updateTenant(ACME, { quotas: { maxUnfinishedJobs: null } }, T + 1);
-    expect(updated?.quotas).toEqual({ maxUnfinishedJobs: null, maxSchedules: 1, maxWebhooks: 1, maxTokens: 1, maxEnqueuePerMinute: null, maxOpenBatches: null, maxJobsPerBatch: null });
+    expect(updated?.quotas).toEqual({ maxUnfinishedJobs: null, maxSchedules: 1, maxWebhooks: 1, maxTokens: 1, maxEnqueuePerMinute: null, maxOpenBatches: null, maxJobsPerBatch: null, maxWorkers: null, maxLabelsPerJob: null });
     await v.insertJob(job("j2"));
     expect(await store.tenantUsage(ACME, T)).toMatchObject({ unfinishedJobs: 2 });
     expect(await store.updateTenant(tenantId("nobody"), { status: "suspended" }, T)).toBeUndefined();

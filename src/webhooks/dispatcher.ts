@@ -6,13 +6,14 @@ import { AddressNotAllowedError } from "./address.js";
 import type { TenantId } from "../core/tenant.js";
 import { checkUrl, checkUrlAndResolve, guardedFetch, systemResolver, type FetchLike, type Resolver } from "./transport.js";
 import type { EventName } from "../core/events.js";
-import { ALL_EVENTS } from "../core/events.js";
+import { ALL_EVENTS, WORKER_EVENTS } from "../core/events.js";
 import type { Logger } from "../core/logger.js";
 import { flowStatus, stateCounts } from "../core/flow.js";
 import { LIBRARY_ACTOR, type AuditActor, type BatchFinish, type BatchRetried, type Job, type Webhook, type WebhookDelivery } from "../core/types.js";
 import { webhookConsumer, type MetricIncrements, type StoredEvent, type TenantDelivery } from "../storage/store.js";
 import { METRICS, observe } from "../metrics/fold.js";
 import { childTraceparent } from "../util/traceparent.js";
+import type { Json } from "../util/json.js";
 import { eventMatches, isBatchEvent, isFlowEvent, loadFlows, MissingFlow } from "../events/filter.js";
 import { backoffDelay } from "../util/backoff.js";
 import { checkSecret, SIGNATURE_HEADER, sign } from "./signing.js";
@@ -46,6 +47,8 @@ const JOB_EVENTS = [
   "job.retrying",
   "job.dead",
   "job.cancelled",
+  // A job taken back from a stale worker, or handed over at a drain deadline (its data says why).
+  "job.released",
 ] as const satisfies readonly EventName[];
 
 const FLOW_EVENTS = ["flow.completed", "flow.failed"] as const satisfies readonly EventName[];
@@ -53,7 +56,7 @@ const FLOW_EVENTS = ["flow.completed", "flow.failed"] as const satisfies readonl
 const BATCH_EVENTS = ["batch.completed", "batch.failed", "batch.cancelled", "batch.retried"] as const satisfies readonly EventName[];
 
 /** The events a webhook can subscribe to (or "*" for all of them). */
-export const WEBHOOK_EVENTS: readonly EventName[] = [...JOB_EVENTS, ...FLOW_EVENTS, ...BATCH_EVENTS];
+export const WEBHOOK_EVENTS: readonly EventName[] = [...JOB_EVENTS, ...FLOW_EVENTS, ...BATCH_EVENTS, ...WORKER_EVENTS];
 
 /** The header with the event's stable id: the same for every delivery (and redelivery) of an event. */
 export const EVENT_ID_HEADER = "conveyor-event-id";
@@ -564,7 +567,12 @@ export function deliveryBody(e: StoredEvent, flows: Map<string, Job[]>): string 
       data: { id: f.batchId, name: f.name, outcome: f.outcome, counts: f.counts, total: f.total, callbackJobId: f.callbackJobId, finishedAt: iso(f.at) },
     });
   }
-  const { job } = e.data as unknown as { job: Job };
+  if (e.type.startsWith("worker.")) {
+    // The worker as the change left it (workerEventData), its id as `id` like a job's.
+    const { workerId, drainDeadline, lastHeartbeatAt, ...rest } = e.data as { workerId: string; drainDeadline: number | null; lastHeartbeatAt: number } & Record<string, Json>;
+    return JSON.stringify({ ...base, data: { id: workerId, ...rest, drainDeadline: drainDeadline === null ? null : iso(drainDeadline), lastHeartbeatAt: iso(lastHeartbeatAt) } });
+  }
+  const { job, reason } = e.data as unknown as { job: Job; reason?: string };
   return JSON.stringify({
     ...base,
     data: {
@@ -579,6 +587,10 @@ export function deliveryBody(e: StoredEvent, flows: Map<string, Job[]>): string 
       ...(job.group !== undefined ? { group: job.group } : {}),
       // Only for a job in a batch: every other job's body is as it was.
       ...(job.batchId ? { batchId: job.batchId } : {}),
+      // The worker running the job, or that last ran it (null: none yet).
+      workerId: job.workerId ?? null,
+      // job.released by the worker sweep: why (worker_stale, drain_deadline).
+      ...(reason !== undefined ? { reason } : {}),
     },
   });
 }

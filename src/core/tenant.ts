@@ -65,10 +65,21 @@ export interface TenantQuotas {
    * refused). Null: the deployment's default applies (defaultMaxJobsPerBatch; 0 there is unlimited).
    */
   maxJobsPerBatch: number | null;
+  /**
+   * Registered workers that are active or draining. Null: the deployment's default
+   * (config.maxWorkers, 0 there for none). A worker that is already active or draining and
+   * registers again takes no new slot, and is never refused.
+   */
+  maxWorkers: number | null;
+  /**
+   * How many labels a job may require (0 to MAX_LABELS). Null: the deployment's default
+   * (config.maxLabelsPerJob, MAX_LABELS unless set lower).
+   */
+  maxLabelsPerJob: number | null;
 }
 
 export type QuotaName = keyof TenantQuotas;
-export const QUOTA_NAMES: QuotaName[] = ["maxUnfinishedJobs", "maxSchedules", "maxWebhooks", "maxTokens", "maxEnqueuePerMinute", "maxOpenBatches", "maxJobsPerBatch"];
+export const QUOTA_NAMES: QuotaName[] = ["maxUnfinishedJobs", "maxSchedules", "maxWebhooks", "maxTokens", "maxEnqueuePerMinute", "maxOpenBatches", "maxJobsPerBatch", "maxWorkers", "maxLabelsPerJob"];
 export const NO_QUOTAS: TenantQuotas = {
   maxUnfinishedJobs: null,
   maxSchedules: null,
@@ -77,11 +88,13 @@ export const NO_QUOTAS: TenantQuotas = {
   maxEnqueuePerMinute: null,
   maxOpenBatches: null,
   maxJobsPerBatch: null,
+  maxWorkers: null,
+  maxLabelsPerJob: null,
 };
 
 /** The quotas that have a deployment-wide default, used while a tenant sets none of its own. */
-export type DefaultedQuota = "maxOpenBatches" | "maxJobsPerBatch";
-export const DEFAULTED_QUOTAS: DefaultedQuota[] = ["maxOpenBatches", "maxJobsPerBatch"];
+export type DefaultedQuota = "maxOpenBatches" | "maxJobsPerBatch" | "maxWorkers" | "maxLabelsPerJob";
+export const DEFAULTED_QUOTAS: DefaultedQuota[] = ["maxOpenBatches", "maxJobsPerBatch", "maxWorkers", "maxLabelsPerJob"];
 /** The defaults of the defaulted quotas: a limit, or null (unlimited). */
 export type QuotaDefaults = Partial<Record<DefaultedQuota, number | null>>;
 
@@ -103,4 +116,6 @@ export interface TenantUsage {
   openBatches: number;
   /** The most jobs in one of them (against maxJobsPerBatch); 0 if none. */
   largestOpenBatch: number;
+  /** Registered workers that are active or draining (maxWorkers). */
+  workers: number;
 }

@@ -2,7 +2,7 @@
 
 How to run Conveyor in production: which process does what, the event log and its retention, the
 warnings it gives and what to do about them, webhook delivery, the event stream, metrics, trace
-context, and every setting. [architecture.md](architecture.md) explains how these work inside;
+context, workers (the registry, draining, unroutable jobs), and every setting. [architecture.md](architecture.md) explains how these work inside;
 [postgres.md](postgres.md) covers PostgreSQL setup.
 
 ## Processes
@@ -12,7 +12,7 @@ context, and every setting. [architecture.md](architecture.md) explains how thes
 | HTTP API, including `GET /v1/events` and `/metrics` | yes | – | – |
 | Runs jobs | – (HTTP workers lease through its API) | yes | – |
 | Scheduler (cron schedules) | yes | – | – |
-| Maintenance: reaper, promoter, janitor, reconcile sweep, event log retention and warnings | yes | yes | – |
+| Maintenance: reaper, worker sweep (stale workers, finished drains), promoter, janitor (also old workers), reconcile sweep, event log retention and warnings | yes | yes | – |
 | Event sequencer (PostgreSQL: gives committed events their positions) | yes | yes | – |
 | Webhook delivery (fan-out and sending) | **yes** | – | – |
 | Metrics folding (the job counters and histograms) | **yes** | – | – |
@@ -170,6 +170,7 @@ They are in the database, so they survive restarts and don't reset when a serve 
 | `conveyor_flows_finished_total` | counter | `event` |
 | `conveyor_batches_finished_total` | counter | `outcome` |
 | `conveyor_batch_duration_seconds`: from a batch's creation to its finish | histogram | none |
+| `conveyor_worker_jobs_released_total`: running jobs the worker sweep took from stale or drained workers (waiting again, or dead) | counter | `queue`, `reason` (`worker_stale`, `drain_deadline`) |
 | `conveyor_job_wait_seconds`: from due (enqueue or run time) to start | histogram | `queue` |
 | `conveyor_job_duration_seconds`: from start to completion | histogram | `queue` |
 | `conveyor_job_blocked_seconds`: waiting on dependencies | histogram | `queue` |
@@ -185,7 +186,12 @@ passed by a few labels when new queues appear at the same moment.
 
 **Gauges** are read from the database at scrape time, so they are also the same in every serve:
 `conveyor_queue_jobs{queue,state}`, `conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`,
-`conveyor_event_consumer_backlog*`.
+`conveyor_event_consumer_backlog*`, `conveyor_workers{state}` (stale and left counted up to 10000
+each) and `conveyor_unroutable_jobs` (among the 1000 newest waiting jobs that require labels, read
+through their index). Old worker rows don't slow these down: what they read goes through partial
+indexes of the active workers and of the stale and left ones (by state and age), each read
+bounded by a limit. A worker's id, name
+and labels are never label values (they are unbounded).
 
 **Fairness** (docs/fairness.md): `conveyor_jobs_claimed_aged_total` is folded from the event log
 like the job counters. `conveyor_claims_throttled_total` and
@@ -235,6 +241,89 @@ reading it never scans its jobs. What to watch and set:
 - **Audit.** Batch create, close, cancel and retry are audited (`batch.create`, `batch.close`,
   `batch.cancel`, `batch.retry`); a job joining a batch isn't.
 
+## Workers
+
+Workers that register (the built-in worker started with `--name` or `--label`; HTTP workers with
+`POST /v1/workers`) are in the registry: `conveyor workers`, `GET /v1/workers`. Workers that don't
+register run as before, taking only jobs that require no labels. How it works inside:
+[architecture.md](architecture.md#workers-and-label-routing).
+
+**Settings** (in [Settings](#settings)): `CONVEYOR_WORKER_TIMEOUT_MS` (30 s: no heartbeat for this
+long and a worker is stale, and its running jobs are taken back at once), `CONVEYOR_DRAIN_TIMEOUT_MS`
+(5 minutes: a drain's default deadline), `CONVEYOR_WORKER_RETENTION_MS` (7 days: how long stale and
+left workers stay listed), and the quota defaults `CONVEYOR_MAX_WORKERS` and
+`CONVEYOR_MAX_LABELS_PER_JOB`. Keep the worker timeout well above the heartbeat interval
+(`CONVEYOR_HEARTBEAT_MS` for the built-in worker; an HTTP worker's own): a worker that misses one
+heartbeat under load should not lose its jobs. The sweep runs with the reaper, every
+`CONVEYOR_REAPER_INTERVAL_MS`, in every `serve` and `worker`, so a dead worker's jobs are back within
+about timeout + interval.
+
+**Quotas** (per tenant; `conveyor tenants quota <id> --max-workers n --max-labels-per-job n`, or
+`default`): `maxWorkers` limits the workers active or draining at once (a worker registering again
+under its id never takes a second slot; stale and left ones hold none), `maxLabelsPerJob` the labels
+one job may require (0-32). Over either, the call gets 429 `quota_exceeded`. `conveyor tenants usage
+<id>` shows the workers counted and the retention.
+
+**Draining a worker** (deploys, scaling down): `conveyor worker-drain <id> [--timeout ms]` (or
+`POST /v1/workers/:id/drain`). The worker takes no new job and finishes those it runs; the built-in
+worker then exits by itself. `conveyor worker-show <id>` shows it and its running jobs; it is `left`
+once it has none (and has heard about the drain), or at the deadline, when what it still runs is
+handed over to other workers (each job uses an attempt). `conveyor worker-resume <id>` cancels a
+drain. A stale or left worker can't be drained or resumed: it must register again (a restarted
+worker does).
+
+**Unroutable jobs.** A waiting job that requires labels no active worker of its tenant has waits
+until one registers: nothing fails it. Watch `conveyor_unroutable_jobs`, and list them with
+`conveyor unroutable` (or `GET /v1/unroutable-jobs`). What to do: start (or resume) a worker with
+those labels; or, if the labels were a mistake, cancel the jobs and enqueue them again with the
+right ones (labels can't be edited). `conveyor workers --label <l>` shows who has a label.
+
+**Metrics**: `conveyor_workers{state}` (registered workers by state; stale and left counted up to
+10000 each), `conveyor_unroutable_jobs` (among the 1000 newest waiting jobs that require labels)
+and `conveyor_worker_jobs_released_total{queue,reason}` (jobs taken from stale workers,
+`worker_stale`, or handed over at a drain deadline, `drain_deadline`). A growing
+`conveyor_workers{state="stale"}` with jobs released means workers die or stall; check their
+heartbeats against `CONVEYOR_WORKER_TIMEOUT_MS`.
+
+**Retention.** The janitor (every `serve` and `worker`, with the finished-job cleanup) removes stale
+and left workers that went so longer than `CONVEYOR_WORKER_RETENTION_MS` ago and run nothing. Their
+jobs keep their `workerId`, and the audit and event logs keep their history. `0` keeps them
+forever: the reads below stay bounded anyway, but the table grows.
+
+### Bounded work
+
+The registry's calls and the claim do the same work however many rows are around them.
+`test/integration/bounded-work.test.ts` measures each call at two sizes by counts, not time: the
+statements sent, and on PostgreSQL (PGlite) the rows read (sequential scan rows plus index entries,
+from the statistics collector); on SQLite, where rows read can't be measured, every statement's
+query plan is also compared and must not scan `jobs` or `workers` in full. Results (the smaller
+size / the larger):
+
+| Call | Sizes | SQLite: statements | PostgreSQL: statements, rows read |
+| --- | --- | --- | --- |
+| claim a labelled job (the worker has the labels) | 1000 / 10000 waiting labelled jobs | 10 / 10 | 7, 1011 / 7, 10011 ¹ |
+| claim a job requiring no labels, beside as many labelled ones | 1000 / 10000 of each | 10 / 10 | 7, 3008 / 7, 30008 ¹ |
+| heartbeat | 1000 / 10000 workers | 1 / 1 | 1, 1 / 1, 1 |
+| register a worker | 1000 / 10000 workers | 6 / 6 | 5, 1 / 5, 1 |
+| drain a worker | 5000 / 50000 old workers | 5 / 5 | 4, 2 / 4, 2 |
+| resume a worker | 5000 / 50000 old workers | 5 / 5 | 4, 4 / 4, 4 |
+| worker sweep with nothing to do | 5000 / 50000 old workers | 6 / 6 | 3, 1 / 3, 1 |
+| count unroutable jobs | 5000 / 50000 old workers | 1 / 1 | 1, 21 / 1, 21 |
+| a page of active workers | 5000 / 50000 old workers | 1 / 1 | 1, 2 / 1, 2 |
+| a page of draining workers | 5000 / 50000 old workers | 1 / 1 | 1, 3 / 1, 3 |
+| a page of stale workers | 5000 / 50000 old workers | 1 / 1 | 1, 51 / 1, 51 |
+| a page of stale workers, after many that have left | 5000 / 50000 left workers | 1 / 1 | 1, 51 / 1, 51 |
+| a page of workers with a label no old one has | 5000 / 50000 old workers | 2 / 2 | 2, 2000 / 2, 2000 |
+
+¹ PostgreSQL's claim picks its job by sorting the waiting jobs of the queues it claims from
+(`queue = ANY(...)` can't walk the claim index in order), so it reads them all. That is how it
+worked before labels. Measured with the same setup on the code before the registry and on this
+release, the tenant's status check included: a claim of one of 1000 / 10000 jobs requiring nothing
+reads 1009 / 10009 rows on both, and 3009 / 30009 beside as many jobs in another queue, on both
+(8 statements each). Labels add the worker's row, read once. The test checks exactly that: the same statements as the same claim of
+jobs requiring no labels, and at most one more row read, at both sizes. Registering with a
+`maxWorkers` limit also counts the tenant's live workers, up to the limit.
+
 ## Moving SQLite to PostgreSQL
 
 `conveyor export` / `conveyor import` (see [postgres.md](postgres.md)) carry the event log with its
@@ -245,7 +334,11 @@ is delivered or counted twice, and new positions follow the last one given. Batc
 file whose batch counts don't match its jobs, or that would put a tenant over its batch quotas (its
 own, or the importing deployment's `CONVEYOR_DEFAULT_MAX_*` defaults), importing nothing. Stop every process on
 the SQLite database before exporting (postgres.md explains why for running jobs); start `serve`
-on PostgreSQL afterwards and it picks up where the SQLite serve left off.
+on PostgreSQL afterwards and it picks up where the SQLite serve left off. Jobs keep their required
+labels and tenants their worker quotas; workers don't move, and register again with the new
+database when they start there (until then, labelled waiting jobs are unroutable). The import
+refuses labels that break the rules or a tenant's `maxLabelsPerJob`, and a target with workers
+registered ([postgres.md](postgres.md#moving-from-sqlite)).
 
 ## Settings
 
@@ -267,6 +360,11 @@ variable.
 | `CONVEYOR_LOG_LEVEL` | `info` | all | `debug`, `info`, `warn`, `error`, `silent` |
 | `CONVEYOR_LEASE_MS` | `30000` | serve, worker | lease of a claimed job |
 | `CONVEYOR_HEARTBEAT_MS` | `10000` | worker | lease renewal interval |
+| `CONVEYOR_WORKER_TIMEOUT_MS` | `30000` | serve, worker | a registered worker with no heartbeat for this long is stale: the maintenance sweep (every `CONVEYOR_REAPER_INTERVAL_MS`) takes its running jobs back at once, each using an attempt; it must register again. Longer than `CONVEYOR_HEARTBEAT_MS` |
+| `CONVEYOR_MAX_WORKERS` | `0` | serve, worker, CLI | the default of the tenant quota `maxWorkers` (active or draining workers); 0: unlimited |
+| `CONVEYOR_MAX_LABELS_PER_JOB` | `32` | serve, worker, CLI | the default of the tenant quota `maxLabelsPerJob` (0-32) |
+| `CONVEYOR_WORKER_RETENTION_MS` | 7 days | serve, worker | stale and left workers running nothing are removed this long after they went so (by the janitor, like finished jobs; their jobs stay, with their `workerId`); `0`: kept forever. Active and draining workers are never removed |
+| `CONVEYOR_DRAIN_TIMEOUT_MS` | `300000` | serve, worker | a drained worker's deadline, unless the drain names one: its jobs still running then are handed over by the worker sweep (each using an attempt) and it has left |
 | `CONVEYOR_REAPER_INTERVAL_MS` | `5000` | serve, worker | how often expired leases are reaped |
 | `CONVEYOR_SCHEDULER_INTERVAL_MS` | `1000` | serve | cron schedule check |
 | `CONVEYOR_RETENTION_MS` | 7 days | serve, worker | finished jobs kept this long, unless a queue sets its own (dead jobs kept by default; jobs of an unfinished batch too, and finished batches with no job left go with the window); `0`: retention off. See docs/retention.md |
