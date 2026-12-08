@@ -41,7 +41,7 @@ export type Backend = "sqlite" | "postgres";
 export type Verdict = "tenant" | "parent" | "lock-key" | "control" | "exempt" | "gap";
 
 /** Tables with a tenant_id column. */
-export const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "audit_log", "events", "event_consumers", "metric_samples"];
+export const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "audit_log", "events", "event_consumers", "metric_samples", "job_archive"];
 /** Tables without one, and the parent through which a statement must reach the tenant. */
 export const CHILD_TABLES: Record<string, string> = { job_events: "jobs", webhook_deliveries: "webhooks" };
 const ALL_TABLES = [...TENANT_TABLES, ...Object.keys(CHILD_TABLES), "event_sequence", "tenants", "system_tokens", "audit_retention", "schema_migrations", "sqlite_master", "pg_namespace"];
@@ -71,6 +71,11 @@ export const EXEMPTIONS: Exemption[] = [
       { backend, at: `${store}.findExpiredLeases`, reason: "sweep across active tenants: returns rows with their tenant; the reaper acts through each row's tenant view" },
       { backend, at: `${store}.promoteDelayed`, reason: "sweep across active tenants, a fair share each; promotion changes no tenant_id" },
       { backend, at: `${store}.deleteFinishedBefore`, reason: "sweep across active tenants (retention), a fair share each; dependents matched within the row's tenant" },
+      {
+        backend,
+        at: `${store}.deleteExpiredJobs`,
+        reason: "sweep across active tenants (per-queue retention): groups by (tenant, queue, state), each group's limits from its own tenant's queue, a fair share per tenant; dependents matched within the row's tenant",
+      },
       { backend, at: `${store}.reconcileBlocked`, reason: "sweep across active tenants: finds blocked jobs (dependencies matched within the row's tenant), settled through each tenant's view" },
       { backend, at: `${store}.findDueSchedules`, reason: "sweep across active tenants: returns schedules with their tenant; the scheduler fires each through its tenant's view" },
       { backend, at: `${store}.deleteConsumer`, reason: "system consumers (tenant_id ''): the metrics folder's; a tenant's consumers are removed through its own view" },
@@ -89,6 +94,7 @@ export const EXEMPTIONS: Exemption[] = [
     ];
   }),
   { backend: "postgres", at: "PostgresStore.schemaExists", reason: "migrations: whether the schema exists" },
+  { backend: "postgres", at: "PostgresStore.deleteVerdicts", reason: "part of the retention sweeps across active tenants: flow verdicts whose flow has no jobs left in its own tenant" },
   { backend: "postgres", at: "PostgresStore.sequenceEvents", reason: "gives committed events their positions, every tenant's, in commit order: one global order" },
   // The event log's helpers, shared by the store and every tenant view. Their methods take the
   // tenant as a parameter (see the header); what is exempt is only the part that is not one tenant's.

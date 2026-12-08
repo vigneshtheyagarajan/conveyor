@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
-import { ConflictError, NotFoundError, ValidationError } from "../core/errors.js";
+import { ConflictError, NotFoundError, QuotaExceededError, ValidationError } from "../core/errors.js";
 import { domainEventTenant, type DomainEvent, type RecordedEvent } from "../core/events.js";
-import { capQueues, type MetricSample } from "../metrics/fold.js";
+import { capQueues, labelledSamples, METRICS, type MetricSample } from "../metrics/fold.js";
 import type {
   ApiToken,
   Dependency,
@@ -16,7 +16,11 @@ import type {
   LinkedJob,
   Page,
   QueueCounts,
+  QueueRetention,
   QueueSettings,
+  RetainedState,
+  ArchivedJob,
+  ReplayFilter,
   Schedule,
   Unscoped,
   Webhook,
@@ -43,9 +47,35 @@ import {
   EventOutsideTransactionError,
   eventRow,
   eventsFor,
+  mergeQueueRetention,
   mergeQueueSettings,
   patchedKeys,
   QUEUE_COLUMNS,
+  RETENTION_COLUMNS,
+  retentionBound,
+  retentionLimits,
+  retentionPatchedKeys,
+  toQueueRetention,
+  type RetentionKey,
+  retentionColumnValue,
+  JOB_ROW_COLUMNS,
+  archiveReason,
+  toArchivedJob,
+  archiveCursor,
+  archiveCursorOf,
+  archivedJobNotFound,
+  restoreIdTaken,
+  restoreKeyTaken,
+  restoreFlowKeyTaken,
+  restoreFlowGone,
+  CleanupTally,
+  archiveOutSamples,
+  batchEntry,
+  purgeChanged,
+  purgeTooLarge,
+  purgeCountChanged,
+  IMPORT_SKIP,
+  jobRowValues,
   toConsumer,
   toStoredEvent,
   checkSynchronous,
@@ -84,6 +114,16 @@ import {
 } from "./shared.js";
 import {
   emptyCounts,
+  type QueueRetentionPatch,
+  type QueueRetentionUpdate,
+  type RetentionDefaults,
+  type RetentionResult,
+  type QueueRetentionUsage,
+  type ReplayBatch,
+  type ReplayParams,
+  type PurgeParams,
+  type ArchivePurgeParams,
+  type PurgeDone,
   type ClaimDeliveriesParams,
   type ClaimParams,
   type ClaimResult,
@@ -141,6 +181,12 @@ const DUE_DELIVERY = `d.status = 'pending' AND COALESCE(d.next_attempt_at, 0) <=
 
 /** A transition's result before its events are recorded. */
 type Changed = Omit<TransitionResult, "events">;
+
+/** job_archive's columns: a job row's (JOB_ROW_COLUMNS in shared.ts, spelled out so the SQL audit sees tenant_id), then the archive's own. */
+const ARCHIVE_COLUMNS =
+  "id, queue, name, payload, state, priority, attempts, max_attempts, backoff, timeout_ms, run_at, created_at, updated_at, started_at, finished_at, " +
+  "worker_id, lease_token, lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key, terminated_by, tenant_id, traceparent, " +
+  "dependencies, archived_at, archive_reason";
 
 const sqlList = (states: JobState[]) => states.map((st) => `'${st}'`).join(", ");
 const UNFINISHED_SQL = sqlList(UNFINISHED_STATES);
@@ -225,6 +271,43 @@ class SqliteConnection {
         // SQLite already rolled back; report the original error.
       }
       throw err;
+    }
+  }
+
+  /**
+   * Run `fn` under a savepoint of the transaction tx() holds: if it throws, its writes (events
+   * included) are undone and the error is rethrown; the rest of the transaction goes on. Transaction
+   * control lives here, with BEGIN and COMMIT, never in a tenant view's own SQL.
+   */
+  savepoint<T>(fn: () => T): T {
+    this.db.exec("SAVEPOINT conveyor_step");
+    try {
+      const result = fn();
+      this.db.exec("RELEASE conveyor_step");
+      return result;
+    } catch (err) {
+      this.db.exec("ROLLBACK TO conveyor_step");
+      this.db.exec("RELEASE conveyor_step");
+      throw err;
+    }
+  }
+
+  /** tx(), but rolled back at the end whatever `fn` does: it sees its own writes, and leaves nothing (a dry run). */
+  txRolledBack<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.writing = true;
+      try {
+        return fn();
+      } finally {
+        this.writing = false;
+      }
+    } finally {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // SQLite already rolled back after an error; that one is what is thrown.
+      }
     }
   }
 
@@ -641,7 +724,7 @@ export class SqliteStore implements SystemStore {
   /** An audit entry about a tenant (its creation, status or quotas), in the caller's transaction. */
   private writeAudit(tenant: TenantId, a: AuditInput): void {
     this.run(
-      "INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       tenant,
       a.actor.kind,
       a.actor.tokenId,
@@ -649,6 +732,7 @@ export class SqliteStore implements SystemStore {
       a.targetId,
       a.at,
       a.actor.requestId,
+      a.details === undefined ? null : JSON.stringify(a.details),
     );
   }
 
@@ -763,6 +847,121 @@ export class SqliteStore implements SystemStore {
         ts,
       );
       return deleted;
+    });
+  }
+
+  /**
+   * One retention pass (docs/retention.md), under the write lock: passes from several processes
+   * run one after another, and each deletes only what is still there.
+   */
+  async deleteExpiredJobs(now: number, defaults: RetentionDefaults, limit: number): Promise<RetentionResult> {
+    return this.tx(() => {
+      const active = new Set(this.all("SELECT id FROM tenants WHERE status = 'active'").map((r) => s(r.id)));
+      // Each (tenant, queue, state) group of finished jobs: one seek each on idx_jobs_retention.
+      // INDEXED BY: without statistics SQLite may pick another index and sort; the literal state
+      // list is what lets it use the partial index (and INDEXED BY fails loudly if it can't).
+      const groups: { tenant: string; queue: string; state: RetainedState; bound: RetentionKey; limits: { maxAgeMs: number }; archive: boolean }[] = [];
+      let at: [string, string, string] = ["", "", ""];
+      for (;;) {
+        const g = this.get(
+          `SELECT tenant_id, queue, state FROM jobs INDEXED BY idx_jobs_retention
+            WHERE state IN ('completed', 'cancelled', 'dead') AND (tenant_id, queue, state) > (?, ?, ?)
+            ORDER BY tenant_id, queue, state LIMIT 1`,
+          ...at,
+        );
+        if (!g) break;
+        at = [s(g.tenant_id), s(g.queue), s(g.state)];
+        const [tenant, queue, state] = at as [string, string, RetainedState];
+        if (!active.has(tenant)) continue;
+        const settings = toQueueRetention(this.get("SELECT * FROM queues WHERE tenant_id = ? AND name = ?", tenant, queue));
+        const limits = retentionLimits(state, settings, defaults);
+        if (limits.maxAgeMs === 0 && limits.maxCount === null) continue;
+        const nth =
+          limits.maxCount === null
+            ? undefined
+            : this.get(
+                `SELECT finished_at, id FROM jobs INDEXED BY idx_jobs_retention
+                  WHERE tenant_id = ? AND queue = ? AND state = ? AND state IN ('completed', 'cancelled', 'dead') AND finished_at IS NOT NULL
+                  ORDER BY finished_at DESC, id DESC LIMIT 1 OFFSET ?`,
+                tenant,
+                queue,
+                state,
+                limits.maxCount - 1,
+              );
+        const bound = retentionBound(now, limits, nth && { finishedAt: Number(nth.finished_at), id: s(nth.id) });
+        if (bound) groups.push({ tenant, queue, state, bound, limits, archive: settings.archive });
+      }
+      // Fair between tenants, like promoteDelayed: each one with something past a limit gets its share.
+      // The dependents check is index probes only: CROSS JOIN makes SQLite find the job's dependents
+      // by idx_job_deps_parent first, and the unary + each dependent by its primary key. Without
+      // them (and without statistics) it walks the tenant's jobs in idx_jobs_claim for each
+      // candidate: seconds per pass with a few thousand waiting jobs.
+      const candidates = (g: (typeof groups)[number], take: number) =>
+        this.all(
+          `SELECT j.id, j.finished_at FROM jobs j INDEXED BY idx_jobs_retention
+            WHERE j.tenant_id = ? AND j.queue = ? AND j.state = ? AND j.state IN ('completed', 'cancelled', 'dead') AND (j.finished_at, j.id) < (?, ?)
+              AND NOT EXISTS (SELECT 1 FROM job_dependencies d CROSS JOIN jobs c
+                               WHERE d.parent_id = j.id AND d.tenant_id = j.tenant_id
+                                 AND c.id = d.child_id AND +c.tenant_id = d.tenant_id AND c.state IN (${UNFINISHED_SQL}))
+            ORDER BY j.finished_at, j.id LIMIT ?`,
+          g.tenant,
+          g.queue,
+          g.state,
+          g.bound.finishedAt,
+          g.bound.id,
+          take,
+        ).map((r) => ({ id: s(r.id), finishedAt: Number(r.finished_at), group: g }));
+      const byTenant = new Map<string, typeof groups>();
+      for (const g of groups) if (candidates(g, 1).length > 0) byTenant.set(g.tenant, [...(byTenant.get(g.tenant) ?? []), g]);
+      const share = tenantShare(limit, byTenant.size);
+      let deleted = 0;
+      let archived = 0;
+      for (const [tenant, due] of byTenant) {
+        const tally = new CleanupTally();
+        // The tenant's oldest first, across its groups.
+        const picked = due
+          .flatMap((g) => candidates(g, share))
+          .sort((a, b) => a.finishedAt - b.finishedAt || (a.id < b.id ? -1 : 1))
+          .slice(0, share);
+        for (const { id, finishedAt, group } of picked) {
+          // Archive first, then delete, in this transaction: if either fails, both roll back.
+          if (group.archive) {
+            const copied = this.run(
+              `INSERT INTO job_archive (${JOB_ROW_COLUMNS}, dependencies, archived_at, archive_reason)
+               SELECT ${JOB_ROW_COLUMNS},
+                      (SELECT json_group_array(json_object('parentId', parent_id, 'onFailure', on_failure))
+                         FROM (SELECT d.parent_id, d.on_failure FROM job_dependencies d WHERE d.child_id = jobs.id AND d.tenant_id = jobs.tenant_id ORDER BY d.parent_id)),
+                      ?, ?
+                 FROM jobs WHERE id = ? AND tenant_id = ?
+               ON CONFLICT (id) DO NOTHING`,
+              now,
+              archiveReason(now, group.limits, finishedAt),
+              id,
+              tenant,
+            );
+            if (Number(copied.changes) === 0) continue; // its id is in the archive already: left live
+            archived++;
+          }
+          const gone = Number(this.run("DELETE FROM jobs WHERE id = ? AND tenant_id = ?", id, tenant).changes);
+          deleted += gone;
+          if (gone > 0) tally.add(group.queue, group.state, group.archive);
+        }
+        // The pass's trail in the tenant, in this transaction: one summary entry, and the metrics.
+        if (!tally.empty) {
+          this.writeAudit(tenant as TenantId, tally.audit(now));
+          this.c.addMetricSamples({ samples: tally.samples(tenant as TenantId), maxQueues: 0 });
+        }
+      }
+      // Flow verdicts as in deleteFinishedBefore, by the global window (kept while it is off).
+      if (defaults.completedMaxAgeMs > 0) {
+        this.run(
+          `DELETE FROM flow_events WHERE at < ?
+              AND tenant_id IN (SELECT id FROM tenants WHERE status = 'active')
+              AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.flow_id = flow_events.flow_id AND jobs.tenant_id = flow_events.tenant_id)`,
+          now - defaults.completedMaxAgeMs,
+        );
+      }
+      return { deleted, archived };
     });
   }
 
@@ -1495,36 +1694,39 @@ class SqliteTenantStore implements TenantStore {
   }
 
   async retryJob(id: string, now: number): Promise<TransitionResult | undefined> {
-    return this.tx(() => {
-      const before = this.jobRow(id);
-      if (!before || !FAILED_STATES.includes(before.state)) return undefined;
-      const parents = this.parentRows(id);
-      // A job never runs without a dependency it was created with.
-      const missing = parents.filter((p) => p.state === null).map((p) => p.id);
-      if (missing.length > 0) throw new ConflictError(retryMissingDependencies(id, missing));
-      const failed = parents.find((p) => p.onFailure === "fail" && FAILED_STATES.includes(p.state!));
-      if (failed) throw new ConflictError(retryFailedDependency(failed));
-      // Coming back would make it unfinished again: not while another unfinished job has its key.
-      const holder = before.uniqueKey === null ? undefined : this.holderOfKey(before.queue, before.uniqueKey);
-      if (holder) throw new ConflictError(retryKeyHeld(id, holder.id, before.uniqueKey!));
-      const state: JobState = parents.some((p) => UNFINISHED_STATES.includes(p.state!)) ? "blocked" : "waiting";
-      this.run(
-        `UPDATE jobs SET state = ?, run_at = ?, updated_at = ?, finished_at = NULL, worker_id = NULL,
-           lease_token = NULL, lease_expires_at = NULL, attempts = 0, terminated_by = NULL
-         WHERE id = ? AND state = ? AND tenant_id = ?`,
-        state,
-        now,
-        now,
-        id,
-        before.state,
-        this.tenantId,
-      );
-      this.insertEventRow(id, "retried", { previousState: before.state, state }, now);
-      const changed = this.transitioned(id, before.state, this.reviveDependents(id, now));
-      // A retried job (and the dependents it revives) is unfinished again: it counts.
-      this.enforce(["maxUnfinishedJobs"], now);
-      return this.withEvents(changed, { kind: "retry", ...changed, at: now });
-    });
+    return this.tx(() => this.retryInTx(id, now, FAILED_STATES));
+  }
+
+  /** retryJob's transition, inside the caller's transaction: a job in one of `from` only (else undefined). */
+  private retryInTx(id: string, now: number, from: JobState[]): TransitionResult | undefined {
+    const before = this.jobRow(id);
+    if (!before || !from.includes(before.state)) return undefined;
+    const parents = this.parentRows(id);
+    // A job never runs without a dependency it was created with.
+    const missing = parents.filter((p) => p.state === null).map((p) => p.id);
+    if (missing.length > 0) throw new ConflictError(retryMissingDependencies(id, missing));
+    const failed = parents.find((p) => p.onFailure === "fail" && FAILED_STATES.includes(p.state!));
+    if (failed) throw new ConflictError(retryFailedDependency(failed));
+    // Coming back would make it unfinished again: not while another unfinished job has its key.
+    const holder = before.uniqueKey === null ? undefined : this.holderOfKey(before.queue, before.uniqueKey);
+    if (holder) throw new ConflictError(retryKeyHeld(id, holder.id, before.uniqueKey!));
+    const state: JobState = parents.some((p) => UNFINISHED_STATES.includes(p.state!)) ? "blocked" : "waiting";
+    this.run(
+      `UPDATE jobs SET state = ?, run_at = ?, updated_at = ?, finished_at = NULL, worker_id = NULL,
+         lease_token = NULL, lease_expires_at = NULL, attempts = 0, terminated_by = NULL
+       WHERE id = ? AND state = ? AND tenant_id = ?`,
+      state,
+      now,
+      now,
+      id,
+      before.state,
+      this.tenantId,
+    );
+    this.insertEventRow(id, "retried", { previousState: before.state, state }, now);
+    const changed = this.transitioned(id, before.state, this.reviveDependents(id, now));
+    // A retried job (and the dependents it revives) is unfinished again: it counts.
+    this.enforce(["maxUnfinishedJobs"], now);
+    return this.withEvents(changed, { kind: "retry", ...changed, at: now });
   }
 
   /**
@@ -1859,6 +2061,371 @@ class SqliteTenantStore implements TenantStore {
       this.tenantId,
     );
     return rows.map(toQueue);
+  }
+
+  async getQueueRetention(name: string): Promise<QueueRetention> {
+    return toQueueRetention(this.get("SELECT * FROM queues WHERE tenant_id = ? AND name = ?", this.tenantId, name));
+  }
+
+  /** Like updateQueue: read, merge, check and write in one BEGIN IMMEDIATE transaction, only the patched columns. */
+  async updateQueueRetention(name: string, patch: QueueRetentionPatch, now: number, audit?: AuditInput): Promise<QueueRetentionUpdate> {
+    return this.tx(() => {
+      const row = this.get("SELECT * FROM queues WHERE tenant_id = ? AND name = ?", this.tenantId, name);
+      const before = toQueueRetention(row);
+      const after = mergeQueueRetention(before, patch);
+      if (!row) {
+        const q = defaultQueue(name, now);
+        this.run(
+          `INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, tenant_id,
+                               completed_max_age_ms, cancelled_max_age_ms, dead_max_age_ms, completed_max_count, cancelled_max_count, dead_max_count, archive)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          name,
+          q.paused ? 1 : 0,
+          q.concurrency,
+          q.rateLimitMax,
+          q.rateLimitIntervalMs,
+          q.defaultMaxAttempts,
+          q.createdAt,
+          q.updatedAt,
+          this.tenantId,
+          after.completedMaxAgeMs,
+          after.cancelledMaxAgeMs,
+          after.deadMaxAgeMs,
+          after.completedMaxCount,
+          after.cancelledMaxCount,
+          after.deadMaxCount,
+          after.archive ? 1 : 0,
+        );
+      } else {
+        const keys = retentionPatchedKeys(patch);
+        const sets = [...keys.map((k) => `${RETENTION_COLUMNS[k]} = ?`), "updated_at = ?"];
+        this.run(`UPDATE queues SET ${sets.join(", ")} WHERE name = ? AND tenant_id = ?`, ...keys.map((k) => retentionColumnValue(after, k)), now, name, this.tenantId);
+      }
+      if (audit) this.writeAudit(audit);
+      return { before, after };
+    });
+  }
+
+  async listArchivedJobs(queue: string, page: { cursor?: string; limit?: number; archivedBefore?: number }): Promise<Page<ArchivedJob>> {
+    const limit = Math.min(Math.max(page.limit ?? 50, 1), MAX_PAGE);
+    const after = archiveCursor(page.cursor);
+    const rows = this.all(
+      `SELECT * FROM job_archive WHERE tenant_id = ? AND queue = ? AND archived_at < ? AND (archived_at, id) < (?, ?)
+        ORDER BY archived_at DESC, id DESC LIMIT ?`,
+      this.tenantId,
+      queue,
+      page.archivedBefore ?? Number.MAX_SAFE_INTEGER,
+      after?.archivedAt ?? Number.MAX_SAFE_INTEGER,
+      after?.id ?? "",
+      limit + 1,
+    );
+    const items = rows.slice(0, limit).map(toArchivedJob);
+    return { items, nextCursor: rows.length > limit ? archiveCursorOf(items[items.length - 1]!) : null };
+  }
+
+  /** Under the write lock: the checks, the copy back, its edges and the removal from the archive commit together. */
+  async restoreArchivedJob(id: string, now: number, audit?: AuditInput): Promise<Job> {
+    return this.tx(() => {
+      const row = this.get("SELECT * FROM job_archive WHERE id = ? AND tenant_id = ?", id, this.tenantId);
+      if (!row) throw new NotFoundError(archivedJobNotFound(id));
+      const { job, dependencies } = toArchivedJob(row);
+      // A restore is admitted like an enqueue: refused while the tenant is at its job quota.
+      this.admit(["maxUnfinishedJobs"], now);
+      if (job.uniqueKey !== null) {
+        const other = this.get("SELECT id FROM jobs WHERE tenant_id = ? AND queue = ? AND unique_key = ? LIMIT 1", this.tenantId, job.queue, job.uniqueKey);
+        if (other) throw new ConflictError(restoreKeyTaken(id, s(other.id), job.queue, job.uniqueKey));
+      }
+      if (job.flowId !== null) {
+        if (job.flowKey !== null) {
+          const other = this.get("SELECT id FROM jobs WHERE flow_id = ? AND flow_key = ? AND tenant_id = ?", job.flowId, job.flowKey, this.tenantId);
+          if (other) throw new ConflictError(restoreFlowKeyTaken(id, job.flowId, job.flowKey, s(other.id)));
+        }
+        // A flow with no jobs left has been decided; if its verdict is gone too, the job would come
+        // back to a flow without one, and a retry could record a second.
+        const live = this.get("SELECT 1 FROM jobs WHERE flow_id = ? AND tenant_id = ? LIMIT 1", job.flowId, this.tenantId);
+        if (!live && !this.get("SELECT 1 FROM flow_events WHERE flow_id = ? AND tenant_id = ?", job.flowId, this.tenantId)) {
+          throw new ConflictError(restoreFlowGone(id, job.flowId));
+        }
+      }
+      try {
+        this.run(`INSERT INTO jobs (${JOB_ROW_COLUMNS}) SELECT ${JOB_ROW_COLUMNS} FROM job_archive WHERE id = ? AND tenant_id = ?`, id, this.tenantId);
+      } catch (err) {
+        const e = err as { errcode?: number; message?: string };
+        // The id is the key of jobs across tenants, and so is a flow id with its key: taken by any job, the restore can't be.
+        if (e.errcode === SQLITE_CONSTRAINT_PRIMARYKEY) throw new ConflictError(restoreIdTaken(id));
+        if (e.errcode === SQLITE_CONSTRAINT_UNIQUE && e.message?.includes("jobs.flow_id")) throw new ConflictError(restoreFlowKeyTaken(id, job.flowId!, job.flowKey));
+        throw err;
+      }
+      // A fresh finish time: retention measures the restored job from now (docs/retention.md).
+      this.run("UPDATE jobs SET finished_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?", now, now, id, this.tenantId);
+      for (const d of dependencies) {
+        this.run("INSERT INTO job_dependencies (child_id, parent_id, on_failure, tenant_id) VALUES (?, ?, ?, ?)", id, d.parentId, d.onFailure, this.tenantId);
+      }
+      this.run("DELETE FROM job_archive WHERE id = ? AND tenant_id = ?", id, this.tenantId);
+      this.c.addMetricSamples({ samples: archiveOutSamples(METRICS.restored, this.tenantId, { [job.state]: 1 }), maxQueues: 0 });
+      if (audit) this.writeAudit({ ...audit, details: { queue: job.queue, state: job.state } });
+      return { ...job, finishedAt: now, updatedAt: now };
+    });
+  }
+
+  /**
+   * The replay filter's conditions on dead job `j` (each optional), with their parameters. Death
+   * order and the cursor: (finished_at, id), on idx_jobs_retention (the literal state list lets
+   * SQLite use the partial index; INDEXED BY makes sure it does).
+   */
+  private deadJobsFilter(filter: ReplayFilter): { sql: string; params: SQLInputValue[] } {
+    const sql: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (filter.errorContains !== undefined) (sql.push(" AND instr(j.last_error, ?) > 0"), params.push(filter.errorContains));
+    if (filter.minAttempts !== undefined) (sql.push(" AND j.attempts >= ?"), params.push(filter.minAttempts));
+    if (filter.diedBefore !== undefined) (sql.push(" AND j.finished_at < ?"), params.push(filter.diedBefore));
+    if (filter.diedAfter !== undefined) (sql.push(" AND j.finished_at > ?"), params.push(filter.diedAfter));
+    if (filter.jobIds !== undefined) (sql.push(" AND j.id IN (SELECT value FROM json_each(?))"), params.push(JSON.stringify(filter.jobIds)));
+    return { sql: sql.join(""), params };
+  }
+
+  async findDeadJobs(queue: string, filter: ReplayFilter, after: RetentionKey | undefined, sample: number): Promise<{ matched: number; jobIds: string[] }> {
+    const f = this.deadJobsFilter(filter);
+    const from = after ?? { finishedAt: Number.MIN_SAFE_INTEGER, id: "" };
+    const where = `j.tenant_id = ? AND j.queue = ? AND j.state = 'dead' AND j.state IN ('completed', 'cancelled', 'dead') AND (j.finished_at, j.id) > (?, ?)${f.sql}`;
+    const matched = Number(this.get(`SELECT count(*) AS n FROM jobs j INDEXED BY idx_jobs_retention WHERE ${where}`, this.tenantId, queue, from.finishedAt, from.id, ...f.params)!.n);
+    const ids = this.all(
+      `SELECT j.id FROM jobs j INDEXED BY idx_jobs_retention WHERE ${where} ORDER BY j.finished_at, j.id LIMIT ?`,
+      this.tenantId,
+      queue,
+      from.finishedAt,
+      from.id,
+      ...f.params,
+      sample,
+    ).map((r) => s(r.id));
+    return { matched, jobIds: ids };
+  }
+
+  /** Under the write lock (so batches take turns); each job under a savepoint, rolled back alone if it is refused. */
+  async replayDeadJobs(p: ReplayParams): Promise<ReplayBatch> {
+    const batch = () => {
+      const f = this.deadJobsFilter(p.filter);
+      const from = p.after ?? { finishedAt: Number.MIN_SAFE_INTEGER, id: "" };
+      const candidates = this.all(
+        `SELECT j.id, j.finished_at FROM jobs j INDEXED BY idx_jobs_retention
+          WHERE j.tenant_id = ? AND j.queue = ? AND j.state = 'dead' AND j.state IN ('completed', 'cancelled', 'dead') AND (j.finished_at, j.id) > (?, ?)${f.sql}
+          ORDER BY j.finished_at, j.id LIMIT ?`,
+        this.tenantId,
+        p.queue,
+        from.finishedAt,
+        from.id,
+        ...f.params,
+        p.limit,
+      ).map((r) => ({ id: s(r.id), finishedAt: Number(r.finished_at) }));
+      const out: ReplayBatch = { replayed: [], skipped: [], events: [], examined: 0, last: undefined, exhausted: candidates.length < p.limit, quotaReached: false };
+      for (const c of candidates) {
+        try {
+          // A refusal undoes this job's retry alone (its quota check comes after its writes).
+          const res = this.c.savepoint(() => this.retryInTx(c.id, p.now, ["dead"]));
+          if (res) {
+            out.replayed.push(res.job);
+            out.events.push(...res.events);
+          }
+        } catch (err) {
+          if (err instanceof QuotaExceededError) {
+            out.skipped.push({ jobId: c.id, error: err.message });
+            out.quotaReached = true;
+            out.exhausted = false;
+            break;
+          }
+          if (!(err instanceof ConflictError)) throw err;
+          out.skipped.push({ jobId: c.id, error: err.message });
+        }
+        out.examined++;
+        out.last = { finishedAt: c.finishedAt, id: c.id };
+      }
+      this.c.addMetricSamples({ samples: labelledSamples(METRICS.replayed, this.tenantId, "outcome", { replayed: out.replayed.length, skipped: out.skipped.length }), maxQueues: 0 });
+      // The batch's own entry, committed with what it describes.
+      const entry = batchEntry(p, out.examined, { replayed: out.replayed.length, skipped: out.skipped.length, quotaReached: out.quotaReached });
+      if (entry) this.writeAudit(entry);
+      return out;
+    };
+    // A dry run does exactly this, then rolls it back: its events (and metrics) never happened.
+    if (p.dryRun) return { ...this.c.txRolledBack(batch), events: [] };
+    return this.tx(batch);
+  }
+
+  /** The dead-job condition of a purge (and its count), as replay's, on idx_jobs_retention. */
+  private purgeCount(queue: string, filter: ReplayFilter, after: RetentionKey | undefined): { matched: number; kept: number } {
+    const f = this.deadJobsFilter(filter);
+    const from = after ?? { finishedAt: Number.MIN_SAFE_INTEGER, id: "" };
+    const row = this.get(
+      `SELECT count(*) AS n,
+              sum(EXISTS (SELECT 1 FROM job_dependencies d CROSS JOIN jobs c
+                           WHERE d.parent_id = j.id AND d.tenant_id = j.tenant_id
+                             AND c.id = d.child_id AND +c.tenant_id = d.tenant_id AND c.state IN (${UNFINISHED_SQL}))) AS kept
+         FROM jobs j INDEXED BY idx_jobs_retention
+        WHERE j.tenant_id = ? AND j.queue = ? AND j.state = 'dead' AND j.state IN ('completed', 'cancelled', 'dead') AND (j.finished_at, j.id) > (?, ?)${f.sql}`,
+      this.tenantId,
+      queue,
+      from.finishedAt,
+      from.id,
+      ...f.params,
+    )!;
+    const kept = Number(row.kept ?? 0);
+    return { matched: Number(row.n) - kept, kept };
+  }
+
+  async countPurgeable(queue: string, filter: ReplayFilter, after: RetentionKey | undefined): Promise<{ matched: number; kept: number }> {
+    return this.purgeCount(queue, filter, after);
+  }
+
+  /** Under the write lock, in one transaction: counted, checked, deleted and checked again, or nothing. */
+  async purgeDeadJobs(p: PurgeParams): Promise<PurgeDone> {
+    return this.tx(() => {
+      const { matched, kept } = this.purgeCount(p.queue, p.filter, undefined);
+      if (matched !== p.expect) throw new ConflictError(purgeCountChanged(p.expect, matched));
+      if (matched > p.max) throw new ConflictError(purgeTooLarge(matched, p.max));
+      const f = this.deadJobsFilter(p.filter);
+      // The deletable ones (no unfinished job depends on them), in death order.
+      const ids = this.all(
+        `SELECT j.id FROM jobs j INDEXED BY idx_jobs_retention
+          WHERE j.tenant_id = ? AND j.queue = ? AND j.state = 'dead' AND j.state IN ('completed', 'cancelled', 'dead')${f.sql}
+            AND NOT EXISTS (SELECT 1 FROM job_dependencies d CROSS JOIN jobs c
+                             WHERE d.parent_id = j.id AND d.tenant_id = j.tenant_id
+                               AND c.id = d.child_id AND +c.tenant_id = d.tenant_id AND c.state IN (${UNFINISHED_SQL}))
+          ORDER BY j.finished_at, j.id LIMIT ?`,
+        this.tenantId,
+        p.queue,
+        ...f.params,
+        matched + 1,
+      ).map((r) => s(r.id));
+      let deleted = 0;
+      for (const id of ids) deleted += Number(this.run("DELETE FROM jobs WHERE id = ? AND tenant_id = ? AND state = 'dead'", id, this.tenantId).changes);
+      // Under the write lock nothing can change in between; checked all the same, as on PostgreSQL.
+      if (deleted !== matched) throw new ConflictError(purgeChanged(matched, deleted));
+      this.c.addMetricSamples({ samples: labelledSamples(METRICS.purged, this.tenantId, "state", { dead: deleted }), maxQueues: 0 });
+      if (p.audit) this.writeAudit({ ...p.audit, details: { ...((p.audit.details ?? {}) as Record<string, Json>), deleted, kept } });
+      return { deleted, kept };
+    });
+  }
+
+  private archiveCount(queue: string, archivedBefore: number | undefined, after: RetentionKey | undefined): number {
+    const from = after ?? { finishedAt: Number.MIN_SAFE_INTEGER, id: "" };
+    return Number(
+      this.get(
+        "SELECT count(*) AS n FROM job_archive WHERE tenant_id = ? AND queue = ? AND archived_at < ? AND (archived_at, id) > (?, ?)",
+        this.tenantId,
+        queue,
+        archivedBefore ?? Number.MAX_SAFE_INTEGER,
+        from.finishedAt,
+        from.id,
+      )!.n,
+    );
+  }
+
+  async countArchive(queue: string, archivedBefore: number | undefined, after: RetentionKey | undefined): Promise<number> {
+    return this.archiveCount(queue, archivedBefore, after);
+  }
+
+  async purgeArchive(p: ArchivePurgeParams): Promise<PurgeDone> {
+    return this.tx(() => {
+      const matched = this.archiveCount(p.queue, p.archivedBefore, undefined);
+      if (matched !== p.expect) throw new ConflictError(purgeCountChanged(p.expect, matched));
+      if (matched > p.max) throw new ConflictError(purgeTooLarge(matched, p.max));
+      const rows = this.all(
+        "SELECT id, state FROM job_archive WHERE tenant_id = ? AND queue = ? AND archived_at < ? ORDER BY archived_at, id LIMIT ?",
+        this.tenantId,
+        p.queue,
+        p.archivedBefore ?? Number.MAX_SAFE_INTEGER,
+        matched + 1,
+      );
+      let deleted = 0;
+      const byState: Record<string, number> = {};
+      for (const r of rows) {
+        const n = Number(this.run("DELETE FROM job_archive WHERE id = ? AND tenant_id = ?", s(r.id), this.tenantId).changes);
+        deleted += n;
+        byState[s(r.state)] = (byState[s(r.state)] ?? 0) + n;
+      }
+      if (deleted !== matched) throw new ConflictError(purgeChanged(matched, deleted));
+      this.c.addMetricSamples({ samples: archiveOutSamples(METRICS.archivePurged, this.tenantId, byState), maxQueues: 0 });
+      if (p.audit) this.writeAudit({ ...p.audit, details: { ...((p.audit.details ?? {}) as Record<string, Json>), deleted } });
+      return { deleted, kept: 0 };
+    });
+  }
+
+  async importArchivedJobs(items: ArchivedJob[], audit?: AuditInput): Promise<{ imported: string[]; skipped: { jobId: string; reason: string }[] }> {
+    for (const a of items) checkOwnTenant(a.job, this.tenantId, `archived job ${a.job.id}`);
+    return this.tx(() => {
+      const imported: string[] = [];
+      const skipped: { jobId: string; reason: string }[] = [];
+      for (const a of items) {
+        // Never live and archived at once.
+        if (this.get("SELECT 1 FROM jobs WHERE id = ? AND tenant_id = ?", a.job.id, this.tenantId)) {
+          skipped.push({ jobId: a.job.id, reason: IMPORT_SKIP.live });
+          continue;
+        }
+        const res = this.run(
+          `INSERT INTO job_archive (${ARCHIVE_COLUMNS})
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (id) DO NOTHING`,
+          ...jobRowValues(a.job, this.tenantId),
+          JSON.stringify(a.dependencies),
+          a.archivedAt,
+          a.reason,
+        );
+        if (Number(res.changes) === 0) skipped.push({ jobId: a.job.id, reason: IMPORT_SKIP.archived });
+        else imported.push(a.job.id);
+      }
+      const byState: Record<string, number> = {};
+      for (const a of items) if (imported.includes(a.job.id)) byState[a.job.state] = (byState[a.job.state] ?? 0) + 1;
+      this.c.addMetricSamples({ samples: labelledSamples(METRICS.archiveSize, this.tenantId, "state", byState), maxQueues: 0 });
+      const queues = [...new Set(items.map((a) => a.job.queue))].sort();
+      const entry = batchEntry({ audit, auditIfEmpty: true }, items.length, { imported: imported.length, skipped: skipped.length, queues: queues.slice(0, 50), queueCount: queues.length });
+      if (entry) this.writeAudit(entry);
+      return { imported, skipped };
+    });
+  }
+
+  /**
+   * Each queue read by index seeks only: the tenant's queues with jobs (a seek per queue on
+   * idx_jobs_claim), with archived jobs (idx_job_archive_queue), or with stored settings. Per queue:
+   * the counts by state (an index range), the archive's size (an index range), and the oldest
+   * finished and dead jobs (one seek each on idx_jobs_retention).
+   */
+  async retentionUsage(queue: string | undefined): Promise<QueueRetentionUsage[]> {
+    let queues: string[];
+    if (queue !== undefined) queues = [queue];
+    else {
+      const found = new Set(this.all("SELECT name FROM queues WHERE tenant_id = ?", this.tenantId).map((r) => s(r.name)));
+      for (let at = ""; ; ) {
+        const r = this.get("SELECT queue FROM jobs INDEXED BY idx_jobs_claim WHERE tenant_id = ? AND queue > ? ORDER BY queue LIMIT 1", this.tenantId, at);
+        if (!r) break;
+        found.add((at = s(r.queue)));
+      }
+      for (let at = ""; ; ) {
+        const r = this.get("SELECT queue FROM job_archive INDEXED BY idx_job_archive_queue WHERE tenant_id = ? AND queue > ? ORDER BY queue LIMIT 1", this.tenantId, at);
+        if (!r) break;
+        found.add((at = s(r.queue)));
+      }
+      queues = [...found].sort();
+    }
+    const oldest = (q: string, state: RetainedState): number | null => {
+      const r = this.get(
+        "SELECT min(finished_at) AS t FROM jobs INDEXED BY idx_jobs_retention WHERE tenant_id = ? AND queue = ? AND state = ? AND state IN ('completed', 'cancelled', 'dead')",
+        this.tenantId,
+        q,
+        state,
+      );
+      return r?.t === null || r?.t === undefined ? null : Number(r.t);
+    };
+    return queues.map((q) => {
+      const counts = emptyCounts();
+      for (const r of this.all("SELECT state, count(*) AS n FROM jobs WHERE tenant_id = ? AND queue = ? GROUP BY state", this.tenantId, q)) counts[s(r.state) as JobState] = Number(r.n);
+      const finished = [oldest(q, "completed"), oldest(q, "cancelled")].filter((t): t is number => t !== null);
+      return {
+        queue: q,
+        counts,
+        archived: Number(this.get("SELECT count(*) AS n FROM job_archive WHERE tenant_id = ? AND queue = ?", this.tenantId, q)!.n),
+        oldestFinishedAt: finished.length === 0 ? null : Math.min(...finished),
+        oldestDeadAt: oldest(q, "dead"),
+      };
+    });
   }
 
   async insertSchedule(s: Unscoped<Schedule>, audit?: AuditInput): Promise<void> {
@@ -2251,6 +2818,15 @@ class SqliteTenantStore implements TenantStore {
     for (const name of limitedQuotas(q, names)) overQuota(name, q[name]!, this.count(name, now, q[name]! + 1));
   }
 
+  /**
+   * Admission of something that doesn't itself raise a count (a restored job is finished): refused,
+   * with enqueue's QuotaExceededError, while the tenant is at (or over) one of `names`.
+   */
+  private admit(names: QuotaName[], now: number): void {
+    const q = this.quotas();
+    for (const name of limitedQuotas(q, names)) overQuota(name, q[name]!, this.count(name, now, q[name]! + 1) + 1);
+  }
+
   /** Whether the tenant is at (or over) one of `names` already: one more would exceed it. */
   private atQuota(names: QuotaName[], now: number): boolean {
     const q = this.quotas();
@@ -2295,7 +2871,7 @@ class SqliteTenantStore implements TenantStore {
   /** The audit entry of a change made in the caller's transaction. */
   private writeAudit(a: AuditInput): void {
     this.run(
-      "INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO audit_log (tenant_id, actor_kind, token_id, action, target_id, at, request_id, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       this.tenantId,
       a.actor.kind,
       a.actor.tokenId,
@@ -2303,6 +2879,7 @@ class SqliteTenantStore implements TenantStore {
       a.targetId,
       a.at,
       a.actor.requestId,
+      a.details === undefined ? null : JSON.stringify(a.details),
     );
   }
 

@@ -405,6 +405,75 @@ UPDATE {{schema}}.flow_events SET dispatched_at = at WHERE dispatched_at IS NULL
 DROP INDEX {{schema}}.idx_flow_events_pending;
 `,
   },
+  {
+    // Per-queue retention (SQLite migration 13; docs/retention.md). Plain CREATE INDEX: the
+    // runner applies a migration in a transaction, where CONCURRENTLY is not allowed.
+    version: 13,
+    name: "per-queue retention",
+    sql: `
+ALTER TABLE {{schema}}.queues
+  ADD COLUMN completed_max_age_ms bigint,
+  ADD COLUMN cancelled_max_age_ms bigint,
+  ADD COLUMN dead_max_age_ms bigint,
+  ADD COLUMN completed_max_count bigint,
+  ADD COLUMN cancelled_max_count bigint,
+  ADD COLUMN dead_max_count bigint;
+CREATE INDEX idx_jobs_retention ON {{schema}}.jobs (tenant_id, queue, state, finished_at, id) WHERE state IN ('completed', 'cancelled', 'dead');
+`,
+  },
+  {
+    // The job archive (SQLite migration 14; docs/retention.md). archive is 0/1 here as in SQLite.
+    // priority is bigint (every INTEGER of a new table is); the values come from jobs.priority.
+    version: 14,
+    name: "job archive",
+    sql: `
+ALTER TABLE {{schema}}.queues ADD COLUMN archive bigint NOT NULL DEFAULT 0 CONSTRAINT queues_archive_flag CHECK (archive IN (0, 1));
+CREATE TABLE {{schema}}.job_archive (
+  id text COLLATE "C" PRIMARY KEY,
+  queue text COLLATE "C" NOT NULL,
+  name text COLLATE "C" NOT NULL,
+  payload text NOT NULL,
+  state text COLLATE "C" NOT NULL CONSTRAINT job_archive_state CHECK (state IN ('completed', 'cancelled', 'dead')),
+  priority bigint NOT NULL,
+  attempts bigint NOT NULL,
+  max_attempts bigint NOT NULL,
+  backoff text,
+  timeout_ms bigint NOT NULL,
+  run_at bigint NOT NULL,
+  created_at bigint NOT NULL,
+  updated_at bigint NOT NULL,
+  started_at bigint,
+  finished_at bigint,
+  worker_id text COLLATE "C",
+  lease_token text COLLATE "C",
+  lease_expires_at bigint,
+  progress double precision NOT NULL,
+  result text,
+  last_error text,
+  unique_key text COLLATE "C",
+  schedule_id text COLLATE "C",
+  flow_id text COLLATE "C",
+  flow_key text COLLATE "C",
+  terminated_by text COLLATE "C",
+  tenant_id text COLLATE "C" NOT NULL CONSTRAINT job_archive_tenant_id_not_empty CHECK (tenant_id <> ''),
+  traceparent text,
+  dependencies text NOT NULL DEFAULT '[]',
+  archived_at bigint NOT NULL,
+  archive_reason text COLLATE "C" NOT NULL CONSTRAINT job_archive_reason CHECK (archive_reason IN ('age', 'count'))
+);
+CREATE TRIGGER job_archive_tenant_immutable BEFORE UPDATE OF tenant_id ON {{schema}}.job_archive
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.tenant_id_immutable();
+CREATE INDEX idx_job_archive_queue ON {{schema}}.job_archive (tenant_id, queue, archived_at, id);
+`,
+  },
+  {
+    // What an audited action did (SQLite migration 15): JSON, NULL for the others.
+    version: 15,
+    name: "audit details",
+    sql: `
+ALTER TABLE {{schema}}.audit_log ADD COLUMN details text;
+`,
+  },
 ]);
 
 /** Where the runner records applied migrations (the same columns as SQLite's). */

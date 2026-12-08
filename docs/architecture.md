@@ -26,7 +26,7 @@
 | `src/core/dependencies.ts` | What a running job sees of its dependencies (`dependencyResult`, `isVisibleToDependent`, `DependencyError`) |
 | `src/storage/` | `Store` interface, SQLite implementation, migrations, and the logic every backend shares (`shared.ts`: the child check, flow verdicts, flow-order validation, error texts, row mapping) |
 | `src/broker/broker.ts` | Lease protocol used by every kind of worker |
-| `src/broker/maintenance.ts` | Reaper (expired leases), promoter (delayed → waiting), janitor (deletes old completed and cancelled jobs; dead jobs are kept), reconcile sweep (blocked jobs whose dependencies settled) |
+| `src/broker/maintenance.ts` | Reaper (expired leases), promoter (delayed → waiting), janitor (retention per queue: deletes, or archives, finished jobs past their queue's limits; dead jobs are kept unless a queue sets a limit; docs/retention.md), reconcile sweep (blocked jobs whose dependencies settled) |
 | `src/worker/` | In-process worker, handler registry, worker-thread runner |
 | `src/scheduler/` | Cron parser and the scheduler that turns schedules into jobs |
 | `src/ratelimit/` | Token bucket and per-queue limiter (in memory, per process) |
@@ -349,13 +349,16 @@ A job is never retried without a dependency it was created with. Edges outlive t
 dependency: `parent_id` has no foreign key, and an edge is deleted only with its dependent. So a
 retry can see that a dependency is gone, and refuses with a 409 naming it. The alternatives were
 recording the dependency ids on the job, which would be a second copy of the edges, or having
-retention keep the dependencies of dead and cancelled jobs. Dead jobs are kept forever, so that
-would pin whole job rows (payloads and results) indefinitely, where a leftover edge is a few
+retention keep the dependencies of dead and cancelled jobs. Dead jobs are kept by default (forever,
+unless their queue sets a limit), so that would pin whole job rows (payloads and results) indefinitely, where a leftover edge is a few
 dozen bytes. The child check treats a missing dependency as fatal for the same reason.
 
 ### Retention
 
-The janitor deletes completed and cancelled jobs older than the retention period, except those
+Per queue since schema version 13: a queue can set its own max age and max count for completed,
+cancelled and dead jobs, falling back to `CONVEYOR_RETENTION_MS` (dead jobs are kept unless the queue
+says otherwise). How a pass is bounded and safe from several processes is in docs/retention.md. By
+default, the janitor deletes completed and cancelled jobs older than the retention period, except those
 an unfinished job depends on: that job may still read their results. Once every dependent has
 finished, normal retention applies, measured from when the job itself finished, so a job that was
 kept past its time goes at the next cleanup. A flow verdict is deleted once its flow has no jobs

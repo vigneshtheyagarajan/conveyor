@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { createReadStream, createWriteStream, existsSync, fchmodSync, openSync, readFileSync, realpathSync, type WriteStream } from "node:fs";
+import { closeSync, createReadStream, createWriteStream, existsSync, fchmodSync, openSync, readFileSync, realpathSync, writeSync, type WriteStream } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Broker } from "../broker/broker.js";
@@ -7,7 +7,8 @@ import { Maintenance } from "../broker/maintenance.js";
 import { loadConfig } from "../core/config.js";
 import { Conveyor } from "../core/conveyor.js";
 import { createLogger } from "../core/logger.js";
-import { JOB_STATES, type FailurePolicy, type Flow, type FlowRequest, type JobState, type Scope } from "../core/types.js";
+import { JOB_STATES, type FailurePolicy, type Flow, type FlowRequest, type JobState, type PurgeResult, type QueueRetention, type ReplayFilter, type ReplayResult, type Scope } from "../core/types.js";
+import type { QueueRetentionPatch } from "../storage/store.js";
 import { createRuntime } from "../runtime.js";
 import { Scheduler } from "../scheduler/scheduler.js";
 import { chooseStore, createStore } from "../storage/create-store.js";
@@ -59,6 +60,32 @@ Queues
   queue-set <queue> [--concurrency n] [--rate-max n] [--rate-interval ms] [--max-attempts n]
   dlq <queue> [--retry]                 list (or retry) dead jobs
 
+Retention, archive, replay and purge (docs/retention.md)
+  retention <queue>                     a queue's retention: max age and count per state, archive
+  retention-usage [queue]               jobs by state, archive size, oldest finished and dead job
+                                        (every queue of the tenant without one)
+  retention-set <queue> [--completed-age d] [--cancelled-age d] [--dead-age d]
+                [--completed-max n] [--cancelled-max n] [--dead-max n] [--archive on|off]
+                                        ages: a duration (7d), keep (never by age) or default
+                                        (CONVEYOR_RETENTION_MS; dead jobs: kept); counts: a
+                                        number or none
+  archive <queue> [--limit n] [--cursor c]    archived jobs, newest first
+  archive-restore <job-id>              put an archived job back (its finish time: now)
+  archive-export <queue> [--out file] [--older-than d] [--limit n]
+                                        archived jobs as JSON lines (default: stdout)
+  archive-import <file|->               read an export back into this tenant's archive;
+                                        jobs that exist already are skipped
+  archive-purge <queue> [--older-than d] [--confirm n] [--limit n]
+  replay <queue> [--error text] [--min-attempts n] [--died-before t] [--died-after t]
+         [--ids id,id] [--dry-run] [--limit n] [--rate n] [--cursor c]
+                                        dead jobs back to waiting; --limit: jobs a run looks at
+                                        (default 1000), --rate: per second
+  purge <queue> [replay's filters] [--confirm n] [--limit n]
+                                        delete dead jobs for good
+  (purges: without --confirm, only shows how many would go; --confirm must be that number, and
+   they go in one transaction, at most --limit of them. times t: an ISO time, or a duration ago,
+   e.g. 2h. conveyor <command> --help shows one command's help)
+
 Schedules
   schedules
   schedule-add <name> --queue q --job name --cron "expr" [--tz zone] [--payload json] [--skip-overlap]
@@ -103,6 +130,86 @@ PostgreSQL: set CONVEYOR_DATABASE_URL=postgres://... (needs the "pg" package; --
 error). CONVEYOR_DATABASE_SCHEMA picks the schema (default conveyor).
   --json          machine-readable output
 `;
+
+/**
+ * `conveyor <command> --help` for the retention commands (docs/retention.md): what each does, its
+ * options, and what it prints. Every other command's --help prints HELP.
+ */
+const RETENTION_NOTE = `
+Exit status: 0 when the call did what it said; 1 when it was refused or failed (the error is
+on stderr), and for replay, when it stopped at the tenant's job quota. --json prints the result
+as JSON. --tenant picks the tenant (default: default). See docs/retention.md.
+`;
+const COMMAND_HELP: Record<string, string> = {
+  retention: `Usage: conveyor retention <queue> [--json]
+
+Shows a queue's retention: for completed, cancelled and dead jobs, the max age and max count, and
+whether expired jobs are archived. "(default)" is the global CONVEYOR_RETENTION_MS (dead jobs:
+kept). With CONVEYOR_RETENTION_MS=0 nothing is deleted or archived.
+${RETENTION_NOTE}`,
+  "retention-set": `Usage: conveyor retention-set <queue> [--completed-age d] [--cancelled-age d] [--dead-age d]
+                     [--completed-max n] [--cancelled-max n] [--dead-max n] [--archive on|off]
+
+Changes some of a queue's retention settings (the others stay), audited as queue.update, and
+prints the result.
+  --*-age     a duration (30s, 15m, 12h, 7d), keep (never by age), or default (the global setting)
+  --*-max     keep at most this many of the newest; none for no cap
+  --archive   on: copy each job into the archive in the transaction that deletes it
+${RETENTION_NOTE}`,
+  "retention-usage": `Usage: conveyor retention-usage [queue] [--json]
+
+For a queue, or every queue of the tenant: jobs by state, the archive's size, and the age of the
+oldest finished (completed or cancelled) and oldest dead job.
+${RETENTION_NOTE}`,
+  archive: `Usage: conveyor archive <queue> [--limit n] [--cursor c] [--json]
+
+Lists a queue's archived jobs, newest first (default 50), with how many are shown and, when there
+are more, the --cursor to see the next ones.
+${RETENTION_NOTE}`,
+  "archive-restore": `Usage: conveyor archive-restore <job-id> [--json]
+
+Puts an archived job back exactly as it was, with its dependencies, and takes it out of the
+archive; its finish time becomes now. Refused while a job has its id or unique key, a job of its
+flow has its flow key, its flow's result was deleted, or the tenant is at its job quota.
+${RETENTION_NOTE}`,
+  "archive-export": `Usage: conveyor archive-export <queue> [--out file] [--older-than d] [--limit n] [--json]
+
+Writes a queue's archived jobs, newest first, one JSON object per line (to stdout, or --out),
+and says how many it wrote (on stderr when the lines go to stdout).
+${RETENTION_NOTE}`,
+  "archive-import": `Usage: conveyor archive-import <file|-> [--json]
+
+Reads an archive-export file back into this tenant's archive. Every line is checked first: one
+that isn't an archived job, or is another tenant's, refuses the whole file. Jobs that already
+exist (archived, or live) are skipped and listed. Prints how many were imported and skipped.
+${RETENTION_NOTE}`,
+  "archive-purge": `Usage: conveyor archive-purge <queue> [--older-than d] [--confirm n] [--limit n] [--json]
+
+Deletes archived jobs for good. Without --confirm it only says how many would go. Run it again
+with --confirm <that number>: it deletes exactly those in one transaction, or nothing (refused if
+the number changed or is more than --limit, default 1000, at most 10000).
+${RETENTION_NOTE}`,
+  replay: `Usage: conveyor replay <queue> [--error text] [--min-attempts n] [--died-before t] [--died-after t]
+                 [--ids id,id] [--dry-run] [--limit n] [--rate n] [--cursor c] [--json]
+
+Puts matching dead jobs back to waiting (as retry does: same id, payload and history). A job
+whose unique key a live job holds, or whose dependency is gone, is skipped with the reason.
+  --dry-run   do everything, then roll it back: shows exactly what a run would replay and skip
+  --limit     jobs one run looks at (default 1000, at most 10000); it prints a --cursor to go on
+  --rate      at most this many per second (batches with a pause between)
+  t           an ISO time, or a duration ago (2h)
+Prints how many were replayed and each one skipped.
+${RETENTION_NOTE}`,
+  purge: `Usage: conveyor purge <queue> [--error text] [--min-attempts n] [--died-before t] [--died-after t]
+                [--ids id,id] [--confirm n] [--limit n] [--json]
+
+Deletes dead jobs for good, with their history (not those an unfinished job depends on). Without
+--confirm it only says how many would go. Run it again with --confirm <that number>: it deletes
+exactly those in one transaction, or nothing (refused if the number changed, if one of them
+changed meanwhile, or if it is more than --limit, default 1000, at most 10000: then narrow the
+filter). Prints how many were deleted.
+${RETENTION_NOTE}`,
+};
 
 /** Run the CLI. Returns the process exit code; errors are reported on stderr. */
 export async function main(argv: string[]): Promise<number> {
@@ -162,12 +269,28 @@ async function run(argv: string[]): Promise<number> {
       "max-tokens": { type: "string" },
       "max-enqueue-rate": { type: "string" },
       action: { type: "string" },
+      "completed-age": { type: "string" },
+      "cancelled-age": { type: "string" },
+      "dead-age": { type: "string" },
+      "completed-max": { type: "string" },
+      "cancelled-max": { type: "string" },
+      "dead-max": { type: "string" },
+      archive: { type: "string" },
+      cursor: { type: "string" },
+      error: { type: "string" },
+      "min-attempts": { type: "string" },
+      "died-before": { type: "string" },
+      "died-after": { type: "string" },
+      ids: { type: "string" },
+      rate: { type: "string" },
+      confirm: { type: "string" },
+      "older-than": { type: "string" },
     },
   });
 
   const [command, ...args] = positionals;
   if (values.help) {
-    process.stdout.write(HELP);
+    process.stdout.write(command !== undefined && COMMAND_HELP[command] ? COMMAND_HELP[command] : HELP);
     return 0;
   }
   if (!command) {
@@ -227,7 +350,7 @@ async function run(argv: string[]): Promise<number> {
     await store.close();
     throw err;
   }
-  const num = (flag: keyof typeof values, opts?: { min?: number }) => int(values[flag] as string | undefined, `--${flag}`, opts);
+  const num = (flag: keyof typeof values, opts?: { min?: number; max?: number }) => int(values[flag] as string | undefined, `--${flag}`, opts);
   const need = (v: string | undefined, what: string) => {
     if (!v) throw new UsageError(`${what} is required`);
     return v;
@@ -384,6 +507,135 @@ async function run(argv: string[]): Promise<number> {
         }
         const page = await conveyor.listJobs({ queue, state: "dead", limit: num("limit", { min: 1 }) ?? 50 });
         print(json ? page : table(page.items as never, ["id", "name", "attempts", "finishedAt", "lastError"]), json);
+        return 0;
+      }
+
+      case "retention": {
+        const queue = need(args[0], "queue");
+        const r = await conveyor.queueRetention(queue);
+        print(json ? r : retentionText(queue, r, config.retentionMs), json);
+        return 0;
+      }
+
+      case "retention-set": {
+        const queue = need(args[0], "queue");
+        const patch: QueueRetentionPatch = Object.fromEntries(
+          Object.entries({
+            completedMaxAgeMs: ageSetting(values["completed-age"], "--completed-age"),
+            cancelledMaxAgeMs: ageSetting(values["cancelled-age"], "--cancelled-age"),
+            deadMaxAgeMs: ageSetting(values["dead-age"], "--dead-age"),
+            completedMaxCount: countSetting(values["completed-max"], "--completed-max"),
+            cancelledMaxCount: countSetting(values["cancelled-max"], "--cancelled-max"),
+            deadMaxCount: countSetting(values["dead-max"], "--dead-max"),
+            archive: values.archive === undefined ? undefined : onOff(values.archive, "--archive"),
+          }).filter(([, v]) => v !== undefined),
+        );
+        if (Object.keys(patch).length === 0) throw new UsageError("retention-set needs at least one setting (see conveyor --help)");
+        const r = await conveyor.updateQueueRetention(queue, patch, CLI_ACTOR);
+        print(json ? r : retentionText(queue, r, config.retentionMs), json);
+        return 0;
+      }
+
+      case "retention-usage": {
+        const usage = await conveyor.retentionUsage(args[0]);
+        const age = (ms: number | null) => (ms === null ? null : showAge(ms));
+        const rows = usage.map((u) => ({ queue: u.queue, ...u.counts, archived: u.archived, "oldest finished": age(u.oldestFinishedAgeMs), "oldest dead": age(u.oldestDeadAgeMs) }));
+        print(json ? usage : table(rows, ["queue", "waiting", "active", "delayed", "blocked", "completed", "cancelled", "dead", "archived", "oldest finished", "oldest dead"]), json);
+        return 0;
+      }
+
+      case "archive": {
+        const page = await conveyor.listArchivedJobs(need(args[0], "queue"), { limit: num("limit", { min: 1 }) ?? 50, cursor: values.cursor });
+        const rows = page.items.map((a) => ({ id: a.job.id, name: a.job.name, state: a.job.state, finishedAt: a.job.finishedAt, archivedAt: a.archivedAt, reason: a.reason, lastError: a.job.lastError }));
+        const more = page.nextCursor ? `\nmore: --cursor ${page.nextCursor}` : "";
+        const shown = `${rows.length} archived job${rows.length === 1 ? "" : "s"} shown, newest first`;
+        print(json ? page : `${table(rows, ["id", "name", "state", "finishedAt", "archivedAt", "reason", "lastError"])}\n${shown}${more}`, json);
+        return 0;
+      }
+
+      case "archive-restore": {
+        const job = await conveyor.restoreArchivedJob(need(args[0], "job id"), CLI_ACTOR);
+        print(json ? job : `restored ${job.id} (${job.state})`, json);
+        return 0;
+      }
+
+      case "archive-export": {
+        const queue = need(args[0], "queue");
+        const olderThan = duration(values["older-than"], "--older-than");
+        const limit = num("limit", { min: 1 });
+        const archivedBefore = olderThan === undefined ? undefined : Date.now() - olderThan;
+        // One JSON object per line (what listArchivedJobs gives, tenant included), newest first.
+        const fd = values.out === undefined ? undefined : openSync(values.out, "w");
+        // To a file: written as it goes. To stdout: through process.stdout, waiting when it asks to.
+        const write = async (text: string) => {
+          if (fd !== undefined) writeSync(fd, text);
+          else if (!process.stdout.write(text)) await new Promise<void>((resolve) => process.stdout.once("drain", resolve));
+        };
+        let written = 0;
+        try {
+          for (let cursor: string | undefined; limit === undefined || written < limit; ) {
+            const page = await conveyor.listArchivedJobs(queue, { cursor, archivedBefore, limit: Math.min(500, limit === undefined ? 500 : limit - written) });
+            if (page.items.length > 0) await write(page.items.map((a) => JSON.stringify(a) + "\n").join(""));
+            written += page.items.length;
+            if (!page.nextCursor) break;
+            cursor = page.nextCursor;
+          }
+        } finally {
+          if (fd !== undefined) closeSync(fd);
+        }
+        if (values.out !== undefined) print(json ? { written, file: values.out } : `wrote ${written} archived job${written === 1 ? "" : "s"} to ${values.out}`, json);
+        // To stdout the lines are the output: the count goes to stderr.
+        else process.stderr.write(`wrote ${written} archived job${written === 1 ? "" : "s"}\n`);
+        return 0;
+      }
+
+      case "archive-import": {
+        const file = need(args[0], "file");
+        const lines = (file === "-" ? readFileSync(0, "utf8") : readFileSync(file, "utf8")).split("\n");
+        const items = lines.flatMap((line, i) => {
+          if (line.trim() === "") return [];
+          try {
+            return [JSON.parse(line) as unknown];
+          } catch (err) {
+            throw new UsageError(`${file} line ${i + 1}: not JSON (${(err as Error).message})`);
+          }
+        });
+        const res = await conveyor.importArchivedJobs(items, CLI_ACTOR);
+        const text = [`imported ${res.imported}, skipped ${res.skipped.length}`, ...res.skipped.map((x) => `skipped ${x.jobId}: ${x.reason}`)].join("\n");
+        print(json ? res : text, json);
+        return 0;
+      }
+
+      case "archive-purge": {
+        const queue = need(args[0], "queue");
+        const olderThan = duration(values["older-than"], "--older-than");
+        const res = await conveyor.purgeArchive(queue, {
+          archivedBefore: olderThan === undefined ? undefined : Date.now() - olderThan,
+          confirm: num("confirm", { min: 0 }),
+          max: num("limit", { min: 1, max: 10_000 }),
+        }, CLI_ACTOR);
+        print(json ? res : purgeText(res, "archived jobs", "archive-purge"), json);
+        return 0;
+      }
+
+      case "replay": {
+        const queue = need(args[0], "queue");
+        const res = await conveyor.replayDeadJobs(queue, {
+          ...filterOptions(values),
+          dryRun: values["dry-run"],
+          max: num("limit", { min: 1, max: 10_000 }),
+          ratePerSecond: rateOption(values.rate),
+          cursor: values.cursor,
+        }, CLI_ACTOR);
+        print(json ? res : replayText(res), json);
+        // Stopped at the tenant's job quota: the run was refused part way (its cursor goes on from there).
+        return res.quotaReached ? 1 : 0;
+      }
+
+      case "purge": {
+        const queue = need(args[0], "queue");
+        const res = await conveyor.purgeDeadJobs(queue, { ...filterOptions(values), confirm: num("confirm", { min: 0 }), max: num("limit", { min: 1, max: 10_000 }) }, CLI_ACTOR);
+        print(json ? res : purgeText(res, "dead jobs", "purge"), json);
         return 0;
       }
 
@@ -581,6 +833,105 @@ async function run(argv: string[]): Promise<number> {
 }
 
 class UsageError extends Error {}
+
+/** A duration as the CLI shows it: the largest of d, h, m, s that divides it, else ms. */
+function showDuration(ms: number): string {
+  for (const [unit, size] of Object.entries(DURATION_UNITS).reverse()) if (ms % size === 0) return `${ms / size}${unit}`;
+  return `${ms}ms`;
+}
+
+/** An age as the CLI shows it: its largest whole unit (3d, 5h, 12m, 40s), under a second in ms. */
+function showAge(ms: number): string {
+  for (const [unit, size] of Object.entries(DURATION_UNITS).reverse()) if (ms >= size) return `${Math.floor(ms / size)}${unit}`;
+  return `${ms}ms`;
+}
+
+/** --completed-age and the like: a duration, keep (0: never by age), or default (null). */
+function ageSetting(value: string | undefined, flag: string): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === "default") return null;
+  if (value === "keep" || value === "0") return 0;
+  return duration(value, flag);
+}
+
+/** --completed-max and the like: a positive number, or none (null). */
+function countSetting(value: string | undefined, flag: string): number | null | undefined {
+  if (value === "none") return null;
+  return int(value, flag, { min: 1 });
+}
+
+function onOff(value: string, flag: string): boolean {
+  if (value !== "on" && value !== "off") throw new UsageError(`${flag} must be on or off, got "${value}"`);
+  return value === "on";
+}
+
+/** --died-before / --died-after: an ISO time, or a duration ago (2h). */
+function timeOption(value: string | undefined, flag: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (/^\d{1,9}[smhd]$/.test(value.trim())) return Date.now() - duration(value, flag)!;
+  const t = Date.parse(value);
+  if (!/^\d{4}-\d{2}-\d{2}/.test(value) || Number.isNaN(t)) throw new UsageError(`${flag} must be an ISO time (2026-01-05T12:00:00Z) or a duration ago (2h), got "${value}"`);
+  return t;
+}
+
+function rateOption(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  if (!/^\d+(\.\d+)?$/.test(value.trim()) || Number(value) <= 0) throw new UsageError(`--rate must be a positive number, got "${value}"`);
+  return Number(value);
+}
+
+/** Replay's and purge's filter options. */
+function filterOptions(values: Record<string, unknown>): ReplayFilter {
+  const str = (k: string) => values[k] as string | undefined;
+  const out: ReplayFilter = {
+    errorContains: str("error"),
+    minAttempts: int(str("min-attempts"), "--min-attempts", { min: 0 }),
+    diedBefore: timeOption(str("died-before"), "--died-before"),
+    diedAfter: timeOption(str("died-after"), "--died-after"),
+    jobIds: str("ids")
+      ?.split(",")
+      .map((id) => id.trim())
+      .filter(Boolean),
+  };
+  return Object.fromEntries(Object.entries(out).filter(([, v]) => v !== undefined)) as ReplayFilter;
+}
+
+function retentionText(queue: string, r: QueueRetention, globalMs: number): string {
+  const age = (own: number | null, state: "completed" | "cancelled" | "dead") => {
+    if (own === 0) return "kept";
+    if (own !== null) return showDuration(own);
+    const fallback = state === "dead" ? 0 : globalMs;
+    return `${fallback === 0 ? "kept" : showDuration(fallback)} (default)`;
+  };
+  const rows = (["completed", "cancelled", "dead"] as const).map((state) => ({
+    state,
+    "max age": age(r[`${state}MaxAgeMs`], state),
+    "max count": r[`${state}MaxCount`],
+  }));
+  const off = globalMs === 0 ? "\nretention is off (CONVEYOR_RETENTION_MS=0): nothing is deleted or archived" : "";
+  return `queue ${queue} (archive: ${r.archive ? "on" : "off"})\n${table(rows, ["state", "max age", "max count"])}${off}`;
+}
+
+function replayText(r: ReplayResult): string {
+  const lines = r.dryRun
+    ? [`dry run: ${r.matched} dead job${r.matched === 1 ? "" : "s"} match; this run would replay ${r.replayed.length} and skip ${r.skipped.length}`]
+    : [`replayed ${r.replayed.length} job${r.replayed.length === 1 ? "" : "s"}`];
+  for (const x of r.skipped) lines.push(`${r.dryRun ? "would skip" : "skipped"} ${x.jobId}: ${x.error}`);
+  if (r.quotaReached) lines.push("stopped at the tenant's job quota");
+  if (r.cursor !== null) lines.push(`more: run again with --cursor ${r.cursor}`);
+  return lines.join("\n");
+}
+
+function purgeText(r: PurgeResult, what: string, command: string): string {
+  const kept = r.kept > 0 ? ` (${r.kept} kept: unfinished jobs depend on them)` : "";
+  if (!r.dryRun) return `deleted ${r.deleted} ${what}${kept}`;
+  if (r.matched === 0) return `no ${what} to delete${kept}`;
+  const lines = [`${r.matched} ${what} would be deleted${kept}`];
+  if (r.matched > r.limit) {
+    lines.push(`that is more than one ${command} may delete (--limit ${r.limit}, at most 10000): narrow the filter or raise --limit`);
+  } else lines.push(`to delete them, run again with --confirm ${r.matched}`);
+  return lines.join("\n");
+}
 
 /** Changes made from the CLI: an operator with database access, no token. */
 const CLI_ACTOR: AuditActor = { kind: "cli", tokenId: null, requestId: null };

@@ -493,6 +493,68 @@ export const MIGRATIONS: string[] = [
   -- Only the old way of delivering verdicts looked for undelivered ones.
   DROP INDEX idx_flow_events_pending;
   `,
+  // 13: per-queue retention (docs/retention.md). Each limit is NULL unless the queue sets it (NULL
+  // falls back to the global setting). The index lets a retention pass list each (tenant, queue,
+  // state) group of finished jobs with one seek per group, and take a group's oldest by range.
+  `
+  ALTER TABLE queues ADD COLUMN completed_max_age_ms INTEGER;
+  ALTER TABLE queues ADD COLUMN cancelled_max_age_ms INTEGER;
+  ALTER TABLE queues ADD COLUMN dead_max_age_ms INTEGER;
+  ALTER TABLE queues ADD COLUMN completed_max_count INTEGER;
+  ALTER TABLE queues ADD COLUMN cancelled_max_count INTEGER;
+  ALTER TABLE queues ADD COLUMN dead_max_count INTEGER;
+  CREATE INDEX idx_jobs_retention ON jobs (tenant_id, queue, state, finished_at, id) WHERE state IN ('completed', 'cancelled', 'dead');
+  `,
+  // 14: the job archive (docs/retention.md). A queue with archive = 1 has its expired jobs copied
+  // here by the retention pass, in the transaction that deletes them. The whole job row (the jobs
+  // columns, by the same names), the dependency edges it had as a child (JSON: they go with the job
+  // and come back with a restore), when and why it was archived. Like every tenant's row, it never
+  // changes tenant. (archive is 0/1 on both backends.)
+  `
+  ALTER TABLE queues ADD COLUMN archive INTEGER NOT NULL DEFAULT 0 CHECK (archive IN (0, 1));
+  CREATE TABLE job_archive (
+    id TEXT PRIMARY KEY,
+    queue TEXT NOT NULL,
+    name TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('completed', 'cancelled', 'dead')),
+    priority INTEGER NOT NULL,
+    attempts INTEGER NOT NULL,
+    max_attempts INTEGER NOT NULL,
+    backoff TEXT,
+    timeout_ms INTEGER NOT NULL,
+    run_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER,
+    worker_id TEXT,
+    lease_token TEXT,
+    lease_expires_at INTEGER,
+    progress REAL NOT NULL,
+    result TEXT,
+    last_error TEXT,
+    unique_key TEXT,
+    schedule_id TEXT,
+    flow_id TEXT,
+    flow_key TEXT,
+    terminated_by TEXT,
+    tenant_id TEXT NOT NULL CHECK (tenant_id <> ''),
+    traceparent TEXT,
+    dependencies TEXT NOT NULL DEFAULT '[]',
+    archived_at INTEGER NOT NULL,
+    archive_reason TEXT NOT NULL CHECK (archive_reason IN ('age', 'count'))
+  );
+  CREATE TRIGGER job_archive_tenant_immutable BEFORE UPDATE OF tenant_id ON job_archive WHEN NEW.tenant_id IS NOT OLD.tenant_id
+    BEGIN SELECT RAISE(ABORT, 'job_archive.tenant_id can not change'); END;
+  CREATE INDEX idx_job_archive_queue ON job_archive (tenant_id, queue, archived_at, id);
+  `,
+  // 15: what an audited action did, for the ones that do more than change one thing (a retention
+  // pass's summary, a replay, a purge): JSON, NULL for every other action (and existing entries).
+  // The audit log stays append-only: the column is written with the entry, never after.
+  `
+  ALTER TABLE audit_log ADD COLUMN details TEXT;
+  `,
 ];
 
 const NAMES = [
@@ -508,6 +570,9 @@ const NAMES = [
   "token expiry and rotation, webhook secret rotation",
   "tenants",
   "event log",
+  "per-queue retention",
+  "job archive",
+  "audit details",
 ];
 
 /** MIGRATIONS as the runner takes them, read at call time (tests append to MIGRATIONS). */

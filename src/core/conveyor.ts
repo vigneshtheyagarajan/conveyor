@@ -18,17 +18,28 @@ import type {
   LinkedJob,
   JobFilter,
   Page,
+  QueueRetention,
   QueueSettings,
+  ArchivedJob,
+  ReplayFilter,
+  ReplayOptions,
+  ReplayResult,
+  PurgeOptions,
+  PurgeResult,
+  ArchivePurgeOptions,
+  RetentionUsage,
   QueueStats,
 } from "./types.js";
-import { FAILURE_POLICIES, LIBRARY_ACTOR, type AuditActor } from "./types.js";
+import { FAILURE_POLICIES, LIBRARY_ACTOR, type AuditAction, type AuditActor, type AuditInput } from "./types.js";
+import type { Json } from "../util/json.js";
 import { assertUpToDate } from "../storage/migrate.js";
-import type { InsertOptions, JobTransition, QueuePatch, SystemStore, TenantStore } from "../storage/store.js";
+import { auditedFilter, checkArchivedJob, keyCursor, keyCursorOf, MAX_PURGE, type RetentionKey } from "../storage/shared.js";
+import type { InsertOptions, JobTransition, QueuePatch, QueueRetentionPatch, ReplayBatch, SystemStore, TenantStore } from "../storage/store.js";
 import { DEFAULT_TENANT, type TenantId } from "./tenant.js";
 import { systemClock, type Clock } from "../util/clock.js";
 import { jobId } from "../util/ids.js";
 import { DEFAULT_BACKOFF } from "../util/backoff.js";
-import { checkJsonSize, NAME_PATTERN } from "../util/validate.js";
+import { checkJsonSize, int, NAME_PATTERN, str, strArray } from "../util/validate.js";
 import { normalizeTraceparent } from "../util/traceparent.js";
 
 export interface ConveyorOptions {
@@ -486,6 +497,187 @@ export class Conveyor {
     const { after, events } = await this.store.updateQueue(name, patch, now, { actor, action, targetId: name, at: now });
     this.publish(events);
     return after;
+  }
+
+  /** A queue's own retention limits (null: falls back to the global setting; see QueueRetention). */
+  async queueRetention(name: string): Promise<QueueRetention> {
+    return this.store.getQueueRetention(name);
+  }
+
+  /**
+   * Change some of a queue's retention limits (docs/retention.md): undefined leaves a limit as it
+   * is, null makes it fall back. One store call, audited as queue.update in the same transaction.
+   * The janitor applies them on its next pass.
+   */
+  async updateQueueRetention(name: string, patch: QueueRetentionPatch, actor: AuditActor = LIBRARY_ACTOR): Promise<QueueRetention> {
+    if (!NAME_PATTERN.test(name)) throw new ValidationError("invalid queue name");
+    const now = this.clock.now();
+    const { after } = await this.store.updateQueueRetention(name, patch, now, { actor, action: "queue.update", targetId: name, at: now });
+    return after;
+  }
+
+  /** A queue's archived jobs, newest archived first (see TenantStore.listArchivedJobs). */
+  async listArchivedJobs(queue: string, page: { cursor?: string; limit?: number; archivedBefore?: number } = {}): Promise<Page<ArchivedJob>> {
+    return this.store.listArchivedJobs(queue, page);
+  }
+
+  /**
+   * Put an archived job back exactly as it was, with its dependency edges, and remove it from the
+   * archive; audited as job.restore. Its finish time becomes now, so retention counts its queue's
+   * limits from the restore. Refused (ConflictError) if a job has its id, a job of its queue its
+   * unique key, or a job of its flow its flow key, or if its flow is over and its result deleted.
+   */
+  async restoreArchivedJob(id: string, actor: AuditActor = LIBRARY_ACTOR): Promise<Job> {
+    const now = this.clock.now();
+    return this.store.restoreArchivedJob(id, now, { actor, action: "job.restore", targetId: id, at: now });
+  }
+
+  /**
+   * Replay dead jobs of a queue (docs/retention.md): the ones matching the filter go back to
+   * waiting (or blocked, if a dependency is unfinished again), as retry() does: same id, payload
+   * and history, attempts reset. Only this Conveyor's tenant's jobs, and only dead ones. In death
+   * order, in batches (one store transaction each); examines at most `max` jobs, pausing between
+   * batches to stay under `ratePerSecond`, and returns a cursor to continue from. A job retry
+   * refuses (its unique key is held by a live job, a dependency is gone) is skipped with the
+   * reason and stays dead; at the tenant's job quota the call stops. Two replays of a queue at the
+   * same time take turns batch by batch, so no job is replayed twice. `dryRun` changes nothing.
+   */
+  async replayDeadJobs(queue: string, options: ReplayOptions = {}, actor: AuditActor = LIBRARY_ACTOR): Promise<ReplayResult> {
+    const { filter, max, start } = this.deadJobsOptions(queue, options);
+    const o = options as Record<string, unknown>;
+    const rate = o.ratePerSecond;
+    if (rate !== undefined && (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0)) throw new ValidationError("ratePerSecond must be a positive number");
+    const cursorOf = (b: ReplayBatch, after: RetentionKey | undefined) => (b.exhausted ? null : after ? keyCursorOf(after) : (options.cursor ?? null));
+    if (options.dryRun) {
+      // What a real call would do, done in one transaction and rolled back: the same checks, in
+      // the same order, so a job whose unique key an earlier one of the run takes shows as skipped.
+      const { matched } = await this.store.findDeadJobs(queue, filter, start, 0);
+      const b = await this.store.replayDeadJobs({ queue, filter, after: start, limit: max, now: this.clock.now(), dryRun: true });
+      return { dryRun: true, matched, replayed: b.replayed.map((j) => j.id), skipped: b.skipped, cursor: cursorOf(b, b.last ?? start), quotaReached: b.quotaReached };
+    }
+    const batchSize = rate === undefined ? 100 : Math.max(1, Math.floor(rate as number));
+    const replayed: string[] = [];
+    const skipped: { jobId: string; error: string }[] = [];
+    let after = start;
+    // Each batch is a transaction, and writes its own audit entry in it (the call's id and the
+    // batch's number link them): committed work never lacks its entry.
+    const call = randomUUID();
+    for (let examined = 0, batch = 1; ; batch++) {
+      const now = this.clock.now();
+      const audit: AuditInput = { actor, action: "job.replay", targetId: queue, at: now, details: { call, batch, filter: auditedFilter(filter), dryRun: false } };
+      const b = await this.store.replayDeadJobs({ queue, filter, after, limit: Math.min(batchSize, max - examined), now, audit, auditIfEmpty: batch === 1 });
+      this.publish(b.events);
+      replayed.push(...b.replayed.map((j) => j.id));
+      skipped.push(...b.skipped);
+      examined += b.examined;
+      if (b.last) after = b.last;
+      if (b.quotaReached || b.exhausted || examined >= max) {
+        if (skipped.length > 0) this.logger.warn("dead jobs not replayed", { queue, skipped: skipped.length });
+        return { dryRun: false, replayed, skipped, cursor: cursorOf(b, after), quotaReached: b.quotaReached };
+      }
+      if (rate !== undefined && b.replayed.length > 0) await new Promise((r) => setTimeout(r, (b.replayed.length / (rate as number)) * 1000));
+    }
+  }
+
+  /** The queue, filter, max and cursor of a replay or purge, checked. */
+  private deadJobsOptions(queue: string, options: object): { filter: ReplayFilter; max: number; start: RetentionKey | undefined } {
+    if (!NAME_PATTERN.test(queue)) throw new ValidationError("invalid queue name");
+    const o = options as Record<string, unknown>;
+    const max = int(o, "max", { min: 1, max: 10_000 }) ?? 1000;
+    const jobIds = strArray(o, "jobIds");
+    if (jobIds !== undefined && (jobIds.length === 0 || jobIds.length > 1000)) throw new ValidationError("jobIds must have 1 to 1000 ids");
+    const filter: ReplayFilter = {
+      errorContains: str(o, "errorContains", { required: o.errorContains !== undefined, max: 1000 }),
+      minAttempts: int(o, "minAttempts", { min: 0 }),
+      diedBefore: int(o, "diedBefore"),
+      diedAfter: int(o, "diedAfter"),
+      jobIds,
+    };
+    for (const k of Object.keys(filter) as (keyof ReplayFilter)[]) if (filter[k] === undefined) delete filter[k];
+    return { filter, max, start: keyCursor(str(o, "cursor")) };
+  }
+
+  /**
+   * Delete dead jobs of a queue for good (docs/retention.md): the ones matching the filter (as
+   * replayDeadJobs's) that no unfinished job depends on, with their history. Never by accident:
+   * without `confirm` nothing is deleted and the result says how many would be (`matched`). Pass
+   * that count back as `confirm` to delete them, all in one transaction: exactly those, or nothing.
+   * Refused with a ConflictError, deleting nothing, if a different number matches by then, if more
+   * than `max` (default 1000, at most 10000) match, or if one of them changed meanwhile. Audited as
+   * job.purge in the same transaction.
+   */
+  async purgeDeadJobs(queue: string, options: PurgeOptions = {}, actor: AuditActor = LIBRARY_ACTOR): Promise<PurgeResult> {
+    const { filter } = this.deadJobsOptions(queue, { ...options, max: undefined });
+    const o = options as Record<string, unknown>;
+    const max = int(o, "max", { min: 1, max: MAX_PURGE }) ?? 1000;
+    const confirm = int(o, "confirm", { min: 0 });
+    if (confirm === undefined) {
+      const { matched, kept } = await this.store.countPurgeable(queue, filter, undefined);
+      return { dryRun: true, matched, kept, deleted: 0, limit: max };
+    }
+    const audit: AuditInput = { actor, action: "job.purge", targetId: queue, at: this.clock.now(), details: { filter: auditedFilter(filter), confirmed: confirm, limit: max, dryRun: false } };
+    const { deleted, kept } = await this.store.purgeDeadJobs({ queue, filter, expect: confirm, max, audit });
+    return { dryRun: false, matched: confirm, kept, deleted, limit: max };
+  }
+
+  /**
+   * Delete archived jobs of a queue for good, the ones archived before `archivedBefore` (all if
+   * not given), confirmed as purgeDeadJobs is: all in one transaction, or nothing.
+   */
+  async purgeArchive(queue: string, options: ArchivePurgeOptions = {}, actor: AuditActor = LIBRARY_ACTOR): Promise<PurgeResult> {
+    if (!NAME_PATTERN.test(queue)) throw new ValidationError("invalid queue name");
+    const o = options as Record<string, unknown>;
+    const max = int(o, "max", { min: 1, max: MAX_PURGE }) ?? 1000;
+    const confirm = int(o, "confirm", { min: 0 });
+    const archivedBefore = int(o, "archivedBefore");
+    if (confirm === undefined) {
+      const matched = await this.store.countArchive(queue, archivedBefore, undefined);
+      return { dryRun: true, matched, kept: 0, deleted: 0, limit: max };
+    }
+    const audit: AuditInput = { actor, action: "archive.purge", targetId: queue, at: this.clock.now(), details: { archivedBefore: archivedBefore ?? null, confirmed: confirm, limit: max, dryRun: false } };
+    const { deleted } = await this.store.purgeArchive({ queue, archivedBefore, expect: confirm, max, audit });
+    return { dryRun: false, matched: confirm, kept: 0, deleted, limit: max };
+  }
+
+  /**
+   * Put archived jobs read back from an export (one per item, as listArchivedJobs gives them) into
+   * this tenant's archive. Each is checked first; one of another tenant, or not an archived job,
+   * refuses the whole import (ValidationError naming it) before anything is written. One whose id
+   * is archived already, or is a live job of this tenant, is skipped. In transactions of 500.
+   */
+  async importArchivedJobs(items: unknown[], actor: AuditActor = LIBRARY_ACTOR): Promise<{ imported: number; skipped: { jobId: string; reason: string }[] }> {
+    const checked = items.map((item, i) => {
+      try {
+        return checkArchivedJob(item, this.tenant);
+      } catch (err) {
+        throw new ValidationError(`item ${i + 1}: ${(err as Error).message}`);
+      }
+    });
+    let imported = 0;
+    const skipped: { jobId: string; reason: string }[] = [];
+    const queues = [...new Set(checked.map((a) => a.job.queue))].sort();
+    const call = randomUUID();
+    // A transaction of 500 at a time, each with its own audit entry (the call's id links them).
+    for (let i = 0, batch = 1; i < Math.max(checked.length, 1); i += 500, batch++) {
+      const audit: AuditInput = { actor, action: "archive.import", targetId: queues.length === 1 ? queues[0]! : "*", at: this.clock.now(), details: { call, batch } };
+      const res = await this.store.importArchivedJobs(checked.slice(i, i + 500), audit);
+      imported += res.imported.length;
+      skipped.push(...res.skipped);
+    }
+    return { imported, skipped };
+  }
+
+  /**
+   * Retention usage of a queue, or of every queue of this tenant (docs/retention.md): jobs by
+   * state, the archive's size, and the ages (ms, now minus when it finished) of the oldest
+   * finished (completed or cancelled) and oldest dead job; null when there is none. Cheap: index
+   * ranges and seeks, this tenant's rows only.
+   */
+  async retentionUsage(queue?: string): Promise<RetentionUsage[]> {
+    if (queue !== undefined && !NAME_PATTERN.test(queue)) throw new ValidationError("invalid queue name");
+    const now = this.clock.now();
+    const age = (t: number | null) => (t === null ? null : Math.max(0, now - t));
+    return (await this.store.retentionUsage(queue)).map((u) => ({ ...u, oldestFinishedAgeMs: age(u.oldestFinishedAt), oldestDeadAgeMs: age(u.oldestDeadAt) }));
   }
 
   pause(name: string, actor?: AuditActor) {

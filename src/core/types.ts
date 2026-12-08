@@ -200,6 +200,135 @@ export interface QueueSettings {
   updatedAt: number;
 }
 
+/**
+ * A queue's own retention limits for its finished jobs (docs/retention.md). A job goes once
+ * either its age or its count limit says so, and never while a job that depends on it is
+ * unfinished.
+ *
+ * Max ages, in ms after the job finished: null falls back to the global setting
+ * (CONVEYOR_RETENTION_MS for completed and cancelled jobs; dead jobs are kept), 0 keeps them.
+ * Max counts: keep at most the newest n of that state (by finishedAt); null is no cap.
+ */
+export interface QueueRetention {
+  completedMaxAgeMs: number | null;
+  cancelledMaxAgeMs: number | null;
+  deadMaxAgeMs: number | null;
+  completedMaxCount: number | null;
+  cancelledMaxCount: number | null;
+  deadMaxCount: number | null;
+  /**
+   * Copy each job into the archive before retention deletes it, in the same transaction (list
+   * and restore them with listArchivedJobs / restoreArchivedJob). Default false.
+   */
+  archive: boolean;
+}
+
+/**
+ * Which dead jobs of a queue to replay (docs/retention.md). All given conditions must hold.
+ * Times are exclusive: diedBefore t matches finishedAt < t, diedAfter t finishedAt > t.
+ */
+export interface ReplayFilter {
+  /** The job's last error contains this text (case-sensitive). */
+  errorContains?: string;
+  minAttempts?: number;
+  diedBefore?: number;
+  diedAfter?: number;
+  /** Only these jobs (at most 1000 ids). */
+  jobIds?: string[];
+}
+
+/** Conveyor.replayDeadJobs's options: the filter, and how much to do. */
+export interface ReplayOptions extends ReplayFilter {
+  /**
+   * Change nothing: do what a real call with these options would, in a transaction that is then
+   * rolled back, and report it (the jobs it would replay and skip, and why).
+   */
+  dryRun?: boolean;
+  /** Jobs examined (replayed or skipped) at most in this call: 1 to 10000, default 1000. */
+  max?: number;
+  /** At most this many replays per second (batches of max(1, floor(rate)), a pause after each). */
+  ratePerSecond?: number;
+  /** Continue after where a previous call stopped (its `cursor`). */
+  cursor?: string;
+}
+
+/** What Conveyor.replayDeadJobs did (or, for a dry run, would do: the same fields, predicted). */
+export interface ReplayResult {
+  dryRun: boolean;
+  /** Dry run only: how many dead jobs match after the cursor (all of them, not just this call's). */
+  matched?: number;
+  /** The ids replayed, in replay order. */
+  replayed: string[];
+  /** Dead jobs that stay dead, with why (unique key held, a dependency gone or failed, the quota). */
+  skipped: { jobId: string; error: string }[];
+  /** Where to continue (pass it as `cursor`); null when nothing matching is left after it. */
+  cursor: string | null;
+  /** Stopped at the tenant's job quota (the job that hit it is the last skipped, and the cursor is before it). */
+  quotaReached: boolean;
+}
+
+/**
+ * Conveyor.purgeDeadJobs's options (the filter is replay's) and purgeArchive's. Without
+ * `confirm` nothing is deleted: the call reports how many would be. A real call passes back
+ * exactly that count as `confirm`, and deletes exactly those jobs in one transaction, or nothing
+ * (a changed count, or a job changed meanwhile, is refused with a ConflictError).
+ */
+export interface PurgeControl {
+  confirm?: number;
+  /**
+   * The most one purge may delete, 1 to 10000 (default 1000): one that matches more is refused,
+   * deleting nothing. Narrow the filter (diedBefore, say) to purge a larger set in parts.
+   */
+  max?: number;
+}
+export type PurgeOptions = ReplayFilter & PurgeControl;
+export interface ArchivePurgeOptions extends PurgeControl {
+  /** Only entries archived before this time (ms). */
+  archivedBefore?: number;
+}
+
+/** What a purge did, or (no confirm) would do. */
+export interface PurgeResult {
+  dryRun: boolean;
+  /** How many would be (or were) deleted: what `confirm` must be. */
+  matched: number;
+  /** Dead jobs that match but stay, because an unfinished job depends on them (0 for the archive). */
+  kept: number;
+  deleted: number;
+  /** The call's limit (max): a purge matching more is refused. */
+  limit: number;
+}
+
+/** A queue's retention usage (Conveyor.retentionUsage). */
+export interface RetentionUsage {
+  queue: string;
+  counts: QueueCounts;
+  /** Jobs in the archive. */
+  archived: number;
+  /** When the oldest completed or cancelled job finished, and how long ago (ms); null if none. */
+  oldestFinishedAt: number | null;
+  oldestFinishedAgeMs: number | null;
+  oldestDeadAt: number | null;
+  oldestDeadAgeMs: number | null;
+}
+
+/** Why retention archived a job: past its queue's max age, or beyond its max count. */
+export type ArchiveReason = "age" | "count";
+
+/** A job as retention archived it: the whole job, and the dependencies it had. */
+export interface ArchivedJob {
+  /** Exactly as it was when it was deleted (restoreArchivedJob puts it back as such). */
+  job: Job;
+  /** The jobs it depended on, and how (restored with it; a dependency may no longer exist). */
+  dependencies: { parentId: string; onFailure: FailurePolicy }[];
+  archivedAt: number;
+  reason: ArchiveReason;
+}
+
+/** The finished states retention applies to. */
+export const RETAINED_STATES = ["completed", "cancelled", "dead"] as const satisfies readonly JobState[];
+export type RetainedState = (typeof RETAINED_STATES)[number];
+
 export type QueueCounts = Record<JobState, number>;
 
 export interface QueueStats extends QueueSettings {
@@ -355,6 +484,14 @@ export const AUDIT_ACTIONS = [
   "queue.pause",
   "queue.resume",
   "queue.update",
+  "job.restore",
+  // Retention's own trail (docs/retention.md): one summary per tenant a cleanup pass touched, and
+  // one entry per replay, purge, archive purge and archive import call (never for a dry run).
+  "retention.cleanup",
+  "job.replay",
+  "job.purge",
+  "archive.purge",
+  "archive.import",
 ] as const;
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 
@@ -365,6 +502,8 @@ export interface AuditInput {
   /** The changed thing's id (token, tenant, webhook, schedule id, or queue name). */
   targetId: string;
   at: number;
+  /** What the action did, for actions that do more than change one thing (counts, filters); JSON. */
+  details?: Json;
 }
 
 /** One audit log row. */
@@ -376,6 +515,8 @@ export interface AuditEntry {
   targetId: string;
   at: number;
   requestId: string | null;
+  /** AuditInput.details; null for actions without them. */
+  details: Json | null;
 }
 
 /** Code using the library directly, with no token (the default actor). */

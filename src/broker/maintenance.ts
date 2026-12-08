@@ -20,7 +20,8 @@ export interface MaintenanceOptions {
 }
 
 // reaper: expired leases -> delayed (retry with backoff) or dead, promoter: delayed -> waiting,
-// janitor: retention for completed and cancelled jobs (dead jobs are kept),
+// janitor: retention of finished jobs, per queue (docs/retention.md); by default completed and
+//   cancelled jobs go after retentionMs and dead jobs are kept,
 // reconciler: safety net for blocked jobs whose dependencies have settled,
 // event log: retention of processed events, and warnings about backlogs and the row cap
 // (every tenant's: the log is one, with one order)
@@ -58,8 +59,9 @@ export class Maintenance {
     this.every(this.opts.reaperIntervalMs ?? cfg.reaperIntervalMs, () => this.reap());
     this.every(this.opts.promoteIntervalMs ?? 500, () => this.promote());
     this.every(this.opts.reconcileIntervalMs ?? 5_000, () => this.reconcile());
+    // retentionMs 0 turns retention off altogether, queues' own limits included (as before them).
     if (cfg.retentionMs > 0) {
-      this.every(this.opts.janitorIntervalMs ?? 60_000, () => this.cleanup());
+      this.every(this.opts.janitorIntervalMs ?? cfg.retentionIntervalMs, () => this.cleanup());
     }
     if (cfg.auditRetentionMs > 0) {
       this.every(this.opts.janitorIntervalMs ?? 60_000, () => this.cleanupAudit());
@@ -219,11 +221,18 @@ export class Maintenance {
     return { expired, trimmed, stats, warnings };
   }
 
+  /**
+   * Retention of finished jobs: one bounded pass (at most batchSize, fair between tenants) over
+   * each queue's limits, falling back to retentionMs for completed and cancelled jobs; dead jobs
+   * are kept unless their queue says otherwise. Queues with archive on have theirs archived in the
+   * same transaction. Several processes may run it at once. Returns how many jobs were deleted
+   * (archived ones included).
+   */
   async cleanup(): Promise<number> {
     const { system, clock, config } = this.conveyor;
-    const cutoff = clock.now() - config.retentionMs;
-    const deleted = await system.deleteFinishedBefore(cutoff, this.opts.batchSize ?? 1000);
-    if (deleted) this.logger.info("deleted finished jobs", { deleted });
+    const defaults = { completedMaxAgeMs: config.retentionMs, cancelledMaxAgeMs: config.retentionMs, deadMaxAgeMs: 0 };
+    const { deleted, archived } = await system.deleteExpiredJobs(clock.now(), defaults, this.opts.batchSize ?? config.retentionBatchSize);
+    if (deleted) this.logger.info("deleted finished jobs", { deleted, archived });
     return deleted;
   }
 

@@ -16,6 +16,19 @@ whose handler ran more than once).
 
 Numbers depend on the machine; compare runs made on the same one.
 
+## Retention cleanup
+
+```sh
+npm run bench:retention -- [--jobs 50000] [--batch 1000] [--backend sqlite,pglite,postgres] [--mode delete,archive]
+```
+
+Times cleanup passes (`SystemStore.deleteExpiredJobs`, one batch each, as the janitor runs them)
+over `--jobs` finished jobs past their limits, beside 2000 waiting ones, until a pass finds nothing.
+It prints the rows per second, the per-pass median, p95 and max, and an idle pass. `postgres` needs
+`CONVEYOR_DATABASE_URL`, and works in a schema of its own that it drops afterwards. The numbers of
+a run at 50,000, and what they mean, are in docs/retention.md §11. PGlite's are not PostgreSQL
+server numbers.
+
 ## Results
 
 5000 no-op jobs, 3 runs each, median jobs/s. "Duplicates" is the number of extra handler runs

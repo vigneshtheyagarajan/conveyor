@@ -158,7 +158,7 @@ describe.each(targets)("export from SQLite with tenants, import into PostgreSQL 
     expect(columns.tenants).toEqual(expect.arrayContaining(["id", "status", "max_unfinished_jobs", "max_schedules", "max_webhooks", "max_tokens", "max_enqueue_per_minute"]));
     expect(columns.system_tokens).toEqual(expect.arrayContaining(["id", "hash", "revoked_at", "expires_at"]));
     expect(columns.api_tokens).toContain("tenant_id");
-    expect(columns.audit_log).toEqual(["id", "tenant_id", "actor_kind", "token_id", "action", "target_id", "at", "request_id"]);
+    expect(columns.audit_log).toEqual(["id", "tenant_id", "actor_kind", "token_id", "action", "target_id", "at", "request_id", "details"]);
     const footer = JSON.parse(exported.trim().split("\n").at(-1)!);
     expect(footer.tables.tenants.rows).toBe(3);
     expect(footer.tables.system_tokens.rows).toBe(1);
