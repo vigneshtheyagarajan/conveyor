@@ -44,6 +44,7 @@ async function dump(store: Store): Promise<unknown> {
     ["queues", "name"],
     ["schedules", "id"],
     ["flow_events", "flow_id"],
+    ["batches", "id"],
     ["events", "id"],
     ["event_sequence", "id"],
   ];
@@ -78,11 +79,13 @@ function shape(events: (RecordedEvent | StoredEvent)[]): unknown[] {
       const data = e.data as { cause?: string | null; scheduleId?: string };
       if (e.type.startsWith("queue.")) return [e.type, e.queue];
       if (e.type.startsWith("flow.")) return [e.type, e.flowId];
+      if (e.type.startsWith("batch.")) return [e.type, (e.data as { batchId: string }).batchId];
       if (e.type === "schedule.fired") return [e.type, e.jobId, data.scheduleId];
       return [e.type, e.jobId, data.cause ?? null];
     }
     if (e.type === "queue.paused" || e.type === "queue.resumed") return [e.type, e.queue];
     if (e.type === "flow.completed" || e.type === "flow.failed") return [e.type, e.outcome.flowId];
+    if (e.type === "batch.completed" || e.type === "batch.failed" || e.type === "batch.cancelled") return [e.type, e.batch.batchId];
     if (e.type === "schedule.fired") return [e.type, e.job.id, e.scheduleId];
     if (!("from" in e)) throw new Error(`unexpected event ${e.type}`);
     return [e.type, e.job.id, e.cause];
@@ -194,6 +197,56 @@ export function describeOutboxContract(spec: StoreSpec): void {
         await expectRecorded(res.events, [
           ["job.enqueued", a.id, null],
           ["job.enqueued", b.id, null],
+        ]);
+      });
+
+      it("createBatch and addBatchJobs: each job inserted, then those settled at once", async () => {
+        const [done] = await insert(makeJob({ state: "completed" }));
+        const a = makeJob({ batchId: "b1" });
+        const released = makeJob({ batchId: "b1", state: "blocked" });
+        const created = await store.forTenant(DEFAULT_TENANT).createBatch({
+          id: "b1",
+          name: "b",
+          metadata: null,
+          open: true,
+          createdAt: T,
+          jobs: [a, released],
+          events: [],
+          dependencies: [{ childId: released.id, parentId: done!.id, onFailure: "fail" }],
+        });
+        await expectRecorded(created.events, [
+          ["job.enqueued", a.id, null],
+          ["job.enqueued", released.id, null],
+          ["job.unblocked", released.id, null],
+        ]);
+        const later = makeJob({ batchId: "b1" });
+        await expectRecorded((await store.forTenant(DEFAULT_TENANT).addBatchJobs("b1", [later], [])).events, [["job.enqueued", later.id, null]]);
+        // Creating an empty open batch, or closing one with jobs unfinished, changes no job: nothing is recorded.
+        await store.forTenant(DEFAULT_TENANT).createBatch({ id: "b2", name: "b", metadata: null, open: true, createdAt: T, jobs: [], events: [] });
+        await store.forTenant(DEFAULT_TENANT).closeBatch("b1", T + 1);
+        await expectNothingRecorded();
+      });
+
+      it("a batch's finish: after the finishing transition's own events, the batch's event and its callback job's job.enqueued (a close that finishes too)", async () => {
+        const a = running({ batchId: "b1" });
+        const callback = { queue: "done", name: "cb", data: {}, maxAttempts: 3, backoff: null };
+        const v = store.forTenant(DEFAULT_TENANT);
+        await v.createBatch({ id: "b1", name: "b", metadata: null, open: false, callback, createdAt: T, jobs: [a], events: [] });
+        await logged();
+        const done = await v.completeJob(a.id, "tok", null, T + 1);
+        const cb = (await v.listJobs({ queue: "done" })).items[0]!;
+        await expectRecorded(done!.events, [
+          ["job.completed", a.id, null],
+          ["batch.completed", "b1"],
+          ["job.enqueued", cb.id, null],
+        ]);
+        await v.createBatch({ id: "b2", name: "b", metadata: null, open: true, callback, createdAt: T, jobs: [], events: [] });
+        await logged();
+        const closed = await v.closeBatch("b2", T + 2);
+        const cb2 = (await v.listJobs({ queue: "done" })).items[0]!;
+        await expectRecorded(closed!.events, [
+          ["batch.completed", "b2"],
+          ["job.enqueued", cb2.id, null],
         ]);
       });
 
@@ -430,6 +483,39 @@ export function describeOutboxContract(spec: StoreSpec): void {
           name: "insertFlow",
           fails: "job.enqueued",
           setup: async () => () => store.forTenant(DEFAULT_TENANT).insertFlow({ id: "f", jobs: [makeJob({ flowId: "f", flowKey: "a" })], dependencies: [], events: [] }),
+        },
+        {
+          name: "createBatch",
+          fails: "job.enqueued",
+          setup: async () => () =>
+            store.forTenant(DEFAULT_TENANT).createBatch({ id: "b1", name: "b", metadata: null, open: false, createdAt: T, jobs: [makeJob({ batchId: "b1" }), makeJob({ batchId: "b1" })], events: [] }),
+        },
+        {
+          name: "addBatchJobs",
+          fails: "job.enqueued",
+          setup: async () => {
+            await store.forTenant(DEFAULT_TENANT).createBatch({ id: "b1", name: "b", metadata: null, open: true, createdAt: T, jobs: [], events: [] });
+            return () => store.forTenant(DEFAULT_TENANT).addBatchJobs("b1", [makeJob({ batchId: "b1" })], []);
+          },
+        },
+        {
+          name: "closeBatch (finishing)",
+          fails: "batch.completed",
+          setup: async () => {
+            const callback = { queue: "done", name: "cb", data: {}, maxAttempts: 3, backoff: null };
+            await store.forTenant(DEFAULT_TENANT).createBatch({ id: "b1", name: "b", metadata: null, open: true, callback, createdAt: T, jobs: [], events: [] });
+            return () => store.forTenant(DEFAULT_TENANT).closeBatch("b1", T + 1);
+          },
+        },
+        {
+          name: "completeJob (finishing a batch)",
+          fails: "batch.completed",
+          setup: async () => {
+            const callback = { queue: "done", name: "cb", data: {}, maxAttempts: 3, backoff: null };
+            const a = running({ batchId: "b2" });
+            await store.forTenant(DEFAULT_TENANT).createBatch({ id: "b2", name: "b", metadata: null, open: false, callback, createdAt: T, jobs: [a], events: [] });
+            return () => store.forTenant(DEFAULT_TENANT).completeJob(a.id, "tok", null, T + 1);
+          },
         },
         {
           name: "claimNext",

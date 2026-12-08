@@ -9,11 +9,11 @@ import type { EventName } from "../core/events.js";
 import { ALL_EVENTS } from "../core/events.js";
 import type { Logger } from "../core/logger.js";
 import { flowStatus, stateCounts } from "../core/flow.js";
-import { LIBRARY_ACTOR, type AuditActor, type Job, type Webhook, type WebhookDelivery } from "../core/types.js";
+import { LIBRARY_ACTOR, type AuditActor, type BatchFinish, type BatchRetried, type Job, type Webhook, type WebhookDelivery } from "../core/types.js";
 import { webhookConsumer, type MetricIncrements, type StoredEvent, type TenantDelivery } from "../storage/store.js";
 import { METRICS, observe } from "../metrics/fold.js";
 import { childTraceparent } from "../util/traceparent.js";
-import { eventMatches, isFlowEvent, loadFlows, MissingFlow } from "../events/filter.js";
+import { eventMatches, isBatchEvent, isFlowEvent, loadFlows, MissingFlow } from "../events/filter.js";
 import { backoffDelay } from "../util/backoff.js";
 import { checkSecret, SIGNATURE_HEADER, sign } from "./signing.js";
 
@@ -50,8 +50,10 @@ const JOB_EVENTS = [
 
 const FLOW_EVENTS = ["flow.completed", "flow.failed"] as const satisfies readonly EventName[];
 
+const BATCH_EVENTS = ["batch.completed", "batch.failed", "batch.cancelled", "batch.retried"] as const satisfies readonly EventName[];
+
 /** The events a webhook can subscribe to (or "*" for all of them). */
-export const WEBHOOK_EVENTS: readonly EventName[] = [...JOB_EVENTS, ...FLOW_EVENTS];
+export const WEBHOOK_EVENTS: readonly EventName[] = [...JOB_EVENTS, ...FLOW_EVENTS, ...BATCH_EVENTS];
 
 /** The header with the event's stable id: the same for every delivery (and redelivery) of an event. */
 export const EVENT_ID_HEADER = "conveyor-event-id";
@@ -388,7 +390,7 @@ export class WebhookDispatcher {
     for (const e of input.events) {
       if (e === "*" || (WEBHOOK_EVENTS as readonly string[]).includes(e)) continue;
       if (ALL_EVENTS.includes(e as EventName)) {
-        // A real event, but only job lifecycle events and flow verdicts are sent to webhooks.
+        // A real event, but only job lifecycle events, flow verdicts and batch finishes are sent to webhooks.
         throw new ValidationError(`event ${e} is not delivered to webhooks; use one of ${WEBHOOK_EVENTS.join(", ")} or *`);
       }
       throw new ValidationError(`unknown event ${e}`);
@@ -550,6 +552,18 @@ export function deliveryBody(e: StoredEvent, flows: Map<string, Job[]>): string 
       },
     });
   }
+  if (e.type === "batch.retried") {
+    const r = e.data as unknown as BatchRetried;
+    return JSON.stringify({ ...base, data: { id: r.batchId, name: r.name, retried: r.retried, retriedAt: iso(r.at) } });
+  }
+  if (isBatchEvent(e.type)) {
+    // The finish as recorded: the batch's final counts, its outcome, and the callback it enqueued.
+    const f = e.data as unknown as BatchFinish;
+    return JSON.stringify({
+      ...base,
+      data: { id: f.batchId, name: f.name, outcome: f.outcome, counts: f.counts, total: f.total, callbackJobId: f.callbackJobId, finishedAt: iso(f.at) },
+    });
+  }
   const { job } = e.data as unknown as { job: Job };
   return JSON.stringify({
     ...base,
@@ -563,6 +577,8 @@ export function deliveryBody(e: StoredEvent, flows: Map<string, Job[]>): string 
       lastError: job.lastError,
       // Only when the job has one (docs/fairness.md), as on the job itself.
       ...(job.group !== undefined ? { group: job.group } : {}),
+      // Only for a job in a batch: every other job's body is as it was.
+      ...(job.batchId ? { batchId: job.batchId } : {}),
     },
   });
 }

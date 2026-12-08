@@ -2,6 +2,99 @@
 
 ## Unreleased
 
+Batches (schema version 21, both backends), the core: jobs submitted as one unit, with a name,
+JSON metadata and a state (`open`, `running`, `completed`, `failed`, `cancelled`).
+`Conveyor.createBatch({ name, metadata, jobs, open })` creates a batch with its jobs in one
+transaction (closed at once, unless `open`), or an empty open one; `addToBatch(id, jobs)` adds to
+an open batch; `closeBatch(id)` closes it; `getBatch(id)` and `listBatches()` read them. A call
+creates at most `batchMaxJobs` jobs (`CONVEYOR_BATCH_MAX_JOBS`, default 10000). A batch's
+per-state job counts are stored on its row and moved in the same transaction as every change of
+one of its jobs (the stores' `recordEvents` applies `batchMovesFor(transition)`), so reading a
+batch reads one row; a closed batch finishes, exactly once, when its last unfinished job
+finishes: `completed`, `failed` (a job dead) or `cancelled` (a job cancelled, none dead). A
+retried job makes a finished batch `running` again. Retention leaves the counts as they were.
+Batch jobs can't have a `uniqueKey`. Jobs carry `batchId` (null outside a batch; events, webhooks and the
+HTTP API show it as described below). New `TenantStore` methods: `createBatch`, `addBatchJobs`,
+`closeBatch`, `getBatch`, `listBatches` (breaking for `Store` implementations); `insertJob`,
+`insertJobs`, `insertFlow` and `fireSchedule` refuse a job with a `batchId`. Export/import carries
+batches.
+
+Batch finishes (still schema version 21, which is unreleased: migration 21 gained `batches.callback`,
+so a database migrated with an earlier build of it is refused by checksum; recreate it). The
+transaction that finishes a batch (a job's transition or a close) records exactly one event for
+that finish: `batch.completed` (no job dead or cancelled), `batch.failed` (a job dead) or
+`batch.cancelled` (a job cancelled, none dead), with the batch's id, name, outcome, final counts
+and callback job. `createBatch` takes an optional `callback: { queue, name, data }`: each finish
+enqueues that job in the same transaction, its payload `data` plus `batchId` and `outcome`. A
+batch reopened by a retry finishes again with a new event and a new callback job. Webhooks can
+subscribe to the three batch events (signed and retried like the others; a webhook limited to
+queues doesn't get them), and the event stream carries them. Job events have `batchId` in their
+data (and job webhook bodies in theirs) when the job is in a batch, and only then. `closeBatch`
+now returns the events it recorded; `Batch` has `callback`; new `Transition` kind `batch-closed`.
+
+Whole-batch cancel and retry (still schema version 21: migration 21 gained `batches.cancelled_at`;
+recreate a database migrated with an earlier build). `Conveyor.cancelBatch(id)` cancels every
+unfinished job of a batch in one transaction (running ones lose their lease, as with `cancel`),
+closes it, and it finishes as `cancelled` through the usual path (one `batch.cancelled`, and its
+callback job). `Conveyor.retryBatch(id)` retries every dead or cancelled job of it in one
+transaction (as `retry` does, dependents included), records one `batch.retried`, and the batch runs
+again until it finishes again with a new event. Both write an audit entry (`batch.cancel`,
+`batch.retry`) in the same transaction, and refuse, changing nothing: more jobs than
+`batchOperationMaxJobs` (`CONVEYOR_BATCH_OPERATION_MAX_JOBS`, default 10000), a job that refuses
+(named in the error), a finished batch (cancel) or one with nothing to retry. `batch.cancelled` now
+means: the batch was cancelled as a whole, even if a job also died (the counts show it); or,
+without a batch cancel, a job was cancelled on its own and none died. New: `TenantStore.cancelBatch`
+and `retryBatch`, `Batch.cancelledAt`, event `batch.retried` (delivered to webhooks), audit
+actions `batch.cancel` and `batch.retry`, `Transition` kinds `cancel-batch` and `retry-batch`.
+
+Batches over HTTP, in the event stream and in the CLI. Endpoints: `POST /v1/batches` (name,
+metadata, jobs, open, callback), `GET /v1/batches` (newest first, `?state=`, paged),
+`GET /v1/batches/:id`, `GET /v1/batches/:id/jobs` (paged), `POST /v1/batches/:id/close`,
+`/cancel` and `/retry` (jobs:read to read, jobs:write to change; another tenant's batch is a 404
+like a missing one). `POST /v1/jobs` takes a `batchId` to join an open batch (409 once closed);
+`Conveyor.enqueue` likewise (`EnqueueRequest.batchId`; bulk and flows refuse it). A job's view has
+`batchId` when it is in a batch, and only then. The event stream takes `?batch=<id>` (the batch's
+events and its jobs') and gives an event about a batch a `batchId`. CLI: `batch-create`,
+`batch-show`, `batch-list`, `batch-close`, `batch-cancel`, `batch-retry`, `enqueue --batch`. A
+batch's name is now optional (default ""). New: `Conveyor.listBatchJobs`, `JobFilter.batchId`,
+`listBatches` takes `state`; `main()` (the CLI) takes an optional store.
+
+Batch quotas, audit and metrics (still schema version 21: migration 21 gained the tenants'
+`max_open_batches` and `max_jobs_per_batch` and an index of open batches; recreate a database
+migrated with an earlier build). Two tenant quotas: `maxOpenBatches` (batches open or running,
+checked when one is created) and `maxJobsPerBatch` (jobs ever added to a batch, checked when it is
+created with jobs or a job joins it; its callback job is never refused); a tenant that sets none
+gets the deployment's defaults, `CONVEYOR_DEFAULT_MAX_OPEN_BATCHES` (1000) and
+`CONVEYOR_DEFAULT_MAX_JOBS_PER_BATCH` (100000, 0: unlimited). Over one: 429 `quota_exceeded`,
+nothing stored. The usage views show `openBatches` and `largestOpenBatch`, and `limits` (the
+quotas that apply); `conveyor tenants quota` takes `--max-open-batches` and
+`--max-jobs-per-batch` (a number, or `default`). Batch create and close are audited (`batch.create`,
+`batch.close`), as cancel and retry already were. Metrics: `conveyor_batches{state}` (gauge),
+`conveyor_batches_finished_total{outcome}` and `conveyor_batch_duration_seconds` (folded from the
+finish events, which now carry the batch's `createdAt`). New `TenantStore.countBatches`;
+`closeBatch` and `NewBatch` take an audit entry; `createBatch`/`addBatchJobs` take the quota
+defaults. The CLI's JSON no longer shows `batchId: null` for a job outside a batch (since the
+batch work began it did).
+
+Batch retention (still schema version 21: migration 21 gained an index of finished batches;
+recreate a database migrated with an earlier build). Retention never deletes a job of an
+unfinished batch; a finished batch's jobs go like any other, its counts and outcome unchanged; a
+finished batch row is deleted after the same period once no job points to it, in the same
+bounded, fair passes (`SystemStore.deleteFinishedBefore` still returns the jobs deleted), with no
+event. A batch retry with nothing left says its jobs were removed by retention. Fix: on
+PostgreSQL, `retryBatch` now locks the batch first; a cancel committing while a retry picked its
+jobs could leave the batch running with a cancelled job the retry never saw.
+
+Batches, bounded and portable. A whole-batch cancel now sends the same number of statements
+whatever the batch's size (one update of its jobs, one insert of their history, one look for
+dependents); SQLite writes a transition's events in one statement (a JSON array) instead of one
+per event. `test/integration/batch-bounded.test.ts` counts them (docs/architecture.md has the
+table). Batch retention runs per tenant through the tenant's view, after the jobs' pass, so the
+SQL audit checks its statements as the tenant's (the exempt count is back to 97). Export/import
+checks the batches before committing: counts that don't match their jobs, or a tenant over its
+batch quotas (its own, or the importing deployment's defaults), refuse the import
+(`ImportRefused`), importing nothing. The error for adding to a closed batch says it is closed.
+
 Fairness (schema versions 13-17, both backends; see docs/fairness.md and docs/upgrading.md):
 
 - Rate limits hold across the cluster. A queue's `rateLimitMax` per `rateLimitIntervalMs` is a
@@ -85,10 +178,10 @@ Retention under concurrency (docs/retention.md):
 - **Tests:** the retention tests are a shared contract (`retention-contract.ts`) run on every
   backend, with their races in `retention-races.test.ts`.
 
-Retention's trail, quotas, usage and metrics (schema version 15; docs/retention.md):
+Retention's trail, quotas, usage and metrics (schema version 20; docs/retention.md):
 - **Audit:** new actions `retention.cleanup` (one summary per tenant a cleanup pass touched),
   `job.replay`, `job.purge`, `archive.purge` and `archive.import` (one per call; none for dry
-  runs). `job.restore` now has details. Migration 15 adds `audit_log.details` (JSON, null for
+  runs). `job.restore` now has details. Migration 20 adds `audit_log.details` (JSON, null for
   other actions); `AuditEntry.details` and `AuditInput.details` are new. The API's audit view is
   unchanged. `replayDeadJobs`, `purgeDeadJobs`, `purgeArchive` and `importArchivedJobs` take an
   `actor`.
@@ -130,7 +223,7 @@ take it again. `restoreArchivedJob` takes `now` (breaking for `Store` implementa
 a flow job is refused with a `ConflictError` when a job has its flow key, or when its flow has no
 jobs left and its result was deleted.
 
-The job archive (schema version 14, both backends; docs/retention.md). A queue with
+The job archive (schema version 19, both backends; docs/retention.md). A queue with
 `archive: true` (new in `QueueRetention`, default off) has each job that retention deletes copied
 into `job_archive` first, in the same transaction: the whole job, its dependency edges, when, and
 why (`age` or `count`). `deleteExpiredJobs` now returns `{ deleted, archived }`. New `TenantStore`
@@ -139,7 +232,7 @@ while a job has the id or the unique key), and `Conveyor.listArchivedJobs` /
 `Conveyor.restoreArchivedJob`, audited as the new action `job.restore`; no API or CLI yet. Not
 archived: job history. `job_archive` is not exported or imported yet.
 
-Per-queue retention (schema version 13, both backends; docs/retention.md). A queue can set a max
+Per-queue retention (schema version 18, both backends; docs/retention.md). A queue can set a max
 age and a max count for its completed, cancelled and dead jobs. Unset falls back to
 `CONVEYOR_RETENTION_MS`; dead jobs are still kept by default. The settings are `QueueRetention`,
 read and changed with `Conveyor.queueRetention` and `Conveyor.updateQueueRetention` (audited as
@@ -148,7 +241,7 @@ queue responses are unchanged. The janitor now calls the new
 `SystemStore.deleteExpiredJobs(now, defaults, limit)`: one bounded, tenant-fair pass that is safe
 from several processes. `CONVEYOR_RETENTION_MS=0` still turns the janitor off, queues' own limits
 included. `deleteFinishedBefore` is deprecated and unchanged. `TenantStore` gains `getQueueRetention`
-and `updateQueueRetention` (breaking for `Store` implementations). Migration 13 adds six nullable
+and `updateQueueRetention` (breaking for `Store` implementations). Migration 18 adds six nullable
 columns to `queues` and the index `idx_jobs_retention`.
 
 Tenants (schema version 11, both backends): every job, dependency edge, queue setting, schedule,

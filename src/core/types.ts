@@ -150,6 +150,115 @@ export interface Job {
    * Claims take a queue's ready jobs in turns across its groups (docs/fairness.md).
    */
   group?: string;
+  /** The batch the job was submitted in; null for a job enqueued on its own. Never changes. */
+  batchId: string | null;
+}
+
+/**
+ * `open`: jobs can still be added (created empty, or with `open: true`). `running`: closed, some
+ * job unfinished. Once closed and every job has finished, the batch is:
+ * - `cancelled` if it was cancelled (cancelBatch) since it last started running, whatever its
+ *   jobs did, dead ones included (the event's counts show them);
+ * - otherwise `failed` if a job is dead;
+ * - otherwise `cancelled` if a job was cancelled on its own;
+ * - otherwise `completed` (every job completed; also an empty batch that is closed).
+ * A finished batch whose job is retried (retryJob, or retryBatch) is `running` again, its cancel
+ * forgotten, and finishes again once its jobs have.
+ */
+export type BatchState = "open" | "running" | "completed" | "failed" | "cancelled";
+export const BATCH_STATES: BatchState[] = ["open", "running", "completed", "failed", "cancelled"];
+export const FINISHED_BATCH_STATES: BatchState[] = ["completed", "failed", "cancelled"];
+
+/**
+ * Jobs submitted as one unit. `counts` are kept by the store in the same transaction as every
+ * change of one of its jobs, so reading a batch never reads its jobs. A job deleted by retention
+ * stays counted in the state it was deleted in, so the counts always add up to `total`: every
+ * job ever added.
+ */
+export interface Batch {
+  tenantId: TenantId;
+  id: string;
+  name: string;
+  metadata: Json;
+  state: BatchState;
+  /** The job enqueued each time the batch finishes; null for none. */
+  callback: BatchCallback | null;
+  counts: Record<JobState, number>;
+  total: number;
+  createdAt: number;
+  updatedAt: number;
+  /** When it was closed (no more jobs can be added); null while open. */
+  closedAt: number | null;
+  /** When it last finished; null while open or running. */
+  finishedAt: number | null;
+  /**
+   * When it was cancelled (cancelBatch), since it last started running: a batch cancelled
+   * finishes as `cancelled` whatever its jobs did. Cleared when it runs again (a retry).
+   */
+  cancelledAt: number | null;
+}
+
+/** A whole-batch retry, as its event (batch.retried) records it. */
+export interface BatchRetried {
+  tenantId: TenantId;
+  batchId: string;
+  name: string;
+  /** How many of its dead or cancelled jobs were retried (not counting dependents they brought back). */
+  retried: number;
+  at: number;
+}
+
+/** How a batch ended, each time it finishes. */
+export type BatchOutcome = "completed" | "failed" | "cancelled";
+export const BATCH_OUTCOMES: BatchOutcome[] = ["completed", "failed", "cancelled"];
+export type BatchEventName = "batch.completed" | "batch.failed" | "batch.cancelled";
+
+/**
+ * The job a batch enqueues each time it finishes, in the transaction that finishes it: a waiting
+ * job on `queue`, named `name`, whose payload is `data` with `batchId` and `outcome` added. It is
+ * not one of the batch's jobs, and no job quota refuses it (that would refuse the finish itself).
+ */
+export interface BatchCallback {
+  queue: string;
+  name: string;
+  data: { [key: string]: Json };
+  maxAttempts: number;
+  backoff: BackoffStrategy | null;
+}
+
+/** One finish of a batch: what its event (batch.completed, batch.failed or batch.cancelled) records. */
+export interface BatchFinish {
+  tenantId: TenantId;
+  batchId: string;
+  name: string;
+  outcome: BatchOutcome;
+  /** The counts as the finishing transaction left them. */
+  counts: Record<JobState, number>;
+  total: number;
+  /** When the batch was created (its duration, for metrics, is `at` minus this). */
+  createdAt: number;
+  /** The callback job this finish enqueued; null if the batch has no callback. */
+  callbackJobId: string | null;
+  at: number;
+}
+
+export interface BatchRequest {
+  /** 1-256 characters; none: "". */
+  name?: string;
+  /** Any JSON, kept with the batch (at most maxPayloadBytes). */
+  metadata?: Json;
+  /**
+   * A job to enqueue each time the batch finishes: `data` (a JSON object, default {}) gets
+   * `batchId` and `outcome` added, so it can't have keys of those names.
+   */
+  callback?: { queue: string; name: string; data?: { [key: string]: Json } };
+  /** Jobs created with the batch, in one transaction (at most batchMaxJobs). */
+  jobs?: EnqueueRequest[];
+  /**
+   * Keep the batch open for addToBatch (then closeBatch). Default: open if no jobs are given,
+   * closed if some are.
+   */
+  open?: boolean;
 }
 
 export interface EnqueueOptions {
@@ -174,6 +283,11 @@ export interface EnqueueOptions {
    * Scoped to the tenant and the queue, like everything else the job has.
    */
   group?: string;
+  /**
+   * Add the job to this batch, which must be open and the tenant's own (Conveyor.enqueue only:
+   * it is addToBatch with one job). A batch job can't have a uniqueKey.
+   */
+  batchId?: string;
 }
 
 export interface EnqueueRequest extends EnqueueOptions {
@@ -187,6 +301,8 @@ export interface JobFilter {
   state?: JobState;
   name?: string;
   scheduleId?: string;
+  /** Only the jobs of this batch. */
+  batchId?: string;
   /** Return jobs with id < cursor (ids are time-sortable). */
   cursor?: string;
   limit?: number;
@@ -529,6 +645,10 @@ export const AUDIT_ACTIONS = [
   "job.purge",
   "archive.purge",
   "archive.import",
+  "batch.create",
+  "batch.close",
+  "batch.cancel",
+  "batch.retry",
 ] as const;
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 
@@ -536,7 +656,7 @@ export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 export interface AuditInput {
   actor: AuditActor;
   action: AuditAction;
-  /** The changed thing's id (token, tenant, webhook, schedule id, or queue name). */
+  /** The changed thing's id (token, tenant, webhook, schedule or batch id, or queue name). */
   targetId: string;
   at: number;
   /** queue.update: each setting it changed, with its old and new value (null: unset). */

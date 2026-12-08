@@ -266,7 +266,7 @@ After a whole-database move it keeps its value, but the archive isn't moved (§6
 3. **Raise capacity** (§2). On SQLite, lower `CONVEYOR_RETENTION_INTERVAL_MS` first. On
    PostgreSQL, raise `CONVEYOR_RETENTION_BATCH`. Restart the processes to apply it.
 4. **On PostgreSQL, check the plans.** After a bulk load or a restore, run `ANALYZE` on the jobs
-   table (autovacuum does it eventually). Also check `idx_jobs_retention` exists (migration 13).
+   table (autovacuum does it eventually). Also check `idx_jobs_retention` exists (migration 18).
 5. **Catch up once, by hand.** For a one-off backlog, a temporary process with a big batch helps,
    for example a worker started with `CONVEYOR_RETENTION_BATCH=10000`. Dead jobs you don't need:
    purge them (§5).
@@ -317,7 +317,7 @@ each dependent's state by primary key. On PostgreSQL that is a scalar subquery t
 turn into a join; on SQLite, `CROSS JOIN` and a unary `+` do the same. Written as a plain join,
 without statistics, it walked the tenant's unfinished jobs per candidate (§11).
 
-**Storage** (migrations 13 to 15; docs/upgrading.md):
+**Storage** (migrations 18 to 20; docs/upgrading.md):
 - nullable limit columns and `archive` (0/1) on `queues`;
 - `job_archive` (the job row, `dependencies`, `archived_at`, `archive_reason`), tenant-guarded like
   every tenant table;
@@ -334,6 +334,6 @@ without statistics, it walked the tenant's unfinished jobs per candidate (§11).
 **Known limits:**
 - Jobs kept for their dependents are stepped over on every pass.
 - A max count reads n index entries per capped group per pass.
-- Migration 13's index is built without `CONCURRENTLY` (docs/upgrading.md).
+- Migration 18's index is built without `CONCURRENTLY` (docs/upgrading.md).
 - The old `SystemStore.deleteFinishedBefore` (the global rule only; Conveyor no longer calls it)
   still has the slow plan on both backends.

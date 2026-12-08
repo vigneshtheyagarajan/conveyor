@@ -1,7 +1,7 @@
 import type { Conveyor } from "../core/conveyor.js";
 import type { WebhookDispatcher } from "../webhooks/dispatcher.js";
 import type { EventStreams } from "../api/event-stream.js";
-import { JOB_STATES } from "../core/types.js";
+import { BATCH_STATES, JOB_STATES } from "../core/types.js";
 import { MetricsRegistry } from "./registry.js";
 import { renderSamples, type MetricSample } from "./fold.js";
 import { MetricsFolder } from "./folder.js";
@@ -24,6 +24,7 @@ export function conveyorMetrics(
   const global = opts.global ?? true;
   const folder = opts.folder ?? new MetricsFolder(conveyor);
   const depth = reg.gauge("conveyor_queue_jobs", "Jobs by queue and state (including blocked: waiting for dependencies)");
+  const batches = reg.gauge("conveyor_batches", "Batches by state (open, running, completed, failed, cancelled)");
   const logRows = reg.gauge("conveyor_event_log_rows", "Events in the event log");
   const logUnsequenced = reg.gauge("conveyor_event_log_unsequenced", "Events waiting for their position (PostgreSQL)");
   const logLastPosition = reg.gauge("conveyor_event_log_last_position", "The last position given in the event log");
@@ -81,6 +82,12 @@ export function conveyorMetrics(
       backlog.set({ consumer: c.name }, c.backlog);
       backlogAge.set({ consumer: c.name }, c.oldestUnprocessedAt === null ? 0 : Math.max(0, now - c.oldestUnprocessedAt) / 1000);
     }
+  });
+
+  reg.collect(async () => {
+    batches.reset();
+    const byState = await conveyor.store.countBatches();
+    for (const state of BATCH_STATES) batches.set({ state }, byState[state]);
   });
 
   reg.collect(async () => {

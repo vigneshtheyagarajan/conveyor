@@ -183,7 +183,7 @@ still go after `CONVEYOR_RETENTION_MS`.
 
 **What to run first:**
 1. **Back up** the database (see the procedure above).
-2. **See the size** of what migration 13 indexes, to estimate its time:
+2. **See the size** of what migration 18 indexes, to estimate its time:
    - PostgreSQL: `SELECT count(*) FROM conveyor.jobs WHERE state IN ('completed','cancelled','dead');`
      (your schema for `conveyor`).
    - SQLite: the same query without the schema.
@@ -204,7 +204,7 @@ transaction, with every process stopped. This drops the archive, the per-queue r
 and the audit details, so **export the archive first** if you need it (`conveyor archive-export`;
 only this release can read the file back). Entries with the new audit actions stay in the audit
 log, which is append-only; the old release lists them like any other. The SQL below was checked
-on SQLite and PGlite: after it the database reports version 12 with 13 to 15 pending, and the new
+on SQLite and PGlite: after it the database reports version 17 with 18 to 20 pending, and the new
 release migrates it forward again.
 
 SQLite (3.35 or later, which Node 22's `node:sqlite` is):
@@ -248,3 +248,51 @@ COMMIT;
 
 To go back only to 18 or 19, run just the lines of the later migrations, and delete only their
 `schema_migrations` rows (and on SQLite set `user_version` to the version you keep).
+
+## Migration 21 (batches)
+
+What it does, on both backends, in one transaction:
+
+- creates `batches`: id, name, metadata, state (`open`, `running`, `completed`, `failed`,
+  `cancelled`), one count per job state (each `>= 0`, checked), created/updated/closed/finished/
+  cancelled times, the callback (JSON, or NULL) and the tenant (never empty, never changed);
+- adds `jobs.batch_id` (NULL for every existing job) with a foreign key to `batches` (on
+  PostgreSQL added `NOT VALID`: every existing row has NULL, so there is nothing to check, and the
+  table isn't scanned under the migration's lock), and triggers refusing a job that joins another
+  tenant's batch or changes batch;
+- adds the tenants' `max_open_batches` and `max_jobs_per_batch` (NULL: the deployment's defaults,
+  `CONVEYOR_DEFAULT_MAX_OPEN_BATCHES` and `CONVEYOR_DEFAULT_MAX_JOBS_PER_BATCH`);
+- adds `job_archive.batch_id` (NULL), so an archived job keeps its batch when it is restored;
+- adds the indexes of a batch's jobs, of open batches (quotas) and of finished batches (retention).
+
+Nothing existing changes: no job is in a batch, and no batch exists until one is created. The
+creation of the index of a batch's jobs reads the whole `jobs` table once (it is partial, so it is
+small), while the migration holds its lock: expect a short pause on a large database.
+
+**Databases migrated with an earlier build of 21.** Migration 21 changed during development (the
+callback, the cancel time, the quota columns, the indexes). A database that applied an earlier
+build has a different migration 21 recorded, and every process of this release refuses it, with
+"migration 21 (batches) was changed after it was applied"; `conveyor migrate --status` shows it as
+`CHANGED`. These are development databases only. Recreate them as for migration 11 above (SQLite:
+delete the file, or restore a copy from before migration 21, and migrate; PostgreSQL:
+`DROP SCHEMA ... CASCADE`, or restore a dump, and migrate). Exporting one doesn't help: its tables
+don't match this release's.
+
+| Backend | Migration 21 checksum (this release) |
+| --- | --- |
+| SQLite | `1eb6afcbfed6bc691e5673695b9cc0d41a50d34022cf5fc817bf967f4428577c` |
+| PostgreSQL | `8a1ca93b966ec234dd9fc74774d5d66d357a75dfe7185e51d50aba76d71f5713` |
+
+**Rolling back.** With every process stopped and a backup taken, run the script of your backend, which
+undoes migration 21 in one transaction (all of it, or nothing) and records the database as version 20:
+
+- SQLite: `sqlite3 conveyor.db < scripts/rollback/21-to-20.sqlite.sql`
+- PostgreSQL: `sed 's/{{schema}}/conveyor/g' scripts/rollback/21-to-20.postgres.sql | psql "$CONVEYOR_DATABASE_URL"`
+  (with your schema's name).
+
+It loses the batches (counts, outcomes, callbacks), each job's batch (the jobs stay), the tenants'
+batch quotas and the batch metrics; `batch.*` entries stay in the audit log and the event log as
+history. Restoring the backup taken before the migration is still better, if nothing that matters
+happened since. `test/integration/rollback.test.ts` runs the script together with the retention
+and fairness ones, and checks the schema against a fresh older one.
+

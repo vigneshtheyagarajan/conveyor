@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import type { FlowOutcome, Job, JobState } from "./types.js";
+import type { BatchEventName, BatchFinish, BatchRetried, FlowOutcome, Job, JobState } from "./types.js";
 import type { TenantId } from "./tenant.js";
 
 export interface ConveyorEvents {
@@ -31,6 +31,15 @@ export interface ConveyorEvents {
    */
   "flow.completed": [outcome: FlowOutcome];
   "flow.failed": [outcome: FlowOutcome];
+  /**
+   * A batch finished (once per finish: a batch reopened by a retry and finished again has a new
+   * one), recorded in the transaction that finished it, with its callback job if it has one.
+   */
+  "batch.completed": [finish: BatchFinish];
+  "batch.failed": [finish: BatchFinish];
+  "batch.cancelled": [finish: BatchFinish];
+  /** A batch's dead and cancelled jobs were retried at once (retryBatch): it runs again. */
+  "batch.retried": [retry: BatchRetried];
 }
 
 export type EventName = keyof ConveyorEvents;
@@ -129,7 +138,9 @@ export type DomainEvent =
   | (JobEventBase & { type: "job.unblocked"; blockedMs: number })
   | { type: "queue.paused" | "queue.resumed"; queue: string; tenantId: TenantId; at: number }
   | { type: "schedule.fired"; scheduleId: string; job: Job; at: number }
-  | { type: "flow.completed" | "flow.failed"; outcome: FlowOutcome; at: number };
+  | { type: "flow.completed" | "flow.failed"; outcome: FlowOutcome; at: number }
+  | { type: BatchEventName; batch: BatchFinish; at: number }
+  | { type: "batch.retried"; retry: BatchRetried; at: number };
 
 /** Job events (DomainEvent) with what each one adds to the job: see eventRow for their data. */
 export type JobDomainEvent = Extract<DomainEvent, { job: Job; from: unknown }>;
@@ -186,6 +197,12 @@ export function busArgs(event: DomainEvent): unknown[] {
     case "flow.completed":
     case "flow.failed":
       return [event.outcome];
+    case "batch.completed":
+    case "batch.failed":
+    case "batch.cancelled":
+      return [event.batch];
+    case "batch.retried":
+      return [event.retry];
     default:
       return [event.job];
   }
@@ -213,6 +230,10 @@ export const ALL_EVENTS: EventName[] = [
   "schedule.fired",
   "flow.completed",
   "flow.failed",
+  "batch.completed",
+  "batch.failed",
+  "batch.cancelled",
+  "batch.retried",
 ];
 
 /** The tenant a domain event is about: its job's, its verdict's, or (queue events) its own. */
@@ -224,6 +245,12 @@ export function domainEventTenant(event: DomainEvent): TenantId {
     case "flow.completed":
     case "flow.failed":
       return event.outcome.tenantId;
+    case "batch.completed":
+    case "batch.failed":
+    case "batch.cancelled":
+      return event.batch.tenantId;
+    case "batch.retried":
+      return event.retry.tenantId;
     default:
       return event.job.tenantId;
   }

@@ -41,7 +41,7 @@ export type Backend = "sqlite" | "postgres";
 export type Verdict = "tenant" | "parent" | "lock-key" | "control" | "exempt" | "gap";
 
 /** Tables with a tenant_id column. */
-export const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "audit_log", "events", "event_consumers", "metric_samples", "rate_limit_buckets", "job_groups", "job_archive"];
+export const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "audit_log", "events", "event_consumers", "metric_samples", "rate_limit_buckets", "job_groups", "job_archive", "batches"];
 /** Tables without one, and the parent through which a statement must reach the tenant. */
 export const CHILD_TABLES: Record<string, string> = { job_events: "jobs", webhook_deliveries: "webhooks" };
 const ALL_TABLES = [...TENANT_TABLES, ...Object.keys(CHILD_TABLES), "event_sequence", "tenants", "system_tokens", "audit_retention", "schema_migrations", "sqlite_master", "pg_namespace"];
@@ -73,7 +73,7 @@ export const EXEMPTIONS: Exemption[] = [
       { backend, at: `${store}.deleteFinishedBefore`, reason: "sweep across active tenants (retention), a fair share each; dependents matched within the row's tenant" },
       {
         backend,
-        at: `${store}.deleteExpiredJobs`,
+        at: `${store}.expireJobs`,
         reason: "sweep across active tenants (per-queue retention): groups by (tenant, queue, state), each group's limits from its own tenant's queue, a fair share per tenant; dependents matched within the row's tenant",
       },
       { backend, at: `${store}.reconcileBlocked`, reason: "sweep across active tenants: finds blocked jobs (dependencies matched within the row's tenant), settled through each tenant's view" },

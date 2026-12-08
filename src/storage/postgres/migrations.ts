@@ -543,6 +543,66 @@ CREATE INDEX idx_job_archive_queue ON {{schema}}.job_archive (tenant_id, queue, 
 ALTER TABLE {{schema}}.audit_log ADD COLUMN details text;
 `,
   },
+  {
+    // Batches (SQLite migration 21). The foreign key from jobs is added NOT VALID: every existing
+    // job has no batch, so there is nothing to check, and validating would scan the whole jobs
+    // table while this migration holds its lock. It is enforced for every row written from now on.
+    version: 21,
+    name: "batches",
+    sql: `
+CREATE TABLE {{schema}}.batches (
+  id text COLLATE "C" PRIMARY KEY,
+  name text COLLATE "C" NOT NULL,
+  metadata text NOT NULL DEFAULT 'null',
+  state text COLLATE "C" NOT NULL CHECK (state IN ('open', 'running', 'completed', 'failed', 'cancelled')),
+  jobs_blocked bigint NOT NULL DEFAULT 0 CHECK (jobs_blocked >= 0),
+  jobs_delayed bigint NOT NULL DEFAULT 0 CHECK (jobs_delayed >= 0),
+  jobs_waiting bigint NOT NULL DEFAULT 0 CHECK (jobs_waiting >= 0),
+  jobs_active bigint NOT NULL DEFAULT 0 CHECK (jobs_active >= 0),
+  jobs_completed bigint NOT NULL DEFAULT 0 CHECK (jobs_completed >= 0),
+  jobs_dead bigint NOT NULL DEFAULT 0 CHECK (jobs_dead >= 0),
+  jobs_cancelled bigint NOT NULL DEFAULT 0 CHECK (jobs_cancelled >= 0),
+  created_at bigint NOT NULL,
+  updated_at bigint NOT NULL,
+  closed_at bigint,
+  finished_at bigint,
+  cancelled_at bigint,
+  callback text,
+  tenant_id text COLLATE "C" NOT NULL CONSTRAINT batches_tenant_id_not_empty CHECK (tenant_id <> '')
+);
+CREATE INDEX idx_batches_tenant ON {{schema}}.batches (tenant_id, id);
+CREATE TRIGGER batches_tenant_immutable BEFORE UPDATE OF tenant_id ON {{schema}}.batches
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.tenant_id_immutable();
+ALTER TABLE {{schema}}.jobs ADD COLUMN batch_id text COLLATE "C";
+ALTER TABLE {{schema}}.jobs ADD CONSTRAINT jobs_batch_id_fkey FOREIGN KEY (batch_id) REFERENCES {{schema}}.batches (id) NOT VALID;
+CREATE INDEX idx_jobs_batch ON {{schema}}.jobs (tenant_id, batch_id, id) WHERE batch_id IS NOT NULL;
+-- A job's batch is of its own tenant, and never changes (the counts depend on both).
+CREATE FUNCTION {{schema}}.jobs_batch_same_tenant() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM {{schema}}.batches WHERE id = NEW.batch_id AND tenant_id = NEW.tenant_id) THEN
+    RAISE EXCEPTION 'jobs: a job and its batch must be of the same tenant' USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER jobs_batch_same_tenant BEFORE INSERT ON {{schema}}.jobs
+  FOR EACH ROW WHEN (NEW.batch_id IS NOT NULL) EXECUTE FUNCTION {{schema}}.jobs_batch_same_tenant();
+CREATE FUNCTION {{schema}}.jobs_batch_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'jobs.batch_id can not change' USING ERRCODE = 'check_violation';
+END
+$$;
+CREATE TRIGGER jobs_batch_immutable BEFORE UPDATE OF batch_id ON {{schema}}.jobs
+  FOR EACH ROW WHEN (NEW.batch_id IS DISTINCT FROM OLD.batch_id) EXECUTE FUNCTION {{schema}}.jobs_batch_immutable();
+-- The batch quotas (NULL: the deployment's default), and the open batches they count, by index.
+ALTER TABLE {{schema}}.tenants ADD COLUMN max_open_batches bigint CHECK (max_open_batches >= 0), ADD COLUMN max_jobs_per_batch bigint CHECK (max_jobs_per_batch >= 0);
+CREATE INDEX idx_batches_unfinished ON {{schema}}.batches (tenant_id) WHERE state IN ('open', 'running');
+-- Retention finds a tenant's finished batches by when they finished.
+CREATE INDEX idx_batches_finished ON {{schema}}.batches (tenant_id, finished_at, id) WHERE state IN ('completed', 'failed', 'cancelled');
+-- An archived job keeps the batch it belonged to (archive and restore carry it).
+ALTER TABLE {{schema}}.job_archive ADD COLUMN batch_id text COLLATE "C";
+`,
+  },
 ]);
 
 /** Where the runner records applied migrations (the same columns as SQLite's). */

@@ -137,7 +137,7 @@ describe("system tokens and /v1/tenants", () => {
       id: "charlie",
       name: "Charlie Inc.",
       status: "active",
-      quotas: { maxUnfinishedJobs: null, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: null },
+      quotas: { maxUnfinishedJobs: null, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: null, maxOpenBatches: null, maxJobsPerBatch: null },
       createdAt: expect.any(String),
       updatedAt: expect.any(String),
     });
@@ -213,7 +213,8 @@ describe("another tenant's ids are exactly as missing as ids that don't exist", 
     const schedule = (await api.req("POST", "/v1/schedules", { ...B, body: { name: "s", queue: "q", jobName: "x", cron: "0 * * * *" } })).body;
     const hook = (await api.req("POST", "/v1/webhooks", { ...B, body: { url: "http://127.0.0.1:9/h", events: ["*"] } })).body;
     const token = (await api.req("POST", "/v1/tokens", { ...B, body: { name: "t", scopes: ["jobs:read"] } })).body;
-    expect([job.id, leased.id, lease.leaseToken, flow.id, schedule.id, hook.id, token.id].every(Boolean)).toBe(true);
+    const batch = (await api.req("POST", "/v1/batches", { ...B, body: { name: "b", jobs: [{ queue: "bq", name: "x" }], open: true } })).body.batch;
+    expect([job.id, leased.id, lease.leaseToken, flow.id, schedule.id, hook.id, token.id, batch.id].every(Boolean)).toBe(true);
     const before = await snapshot(BRAVO);
 
     const lt = lease.leaseToken as string;
@@ -243,6 +244,12 @@ describe("another tenant's ids are exactly as missing as ids that don't exist", 
       ["DELETE", (id) => `/v1/webhooks/${id}`, hook.id],
       ["POST", (id) => `/v1/tokens/${id}/rotate`, token.id],
       ["DELETE", (id) => `/v1/tokens/${id}`, token.id],
+      ["GET", (id) => `/v1/batches/${id}`, batch.id],
+      ["GET", (id) => `/v1/batches/${id}/jobs`, batch.id],
+      ["POST", () => "/v1/jobs", batch.id, (id: string) => ({ queue: "q", name: "x", batchId: id })],
+      ["POST", (id) => `/v1/batches/${id}/close`, batch.id],
+      ["POST", (id) => `/v1/batches/${id}/cancel`, batch.id],
+      ["POST", (id) => `/v1/batches/${id}/retry`, batch.id],
     ];
     for (const [method, path, theirs, body] of cases) {
       const send = async (id: string, token: string) => {
@@ -265,6 +272,7 @@ describe("another tenant's ids are exactly as missing as ids that don't exist", 
     const get = async (path: string) => (await api.req("GET", path, A)).body;
     return {
       jobs: await get("/v1/jobs"),
+      batches: await get("/v1/batches"),
       schedules: await get("/v1/schedules"),
       webhooks: await get("/v1/webhooks"),
       tokens: (await get("/v1/tokens")).items.map((x: { id: string; revokedAt: string | null; replacedBy: string | null }) => [x.id, x.revokedAt, x.replacedBy]),

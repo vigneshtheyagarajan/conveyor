@@ -2,9 +2,14 @@
 // texts of the errors it stores or throws, and the mapping of database rows to Conveyor's types.
 // Nothing here touches a database, so two backends can't drift apart on what they decide; they
 // differ only in how they read, lock and write.
-import { QuotaExceededError, ValidationError } from "../core/errors.js";
+import { ConflictError, QuotaExceededError, ValidationError } from "../core/errors.js";
 import type {
   ApiToken,
+  Batch,
+  BatchCallback,
+  BatchEventName,
+  BatchOutcome,
+  BatchState,
   FailurePolicy,
   FlowOutcome,
   Job,
@@ -27,13 +32,13 @@ import type {
   GroupStatus,
   Page,
 } from "../core/types.js";
-import { RETAINED_STATES, UNFINISHED_STATES, type AuditActor, type AuditInput } from "../core/types.js";
+import { FINISHED_BATCH_STATES, JOB_STATES, RETAINED_STATES, UNFINISHED_STATES, type AuditActor, type AuditInput } from "../core/types.js";
 import { labelledSamples, METRICS, type FoldedMetric, type MetricSample } from "../metrics/fold.js";
 import type { DomainEvent, JobDomainEvent } from "../core/events.js";
 import type { BackoffStrategy } from "../util/backoff.js";
 import { safeParse, type Json } from "../util/json.js";
 import { storedErrorText, withoutNul } from "../util/text.js";
-import { QUOTA_NAMES, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus } from "../core/tenant.js";
+import { DEFAULTED_QUOTAS, QUOTA_NAMES, type DefaultedQuota, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus } from "../core/tenant.js";
 import { MAX_CLAIM_QUEUES } from "../util/validate.js";
 import type { ClaimParams, ClaimStats, Credential, EventConsumer, JobTransition, NewFlow, QueuePatch, QueueRetentionPatch, RetentionDefaults, SchedulePatch, StoredEvent } from "./store.js";
 
@@ -206,6 +211,258 @@ export function checkFlow(flow: NewFlow): void {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Batches
+//
+// A batch's counts move with its jobs, in the transaction that moves them. Every store method that
+// changes jobs describes the change as a Transition and hands it to its store's recordEvents
+// helper (see "Events" below); that helper applies batchMovesFor(transition) to the batches rows
+// before it writes the events. So the counts see exactly the changes the event log sees, and no
+// transition needs code of its own for them.
+
+/** The count column of each job state in `batches`. */
+export const BATCH_COUNT_COLUMNS: Record<JobState, string> = {
+  blocked: "jobs_blocked",
+  delayed: "jobs_delayed",
+  waiting: "jobs_waiting",
+  active: "jobs_active",
+  completed: "jobs_completed",
+  dead: "jobs_dead",
+  cancelled: "jobs_cancelled",
+};
+
+/** What one transaction changes in one batch's counts. */
+export interface BatchMove {
+  tenantId: TenantId;
+  batchId: string;
+  /** Added to each state's count (negative: jobs that left it). Sums to the jobs inserted. */
+  delta: Record<JobState, number>;
+  /** The transition's time (updated_at, and finished_at if it finishes the batch). */
+  at: number;
+}
+
+/** Every job a transition moved, with the state it left (null: inserted), in the order they moved. */
+function jobMoves(t: Transition): { job: Job; from: JobState | null }[] {
+  const chain = (ts: JobTransition[]) => ts.map(({ job, from }) => ({ job, from }));
+  switch (t.kind) {
+    case "insert":
+      return [...t.inserted.map((job) => ({ job, from: null })), ...chain(t.settled)];
+    case "schedule-fire":
+      return [{ job: t.job, from: null }];
+    case "claim":
+      return [{ job: t.job, from: "waiting" }];
+    case "retry-scheduled":
+    case "release":
+      return [{ job: t.job, from: "active" }];
+    case "promote":
+      return t.jobs.map((job) => ({ job, from: "delayed" }));
+    case "complete":
+    case "dead":
+    case "reaped":
+    case "cancel":
+    case "retry":
+      return [{ job: t.job, from: t.from }, ...chain(t.dependents)];
+    case "cancel-flow":
+      return [...chain(t.jobs), ...chain(t.dependents)];
+    case "reconcile":
+      return chain(t.jobs);
+    case "cancel-batch":
+      return [...chain(t.jobs), ...chain(t.dependents)];
+    case "retry-batch":
+      return t.retried.flatMap((r) => [{ job: r.job, from: r.from }, ...chain(r.dependents)]);
+    case "queue-update":
+    case "batch-closed":
+      return [];
+  }
+}
+
+/** When a transition happened: its `at`, or for an insert the latest time among its jobs. */
+function transitionAt(t: Transition): number {
+  if (t.kind !== "insert") return t.at;
+  return Math.max(0, ...t.inserted.map((j) => j.createdAt), ...t.settled.map((s) => s.job.updatedAt));
+}
+
+/**
+ * What a transition changes in the counts of its jobs' batches: one move per batch touched (jobs
+ * of no batch are left out), in (tenant, batch id) order, which is the order stores lock batches
+ * in. A batch whose moves cancel out (a job revived and cancelled again in one transaction) is
+ * still listed: its state is looked at again all the same.
+ */
+export function batchMovesFor(t: Transition): BatchMove[] {
+  const at = transitionAt(t);
+  const moves = new Map<string, BatchMove>();
+  for (const { job, from } of jobMoves(t)) {
+    if (job.batchId === null || job.batchId === undefined) continue;
+    if (from === job.state) continue;
+    const key = `${job.tenantId}\u0000${job.batchId}`;
+    let m = moves.get(key);
+    if (!m) moves.set(key, (m = { tenantId: job.tenantId, batchId: job.batchId, delta: emptyStateCounts(), at }));
+    if (from !== null) m.delta[from] -= 1;
+    m.delta[job.state] += 1;
+  }
+  return [...moves.values()].sort((a, b) => (a.tenantId !== b.tenantId ? (a.tenantId < b.tenantId ? -1 : 1) : a.batchId < b.batchId ? -1 : a.batchId > b.batchId ? 1 : 0));
+}
+
+function emptyStateCounts(): Record<JobState, number> {
+  return Object.fromEntries(JOB_STATES.map((st) => [st, 0])) as Record<JobState, number>;
+}
+
+/**
+ * The state a batch must move to, given its state, its (already updated) counts and whether it was
+ * cancelled as a whole, or undefined if it stays. Closed (running) with no unfinished job:
+ * finished, as cancelled if it was cancelled, else failed if a job is dead, cancelled if one is
+ * cancelled, otherwise completed. Finished with an unfinished
+ * job (one was retried): running again. Stores call it on the batch row their transaction has
+ * just updated, and so holds locked, and write the change only if the state is still the one
+ * read: of any number of transactions finishing a batch's last jobs at once, exactly one sees the
+ * last unfinished job go and finishes it.
+ */
+export function nextBatchState(state: BatchState, counts: Record<JobState, number>, cancelled = false): BatchState | undefined {
+  const unfinished = UNFINISHED_STATES.reduce((n, st) => n + counts[st], 0);
+  // A batch cancelled as a whole (cancelBatch) ends cancelled, even with a dead job: the cancel
+  // is what ended it (its counts still show what each job did).
+  if (state === "running" && unfinished === 0) return cancelled ? "cancelled" : counts.dead > 0 ? "failed" : counts.cancelled > 0 ? "cancelled" : "completed";
+  if (FINISHED_BATCH_STATES.includes(state) && unfinished > 0) return "running";
+  return undefined;
+}
+
+export function toBatch(r: Row): Batch {
+  const counts = Object.fromEntries(JOB_STATES.map((st) => [st, n(r[BATCH_COUNT_COLUMNS[st]])])) as Record<JobState, number>;
+  return {
+    tenantId: tenantOf(r),
+    id: s(r.id),
+    name: s(r.name),
+    metadata: safeParse<Json>(r.metadata as string, null),
+    state: s(r.state) as BatchState,
+    callback: r.callback === null || r.callback === undefined ? null : safeParse<BatchCallback | null>(r.callback as string, null),
+    counts,
+    total: JOB_STATES.reduce((sum, st) => sum + counts[st], 0),
+    createdAt: n(r.created_at),
+    updatedAt: n(r.updated_at),
+    closedAt: nn(r.closed_at),
+    finishedAt: nn(r.finished_at),
+    cancelledAt: nn(r.cancelled_at),
+  };
+}
+
+/** Throws a ValidationError unless every job is of this batch, and none has a unique key. */
+export function checkBatchJobs(batchId: string, jobs: Pick<Job, "id" | "batchId" | "uniqueKey" | "flowId">[]): void {
+  for (const job of jobs) {
+    if (job.batchId !== batchId) throw new ValidationError(`job ${job.id} does not belong to batch ${batchId}`);
+    // A job whose key is held is not inserted (the holder takes its place), and the holder is not
+    // the batch's: the batch would finish without that work. So batch jobs can't have keys.
+    if (job.uniqueKey !== null) throw new ValidationError(`job ${job.id}: batch jobs can't have a uniqueKey`);
+    if (job.flowId !== null && job.flowId !== undefined) throw new ValidationError(`job ${job.id}: a job can't be in a flow and a batch`);
+  }
+}
+
+/** The event of each way a batch can finish. */
+export const BATCH_EVENTS: Record<BatchOutcome, BatchEventName> = { completed: "batch.completed", failed: "batch.failed", cancelled: "batch.cancelled" };
+
+/**
+ * The callback job a batch enqueues as it finishes with `outcome` (the batch must have a
+ * callback): waiting at once, in no batch, its payload the callback's data with batchId and
+ * outcome added. Exactly the row the stores insert for it.
+ */
+export function batchCallbackJob(batch: Batch, outcome: BatchOutcome, id: string, now: number): Job {
+  const cb = batch.callback!;
+  return {
+    tenantId: batch.tenantId,
+    id,
+    queue: cb.queue,
+    name: cb.name,
+    payload: { ...cb.data, batchId: batch.id, outcome },
+    state: "waiting",
+    priority: 0,
+    attempts: 0,
+    maxAttempts: cb.maxAttempts,
+    backoff: cb.backoff,
+    timeoutMs: 0,
+    runAt: now,
+    createdAt: now,
+    updatedAt: now,
+    startedAt: null,
+    finishedAt: null,
+    workerId: null,
+    leaseToken: null,
+    leaseExpiresAt: null,
+    progress: 0,
+    result: null,
+    lastError: null,
+    uniqueKey: null,
+    scheduleId: null,
+    flowId: null,
+    flowKey: null,
+    terminatedBy: null,
+    traceparent: null,
+    batchId: null,
+  };
+}
+
+/** The history entry (job_events "enqueued") of a batch's callback job: the batch and outcome it is for. */
+export function callbackHistory(job: Job): Json {
+  const { batchId, outcome } = job.payload as { batchId: string; outcome: BatchOutcome };
+  return { state: job.state, callbackOf: batchId, outcome };
+}
+
+/**
+ * The events of one finish of a batch (its state is the outcome, its counts final), in order: the
+ * batch's event, then its callback job's job.enqueued if it has one.
+ */
+export function batchFinishEvents(batch: Batch, callback: Job | null, now: number): DomainEvent[] {
+  const outcome = batch.state as BatchOutcome;
+  const finish = {
+    tenantId: batch.tenantId,
+    batchId: batch.id,
+    name: batch.name,
+    outcome,
+    counts: batch.counts,
+    total: batch.total,
+    createdAt: batch.createdAt,
+    callbackJobId: callback?.id ?? null,
+    at: now,
+  };
+  const out: DomainEvent[] = [{ type: BATCH_EVENTS[outcome], batch: finish, at: now }];
+  if (callback) out.push({ type: "job.enqueued", job: callback, from: null, cause: null, at: now });
+  return out;
+}
+
+/**
+ * The error of a whole-batch cancel or retry that one job refused (a conditional update that found
+ * it changed, or an error writing it): a ConflictError naming the job. Nothing is changed, since
+ * the transaction rolls back. PostgreSQL's deadlock and serialization failures are passed on as
+ * they are, so that the transaction is run again.
+ */
+export function batchJobRefused(op: "cancelled" | "retried", batchId: string, jobId: string, err: unknown): Error {
+  const code = (err as { code?: unknown })?.code;
+  if (code === "40001" || code === "40P01") return err as Error;
+  const why = err instanceof Error ? err.message : String(err);
+  return new ConflictError(`job ${jobId} of batch ${batchId} refused to be ${op} (${why}); nothing was changed`);
+}
+
+/**
+ * Why a batch retry found nothing to retry: no dead or cancelled job, or (its counts say it had
+ * some) none left, because retention removed them (cancelled ones are removed like completed ones).
+ */
+export function nothingToRetry(batch: Pick<Batch, "id" | "counts">): string {
+  const counted = batch.counts.dead + batch.counts.cancelled;
+  return counted === 0
+    ? `batch ${batch.id} has no dead or cancelled job to retry`
+    : `batch ${batch.id} has no dead or cancelled job left to retry: ${counted === 1 ? "the 1 it had was" : `the ${counted} it had were`} removed by retention`;
+}
+
+/** The error of a whole-batch cancel or retry of more jobs than one call may touch (batchOperationMaxJobs). */
+export function batchOperationTooLarge(op: "cancel" | "retry", batchId: string, limit: number): ValidationError {
+  return new ValidationError(`batch ${batchId} has more than ${limit} jobs to ${op}, the most one call may touch (batchOperationMaxJobs); nothing was changed`);
+}
+
+/** Throws a ValidationError for a job with a batch: jobs join batches only through createBatch and addBatchJobs. */
+export function checkUnbatched(jobs: Pick<Job, "id" | "batchId">[]): void {
+  for (const job of jobs) {
+    if (job.batchId !== null && job.batchId !== undefined) throw new ValidationError(`job ${job.id}: jobs are added to a batch with createBatch or addBatchJobs`);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Events: what each change records
 //
 // Every store method that changes jobs or queues describes what it did as a Transition and writes
@@ -240,7 +497,19 @@ export type Transition =
   | { kind: "promote"; jobs: Job[]; at: number }
   | { kind: "reconcile"; jobs: JobTransition[]; flowOutcomes: FlowOutcome[]; at: number }
   | { kind: "schedule-fire"; scheduleId: string; job: Job; at: number }
-  | { kind: "queue-update"; tenantId: TenantId; before: QueueSettings | undefined; after: QueueSettings; patch: QueuePatch; at: number };
+  | { kind: "queue-update"; tenantId: TenantId; before: QueueSettings | undefined; after: QueueSettings; patch: QueuePatch; at: number }
+  /**
+   * A batch was closed (closeBatch, or createBatch without jobs and not open): no job changed, but
+   * the batch is settled in recordEvents, which may finish it (its events and callback).
+   */
+  | { kind: "batch-closed"; batch: Batch; at: number }
+  /**
+   * cancelBatch: the batch marked cancelled (and closed), each of its unfinished jobs cancelled,
+   * then their dependents outside it settled. recordEvents then finishes the batch (cancelled).
+   */
+  | { kind: "cancel-batch"; batch: Batch; jobs: JobTransition[]; dependents: JobTransition[]; flowOutcomes: FlowOutcome[]; at: number }
+  /** retryBatch: each dead or cancelled job retried as retryJob does (with the dependents it brought back). */
+  | { kind: "retry-batch"; batch: Batch; retried: { job: Job; from: JobState; dependents: JobTransition[] }[]; at: number };
 
 /** The events a transition records, in order. Pure: the stores call it inside their transactions. */
 export function eventsFor(t: Transition): DomainEvent[] {
@@ -305,6 +574,21 @@ export function eventsFor(t: Transition): DomainEvent[] {
       if (t.patch.paused === undefined || t.after.paused === was) return [];
       return [{ type: t.after.paused ? "queue.paused" : "queue.resumed", queue: t.after.name, tenantId: t.tenantId, at: t.at }];
     }
+    case "batch-closed":
+      // What closing decides (a finish) is added by recordEvents, which settles the batch.
+      return [];
+    case "cancel-batch":
+      // Each job cancelled, then its consequences; the finish (batch.cancelled) is recordEvents'.
+      return [
+        ...t.jobs.map((c): DomainEvent => ({ type: "job.cancelled", job: c.job, from: c.from, cause: null, at: t.at })),
+        ...consequences({ dependents: t.dependents, flowOutcomes: t.flowOutcomes }, t.at),
+      ];
+    case "retry-batch":
+      // Each job as retryJob records it, then the batch's one event.
+      return [
+        ...t.retried.flatMap((r): DomainEvent[] => [{ type: "job.enqueued", job: r.job, from: r.from, cause: null, at: t.at }, ...dependentEvents(r.dependents, t.at)]),
+        { type: "batch.retried", retry: { tenantId: t.batch.tenantId, batchId: t.batch.id, name: t.batch.name, retried: t.retried.length, at: t.at }, at: t.at },
+      ];
   }
 }
 
@@ -350,8 +634,9 @@ export interface EventRow {
  * job.completed.
  */
 export function jobSnapshot(job: Job, withResult: boolean): Json {
-  const { payload: _payload, leaseToken: _token, result, backoff, ...rest } = job;
-  return { ...rest, backoff: backoff as Json, ...(withResult ? { result } : {}) } as Json;
+  // batchId only for a job in a batch, so that the events of every other job are as they were.
+  const { payload: _payload, leaseToken: _token, result, backoff, batchId, ...rest } = job;
+  return { ...rest, backoff: backoff as Json, ...(withResult ? { result } : {}), ...(batchId !== null && batchId !== undefined ? { batchId } : {}) } as Json;
 }
 
 export function eventRow(e: DomainEvent): EventRow {
@@ -374,6 +659,17 @@ export function eventRow(e: DomainEvent): EventRow {
     case "flow.failed": {
       const { dispatchedAt: _d, ...outcome } = e.outcome;
       return { type: e.type, jobId: e.outcome.jobId, queue: null, flowId: e.outcome.flowId, orderKey: `flow:${e.outcome.flowId}`, data: JSON.stringify(outcome), traceparent: null, at: e.at };
+    }
+    case "batch.retried": {
+      const { tenantId: _t, ...retry } = e.retry;
+      return { type: e.type, jobId: null, queue: null, flowId: null, orderKey: `batch:${e.retry.batchId}`, data: JSON.stringify(retry), traceparent: null, at: e.at };
+    }
+    case "batch.completed":
+    case "batch.failed":
+    case "batch.cancelled": {
+      // A batch's events go in order (a finish, then after a retry the next one): keyed by batch.
+      const { tenantId: _t, ...finish } = e.batch;
+      return { type: e.type, jobId: null, queue: null, flowId: null, orderKey: `batch:${e.batch.batchId}`, data: JSON.stringify(finish), traceparent: null, at: e.at };
     }
     default: {
       const { type, job, from, cause, at } = e;
@@ -513,7 +809,7 @@ export function patchedKeys(patch: QueuePatch): (keyof QueuePatch)[] {
 // ---------------------------------------------------------------------------------------------
 // Queue retention (docs/retention.md)
 
-/** The column of each retention limit, in the order migration 13 adds them. */
+/** The column of each retention limit, in the order migration 18 adds them. */
 export const RETENTION_COLUMNS: Record<keyof QueueRetention, string> = {
   completedMaxAgeMs: "completed_max_age_ms",
   cancelledMaxAgeMs: "cancelled_max_age_ms",
@@ -602,12 +898,12 @@ export const JOB_ROW_COLUMNS =
   "id, queue, name, payload, state, priority, attempts, max_attempts, backoff, timeout_ms, run_at, created_at, updated_at, started_at, finished_at, " +
   "worker_id, lease_token, lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key, terminated_by, tenant_id, traceparent";
 
-/** JOB_ROW_COLUMNS plus the job's group: what the job archive keeps and a restore puts back. */
-export const ARCHIVED_JOB_COLUMNS = `${JOB_ROW_COLUMNS}, group_key`;
+/** JOB_ROW_COLUMNS plus the job's group and batch: what the job archive keeps and a restore puts back. */
+export const ARCHIVED_JOB_COLUMNS = `${JOB_ROW_COLUMNS}, group_key, batch_id`;
 
 /** A job's values in ARCHIVED_JOB_COLUMNS order. */
 export function archivedJobValues(job: Job, tenant: TenantId): (string | number | null)[] {
-  return [...jobRowValues(job, tenant), job.group ?? ""];
+  return [...jobRowValues(job, tenant), job.group ?? "", job.batchId ?? null];
 }
 
 /** Why the pass deletes a job: past the age limit (checked first), or else beyond the count. */
@@ -868,6 +1164,7 @@ export function toJob(r: Row): Job {
     traceparent: sn(r.traceparent),
     // Stored as '' when the job has none, and then absent, as before groups.
     ...(r.group_key ? { group: s(r.group_key) } : {}),
+    batchId: sn(r.batch_id),
   };
 }
 
@@ -1175,6 +1472,8 @@ export const QUOTA_COLUMNS: Record<QuotaName, string> = {
   maxWebhooks: "max_webhooks",
   maxTokens: "max_tokens",
   maxEnqueuePerMinute: "max_enqueue_per_minute",
+  maxOpenBatches: "max_open_batches",
+  maxJobsPerBatch: "max_jobs_per_batch",
 };
 /** The quota columns, for a SELECT list. */
 export const QUOTA_SELECT = QUOTA_NAMES.map((q) => QUOTA_COLUMNS[q]).join(", ");
@@ -1187,7 +1486,9 @@ export function toQuotas(r: Row): TenantQuotas {
 export function checkQuotas(quotas: Partial<TenantQuotas>): void {
   for (const [k, v] of Object.entries(quotas)) {
     if (!QUOTA_NAMES.includes(k as QuotaName)) throw new ValidationError(`unknown quota ${k}; use ${QUOTA_NAMES.join(", ")}`);
-    if (v !== null && !(Number.isSafeInteger(v) && (v as number) >= 0)) throw new ValidationError(`${k} must be a whole number from 0, or null (unlimited)`);
+    if (v !== null && !(Number.isSafeInteger(v) && (v as number) >= 0)) {
+      throw new ValidationError(`${k} must be a whole number from 0, or null (${DEFAULTED_QUOTAS.includes(k as DefaultedQuota) ? "the default" : "unlimited"})`);
+    }
   }
 }
 

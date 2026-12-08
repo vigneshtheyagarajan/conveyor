@@ -191,6 +191,93 @@ for (const spec of specs) {
         expect(calls).toHaveLength(1);
       });
 
+      it("batch finishes: signed, with the batch's id, name, outcome, counts and callback, retried like any event; a queue filter doesn't match them; a batch job's body has its batchId", async () => {
+        const x = await hook({ secret: SECRET, events: ["batch.completed", "batch.failed", "job.completed"] });
+        const byQueue = await hook({ url: "https://example.test/by-queue", events: ["*"], queues: ["q"] });
+        const plain = await completeJob("q");
+        const made = await conveyor.createBatch({ name: "import", jobs: [{ queue: "q", name: "row" }], callback: { queue: "after", name: "notify" } });
+        const lease = (await broker.claim(["q"], "w"))!;
+        await broker.complete(lease.job.id, lease.token, null);
+        let failures = 1;
+        respond = (call) => (JSON.parse(call.body).event === "batch.completed" && failures-- > 0 ? new Response("down", { status: 503 }) : new Response("ok"));
+        await pump();
+        const [finish] = (await store.listEvents()).filter((e) => e.type === "batch.completed");
+        const callbackJob = (await conveyor.listJobs({ queue: "after" })).items[0]!;
+        const toX = () => calls.filter((c) => c.url === "https://example.test/hook");
+        // The first attempt failed: pending, retried after the usual delay, the same delivery and event id.
+        let deliveries = (await d.deliveries(x.id)).filter((dl) => dl.event === "batch.completed");
+        expect(deliveries).toMatchObject([{ status: "pending", attempts: 1, lastStatusCode: 503 }]);
+        const delay = backoffDelay({ type: "exponential", baseMs: 1000, maxMs: 60_000, jitter: true }, 1, () => 0.5);
+        clock.advance(delay);
+        await d.deliverDue();
+        deliveries = (await d.deliveries(x.id)).filter((dl) => dl.event === "batch.completed");
+        expect(deliveries).toMatchObject([{ status: "succeeded", attempts: 2, lastStatusCode: 200 }]);
+        const batchCalls = toX().filter((c) => c.headers["conveyor-event"] === "batch.completed");
+        expect(batchCalls).toHaveLength(2);
+        expect(new Set(batchCalls.map((c) => c.headers[EVENT_ID_HEADER]))).toEqual(new Set([finish!.uid]));
+        const last = batchCalls[1]!;
+        expect(verify(SECRET, last.body, last.headers[SIGNATURE_HEADER]!, Math.floor(clock.now() / 1000))).toBe(true);
+        expect(JSON.parse(last.body)).toEqual({
+          id: finish!.uid,
+          event: "batch.completed",
+          position: finish!.position,
+          createdAt: new Date(T).toISOString(),
+          data: {
+            id: made.batch.id,
+            name: "import",
+            outcome: "completed",
+            counts: { blocked: 0, delayed: 0, waiting: 0, active: 0, completed: 1, dead: 0, cancelled: 0 },
+            total: 1,
+            callbackJobId: callbackJob.id,
+            finishedAt: new Date(T).toISOString(),
+          },
+        });
+        // job.completed: the batch job's body has its batchId, the other job's is as it always was.
+        const completedBodies = toX()
+          .filter((c) => c.headers["conveyor-event"] === "job.completed")
+          .map((c) => JSON.parse(c.body).data);
+        expect(completedBodies).toEqual([
+          { id: plain.id, queue: "q", name: "send", state: "completed", attempts: 1, result: { ok: true }, lastError: null },
+          { id: lease.job.id, queue: "q", name: "row", state: "completed", attempts: 1, result: null, lastError: null, batchId: made.batch.id },
+        ]);
+        // The queue-filtered webhook got the jobs of q, and no batch event (a batch has no queue).
+        const toQueue = calls.filter((c) => c.url === "https://example.test/by-queue").map((c) => JSON.parse(c.body).event as string);
+        expect(toQueue.length).toBeGreaterThan(0);
+        expect(toQueue.filter((e) => e.startsWith("batch."))).toEqual([]);
+        expect((await d.deliveries(byQueue.id)).every((dl) => !dl.event.startsWith("batch."))).toBe(true);
+      });
+
+      it("batch.retried: signed, with the batch's id, name and how many jobs were retried; the same delivery retried after a failure", async () => {
+        const x = await hook({ secret: SECRET, events: ["batch.retried"] });
+        const made = await conveyor.createBatch({ name: "import", jobs: [{ queue: "q", name: "row" }, { queue: "q", name: "row" }] });
+        await conveyor.cancelBatch(made.batch.id);
+        clock.advance(1000);
+        await conveyor.retryBatch(made.batch.id);
+        let failures = 1;
+        respond = () => (failures-- > 0 ? new Response("down", { status: 502 }) : new Response("ok"));
+        await pump();
+        const [retried] = (await store.listEvents()).filter((e) => e.type === "batch.retried");
+        expect((await d.deliveries(x.id)).map((dl) => [dl.event, dl.status, dl.attempts, dl.lastStatusCode])).toEqual([["batch.retried", "pending", 1, 502]]);
+        clock.advance(backoffDelay({ type: "exponential", baseMs: 1000, maxMs: 60_000, jitter: true }, 1, () => 0.5));
+        await d.deliverDue();
+        expect((await d.deliveries(x.id)).map((dl) => [dl.event, dl.status, dl.attempts])).toEqual([["batch.retried", "succeeded", 2]]);
+        // Only the retry's event went to this webhook (it subscribed to nothing else), twice: the same event and delivery.
+        expect(calls.map((c) => c.headers["conveyor-event"])).toEqual(["batch.retried", "batch.retried"]);
+        expect(new Set(calls.map((c) => c.headers[EVENT_ID_HEADER]))).toEqual(new Set([retried!.uid]));
+        expect(new Set(calls.map((c) => c.headers["conveyor-delivery"])).size).toBe(1);
+        const last = calls[1]!;
+        expect(verify(SECRET, last.body, last.headers[SIGNATURE_HEADER]!, Math.floor(clock.now() / 1000))).toBe(true);
+        expect(verify("wrong", last.body, last.headers[SIGNATURE_HEADER]!, Math.floor(clock.now() / 1000))).toBe(false);
+        expect(JSON.parse(last.body)).toEqual({
+          id: retried!.uid,
+          event: "batch.retried",
+          position: retried!.position,
+          createdAt: new Date(T + 1000).toISOString(),
+          data: { id: made.batch.id, name: "import", retried: 2, retriedAt: new Date(T + 1000).toISOString() },
+        });
+        expect(calls[0]!.body).toBe(last.body);
+      });
+
       it("sends a new webhook only events after its creation", async () => {
         await conveyor.enqueue({ queue: "q", name: "before" });
         await hook();

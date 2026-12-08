@@ -35,6 +35,7 @@ const job: Job = {
   terminatedBy: null,
   scheduleId: null,
   traceparent: null,
+  batchId: null,
 };
 
 describe("jobView", () => {

@@ -39,7 +39,7 @@ async function multiTenantSource(file: string) {
   const clock = new ManualClock(T);
   const base = new Conveyor({ store, clock });
   await base.init();
-  await store.insertTenant({ id: ACME, name: "Acme Inc.", status: "active", createdAt: T, updatedAt: T, quotas: { maxUnfinishedJobs: 3, maxEnqueuePerMinute: 50, maxWebhooks: 5 } }, entry(SYSTEM, "tenant.create", "acme"));
+  await store.insertTenant({ id: ACME, name: "Acme Inc.", status: "active", createdAt: T, updatedAt: T, quotas: { maxUnfinishedJobs: 3, maxEnqueuePerMinute: 50, maxWebhooks: 5, maxOpenBatches: 7, maxJobsPerBatch: 9 } }, entry(SYSTEM, "tenant.create", "acme"));
   await store.insertTenant({ id: BRAVO, name: "Bravo", status: "active", createdAt: T, updatedAt: T, quotas: { maxSchedules: 1 } }, entry(SYSTEM, "tenant.create", "bravo"));
   const system = await createSystemToken(store, "ops", T);
   const acmeAdmin = await createToken(store.forTenant(ACME), "admin", ["admin"], T, { actor: SYSTEM });
@@ -180,7 +180,7 @@ describe.each(targets)("export from SQLite with tenants, import into PostgreSQL 
       await src.close();
     }
     expect((await target.getTenant(BRAVO))!.status).toBe("suspended");
-    expect((await target.getTenant(ACME))!.quotas).toEqual({ maxUnfinishedJobs: 3, maxSchedules: null, maxWebhooks: 5, maxTokens: null, maxEnqueuePerMinute: 50 });
+    expect((await target.getTenant(ACME))!.quotas).toEqual({ maxUnfinishedJobs: 3, maxSchedules: null, maxWebhooks: 5, maxTokens: null, maxEnqueuePerMinute: 50, maxOpenBatches: 7, maxJobsPerBatch: 9 });
   });
 
   it("goes on after the import: new ids after the highest, the same tokens authenticate, the same quotas hold", async () => {

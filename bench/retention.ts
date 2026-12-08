@@ -76,6 +76,7 @@ function job(over: Partial<Job>): Job {
     flowKey: null,
     terminatedBy: null,
     traceparent: null,
+    batchId: null,
     ...over,
   };
 }

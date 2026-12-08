@@ -15,8 +15,8 @@ import { SqliteStore } from "../../src/storage/sqlite-store.js";
 import { webhookConsumer, type Store } from "../../src/storage/store.js";
 import { MetricsFolder } from "../../src/metrics/folder.js";
 import { WebhookDispatcher } from "../../src/webhooks/dispatcher.js";
-import { DEFAULT_TENANT } from "../../src/core/tenant.js";
-import { exportSqlite, ImportMismatch, importPostgres, TABLES } from "../../src/storage/transfer.js";
+import { DEFAULT_TENANT, tenantId } from "../../src/core/tenant.js";
+import { exportSqlite, ImportMismatch, importPostgres, ImportRefused, TABLES } from "../../src/storage/transfer.js";
 import { Scheduler } from "../../src/scheduler/scheduler.js";
 import { ManualClock } from "../../src/util/clock.js";
 import { tempDir } from "../helpers.js";
@@ -244,7 +244,7 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
     const jobs = header.tables.find((tb: { name: string }) => tb.name === "jobs");
     jobs.columns = [...jobs.columns].reverse();
     const reordered = [JSON.stringify(header), ...lines.slice(1)].join("\n");
-    await expect(importPostgres(target, fromString(reordered))).rejects.toThrow(/^table jobs has columns id, queue, .* in the target but group_key, traceparent, tenant_id, terminated_by, .* in the export$/);
+    await expect(importPostgres(target, fromString(reordered))).rejects.toThrow(/^table jobs has columns id, queue, .* in the target but batch_id, group_key, traceparent, tenant_id, terminated_by, .* in the export$/);
     expect(onlySeeded(await tableCounts(target))).toBe(true);
     // --verify-only doesn't migrate: against a schema that doesn't exist, the versions differ.
     const empty = await open();
@@ -424,5 +424,185 @@ describe.each(targets)("export and import mid-pipeline ($name)", ({ setup }) => 
     await new Conveyor({ store: target, clock: new ManualClock(T) }).enqueue({ queue: "q", name: "z" });
     await target.sequenceEvents(10);
     expect((await target.listEvents()).map((e) => e.position)).toEqual([5]);
+  });
+});
+
+describe.each(targets)("export and import of batches ($name)", ({ setup }) => {
+  let t: Awaited<ReturnType<(typeof targets)[number]["setup"]>>;
+  let tmp: ReturnType<typeof tempDir>;
+  const opened: PostgresStore[] = [];
+
+  beforeAll(async () => {
+    t = await setup();
+    tmp = tempDir();
+  }, 120_000);
+
+  afterAll(async () => {
+    for (const s of opened.splice(0)) {
+      await t.admin.exec(`DROP SCHEMA IF EXISTS "${s.schema}" CASCADE`);
+      await s.close();
+    }
+    await t.close();
+    tmp.cleanup();
+  });
+
+  it("carries a batch with its counts, state and metadata, and its jobs' batch; the imported batch goes on and finishes", async () => {
+    const source = tmp.file(`batches-${Date.now()}.db`);
+    const store = new SqliteStore(source);
+    const conveyor = new Conveyor({ store, clock: new ManualClock(T) });
+    await conveyor.init();
+    const { batch, jobs } = await conveyor.createBatch({ name: "import", metadata: { file: "a.csv" }, jobs: [{ queue: "b", name: "x" }, { queue: "b", name: "x" }, { queue: "b", name: "x" }] });
+    const open = await conveyor.createBatch({ name: "still open" });
+    const broker = new Broker(conveyor);
+    const first = await broker.claim(["b"], "w");
+    await broker.complete(first!.job.id, first!.job.leaseToken!, null);
+    const before = await conveyor.getBatch(batch.id);
+    expect(before).toMatchObject({ state: "running", counts: { waiting: 2, completed: 1 } });
+    await store.close();
+
+    const target = await t.open();
+    opened.push(target);
+    const report = await importPostgres(target, fromString(await exportToString(source)));
+    expect(report.ok).toBe(true);
+    expect(report.tables.find((tb) => tb.table === "batches")!.target.rows).toBe(2);
+    const moved = new Conveyor({ store: target, clock: new ManualClock(T + 10) });
+    expect(await moved.getBatch(batch.id)).toEqual(before);
+    expect(await moved.getBatch(open.batch.id)).toEqual(open.batch);
+    for (const j of jobs) expect((await moved.getJob(j.id)).batchId).toBe(batch.id);
+    // The counts go on from where they were, and the batch finishes once.
+    const targetBroker = new Broker(moved);
+    for (let i = 0; i < 2; i++) {
+      const lease = await targetBroker.claim(["b"], "w2");
+      await targetBroker.complete(lease!.job.id, lease!.job.leaseToken!, null);
+    }
+    expect(await moved.getBatch(batch.id)).toMatchObject({ state: "completed", total: 3, counts: { completed: 3, waiting: 0, active: 0 }, finishedAt: T + 10 });
+    expect((await moved.addToBatch(open.batch.id, [{ queue: "b", name: "y" }])).batch.total).toBe(1);
+  });
+
+  /**
+   * A source with batches of every kind: one running (with a callback), one finished whose
+   * completed jobs retention removed (its counts keep them), one open; in tenant acme, two open
+   * batches of two jobs each (for the quota tests).
+   */
+  async function batchSource(): Promise<{ file: string; running: string; thinned: string; open: string }> {
+    const file = tmp.file(`batch-source-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.db`);
+    const store = new SqliteStore(file);
+    const clock = new ManualClock(T);
+    const conveyor = new Conveyor({ store, clock });
+    await conveyor.init();
+    const running = await conveyor.createBatch({ name: "running", jobs: [{ queue: "b", name: "x" }], callback: { queue: "after", name: "notify", data: { to: "ops" } } });
+    // Two jobs that complete and one that dies (retention keeps dead jobs, so the batch row stays).
+    const thinned = await conveyor.createBatch({ name: "thinned", jobs: [{ queue: "t", name: "x" }, { queue: "t", name: "x" }, { queue: "t2", name: "x", maxAttempts: 1 }] });
+    const broker = new Broker(conveyor);
+    for (let i = 0; i < 2; i++) {
+      const l = (await broker.claim(["t"], "w"))!;
+      await broker.complete(l.job.id, l.job.leaseToken!, null);
+    }
+    const d = (await broker.claim(["t2"], "w"))!;
+    await broker.fail(d.job.id, d.job.leaseToken!, "boom");
+    expect(await store.deleteFinishedBefore(T + 1, 100)).toBe(2); // its completed jobs go; the batch stays with its dead job
+    const open = await conveyor.createBatch({ name: "open" });
+    const acme = tenantId("acme");
+    await store.insertTenant({ id: acme, name: "acme", status: "active", createdAt: T, updatedAt: T });
+    const a = await conveyor.forTenant(acme);
+    for (let i = 0; i < 2; i++) await a.createBatch({ name: `acme ${i}`, jobs: [{ queue: "q", name: "x" }, { queue: "q", name: "x" }], open: true });
+    await store.close();
+    return { file, running: running.batch.id, thinned: thinned.batch.id, open: open.batch.id };
+  }
+
+  /** Rows of the tables an import writes, in the target ("not created": refused before the schema was). */
+  const rowsIn = async (target: PostgresStore) => {
+    const created = (await t.admin.query<{ r: string | null }>("SELECT to_regclass($1)::text AS r", [`"${target.schema}".batches`])).rows[0]!.r !== null;
+    if (!created) return "not created";
+    return Object.fromEntries(await Promise.all(["batches", "jobs", "tenants", "events"].map(async (tb) => [tb, Number((await t.admin.query<{ n: number }>(`SELECT count(*) AS n FROM "${target.schema}".${tb}`)).rows[0]!.n)])));
+  };
+  const nothingImported = { batches: 0, jobs: 0, tenants: 1, events: 0 }; // (the default tenant is the migration's)
+
+  it("carries callbacks, and a finished batch whose jobs retention removed, with its counts as they were", async () => {
+    const src = await batchSource();
+    const target = await t.open();
+    opened.push(target);
+    expect((await importPostgres(target, fromString(await exportToString(src.file)))).ok).toBe(true);
+    const from = new SqliteStore(src.file, { readOnly: true });
+    try {
+      for (const id of [src.running, src.thinned, src.open]) {
+        expect(await target.forTenant(DEFAULT_TENANT).getBatch(id)).toEqual(await from.forTenant(DEFAULT_TENANT).getBatch(id));
+      }
+    } finally {
+      await from.close();
+    }
+    expect(await target.forTenant(DEFAULT_TENANT).getBatch(src.running)).toMatchObject({ callback: { queue: "after", name: "notify", data: { to: "ops" } } });
+    expect(await target.forTenant(DEFAULT_TENANT).getBatch(src.thinned)).toMatchObject({ state: "failed", total: 3, counts: { completed: 2, dead: 1 } });
+    expect((await target.forTenant(DEFAULT_TENANT).listJobs({ batchId: src.thinned })).items.map((j) => j.state)).toEqual(["dead"]);
+  });
+
+  it("refuses, importing nothing: batch counts that don't match their jobs, a damaged batch line, another schema version", async () => {
+    const src = await batchSource();
+    const exported = await exportToString(src.file);
+    const lines = exported.trim().split("\n");
+    const header = JSON.parse(lines[0]!) as { schemaVersion: number; tables: { name: string; columns: string[] }[] };
+    const columns = header.tables.find((tb) => tb.name === "batches")!.columns;
+    const batchLine = lines.findIndex((l) => l.startsWith('{"t":"batches"') && l.includes(src.running));
+    const tamper = (fn: (row: unknown[]) => void) => {
+      const line = JSON.parse(lines[batchLine]!) as { t: string; r: unknown[] };
+      fn(line.r);
+      return [...lines.slice(0, batchLine), JSON.stringify(line), ...lines.slice(batchLine + 1)];
+    };
+    // The footer's checksum covers the rows: a changed count that the footer agrees with (a file
+    // written that way) is what the counts check is for, so the footer is made to match.
+    const refix = async (changed: string[]) => {
+      const file = tmp.file(`tampered-${Date.now()}.jsonl`);
+      const rows = changed.slice(1, -1);
+      const { createHash } = await import("node:crypto");
+      const footer = JSON.parse(changed.at(-1)!) as { tables: Record<string, { rows: number; checksum: string }> };
+      const hash = createHash("sha256");
+      for (const l of rows.filter((x) => x.startsWith('{"t":"batches"'))) hash.update(JSON.stringify((JSON.parse(l) as { r: unknown[] }).r) + "\n");
+      footer.tables.batches!.checksum = hash.digest("hex");
+      return { file, text: [changed[0], ...rows, JSON.stringify(footer)].join("\n") };
+    };
+    const waiting = columns.indexOf("jobs_waiting");
+    const cases: [string, string, RegExp | string][] = [
+      ["counts that don't match", (await refix(tamper((r) => (r[waiting] = Number(r[waiting]) + 1)))).text, new RegExp(`^the counts of batch ${src.running} \\(tenant default, running\\) don't match its jobs in the export: the file is inconsistent; nothing was imported$`)],
+      ["a damaged batch line", [...lines.slice(0, batchLine), '{"t":"batches","r":[', ...lines.slice(batchLine + 1)].join("\n"), `line ${batchLine + 1} of the export is not JSON: the file is damaged`],
+      ["another schema version", [JSON.stringify({ ...header, schemaVersion: header.schemaVersion - 1 }), ...lines.slice(1)].join("\n"), /^the export is of schema version \d+/],
+    ];
+    for (const [what, text, error] of cases) {
+      const target = await t.open();
+      opened.push(target);
+      await expect(importPostgres(target, fromString(text)), what).rejects.toThrow(error);
+      // Another version is refused from the header, before the target's schema is even created.
+      expect(await rowsIn(target), what).toEqual(what === "another schema version" ? "not created" : nothingImported);
+    }
+  });
+
+  it("a tenant's batches over the target's quotas (its own, or the deployment's defaults) are refused, importing nothing; within them, imported", async () => {
+    const src = await batchSource();
+    const exported = await exportToString(src.file);
+    // acme has two open batches of two jobs each, and no batch quotas of its own.
+    let target = await t.open();
+    opened.push(target);
+    await expect(importPostgres(target, fromString(exported), { quotaDefaults: { maxOpenBatches: 1 } })).rejects.toThrow(
+      new ImportRefused("tenant acme would have 2 open batches, over its maxOpenBatches quota (1)"),
+    );
+    expect(await rowsIn(target)).toEqual(nothingImported);
+    target = await t.open();
+    opened.push(target);
+    await expect(importPostgres(target, fromString(exported), { quotaDefaults: { maxJobsPerBatch: 1 } })).rejects.toThrow(
+      new ImportRefused("tenant acme would have an open batch of 2 jobs, over its maxJobsPerBatch quota (1)"),
+    );
+    expect(await rowsIn(target)).toEqual(nothingImported);
+    // Its own quota, set in the file, holds whatever the defaults.
+    const store = new SqliteStore(src.file);
+    await store.updateTenant(tenantId("acme"), { quotas: { maxOpenBatches: 1 } }, T);
+    await store.close();
+    target = await t.open();
+    opened.push(target);
+    await expect(importPostgres(target, fromString(await exportToString(src.file)), { quotaDefaults: { maxOpenBatches: 100 } })).rejects.toThrow(ImportRefused);
+    expect(await rowsIn(target)).toEqual(nothingImported);
+    // Within the limits: imported.
+    target = await t.open();
+    opened.push(target);
+    expect((await importPostgres(target, fromString(exported), { quotaDefaults: { maxOpenBatches: 2, maxJobsPerBatch: 2 } })).ok).toBe(true);
+    expect((await rowsIn(target)).batches).toBe(5);
   });
 });

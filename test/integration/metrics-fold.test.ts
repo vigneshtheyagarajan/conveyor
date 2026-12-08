@@ -184,6 +184,30 @@ for (const spec of specs) {
       });
     });
 
+    it("folds batch finishes from the log: by outcome, with their duration; the gauge reads batches by state", async () => {
+      const a = await proc();
+      const done = await a.conveyor.createBatch({ name: "ok", jobs: [{ queue: "bq", name: "x" }] });
+      clock.advance(90_000);
+      const lease = (await a.broker.claim(["bq"], "w"))!;
+      await a.broker.complete(lease.job.id, lease.token, null);
+      const off = await a.conveyor.createBatch({ name: "off", jobs: [{ queue: "bq", name: "x" }] });
+      await a.conveyor.cancelBatch(off.batch.id);
+      await a.conveyor.createBatch({ name: "open" });
+      await store.sequenceEvents(100);
+      await a.folder.fold();
+      expect(await counters()).toMatchObject({
+        [`${METRICS.batches.name} outcome="completed"`]: 1,
+        [`${METRICS.batches.name} outcome="cancelled"`]: 1,
+      });
+      const text = await a.metrics.render();
+      expect(text).toContain("conveyor_batch_duration_seconds_count 2");
+      expect(text).toContain("conveyor_batch_duration_seconds_sum 90");
+      expect(text).toContain('conveyor_batches{state="open"} 1');
+      expect(text).toContain('conveyor_batches{state="completed"} 1');
+      expect(text).toContain('conveyor_batches{state="cancelled"} 1');
+      expect(text).not.toContain(done.batch.id);
+    });
+
     it("counts flow verdicts and jobs cancelled by a dependency", async () => {
       const a = await proc();
       const flow = await a.conveyor.enqueueFlow({

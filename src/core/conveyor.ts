@@ -1,12 +1,16 @@
 import { ConflictError, NotFoundError, QueuePausedError, QuotaExceededError, ValidationError } from "./errors.js";
 import { EventBus, type RecordedEvent } from "./events.js";
 import { silentLogger, type Logger } from "./logger.js";
-import { DEFAULT_CONFIG, validateConfig, type ConveyorConfig } from "./config.js";
+import { DEFAULT_CONFIG, quotaDefaults, validateConfig, type ConveyorConfig } from "./config.js";
 import { MAX_TIMER_MS } from "../util/limits.js";
 import { randomUUID } from "node:crypto";
 import { dependencyResult, type DependencyResult } from "./dependencies.js";
 import { flowStatus, MAX_DEPENDENCIES, planFlow, stateCounts } from "./flow.js";
 import type {
+  Batch,
+  BatchCallback,
+  BatchRequest,
+  BatchState,
   DependencyEdge,
   DependencyInput,
   EnqueueRequest,
@@ -31,8 +35,7 @@ import type {
   RetentionUsage,
   QueueStats,
 } from "./types.js";
-import { FAILURE_POLICIES, LIBRARY_ACTOR, type AuditAction, type AuditActor, type AuditInput } from "./types.js";
-import type { Json } from "../util/json.js";
+import { BATCH_STATES, FAILURE_POLICIES, LIBRARY_ACTOR, type AuditAction, type AuditActor, type AuditInput } from "./types.js";
 import { assertUpToDate } from "../storage/migrate.js";
 import { auditedFilter, checkArchivedJob, keyCursor, keyCursorOf, MAX_PURGE, type RetentionKey } from "../storage/shared.js";
 import type { InsertOptions, JobTransition, QueuePatch, QueueRetentionPatch, ReplayBatch, SystemStore, TenantStore } from "../storage/store.js";
@@ -43,6 +46,7 @@ import { DEFAULT_BACKOFF } from "../util/backoff.js";
 import { checkJsonSize, int, NAME_PATTERN, str, strArray } from "../util/validate.js";
 import { importedQueue, parseSettingsImport, settingsExport, type QueueSettingsExport, type QueueSettingsImportResult } from "./queue-settings-transfer.js";
 import { normalizeTraceparent } from "../util/traceparent.js";
+import type { Json } from "../util/json.js";
 
 export interface ConveyorOptions {
   /** The store (its SystemStore); this Conveyor works in `tenant`'s view of it. */
@@ -168,7 +172,16 @@ export class Conveyor {
     else assertUpToDate(await this.system.migrationStatus());
   }
 
+  /**
+   * Enqueue one job. With `batchId`, it joins that batch (addToBatch): NotFoundError if there is no
+   * such batch (or it is another tenant's), ConflictError once it is closed.
+   */
   async enqueue(req: EnqueueRequest): Promise<Job> {
+    if (req.batchId !== undefined) {
+      const { batchId, ...job } = req;
+      if (typeof batchId !== "string" || batchId.length === 0) throw new ValidationError("batchId must be a non-empty string");
+      return (await this.addToBatch(batchId, [job])).jobs[0]!;
+    }
     const [job] = await this.enqueueMany([req]);
     return job!;
   }
@@ -265,7 +278,168 @@ export class Conveyor {
       traceparent: normalizeTraceparent(req.traceparent),
       // Absent, not empty, for a job without a group: such a job is exactly what it was before groups.
       ...(req.group ? { group: req.group } : {}),
+      batchId: null,
     };
+  }
+
+  /**
+   * Create a batch. With `jobs` (at most batchMaxJobs), they are created with it in one
+   * transaction, and the batch is closed at once (running) unless `open` is set. Without jobs it
+   * is created open: add jobs with addToBatch, then closeBatch. Either everything is stored or,
+   * if any request is invalid, nothing is. Batch jobs can't have a uniqueKey (a job whose key is
+   * held would not be created, and the batch would finish without it).
+   */
+  async createBatch(req: BatchRequest, actor: AuditActor = LIBRARY_ACTOR): Promise<{ batch: Batch; jobs: Job[] }> {
+    if (typeof req !== "object" || req === null) throw new ValidationError("a batch request must be an object");
+    const name = req.name === undefined ? "" : checkBatchName(req.name);
+    const metadata = req.metadata ?? null;
+    checkJsonSize(metadata, "metadata", this.config.maxPayloadBytes);
+    if (req.jobs !== undefined && !Array.isArray(req.jobs)) throw new ValidationError("jobs must be an array");
+    const reqs = req.jobs ?? [];
+    if (req.open !== undefined && typeof req.open !== "boolean") throw new ValidationError("open must be true or false");
+    const open = req.open ?? reqs.length === 0;
+    if (!open && reqs.length === 0) throw new ValidationError("a batch created closed needs jobs (create it open to add them later)");
+    const callback = await this.batchCallback(req.callback);
+    const now = this.clock.now();
+    const id = jobId(now);
+    const { jobs, events, edges } = await this.batchJobs(id, reqs, now);
+    const res = await this.store.createBatch({
+      id,
+      name,
+      metadata,
+      open,
+      callback,
+      createdAt: now,
+      jobs,
+      events,
+      dependencies: edges,
+      quotaDefaults: quotaDefaults(this.config),
+      audit: { actor, action: "batch.create", targetId: id, at: now },
+    });
+    this.publish(res.events);
+    this.logger.debug("batch created", { batchId: id, jobs: jobs.length, open });
+    return { batch: res.batch, jobs: res.jobs };
+  }
+
+  /**
+   * Add jobs (at least one, at most batchMaxJobs) to an open batch, in one transaction. A
+   * ConflictError once the batch is closed: of an add and a close at the same moment, whichever
+   * commits first wins, and a close that wins counts every job added before it.
+   */
+  async addToBatch(batchId: string, reqs: EnqueueRequest[]): Promise<{ batch: Batch; jobs: Job[] }> {
+    if (!Array.isArray(reqs) || reqs.length === 0) throw new ValidationError("jobs must be a non-empty array");
+    const now = this.clock.now();
+    const { jobs, events, edges } = await this.batchJobs(batchId, reqs, now);
+    const res = await this.store.addBatchJobs(batchId, jobs, events, edges, { quotaDefaults: quotaDefaults(this.config) });
+    this.publish(res.events);
+    return { batch: res.batch, jobs: res.jobs };
+  }
+
+  /**
+   * Close an open batch: no more jobs can be added, and it finishes once every job has. A batch
+   * whose jobs have all finished already (or an empty one) finishes at once. NotFoundError for no
+   * such batch, ConflictError for one that is already closed.
+   */
+  async closeBatch(batchId: string, actor: AuditActor = LIBRARY_ACTOR): Promise<Batch> {
+    const now = this.clock.now();
+    const res = await this.store.closeBatch(batchId, now, { actor, action: "batch.close", targetId: batchId, at: now });
+    if (!res) throw new ConflictError(`batch ${batchId} is already closed (${(await this.getBatch(batchId)).state})`);
+    this.publish(res.events);
+    return res.batch;
+  }
+
+  /**
+   * A batch request's callback as it is stored: its queue and name checked, its data a JSON object
+   * (without batchId or outcome, which the finish adds) within maxPayloadBytes, its attempts and
+   * backoff those of its queue now.
+   */
+  private async batchCallback(raw: BatchRequest["callback"]): Promise<BatchCallback | null> {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw !== "object" || Array.isArray(raw)) throw new ValidationError("callback must be an object with queue, name and data");
+    if (typeof raw.queue !== "string" || !NAME_PATTERN.test(raw.queue)) throw new ValidationError("callback: invalid queue name");
+    if (typeof raw.name !== "string" || !NAME_PATTERN.test(raw.name)) throw new ValidationError("callback: invalid job name");
+    const data = raw.data ?? {};
+    if (typeof data !== "object" || data === null || Array.isArray(data)) throw new ValidationError("callback: data must be a JSON object");
+    for (const key of ["batchId", "outcome"]) if (key in data) throw new ValidationError(`callback: data can't have the key ${key} (the finish adds it)`);
+    checkJsonSize(data, "callback data", this.config.maxPayloadBytes);
+    const queue = await this.queueSettings(raw.queue);
+    return { queue: raw.queue, name: raw.name, data, maxAttempts: queue.defaultMaxAttempts, backoff: DEFAULT_BACKOFF };
+  }
+
+  /**
+   * Cancel a batch as a whole, in one transaction: every unfinished job of it is cancelled (a
+   * running one's worker finds out at its next heartbeat, as with cancel), the batch is closed and
+   * finishes as cancelled (batch.cancelled, and its callback job). NotFoundError for no such batch;
+   * refused, changing nothing, for a batch that has finished (ConflictError), with more than
+   * batchOperationMaxJobs unfinished jobs (ValidationError), or with a job that refuses (a
+   * ConflictError naming it).
+   */
+  async cancelBatch(batchId: string, actor: AuditActor = LIBRARY_ACTOR): Promise<Batch> {
+    const now = this.clock.now();
+    const res = await this.store.cancelBatch(batchId, now, { limit: this.config.batchOperationMaxJobs, audit: { actor, action: "batch.cancel", targetId: batchId, at: now } });
+    if (!res) throw new NotFoundError(`batch ${batchId} not found`);
+    this.publish(res.events);
+    return res.batch;
+  }
+
+  /**
+   * Retry a batch as a whole, in one transaction: each dead or cancelled job of it is retried as
+   * retry() does, with one batch.retried event; a finished batch runs again, and finishes again
+   * later with a new event. NotFoundError for no such batch; refused, changing nothing, if it has no
+   * dead or cancelled job (ConflictError), more than batchOperationMaxJobs of them
+   * (ValidationError), or one that can't be retried (a ConflictError naming it).
+   */
+  async retryBatch(batchId: string, actor: AuditActor = LIBRARY_ACTOR): Promise<Batch> {
+    const now = this.clock.now();
+    const res = await this.store.retryBatch(batchId, now, { limit: this.config.batchOperationMaxJobs, audit: { actor, action: "batch.retry", targetId: batchId, at: now } });
+    if (!res) throw new NotFoundError(`batch ${batchId} not found`);
+    this.publish(res.events);
+    return res.batch;
+  }
+
+  /** A batch with its counts: one row, however many jobs it has. */
+  async getBatch(batchId: string): Promise<Batch> {
+    const batch = await this.store.getBatch(batchId);
+    if (!batch) throw new NotFoundError(`batch ${batchId} not found`);
+    return batch;
+  }
+
+  /** Batches newest first; only those in `state` if given (ValidationError for an unknown one). */
+  async listBatches(page: { cursor?: string; limit?: number; state?: BatchState } = {}): Promise<Page<Batch>> {
+    if (page.state !== undefined && !BATCH_STATES.includes(page.state)) throw new ValidationError(`unknown batch state ${page.state} (one of ${BATCH_STATES.join(", ")})`);
+    return this.store.listBatches(page);
+  }
+
+  /** A batch's jobs, newest first, paged like listJobs. NotFoundError for no such batch. */
+  async listBatchJobs(batchId: string, page: { cursor?: string; limit?: number } = {}): Promise<Page<Job>> {
+    await this.getBatch(batchId);
+    return this.store.listJobs({ batchId, cursor: page.cursor, limit: page.limit });
+  }
+
+  /** Validate batch job requests (at most batchMaxJobs) and build their jobs, history and edges. */
+  private async batchJobs(batchId: string, reqs: EnqueueRequest[], now: number): Promise<{ jobs: Job[]; events: { jobId: string; type: string; data: Json; at: number }[]; edges: DependencyEdge[] }> {
+    if (reqs.length > this.config.batchMaxJobs) throw new ValidationError(`at most ${this.config.batchMaxJobs} jobs per batch request (batchMaxJobs)`);
+    const checked = reqs.map((r, i) => {
+      try {
+        if (typeof r !== "object" || r === null) throw new ValidationError("must be an object");
+        if (r.uniqueKey !== undefined) throw new ValidationError("batch jobs can't have a uniqueKey");
+        return this.validate(r);
+      } catch (err) {
+        // validate() only throws ValidationErrors; name the job it was about.
+        throw new ValidationError(`job ${i}: ${(err as Error).message}`);
+      }
+    });
+    const queues = new Map<string, QueueSettings>();
+    const jobs: Job[] = [];
+    const edges: DependencyEdge[] = [];
+    for (const { req, deps } of checked) {
+      let queue = queues.get(req.queue);
+      if (!queue) queues.set(req.queue, (queue = await this.queueSettings(req.queue)));
+      const job: Job = { ...this.newJob(req, queue, now, deps.length > 0), batchId };
+      for (const d of deps) edges.push({ childId: job.id, parentId: d.jobId, onFailure: d.onFailure });
+      jobs.push(job);
+    }
+    return { jobs, events: jobs.map((job) => ({ jobId: job.id, type: "enqueued", data: { state: job.state, batchId }, at: now })), edges };
   }
 
   /**
@@ -281,6 +455,10 @@ export class Conveyor {
         this.logger.info("job cancelled by its dependency", { jobId: event.job.id, dependencyId: event.cause });
       } else if (event.type === "flow.completed" || event.type === "flow.failed") {
         this.logger.info(event.type, { flowId: event.outcome.flowId, reason: event.outcome.reason, jobId: event.outcome.jobId });
+      } else if (event.type === "batch.completed" || event.type === "batch.failed" || event.type === "batch.cancelled") {
+        this.logger.info(event.type, { batchId: event.batch.batchId, total: event.batch.total, callbackJobId: event.batch.callbackJobId });
+      } else if (event.type === "batch.retried") {
+        this.logger.info(event.type, { batchId: event.retry.batchId, retried: event.retry.retried });
       }
     }
   }
@@ -751,6 +929,8 @@ export class Conveyor {
    * whole milliseconds, and its dependencies in normal form.
    */
   private validate(req: EnqueueRequest): { req: EnqueueRequest; deps: { jobId: string; onFailure: FailurePolicy }[] } {
+    // A job joins a batch through enqueue (one job) or addToBatch, which check the batch.
+    if (req.batchId !== undefined) throw new ValidationError("batchId is only accepted when enqueueing one job (or use addToBatch)");
     if (!req.queue || !NAME_PATTERN.test(req.queue)) throw new ValidationError("invalid queue name");
     if (!req.name || !NAME_PATTERN.test(req.name)) throw new ValidationError("invalid job name");
     if (req.priority !== undefined && (!Number.isInteger(req.priority) || Math.abs(req.priority) > MAX_PRIORITY)) {
@@ -790,6 +970,13 @@ export class Conveyor {
     checkJsonSize(req.payload, "payload", this.config.maxPayloadBytes);
     return { req: out, deps: parseDependencies(req.dependsOn) };
   }
+}
+
+/** A batch's name: 1-256 characters, without NUL (no backend stores it). */
+function checkBatchName(name: unknown): string {
+  if (typeof name !== "string" || name.trim().length === 0 || name.length > 256) throw new ValidationError("batch name must be 1-256 characters");
+  if (name.includes("\0")) throw new ValidationError("batch name must not contain NUL characters");
+  return name;
 }
 
 function parseDependencies(raw: DependencyInput[] | undefined): { jobId: string; onFailure: FailurePolicy }[] {

@@ -47,7 +47,7 @@ function job(queue: string, over: Partial<Job>): Job {
     tenantId: DEFAULT_TENANT, id: `job-${String(seq).padStart(9, "0")}`, queue, name: "noop", payload: null, state: "waiting", priority: 0,
     attempts: 0, maxAttempts: 3, backoff: null, timeoutMs: 0, runAt: T, createdAt: T, updatedAt: T, startedAt: null, finishedAt: null,
     workerId: null, leaseToken: null, leaseExpiresAt: null, progress: 0, result: null, lastError: null, uniqueKey: null, scheduleId: null,
-    flowId: null, flowKey: null, terminatedBy: null, traceparent: null, ...over,
+    flowId: null, flowKey: null, terminatedBy: null, traceparent: null, batchId: null, ...over,
   }; // prettier-ignore
 }
 

@@ -15,10 +15,12 @@ function fmt(v: unknown): string {
 
 /**
  * JSON as the CLI prints it. Rows carry their tenantId, but the CLI doesn't show tenants yet
- * (every command works in the default tenant), so it is left out and output is as before.
+ * (every command works in the default tenant), so it is left out and output is as before. A job
+ * shows its batchId only when it is in a batch (as the API does), so every other job prints as
+ * it always did.
  */
 export function cliJson(value: unknown): string {
-  return JSON.stringify(value, (key, v) => (key === "tenantId" ? undefined : v), 2);
+  return JSON.stringify(value, (key, v) => (key === "tenantId" || (key === "batchId" && v === null) ? undefined : v), 2);
 }
 
 export function print(value: unknown, json: boolean): void {

@@ -45,7 +45,9 @@ and there is no sequencer.
 Every change to a job, a queue or a flow records its events in the `events` table: `job.enqueued`,
 `job.claimed`, `job.completed`, `job.failed`, `job.retrying`, `job.dead`, `job.cancelled`,
 `job.reaped`, `job.unblocked`, `job.released`, `job.promoted`, `queue.paused`, `queue.resumed`,
-`schedule.fired`, `flow.completed`, `flow.failed` (not `job.progress`, which stays in-process).
+`schedule.fired`, `flow.completed`, `flow.failed`, a batch's `batch.completed`,
+`batch.failed` or `batch.cancelled` each time it finishes, and `batch.retried` (not
+`job.progress`, which stays in-process).
 A simple job makes three (enqueued, claimed, completed); each retry adds a few. An event row is
 the job's state as JSON (no payload; the result on `job.completed`), typically under a kilobyte.
 
@@ -99,7 +101,8 @@ the folded metrics don't count what was deleted in between.
 ## Webhook delivery
 
 A webhook subscribes to event types (`job.enqueued`, `job.completed`, `job.failed`,
-`job.retrying`, `job.dead`, `job.cancelled`, `flow.completed`, `flow.failed`, or `*`) and
+`job.retrying`, `job.dead`, `job.cancelled`, `flow.completed`, `flow.failed`, `batch.completed`,
+`batch.failed`, `batch.cancelled`, `batch.retried`, or `*`) and
 optionally to queues. `serve` fans each new event out to the webhooks that want it (a pending
 delivery each, written in the transaction that moves the webhook's cursor) and sends what is due.
 
@@ -165,6 +168,8 @@ They are in the database, so they survive restarts and don't reset when a serve 
 | --- | --- | --- |
 | `conveyor_jobs_enqueued_total` (a retry counts again), `conveyor_jobs_completed_total`, `conveyor_jobs_failed_total` (attempts), `conveyor_jobs_dead_total`, `conveyor_jobs_reaped_total`, `conveyor_jobs_cancelled_by_dependency_total` | counter | `queue` |
 | `conveyor_flows_finished_total` | counter | `event` |
+| `conveyor_batches_finished_total` | counter | `outcome` |
+| `conveyor_batch_duration_seconds`: from a batch's creation to its finish | histogram | none |
 | `conveyor_job_wait_seconds`: from due (enqueue or run time) to start | histogram | `queue` |
 | `conveyor_job_duration_seconds`: from start to completion | histogram | `queue` |
 | `conveyor_job_blocked_seconds`: waiting on dependencies | histogram | `queue` |
@@ -206,12 +211,39 @@ refused. Then:
 
 Conveyor doesn't record spans itself. Queue and flow-verdict events have no trace.
 
+## Batches
+
+A batch's state and per-state counts are one row (`GET /v1/batches/:id`, `conveyor batch-show`):
+reading it never scans its jobs. What to watch and set:
+
+- **Quotas.** `maxOpenBatches` (batches open or running) and `maxJobsPerBatch` (jobs ever added to
+  one batch) per tenant, checked when a batch is created or a job joins one (429 `quota_exceeded`,
+  nothing stored). A tenant that sets none gets the deployment's defaults,
+  `CONVEYOR_DEFAULT_MAX_OPEN_BATCHES` (1000) and `CONVEYOR_DEFAULT_MAX_JOBS_PER_BATCH` (100000); `0`
+  there is unlimited. `conveyor tenants quota <id> --max-open-batches n|default`. Usage:
+  `conveyor tenants usage <id>`, `GET /v1/usage` (`openBatches`, `largestOpenBatch`, and `limits`:
+  what applies). A batch's callback job is never refused by a quota.
+- **Limits per call.** `CONVEYOR_BATCH_MAX_JOBS` (10000): jobs one create or add may bring;
+  `CONVEYOR_BATCH_OPERATION_MAX_JOBS` (10000): jobs one whole-batch cancel or retry may change (a
+  batch with more is refused, unchanged: cancel it in parts by cancelling jobs, or raise it).
+- **Metrics.** `conveyor_batches{state}` (gauge, read at scrape time),
+  `conveyor_batches_finished_total{outcome}` and `conveyor_batch_duration_seconds` (folded from the
+  finish events). No batch id or name is ever a label.
+- **Retention.** `CONVEYOR_RETENTION_MS` applies to a batch's jobs once it has finished (never while
+  it is open or running, however old they are), and to the finished batch itself once none of its
+  jobs is left (a dead job keeps it). The counts outlive the jobs. Nothing is recorded.
+- **Audit.** Batch create, close, cancel and retry are audited (`batch.create`, `batch.close`,
+  `batch.cancel`, `batch.retry`); a job joining a batch isn't.
+
 ## Moving SQLite to PostgreSQL
 
 `conveyor export` / `conveyor import` (see [postgres.md](postgres.md)) carry the event log with its
 positions, every consumer's cursor (webhooks' and `metrics`), webhook deliveries (with their
 status, attempts and trace) and the folded metrics. The new database goes on from there: no event
-is delivered or counted twice, and new positions follow the last one given. Stop every process on
+is delivered or counted twice, and new positions follow the last one given. Batches travel too
+(rows, counts, callbacks, their jobs' `batch_id`, the tenants' batch quotas); the import refuses a
+file whose batch counts don't match its jobs, or that would put a tenant over its batch quotas (its
+own, or the importing deployment's `CONVEYOR_DEFAULT_MAX_*` defaults), importing nothing. Stop every process on
 the SQLite database before exporting (postgres.md explains why for running jobs); start `serve`
 on PostgreSQL afterwards and it picks up where the SQLite serve left off.
 
@@ -237,9 +269,13 @@ variable.
 | `CONVEYOR_HEARTBEAT_MS` | `10000` | worker | lease renewal interval |
 | `CONVEYOR_REAPER_INTERVAL_MS` | `5000` | serve, worker | how often expired leases are reaped |
 | `CONVEYOR_SCHEDULER_INTERVAL_MS` | `1000` | serve | cron schedule check |
-| `CONVEYOR_RETENTION_MS` | 7 days | serve, worker | finished jobs kept this long, unless a queue sets its own (dead jobs kept by default); `0`: retention off. See docs/retention.md |
+| `CONVEYOR_RETENTION_MS` | 7 days | serve, worker | finished jobs kept this long, unless a queue sets its own (dead jobs kept by default; jobs of an unfinished batch too, and finished batches with no job left go with the window); `0`: retention off. See docs/retention.md |
 | `CONVEYOR_RETENTION_BATCH` | 1000 | serve, worker | jobs one cleanup pass deletes or archives at most (one transaction) |
 | `CONVEYOR_RETENTION_INTERVAL_MS` | 60000 | serve, worker | how often each process runs a cleanup pass |
+| `CONVEYOR_BATCH_MAX_JOBS` | `10000` | all | jobs one batch create or add may bring |
+| `CONVEYOR_BATCH_OPERATION_MAX_JOBS` | `10000` | all | jobs one whole-batch cancel or retry may change |
+| `CONVEYOR_DEFAULT_MAX_OPEN_BATCHES` | `1000` | all | a tenant's `maxOpenBatches` unless it sets its own; `0`: unlimited |
+| `CONVEYOR_DEFAULT_MAX_JOBS_PER_BATCH` | `100000` | all | a tenant's `maxJobsPerBatch` unless it sets its own; `0`: unlimited |
 | `CONVEYOR_MAX_PAYLOAD_BYTES` | `262144` | all | largest job payload |
 | `CONVEYOR_EVENT_RETENTION_MS` | 7 days | serve, worker | processed events kept this long; `0`: keep (the row cap still applies) |
 | `CONVEYOR_EVENT_MAX_ROWS` | `1000000` | serve, worker | row cap on processed events; `0`: none |

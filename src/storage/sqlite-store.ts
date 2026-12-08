@@ -5,6 +5,9 @@ import { domainEventTenant, type DomainEvent, type RecordedEvent } from "../core
 import { capQueues, labelledSamples, METRICS, type MetricSample } from "../metrics/fold.js";
 import type {
   ApiToken,
+  Batch,
+  BatchOutcome,
+  BatchState,
   Dependency,
   DependencyEdge,
   FailurePolicy,
@@ -31,11 +34,23 @@ import type {
   AuditEntry,
   AuditInput,
 } from "../core/types.js";
-import { UNFINISHED_STATES } from "../core/types.js";
+import { BATCH_STATES, FINISHED_BATCH_STATES, UNFINISHED_STATES } from "../core/types.js";
 import type { Json } from "../util/json.js";
+import { jobId } from "../util/ids.js";
 import { isDone, migrationStatus, runMigrations, type Migration, type MigrationState, type MigrationStatus } from "./migrate.js";
 import { SQLITE_SCHEMA_MIGRATIONS, sqliteMigrations } from "./migrations.js";
 import {
+  nothingToRetry,
+  batchJobRefused,
+  batchOperationTooLarge,
+  callbackHistory,
+  batchCallbackJob,
+  batchFinishEvents,
+  batchMovesFor,
+  checkBatchJobs,
+  checkUnbatched,
+  nextBatchState,
+  toBatch,
   checkClaim,
   checkFlow,
   checkStorable,
@@ -141,6 +156,14 @@ import {
   type PurgeParams,
   type ArchivePurgeParams,
   type PurgeDone,
+  type BatchInsertResult,
+  type BatchTransition,
+  type BatchCancellation,
+  type BatchAddOptions,
+  type BatchOperation,
+  type BatchRetry,
+  type NewBatch,
+  type Recorded,
   type ClaimDeliveriesParams,
   type ClaimParams,
   type ClaimResult,
@@ -175,7 +198,7 @@ import {
   webhookConsumer,
   Credential,
 } from "./store.js";
-import { isTenantId, NO_QUOTAS, QUOTA_NAMES, type NewTenant, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus, type TenantUsage } from "../core/tenant.js";
+import { effectiveQuotas, isTenantId, NO_QUOTAS, QUOTA_NAMES, type NewTenant, type QuotaDefaults, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus, type TenantUsage } from "../core/tenant.js";
 import { TenantGate } from "./tenant-gate.js";
 
 type Row = Record<string, SQLInputValue>;
@@ -212,7 +235,7 @@ const BUCKET_TOKENS = `CASE WHEN q.rate_limit_max <= 0 OR q.rate_limit_interval_
 /** job_archive's columns: a job row's (JOB_ROW_COLUMNS in shared.ts, spelled out so the SQL audit sees tenant_id), then the archive's own. */
 const ARCHIVE_COLUMNS =
   "id, queue, name, payload, state, priority, attempts, max_attempts, backoff, timeout_ms, run_at, created_at, updated_at, started_at, finished_at, " +
-  "worker_id, lease_token, lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key, terminated_by, tenant_id, traceparent, group_key, " +
+  "worker_id, lease_token, lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key, terminated_by, tenant_id, traceparent, group_key, batch_id, " +
   "dependencies, archived_at, archive_reason";
 
 const sqlList = (states: JobState[]) => states.map((st) => `'${st}'`).join(", ");
@@ -360,35 +383,120 @@ class SqliteConnection {
    */
   recordEvents(t: Transition): RecordedEvent[] {
     if (!this.writing) throw new EventOutsideTransactionError();
-    return this.writeEvents(eventsFor(t));
+    // The batches' counts move with the jobs, before the events: one place for every transition.
+    // A batch this finishes adds its event and its callback job's, after the transition's own.
+    const finishes: DomainEvent[] = [];
+    for (const m of batchMovesFor(t)) finishes.push(...this.moveBatch(m.tenantId, m.batchId, m.delta, m.at));
+    // A close, or a cancel, may finish a batch no job move settled (none had to move): settled here.
+    // (After moves that finished it, its state is no longer the one read: the update matches nothing.)
+    if (t.kind === "batch-closed" || t.kind === "cancel-batch") finishes.push(...this.settleBatch(t.batch.tenantId, t.batch, t.at).events);
+    return this.writeEvents([...eventsFor(t), ...finishes]);
   }
 
+  /**
+   * Add a transition's moves to one batch's counts, then move the batch to the state they call
+   * for (settleBatch). Under the write lock, so no other transaction's moves interleave. Returns
+   * the events of a finish it made.
+   */
+  private moveBatch(tenant: TenantId, batchId: string, d: Record<JobState, number>, now: number): DomainEvent[] {
+    const row = this.get(
+      `UPDATE batches SET jobs_blocked = jobs_blocked + ?, jobs_delayed = jobs_delayed + ?, jobs_waiting = jobs_waiting + ?,
+         jobs_active = jobs_active + ?, jobs_completed = jobs_completed + ?, jobs_dead = jobs_dead + ?,
+         jobs_cancelled = jobs_cancelled + ?, updated_at = MAX(updated_at, ?)
+       WHERE tenant_id = ? AND id = ? RETURNING *`,
+      d.blocked,
+      d.delayed,
+      d.waiting,
+      d.active,
+      d.completed,
+      d.dead,
+      d.cancelled,
+      now,
+      tenant,
+      batchId,
+    );
+    // The job's foreign key makes this impossible; a count moved nowhere must not pass silently.
+    if (!row) throw new Error(`batch ${batchId} not found`);
+    return this.settleBatch(tenant, toBatch(row), now).events;
+  }
+
+  /**
+   * Move a batch to the state its counts call for (nextBatchState), if it isn't in it: finished
+   * once closed with no unfinished job, running again when a finished one's job is retried. Only
+   * if the state is still the one read (the write lock makes that certain here). A finish inserts
+   * the callback job (if the batch has one) and returns the finish's events (batchFinishEvents):
+   * one finish, one event and one callback, in the transaction that made the finish.
+   */
+  private settleBatch(tenant: TenantId, batch: Batch, now: number): { batch: Batch; events: DomainEvent[] } {
+    const next = nextBatchState(batch.state, batch.counts, batch.cancelledAt !== null);
+    if (next === undefined) return { batch, events: [] };
+    // Running again (a retry) forgets the cancel: the next finish is decided by the jobs.
+    const row = this.get(
+      `UPDATE batches SET state = ?, finished_at = ?, cancelled_at = CASE WHEN ? = 'running' THEN NULL ELSE cancelled_at END,
+         updated_at = MAX(updated_at, ?) WHERE tenant_id = ? AND id = ? AND state = ? RETURNING *`,
+      next,
+      next === "running" ? null : now,
+      next,
+      now,
+      tenant,
+      batch.id,
+      batch.state,
+    );
+    if (!row) return { batch, events: [] };
+    const after = toBatch(row);
+    if (next === "running") return { batch: after, events: [] };
+    const callback = after.callback ? this.insertCallbackJob(tenant, batchCallbackJob(after, next as BatchOutcome, jobId(now), now)) : null;
+    return { batch: after, events: batchFinishEvents(after, callback, now) };
+  }
+
+  /** A batch's callback job (batchCallbackJob) and its history row, in the finishing transaction. No quota applies. */
+  private insertCallbackJob(tenant: TenantId, job: Job): Job {
+    const row = this.get(
+      `INSERT INTO jobs (id, queue, name, payload, state, max_attempts, backoff, run_at, created_at, updated_at, tenant_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+      job.id,
+      job.queue,
+      job.name,
+      JSON.stringify(job.payload),
+      job.state,
+      job.maxAttempts,
+      job.backoff ? JSON.stringify(job.backoff) : null,
+      job.runAt,
+      job.createdAt,
+      job.updatedAt,
+      tenant,
+    )!;
+    this.run(
+      "INSERT INTO job_events (job_id, type, data, at) SELECT id, ?, ?, ? FROM jobs WHERE id = ? AND tenant_id = ?",
+      "enqueued",
+      JSON.stringify(callbackHistory(job)),
+      job.createdAt,
+      job.id,
+      tenant,
+    );
+    return toJob(row);
+  }
+
+  /**
+   * Every event in one statement (rows of a JSON array), however many a transition records: a
+   * batch cancel of thousands of jobs costs what one of a few does.
+   */
   private writeEvents(events: DomainEvent[]): RecordedEvent[] {
     if (events.length === 0) return [];
     let position = this.lastPosition();
-    return events.map((e) => {
+    const recorded = events.map((e) => {
       const row = eventRow(e);
-      const tenantId = domainEventTenant(e);
-      const uid = randomUUID();
       position++;
-      this.run(
-        `INSERT INTO events (id, position, uid, type, job_id, queue, flow_id, order_key, data, traceparent, at, tenant_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        position,
-        position,
-        uid,
-        row.type,
-        row.jobId,
-        row.queue,
-        row.flowId,
-        row.orderKey,
-        row.data,
-        row.traceparent,
-        row.at,
-        tenantId,
-      );
-      return { ...e, id: position, tenantId, uid, position, traceparent: row.traceparent };
+      return { e, row, tenantId: domainEventTenant(e), uid: randomUUID(), position };
     });
+    this.run(
+      `INSERT INTO events (id, position, uid, type, job_id, queue, flow_id, order_key, data, traceparent, at, tenant_id)
+       SELECT e.value ->> '$.p', e.value ->> '$.p', e.value ->> '$.uid', e.value ->> '$.type', e.value ->> '$.jobId', e.value ->> '$.queue',
+              e.value ->> '$.flowId', e.value ->> '$.orderKey', e.value ->> '$.data', e.value ->> '$.traceparent', e.value ->> '$.at', e.value ->> '$.tenantId'
+         FROM json_each(?) e ORDER BY e.key`,
+      JSON.stringify(recorded.map((r) => ({ p: r.position, uid: r.uid, ...r.row, tenantId: r.tenantId }))),
+    );
+    return recorded.map((r) => ({ ...r.e, id: r.position, tenantId: r.tenantId, uid: r.uid, position: r.position, traceparent: r.row.traceparent }));
   }
 
   /**
@@ -699,7 +807,7 @@ export class SqliteStore implements SystemStore {
     try {
       this.tx(() => {
         this.run(
-          `INSERT INTO tenants (id, name, status, created_at, updated_at, ${QUOTA_SELECT}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO tenants (id, name, status, created_at, updated_at, ${QUOTA_SELECT}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           t.id,
           t.name,
           t.status,
@@ -741,6 +849,8 @@ export class SqliteStore implements SystemStore {
            ${QUOTA_COLUMNS.maxWebhooks} = CASE WHEN ? THEN ? ELSE ${QUOTA_COLUMNS.maxWebhooks} END,
            ${QUOTA_COLUMNS.maxTokens} = CASE WHEN ? THEN ? ELSE ${QUOTA_COLUMNS.maxTokens} END,
            ${QUOTA_COLUMNS.maxEnqueuePerMinute} = CASE WHEN ? THEN ? ELSE ${QUOTA_COLUMNS.maxEnqueuePerMinute} END,
+           ${QUOTA_COLUMNS.maxOpenBatches} = CASE WHEN ? THEN ? ELSE ${QUOTA_COLUMNS.maxOpenBatches} END,
+           ${QUOTA_COLUMNS.maxJobsPerBatch} = CASE WHEN ? THEN ? ELSE ${QUOTA_COLUMNS.maxJobsPerBatch} END,
            updated_at = ?
          WHERE id = ? RETURNING *`,
         patch.status ?? null,
@@ -849,10 +959,13 @@ export class SqliteStore implements SystemStore {
 
   /**
    * Retention: deletes completed and cancelled jobs. Dead jobs are kept for inspection, and so is
-   * any job with an unfinished dependent, which may still read its result or state.
+   * any job with an unfinished dependent, which may still read its result or state, and any job of
+   * an unfinished (open or running) batch, however old. Then finished batches finished before `ts`
+   * that have no job left (their counts and outcome are on the row, so they outlive their jobs),
+   * each tenant a fair share of `limit` again. Nothing else goes with them, and nothing is recorded.
    */
   async deleteFinishedBefore(ts: number, limit: number): Promise<number> {
-    return this.tx(() => {
+    const deleted = this.tx(() => {
       // Fair between tenants, like promoteDelayed: each active tenant with expired jobs gets its share.
       const tenants = this.all(
         `SELECT t.id FROM tenants t WHERE t.status = 'active'
@@ -869,6 +982,7 @@ export class SqliteStore implements SystemStore {
               WHERE j.tenant_id = ? AND j.state IN ('completed', 'cancelled') AND j.finished_at < ?
                 AND NOT EXISTS (SELECT 1 FROM job_dependencies d JOIN jobs c ON c.id = d.child_id AND c.tenant_id = d.tenant_id
                                  WHERE d.parent_id = j.id AND d.tenant_id = j.tenant_id AND c.state IN (${UNFINISHED_SQL}))
+                AND NOT EXISTS (SELECT 1 FROM batches b WHERE b.id = j.batch_id AND b.tenant_id = j.tenant_id AND b.state IN ('open', 'running'))
               ORDER BY j.finished_at, j.id LIMIT ?)`,
           s(t.id),
           ts,
@@ -886,13 +1000,35 @@ export class SqliteStore implements SystemStore {
       );
       return deleted;
     });
+    await this.deleteFinishedBatches(ts, limit);
+    return deleted;
   }
+
+  /**
+   * Finished batches finished before \`ts\` with no job left, live or archived (retention): each
+   * active tenant that has some, through its own view (every statement of it bound to the
+   * tenant), a fair share of \`limit\` each.
+   */
+  private async deleteFinishedBatches(ts: number, limit: number): Promise<void> {
+    const due: TenantId[] = [];
+    for (const t of await this.listTenants()) if (t.status === "active" && this.view(t.id).hasFinishedBatchesBefore(ts)) due.push(t.id);
+    const share = tenantShare(limit, due.length);
+    for (const id of due) this.view(id).deleteFinishedBatchesBefore(ts, share);
+  }
+
 
   /**
    * One retention pass (docs/retention.md), under the write lock: passes from several processes
    * run one after another, and each deletes only what is still there.
    */
   async deleteExpiredJobs(now: number, defaults: RetentionDefaults, limit: number): Promise<RetentionResult> {
+    const result = this.expireJobs(now, defaults, limit);
+    // Then the finished batches the global window has passed, with no job left (as deleteFinishedBefore).
+    if (defaults.completedMaxAgeMs > 0) await this.deleteFinishedBatches(now - defaults.completedMaxAgeMs, limit);
+    return result;
+  }
+
+  private expireJobs(now: number, defaults: RetentionDefaults, limit: number): RetentionResult {
     return this.tx(() => {
       const active = new Set(this.all("SELECT id FROM tenants WHERE status = 'active'").map((r) => s(r.id)));
       // Each (tenant, queue, state) group of finished jobs: one seek each on idx_jobs_retention.
@@ -941,6 +1077,7 @@ export class SqliteStore implements SystemStore {
               AND NOT EXISTS (SELECT 1 FROM job_dependencies d CROSS JOIN jobs c
                                WHERE d.parent_id = j.id AND d.tenant_id = j.tenant_id
                                  AND c.id = d.child_id AND +c.tenant_id = d.tenant_id AND c.state IN (${UNFINISHED_SQL}))
+              AND NOT EXISTS (SELECT 1 FROM batches b WHERE b.id = j.batch_id AND b.tenant_id = j.tenant_id AND b.state IN ('open', 'running'))
             ORDER BY j.finished_at, j.id LIMIT ?`,
           g.tenant,
           g.queue,
@@ -1278,6 +1415,7 @@ class SqliteTenantStore implements TenantStore {
 
   async insertJob(job: Unscoped<Job>): Promise<RecordedEvent[]> {
     checkStorable(job);
+    checkUnbatched([job]);
     return this.tx(() => {
       this.insertJobRow(job);
       this.enforce(JOB_QUOTAS, job.createdAt);
@@ -1286,6 +1424,7 @@ class SqliteTenantStore implements TenantStore {
   }
 
   async insertJobs(jobs: Unscoped<Job>[], events: NewJobEvent[], dependencies: DependencyEdge[] = [], options: InsertOptions = {}): Promise<InsertResult> {
+    checkUnbatched(jobs);
     return this.tx(() => {
       const { stored, inserted, settled } = this.insertBatch(jobs, events, dependencies, true);
       this.enforce(JOB_QUOTAS, latest(jobs));
@@ -1296,6 +1435,7 @@ class SqliteTenantStore implements TenantStore {
   async insertFlow(flow: NewFlow): Promise<InsertFlowResult> {
     return this.tx(() => {
       checkFlow(flow);
+      checkUnbatched(flow.jobs);
       const { inserted, settled } = this.insertBatch(flow.jobs, flow.events, flow.dependencies, false);
       this.enforce(JOB_QUOTAS, latest(flow.jobs));
       return { settled, events: this.recordEvents({ kind: "insert", inserted, settled }) };
@@ -1368,6 +1508,238 @@ class SqliteTenantStore implements TenantStore {
     return row ? toJob(row) : undefined;
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // Batches. Their counts and states move in recordEvents (SqliteConnection.moveBatch), with the
+  // transitions of their jobs; here they are created, filled, closed and read.
+
+  async createBatch(b: NewBatch): Promise<BatchInsertResult> {
+    checkBatchJobs(b.id, b.jobs);
+    return this.tx(() => {
+      this.run(
+        "INSERT INTO batches (id, name, metadata, state, created_at, updated_at, closed_at, callback, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        b.id,
+        b.name,
+        JSON.stringify(b.metadata ?? null),
+        b.open ? "open" : "running",
+        b.createdAt,
+        b.createdAt,
+        b.open ? null : b.createdAt,
+        b.callback ? JSON.stringify(b.callback) : null,
+        this.tenantId,
+      );
+      const res = this.fillBatch(b.id, b.jobs, b.events, b.dependencies ?? [], b.createdAt, b.quotaDefaults);
+      // One more batch not finished (unless it finished at once): counted with this one.
+      this.enforce(["maxOpenBatches"], b.createdAt, b.quotaDefaults);
+      if (b.audit) this.writeAudit(b.audit);
+      return res;
+    });
+  }
+
+  async addBatchJobs(batchId: string, jobs: Unscoped<Job>[], events: NewJobEvent[], dependencies: DependencyEdge[] = [], options: BatchAddOptions = {}): Promise<BatchInsertResult> {
+    checkBatchJobs(batchId, jobs);
+    return this.tx(() => {
+      // Under the write lock: a close can't commit between this check and the insert.
+      const batch = this.batchRow(batchId);
+      if (!batch) throw new NotFoundError(`batch ${batchId} not found`);
+      if (batch.state !== "open") throw new ConflictError(`batch ${batchId} is closed (${batch.state}): jobs can only be added while it is open`);
+      return this.fillBatch(batchId, jobs, events, dependencies, latest(jobs), options.quotaDefaults);
+    });
+  }
+
+  /**
+   * createBatch's and addBatchJobs' work, in their transaction: insert the jobs like insertJobs
+   * (their recorded insert moves the batch's counts, and settles it), and check the job quotas.
+   * Without jobs nothing moves the batch: it is settled as a close would (a closed empty batch
+   * finishes here, with its event and callback).
+   */
+  private fillBatch(batchId: string, jobs: Unscoped<Job>[], events: NewJobEvent[], dependencies: DependencyEdge[], now: number, defaults?: QuotaDefaults): BatchInsertResult {
+    const { inserted, settled } = this.insertBatch(jobs, events, dependencies, false);
+    if (jobs.length > 0) this.enforce(JOB_QUOTAS, latest(jobs));
+    const recorded =
+      jobs.length > 0 ? this.recordEvents({ kind: "insert", inserted, settled }) : this.recordEvents({ kind: "batch-closed", batch: this.batchRow(batchId)!, at: now });
+    const batch = this.batchRow(batchId)!;
+    // Its total, with these jobs (the moves just counted them), against maxJobsPerBatch.
+    const perBatch = effectiveQuotas(this.quotas(), defaults).maxJobsPerBatch;
+    if (perBatch !== null) overQuota("maxJobsPerBatch", perBatch, batch.total);
+    const latestJob = new Map(settled.map((t) => [t.job.id, t.job]));
+    return { batch, jobs: inserted.map((j) => latestJob.get(j.id) ?? j), settled, events: recorded };
+  }
+
+  async closeBatch(batchId: string, now: number, audit?: AuditInput): Promise<(BatchTransition & Recorded) | undefined> {
+    return this.tx(() => {
+      const row = this.get(
+        "UPDATE batches SET state = 'running', closed_at = ?, updated_at = MAX(updated_at, ?) WHERE id = ? AND tenant_id = ? AND state = 'open' RETURNING *",
+        now,
+        now,
+        batchId,
+        this.tenantId,
+      );
+      if (!row) return undefined;
+      if (audit) this.writeAudit(audit);
+      const events = this.recordEvents({ kind: "batch-closed", batch: toBatch(row), at: now });
+      return { batch: this.batchRow(batchId)!, from: "open", events };
+    });
+  }
+
+  async cancelBatch(batchId: string, now: number, op: BatchOperation): Promise<BatchCancellation | undefined> {
+    return this.tx(() => {
+      const batch = this.batchRow(batchId);
+      if (!batch) return undefined;
+      if (FINISHED_BATCH_STATES.includes(batch.state)) throw new ConflictError(`batch ${batchId} has already finished (${batch.state}): nothing to cancel`);
+      const jobs = this.all(
+        `SELECT * FROM jobs WHERE tenant_id = ? AND batch_id = ? AND state IN (${UNFINISHED_SQL}) ORDER BY id LIMIT ?`,
+        this.tenantId,
+        batchId,
+        op.limit + 1,
+      ).map(toJob);
+      if (jobs.length > op.limit) throw batchOperationTooLarge("cancel", batchId, op.limit);
+      // Marked cancelled (and closed: nothing can be added any more) before its jobs move, so that
+      // their moves finish it, as cancelled, through the usual path.
+      const marked = this.get(
+        `UPDATE batches SET state = 'running', closed_at = COALESCE(closed_at, ?), cancelled_at = ?, updated_at = MAX(updated_at, ?)
+         WHERE id = ? AND tenant_id = ? RETURNING *`,
+        now,
+        now,
+        now,
+        batchId,
+        this.tenantId,
+      )!;
+      // Every job directly first (as cancelFlow), so that none is cancelled by another's cascade: all
+      // in one statement, so that a batch of any size costs the same number of statements (the write
+      // lock makes them exactly the jobs just read).
+      let rows: Row[];
+      try {
+        rows = this.all(
+          `UPDATE jobs SET state = 'cancelled', finished_at = ?, updated_at = ?, lease_token = NULL, lease_expires_at = NULL
+           WHERE tenant_id = ? AND batch_id = ? AND state IN (${UNFINISHED_SQL}) RETURNING *`,
+          now,
+          now,
+          this.tenantId,
+          batchId,
+        );
+      } catch (err) {
+        // A job refused (its write failed, and SQLite undid the statement): found one by one, to name it.
+        throw this.refusingJob(jobs, batchId, now, err);
+      }
+      const from = new Map(jobs.map((j) => [j.id, j.state]));
+      const updated = new Set(rows.map((r) => s(r.id)));
+      const missing = jobs.find((j) => !updated.has(j.id));
+      if (rows.length !== jobs.length || missing) throw batchJobRefused("cancelled", batchId, missing?.id ?? s(rows[0]!.id), new Error("it changed meanwhile"));
+      const cancelled: JobTransition[] = rows
+        .map(toJob)
+        .sort((a, b) => (a.id < b.id ? -1 : 1))
+        .map((job) => ({ job, from: from.get(job.id)!, cause: null }));
+      // Their history, in one statement: written only for this tenant's jobs (joined on tenant_id).
+      this.run(
+        `INSERT INTO job_events (job_id, type, data, at)
+         SELECT j.id, 'cancelled', json_object('previousState', e.value ->> '$.from', 'batchId', ?), ?
+           FROM json_each(?) e JOIN jobs j ON j.id = e.value ->> '$.id' AND j.tenant_id = ?
+          ORDER BY e.key`,
+        batchId,
+        now,
+        JSON.stringify(cancelled.map((t) => ({ id: t.job.id, from: t.from }))),
+        this.tenantId,
+      );
+      // Dependents, of those jobs that have any (one look for the whole batch), settled by their policies.
+      const parents = new Set(
+        this.all(
+          `SELECT DISTINCT d.parent_id FROM job_dependencies d JOIN jobs p ON p.id = d.parent_id AND p.tenant_id = d.tenant_id
+            WHERE d.tenant_id = ? AND p.batch_id = ?`,
+          this.tenantId,
+          batchId,
+        ).map((r) => s(r.parent_id)),
+      );
+      const dependents = cancelled.filter((t) => parents.has(t.job.id)).flatMap((t) => this.settleDependents(t.job.id, now));
+      const flowOutcomes = this.recordFlowOutcomes(dependents.map((t) => t.job.id), now);
+      if (op.audit) this.writeAudit(op.audit);
+      const events = this.recordEvents({ kind: "cancel-batch", batch: toBatch(marked), jobs: cancelled, dependents, flowOutcomes, at: now });
+      return { batch: this.batchRow(batchId)!, jobs: cancelled, dependents, flowOutcomes, events };
+    });
+  }
+
+  /**
+   * The job of a batch cancel that refused: each job's update, one by one, until one fails (its
+   * error, naming it). The transaction is rolled back after, whatever these changed.
+   */
+  private refusingJob(jobs: Job[], batchId: string, now: number, err: unknown): Error {
+    for (const job of jobs) {
+      try {
+        this.run(
+          `UPDATE jobs SET state = 'cancelled', finished_at = ?, updated_at = ?, lease_token = NULL, lease_expires_at = NULL
+           WHERE id = ? AND state = ? AND tenant_id = ?`,
+          now,
+          now,
+          job.id,
+          job.state,
+          this.tenantId,
+        );
+      } catch (e) {
+        return batchJobRefused("cancelled", batchId, job.id, e);
+      }
+    }
+    return err as Error;
+  }
+
+  async retryBatch(batchId: string, now: number, op: BatchOperation): Promise<BatchRetry | undefined> {
+    return this.tx(() => {
+      const batch = this.batchRow(batchId);
+      if (!batch) return undefined;
+      const ids = this.all(
+        `SELECT id FROM jobs WHERE tenant_id = ? AND batch_id = ? AND state IN (${FAILED_SQL}) ORDER BY id LIMIT ?`,
+        this.tenantId,
+        batchId,
+        op.limit + 1,
+      ).map((r) => s(r.id));
+      if (ids.length === 0) throw new ConflictError(nothingToRetry(batch));
+      if (ids.length > op.limit) throw batchOperationTooLarge("retry", batchId, op.limit);
+      // In id order: a job's dependencies in the batch come back before it (they were created first).
+      const retried: Extract<Transition, { kind: "retry-batch" }>["retried"] = [];
+      for (const id of ids) {
+        let changed: Changed | undefined;
+        try {
+          changed = this.retryOne(id, now);
+        } catch (err) {
+          throw batchJobRefused("retried", batchId, id, err);
+        }
+        // Undefined: an earlier job's retry brought it back already (it was cancelled because of it).
+        if (changed) retried.push({ job: changed.job, from: changed.from, dependents: changed.dependents });
+      }
+      this.enforce(["maxUnfinishedJobs"], now);
+      if (op.audit) this.writeAudit(op.audit);
+      const events = this.recordEvents({ kind: "retry-batch", batch, retried, at: now });
+      return {
+        batch: this.batchRow(batchId)!,
+        jobs: retried.map((r) => ({ job: r.job, from: r.from, cause: null })),
+        dependents: retried.flatMap((r) => r.dependents),
+        events,
+      };
+    });
+  }
+
+  async getBatch(batchId: string): Promise<Batch | undefined> {
+    return this.batchRow(batchId);
+  }
+
+  private batchRow(batchId: string): Batch | undefined {
+    const row = this.get("SELECT * FROM batches WHERE id = ? AND tenant_id = ?", batchId, this.tenantId);
+    return row ? toBatch(row) : undefined;
+  }
+
+  async listBatches(page: { cursor?: string; limit?: number; state?: BatchState }): Promise<Page<Batch>> {
+    const limit = Math.min(Math.max(page.limit ?? 50, 1), MAX_PAGE);
+    const rows = this.all(
+      "SELECT * FROM batches WHERE tenant_id = ? AND (? IS NULL OR id < ?) AND (? IS NULL OR state = ?) ORDER BY id DESC LIMIT ?",
+      this.tenantId,
+      page.cursor ?? null,
+      page.cursor ?? null,
+      page.state ?? null,
+      page.state ?? null,
+      limit + 1,
+    );
+    const items = rows.slice(0, limit).map(toBatch);
+    return { items, nextCursor: rows.length > limit ? items[items.length - 1]!.id : null };
+  }
+
   async cancelFlow(flowId: string, now: number): Promise<FlowCancellation | undefined> {
     return this.tx(() => {
       const jobs = this.all("SELECT * FROM jobs WHERE flow_id = ? AND tenant_id = ? ORDER BY id", flowId, this.tenantId).map(toJob);
@@ -1422,8 +1794,8 @@ class SqliteTenantStore implements TenantStore {
       `INSERT INTO jobs (id, queue, name, payload, state, priority, attempts, max_attempts, backoff,
         timeout_ms, run_at, created_at, updated_at, started_at, finished_at, worker_id, lease_token,
         lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key,
-        terminated_by, tenant_id, traceparent, group_key)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        terminated_by, tenant_id, traceparent, group_key, batch_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       job.id,
       job.queue,
       job.name,
@@ -1453,6 +1825,7 @@ class SqliteTenantStore implements TenantStore {
       this.tenantId,
       job.traceparent ?? null,
       job.group ?? "",
+      job.batchId ?? null,
     );
   }
 
@@ -1522,6 +1895,10 @@ class SqliteTenantStore implements TenantStore {
     if (filter.scheduleId) {
       where.push("schedule_id = ?");
       params.push(filter.scheduleId);
+    }
+    if (filter.batchId) {
+      where.push("batch_id = ?");
+      params.push(filter.batchId);
     }
     if (filter.cursor) {
       where.push("id < ?");
@@ -2051,6 +2428,18 @@ class SqliteTenantStore implements TenantStore {
 
   /** retryJob's transition, inside the caller's transaction: a job in one of `from` only (else undefined). */
   private retryInTx(id: string, now: number, from: JobState[]): TransitionResult | undefined {
+    const changed = this.retryOne(id, now, from);
+    if (!changed) return undefined;
+    // A retried job (and the dependents it revives) is unfinished again: it counts.
+    this.enforce(["maxUnfinishedJobs"], now);
+    return this.withEvents(changed, { kind: "retry", ...changed, at: now });
+  }
+
+  /**
+   * retryJob's change, in the caller's transaction (retryJob's, or retryBatch's for each job):
+   * undefined if the job isn't in one of `from` (default: dead or cancelled); a ConflictError if it can't come back.
+   */
+  private retryOne(id: string, now: number, from: JobState[] = FAILED_STATES): Changed | undefined {
     const before = this.jobRow(id);
     if (!before || !from.includes(before.state)) return undefined;
     const parents = this.parentRows(id);
@@ -2075,10 +2464,7 @@ class SqliteTenantStore implements TenantStore {
       this.tenantId,
     );
     this.insertEventRow(id, "retried", { previousState: before.state, state }, now);
-    const changed = this.transitioned(id, before.state, this.reviveDependents(id, now));
-    // A retried job (and the dependents it revives) is unfinished again: it counts.
-    this.enforce(["maxUnfinishedJobs"], now);
-    return this.withEvents(changed, { kind: "retry", ...changed, at: now });
+    return this.transitioned(id, before.state, this.reviveDependents(id, now));
   }
 
   /**
@@ -2737,7 +3123,7 @@ class SqliteTenantStore implements TenantStore {
         }
         const res = this.run(
           `INSERT INTO job_archive (${ARCHIVE_COLUMNS})
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (id) DO NOTHING`,
           ...archivedJobValues(a.job, this.tenantId),
           JSON.stringify(a.dependencies),
@@ -2871,6 +3257,7 @@ class SqliteTenantStore implements TenantStore {
 
   async fireSchedule(p: FireScheduleParams): Promise<FireResult> {
     checkStorable(p.job);
+    checkUnbatched([p.job]);
     return this.tx(() => {
       // Still this slot? Another scheduler may have fired it, or the schedule was disabled,
       // retimed or deleted since it was read. Either way, not ours to fire.
@@ -3188,8 +3575,8 @@ class SqliteTenantStore implements TenantStore {
    * took the database's write lock first, so no other write lands between the count and the
    * commit, and two writers can't both take the last slot.
    */
-  private enforce(names: QuotaName[], now: number): void {
-    const q = this.quotas();
+  private enforce(names: QuotaName[], now: number, defaults?: QuotaDefaults): void {
+    const q = effectiveQuotas(this.quotas(), defaults);
     for (const name of limitedQuotas(q, names)) overQuota(name, q[name]!, this.count(name, now, q[name]! + 1));
   }
 
@@ -3221,6 +3608,17 @@ class SqliteTenantStore implements TenantStore {
         return n(this.get("SELECT count(*) AS n FROM (SELECT 1 FROM schedules WHERE tenant_id = ? LIMIT ?)", this.tenantId, cap));
       case "maxWebhooks":
         return n(this.get("SELECT count(*) AS n FROM (SELECT 1 FROM webhooks WHERE tenant_id = ? LIMIT ?)", this.tenantId, cap));
+      case "maxOpenBatches":
+        return n(this.get("SELECT count(*) AS n FROM (SELECT 1 FROM batches WHERE tenant_id = ? AND state IN ('open', 'running') LIMIT ?)", this.tenantId, cap));
+      case "maxJobsPerBatch":
+        // Per batch: here, the largest open one (its own total is checked when jobs are added: fillBatch).
+        return n(
+          this.get(
+            `SELECT COALESCE(max(jobs_blocked + jobs_delayed + jobs_waiting + jobs_active + jobs_completed + jobs_dead + jobs_cancelled), 0) AS n
+               FROM batches WHERE tenant_id = ? AND state IN ('open', 'running')`,
+            this.tenantId,
+          ),
+        );
       case "maxTokens":
         return n(
           this.get(
@@ -3240,7 +3638,47 @@ class SqliteTenantStore implements TenantStore {
       webhooks: this.count("maxWebhooks", now),
       tokens: this.count("maxTokens", now),
       enqueuesLastMinute: this.count("maxEnqueuePerMinute", now),
+      openBatches: this.count("maxOpenBatches", now),
+      largestOpenBatch: this.count("maxJobsPerBatch", now),
     };
+  }
+
+  /** Whether this tenant has a finished batch finished before `ts` (retention; see deleteFinishedBatchesBefore). */
+  hasFinishedBatchesBefore(ts: number): boolean {
+    return (
+      this.get("SELECT 1 AS x FROM batches WHERE tenant_id = ? AND state IN ('completed', 'failed', 'cancelled') AND finished_at < ? LIMIT 1", this.tenantId, ts) !== undefined
+    );
+  }
+
+  /**
+   * Retention of this tenant's batches, in a transaction of its own: at most `limit`
+   * finished batches finished before `ts` with no job left pointing to them, oldest first.
+   */
+  deleteFinishedBatchesBefore(ts: number, limit: number): number {
+    return this.tx(() => this.deleteBatchRows(ts, limit));
+  }
+
+  private deleteBatchRows(ts: number, limit: number): number {
+    return Number(
+      this.run(
+        `DELETE FROM batches WHERE tenant_id = ? AND id IN (
+           SELECT b.id FROM batches b
+            WHERE b.tenant_id = ? AND b.state IN ('completed', 'failed', 'cancelled') AND b.finished_at < ?
+              AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.tenant_id = b.tenant_id AND j.batch_id = b.id)
+              AND NOT EXISTS (SELECT 1 FROM job_archive a WHERE a.tenant_id = b.tenant_id AND a.batch_id = b.id)
+            ORDER BY b.finished_at, b.id LIMIT ?)`,
+        this.tenantId,
+        this.tenantId,
+        ts,
+        limit,
+      ).changes,
+    );
+  }
+
+  async countBatches(): Promise<Record<BatchState, number>> {
+    const counts = Object.fromEntries(BATCH_STATES.map((st) => [st, 0])) as Record<BatchState, number>;
+    for (const r of this.all("SELECT state, count(*) AS n FROM batches WHERE tenant_id = ? GROUP BY state", this.tenantId)) counts[s(r.state) as BatchState] = Number(r.n);
+    return counts;
   }
 
   /** The audit entry of a change made in the caller's transaction. */

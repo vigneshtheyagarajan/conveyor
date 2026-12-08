@@ -3,7 +3,8 @@
 // read in it) is checked by test/integration/metrics-fold.test.ts.
 import { describe, expect, it } from "vitest";
 import { DEFAULT_TENANT, tenantId } from "../../src/core/tenant.js";
-import { METRICS, OTHER_QUEUE, capQueues, mergeSamples, observe, renderSamples, type MetricSample } from "../../src/metrics/fold.js";
+import { METRICS, OTHER_QUEUE, capQueues, foldEvent, mergeSamples, observe, renderSamples, type MetricSample } from "../../src/metrics/fold.js";
+import type { StoredEvent } from "../../src/storage/store.js";
 
 const c = (queue: string, value = 1): MetricSample => ({ tenantId: DEFAULT_TENANT, name: METRICS.enqueued.name, queue, labels: "", le: "", value });
 
@@ -86,5 +87,22 @@ describe("renderSamples", () => {
   it("escapes queue names and sorts labels like the registry", () => {
     const lines = renderSamples([{ tenantId: DEFAULT_TENANT, name: METRICS.flows.name, queue: 'we"ird\\', labels: 'event="flow.failed"', le: "", value: 2 }]);
     expect(lines).toContain('conveyor_flows_finished_total{event="flow.failed",queue="we\\"ird\\\\"} 2');
+  });
+});
+
+describe("foldEvent of a batch finish", () => {
+  const finish = (data: Record<string, unknown>): StoredEvent => ({
+    tenantId: DEFAULT_TENANT, id: 1, position: 1, uid: "u", type: "batch.completed", jobId: null, queue: null, flowId: null, orderKey: "batch:b", data: data as never, traceparent: null, at: 5000,
+  });
+
+  it("counts it by outcome and observes its duration from createdAt", () => {
+    const samples = foldEvent(finish({ batchId: "b", outcome: "completed", createdAt: 2000, at: 5000 }));
+    expect(samples.filter((x) => x.name === METRICS.batches.name)).toEqual([{ tenantId: DEFAULT_TENANT, name: METRICS.batches.name, queue: "", labels: 'outcome="completed"', le: "", value: 1 }]);
+    expect(samples.find((x) => x.name === METRICS.batchDuration.name && x.le === "sum")!.value).toBe(3);
+  });
+
+  it("a stored finish with an outcome it doesn't know is counted as other (labels stay bounded), and one without createdAt observes no duration", () => {
+    const samples = foldEvent(finish({ batchId: "b", outcome: "exploded", at: 5000 }));
+    expect(samples).toEqual([{ tenantId: DEFAULT_TENANT, name: METRICS.batches.name, queue: "", labels: 'outcome="other"', le: "", value: 1 }]);
   });
 });

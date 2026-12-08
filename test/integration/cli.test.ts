@@ -289,7 +289,7 @@ describe("export", () => {
     const out = tmp.file("dump.jsonl");
     const res = await cli("export", "--out", out);
     expect(res.code).toBe(0);
-    expect(res.stderr).toMatch(/^exported \d+ rows from .*: tenants 1, queues 0, webhooks 0, api_tokens 0, system_tokens 0, schedules 0, jobs 2, job_dependencies 0, job_events 3,/);
+    expect(res.stderr).toMatch(/^exported \d+ rows from .*: tenants 1, queues 0, webhooks 0, api_tokens 0, system_tokens 0, schedules 0, batches 0, jobs 2, job_dependencies 0, job_events 3,/);
     expect(res.stderr).toContain("warning: 1 job was active (leased to a worker of the old database) when exported");
     const lines = readFileSync(out, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     expect(lines[0]).toMatchObject({ format: "conveyor-export", formatVersion: 1, schemaVersion: MIGRATIONS.length, source: "sqlite" });
@@ -478,7 +478,7 @@ describe("queues", () => {
         id: "dead-1", queue: "q", name: "x", payload: null, state: "dead", priority: 0, attempts: 3, maxAttempts: 3, backoff: null,
         timeoutMs: 0, runAt: 0, createdAt: 0, updatedAt: 0, startedAt: 0, finishedAt: 1, workerId: null, leaseToken: null,
         leaseExpiresAt: null, progress: 0, result: null, lastError: "boom", uniqueKey: null, scheduleId: null,
-        flowId: null, flowKey: null, terminatedBy: null, traceparent: null,
+        flowId: null, flowKey: null, terminatedBy: null, traceparent: null, batchId: null,
       });
     });
     const list = await cli("dlq", "q");
@@ -722,7 +722,7 @@ function makeCliJob(id: string, state: "completed" | "dead"): Job {
     tenantId: DEFAULT_TENANT, id, queue: "q", name: "x", payload: null, state, priority: 0, attempts: 1, maxAttempts: 1, backoff: null,
     timeoutMs: 0, runAt: 0, createdAt: 0, updatedAt: 0, startedAt: 0, finishedAt: 1, workerId: null, leaseToken: null,
     leaseExpiresAt: null, progress: 0, result: null, lastError: null, uniqueKey: null, scheduleId: null,
-    flowId: null, flowKey: null, terminatedBy: null, traceparent: null,
+    flowId: null, flowKey: null, terminatedBy: null, traceparent: null, batchId: null,
   };
 }
 

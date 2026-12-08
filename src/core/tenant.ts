@@ -55,11 +55,42 @@ export interface TenantQuotas {
   maxTokens: number | null;
   /** Jobs created (enqueued or fired by a schedule) in the last 60 seconds. */
   maxEnqueuePerMinute: number | null;
+  /**
+   * Batches not finished (open or running). Null: the deployment's default applies
+   * (defaultMaxOpenBatches; 0 there is unlimited). A batch reopened by a retry isn't refused.
+   */
+  maxOpenBatches: number | null;
+  /**
+   * Jobs in one batch (every job ever added to it; its callback job isn't one, and is never
+   * refused). Null: the deployment's default applies (defaultMaxJobsPerBatch; 0 there is unlimited).
+   */
+  maxJobsPerBatch: number | null;
 }
 
 export type QuotaName = keyof TenantQuotas;
-export const QUOTA_NAMES: QuotaName[] = ["maxUnfinishedJobs", "maxSchedules", "maxWebhooks", "maxTokens", "maxEnqueuePerMinute"];
-export const NO_QUOTAS: TenantQuotas = { maxUnfinishedJobs: null, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: null };
+export const QUOTA_NAMES: QuotaName[] = ["maxUnfinishedJobs", "maxSchedules", "maxWebhooks", "maxTokens", "maxEnqueuePerMinute", "maxOpenBatches", "maxJobsPerBatch"];
+export const NO_QUOTAS: TenantQuotas = {
+  maxUnfinishedJobs: null,
+  maxSchedules: null,
+  maxWebhooks: null,
+  maxTokens: null,
+  maxEnqueuePerMinute: null,
+  maxOpenBatches: null,
+  maxJobsPerBatch: null,
+};
+
+/** The quotas that have a deployment-wide default, used while a tenant sets none of its own. */
+export type DefaultedQuota = "maxOpenBatches" | "maxJobsPerBatch";
+export const DEFAULTED_QUOTAS: DefaultedQuota[] = ["maxOpenBatches", "maxJobsPerBatch"];
+/** The defaults of the defaulted quotas: a limit, or null (unlimited). */
+export type QuotaDefaults = Partial<Record<DefaultedQuota, number | null>>;
+
+/** A tenant's quotas as they apply: its own value, or (a defaulted quota it doesn't set) the default. */
+export function effectiveQuotas(q: TenantQuotas, defaults: QuotaDefaults = {}): TenantQuotas {
+  const out = { ...q };
+  for (const name of DEFAULTED_QUOTAS) if (out[name] === null) out[name] = defaults[name] ?? null;
+  return out;
+}
 
 /** A tenant's counts against its quotas (see TenantStore.usage). */
 export interface TenantUsage {
@@ -68,4 +99,8 @@ export interface TenantUsage {
   webhooks: number;
   tokens: number;
   enqueuesLastMinute: number;
+  /** Batches open or running (against maxOpenBatches). */
+  openBatches: number;
+  /** The most jobs in one of them (against maxJobsPerBatch); 0 if none. */
+  largestOpenBatch: number;
 }

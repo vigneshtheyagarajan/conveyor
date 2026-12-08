@@ -27,6 +27,7 @@ import type { Readable, Writable } from "node:stream";
 import { quoteIdent, type Queryable } from "./postgres/db.js";
 import type { PostgresStore } from "./postgres/postgres-store.js";
 import { SCHEMA_VERSION } from "./store.js";
+import { effectiveQuotas, NO_QUOTAS, type QuotaDefaults } from "../core/tenant.js";
 
 export const EXPORT_FORMAT = "conveyor-export";
 export const EXPORT_FORMAT_VERSION = 1;
@@ -55,6 +56,8 @@ export const TABLES: TableSpec[] = [
   { name: "api_tokens", key: ["id"], booleans: [] },
   { name: "system_tokens", key: ["id"], booleans: [] },
   { name: "schedules", key: ["id"], booleans: ["enabled"] },
+  // Before jobs (their foreign key); a batch's counts travel as stored, with its jobs.
+  { name: "batches", key: ["id"], booleans: [] },
   { name: "jobs", key: ["id"], booleans: [] },
   { name: "job_dependencies", key: ["child_id", "parent_id"], booleans: [] },
   { name: "job_events", key: ["id"], booleans: [], identity: "id" },
@@ -181,6 +184,14 @@ export interface ImportReport {
   activeJobs: number;
 }
 
+/** An export that is consistent with itself but can't go into the target as it is (its batches); nothing was imported. */
+export class ImportRefused extends Error {
+  constructor(message: string) {
+    super(`${message}; nothing was imported`);
+    this.name = "ImportRefused";
+  }
+}
+
 /** Thrown when the target's content doesn't match the export; the import was rolled back. */
 export class ImportMismatch extends Error {
   constructor(readonly report: ImportReport) {
@@ -260,12 +271,72 @@ async function insertBatch(q: Queryable, qualified: string, spec: TableSpec, col
 }
 
 /**
+ * The batches as imported, checked before the import commits (a refusal rolls it all back):
+ * - Each batch's counts against its jobs: every unfinished and dead job is counted exactly; a
+ *   finished batch may count more completed and cancelled jobs than are left (retention removes
+ *   those, and the counts keep them), an unfinished one may not (retention never touches its jobs).
+ * - Each tenant's batches against its batch quotas (its own, or the importing deployment's
+ *   defaults): open batches against maxOpenBatches, and each open batch's jobs against
+ *   maxJobsPerBatch. Importing more than a quota allows is refused rather than letting the tenant
+ *   start over its limits.
+ */
+async function checkBatches(tx: Queryable, qualified: (name: string) => string, defaults: QuotaDefaults): Promise<void> {
+  const count = (st: string) => `COALESCE(s.${st}, 0)`;
+  const bad = (
+    await tx.query<{ tenant_id: string; id: string; state: string }>(
+      `WITH s AS (
+         SELECT tenant_id, batch_id,
+                count(*) FILTER (WHERE state = 'blocked') AS blocked, count(*) FILTER (WHERE state = 'delayed') AS delayed,
+                count(*) FILTER (WHERE state = 'waiting') AS waiting, count(*) FILTER (WHERE state = 'active') AS active,
+                count(*) FILTER (WHERE state = 'completed') AS completed, count(*) FILTER (WHERE state = 'dead') AS dead,
+                count(*) FILTER (WHERE state = 'cancelled') AS cancelled
+           FROM ${qualified("jobs")} WHERE batch_id IS NOT NULL GROUP BY tenant_id, batch_id)
+       SELECT b.tenant_id, b.id, b.state FROM ${qualified("batches")} b LEFT JOIN s ON s.tenant_id = b.tenant_id AND s.batch_id = b.id
+        WHERE ${count("blocked")} <> b.jobs_blocked OR ${count("delayed")} <> b.jobs_delayed OR ${count("waiting")} <> b.jobs_waiting
+           OR ${count("active")} <> b.jobs_active OR ${count("dead")} <> b.jobs_dead
+           OR ${count("completed")} > b.jobs_completed OR ${count("cancelled")} > b.jobs_cancelled
+           OR (b.state IN ('open', 'running') AND (${count("completed")} <> b.jobs_completed OR ${count("cancelled")} <> b.jobs_cancelled))
+        ORDER BY b.tenant_id, b.id LIMIT 1`,
+    )
+  ).rows[0];
+  if (bad) throw new ImportRefused(`the counts of batch ${bad.id} (tenant ${bad.tenant_id}, ${bad.state}) don't match its jobs in the export: the file is inconsistent`);
+  const tenants = (
+    await tx.query<{ id: string; max_open_batches: number | null; max_jobs_per_batch: number | null; open: number; largest: number }>(
+      `SELECT t.id, t.max_open_batches, t.max_jobs_per_batch,
+              (SELECT count(*) FROM ${qualified("batches")} b WHERE b.tenant_id = t.id AND b.state IN ('open', 'running'))::bigint AS open,
+              (SELECT COALESCE(max(b.jobs_blocked + b.jobs_delayed + b.jobs_waiting + b.jobs_active + b.jobs_completed + b.jobs_dead + b.jobs_cancelled), 0)
+                 FROM ${qualified("batches")} b WHERE b.tenant_id = t.id AND b.state IN ('open', 'running'))::bigint AS largest
+         FROM ${qualified("tenants")} t ORDER BY t.id`,
+    )
+  ).rows;
+  for (const t of tenants) {
+    const q = effectiveQuotas({ ...NO_QUOTAS, maxOpenBatches: t.max_open_batches === null ? null : Number(t.max_open_batches), maxJobsPerBatch: t.max_jobs_per_batch === null ? null : Number(t.max_jobs_per_batch) }, defaults);
+    if (q.maxOpenBatches !== null && Number(t.open) > q.maxOpenBatches) {
+      throw new ImportRefused(`tenant ${t.id} would have ${Number(t.open)} open batches, over its maxOpenBatches quota (${q.maxOpenBatches})`);
+    }
+    if (q.maxJobsPerBatch !== null && Number(t.largest) > q.maxJobsPerBatch) {
+      throw new ImportRefused(`tenant ${t.id} would have an open batch of ${Number(t.largest)} jobs, over its maxJobsPerBatch quota (${q.maxJobsPerBatch})`);
+    }
+  }
+}
+
+/**
  * Import an export into `store`'s schema, which must be empty (it is migrated first if it doesn't
  * exist yet). One transaction: the tables are locked against other writers, filled, checked
  * against the export, and committed only if everything matches. With `verifyOnly`, nothing is
  * written: the target's current content is compared with the export.
  */
-export async function importPostgres(store: PostgresStore, input: Readable, opts: { verifyOnly?: boolean } = {}): Promise<ImportReport> {
+export interface ImportOptions {
+  /** Compare only: write nothing. */
+  verifyOnly?: boolean;
+  /**
+   * The importing deployment's defaults of the batch quotas (quotaDefaults(config)): a tenant that
+   * sets none of its own is held to these. None given: only the tenants' own quotas apply.
+   */
+  quotaDefaults?: QuotaDefaults;
+}
+
+export async function importPostgres(store: PostgresStore, input: Readable, opts: ImportOptions = {}): Promise<ImportReport> {
   const it = lines(input)[Symbol.asyncIterator]();
   const first = await it.next();
   const header = checkHeader(first.value);
@@ -368,6 +439,7 @@ export async function importPostgres(store: PostgresStore, input: Readable, opts
     }
     const report: ImportReport = { header, tables, ok: tables.every((t) => t.ok), activeJobs: footer.activeJobs };
     if (!report.ok) throw new ImportMismatch(report);
+    await checkBatches(tx, qualified, opts.quotaDefaults ?? {});
     return report;
   };
   return opts.verifyOnly ? run(store.db) : store.db.transaction(run);

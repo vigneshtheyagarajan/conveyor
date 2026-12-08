@@ -271,6 +271,46 @@ for (const spec of specs) {
       ]);
     });
 
+    it("filters by batch: that batch's own events and its jobs' events, each with the batch id; nothing of other jobs or batches", async () => {
+      const { conveyor, base } = await serve();
+      const b = (await conveyor.createBatch({ name: "mine", open: true })).batch;
+      const other = (await conveyor.createBatch({ name: "other", open: true })).batch;
+      const mine = await stream(base, `/v1/events?batch=${b.id}`);
+      const finishes = await stream(base, `/v1/events?batch=${b.id}&types=batch.*`);
+      const all = await stream(base, "/v1/events");
+      await mine.until(() => mine.messages.length > 0);
+      await finishes.until(() => finishes.messages.length > 0);
+      await all.until(() => all.messages.length > 0);
+      const [joined] = (await conveyor.addToBatch(b.id, [{ queue: "q", name: "x" }])).jobs;
+      const plain = await conveyor.enqueue({ queue: "q", name: "plain" }); // in no batch
+      const [elsewhere] = (await conveyor.addToBatch(other.id, [{ queue: "q", name: "x" }])).jobs; // another batch
+      await conveyor.cancelBatch(b.id); // its job cancelled, then its finish
+      await mine.until(() => mine.events().length === 3);
+      const data = (m: { data?: string }) => JSON.parse(m.data!) as { type: string; jobId: string | null; batchId?: string; data: { batchId?: string } };
+      expect(mine.events().map((m) => [m.event, data(m).jobId, data(m).batchId])).toEqual([
+        ["job.enqueued", joined!.id, b.id],
+        ["job.cancelled", joined!.id, b.id],
+        ["batch.cancelled", null, b.id],
+      ]);
+      expect(data(mine.events()[2]!).data).toMatchObject({ batchId: b.id, name: "mine", outcome: "cancelled" });
+      await finishes.until(() => finishes.events().length === 1);
+      expect(finishes.events().map((m) => m.event)).toEqual(["batch.cancelled"]);
+      // Unfiltered, every event is there, and only those about a batch carry batchId.
+      await all.until(() => all.events().length === 5);
+      expect(all.events().map((m) => [m.event, data(m).jobId, data(m).batchId ?? "-"])).toEqual([
+        ["job.enqueued", joined!.id, b.id],
+        ["job.enqueued", plain.id, "-"],
+        ["job.enqueued", elsewhere!.id, other.id],
+        ["job.cancelled", joined!.id, b.id],
+        ["batch.cancelled", null, b.id],
+      ]);
+      expect(Object.keys(data(all.events()[1]!))).not.toContain("batchId");
+      // Another tenant's batch (or no such batch) is a filter that matches nothing; an empty one is refused.
+      const bad = await fetch(`${base}/v1/events?batch=`);
+      expect(bad.status).toBe(400);
+      expect(((await bad.json()) as { error: { code: string } }).error.code).toBe("validation_error");
+    });
+
     it("refuses bad parameters with 400", async () => {
       const { base } = await serve();
       for (const path of ["/v1/events?types=job.exploded", "/v1/events?types=nope*", "/v1/events?queue=bad%20name", "/v1/events?after=-1", "/v1/events?after=x"]) {

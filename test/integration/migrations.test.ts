@@ -85,6 +85,7 @@ const EXPECTED_OLD_JOB: Job = {
   flowKey: null,
   terminatedBy: null,
   traceparent: null,
+  batchId: null,
 };
 
 function insertRawRow(db: DatabaseSync, table: string, row: Record<string, string | number | null>) {
@@ -316,7 +317,7 @@ describe("migrations", () => {
   });
 
   it("has one entry per schema version, ending at the version every backend shares", () => {
-    expect(LATEST).toBe(20);
+    expect(LATEST).toBe(21);
     expect(LATEST).toBe(SCHEMA_VERSION);
     for (const m of MIGRATIONS) expect(m.trim().length).toBeGreaterThan(0);
   });

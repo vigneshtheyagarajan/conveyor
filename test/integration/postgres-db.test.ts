@@ -184,6 +184,7 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
         "api_tokens",
         "audit_log",
         "audit_retention",
+        "batches",
         "event_consumers",
         "event_sequence",
         "events",

@@ -49,12 +49,26 @@ describe("quotas", () => {
     expect((await api.req("PATCH", "/v1/tenants/acme", { ...as("acme-admin"), body: { quotas: { maxUnfinishedJobs: 1 } } })).status).toBe(403);
     const set = await setQuotas("acme", { maxUnfinishedJobs: 5, maxEnqueuePerMinute: 100 });
     expect(set.status).toBe(200);
-    expect(set.body.quotas).toEqual({ maxUnfinishedJobs: 5, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: 100 });
+    expect(set.body.quotas).toEqual({ maxUnfinishedJobs: 5, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: 100, maxOpenBatches: null, maxJobsPerBatch: null });
     for (const bad of [{ maxUnfinishedJobs: -1 }, { maxUnfinishedJobs: 1.5 }, { maxUnfinishedJobs: "5" }, { maxJobs: 5 }]) {
       expect((await setQuotas("acme", bad as never)).status).toBe(400);
     }
     expect((await setQuotas("acme", { maxUnfinishedJobs: null })).body.quotas).toMatchObject({ maxUnfinishedJobs: null, maxEnqueuePerMinute: 100 });
     expect((await api.req("PATCH", "/v1/tenants/acme", { ...as("ops"), body: {} })).status).toBe(400);
+  });
+
+  it("a bad value is a 400 that says what null means: the default for a batch quota, unlimited for the others", async () => {
+    const before = (await api.req("GET", "/v1/tenants/acme", as("ops"))).body.quotas;
+    for (const [quotas, message] of [
+      [{ maxOpenBatches: -1 }, "quotas.maxOpenBatches must be a whole number from 0, or null (the default)"],
+      [{ maxJobsPerBatch: 2.5 }, "quotas.maxJobsPerBatch must be a whole number from 0, or null (the default)"],
+      [{ maxUnfinishedJobs: -1 }, "quotas.maxUnfinishedJobs must be a whole number from 0, or null (unlimited)"],
+    ] as const) {
+      const res = await setQuotas("acme", quotas as never);
+      expect(res.status).toBe(400);
+      expect(res.body.error.message).toBe(message);
+    }
+    expect((await api.req("GET", "/v1/tenants/acme", as("ops"))).body.quotas).toEqual(before);
   });
 
   it("max unfinished jobs: 429 naming the quota, nothing stored, and a finished job frees its slot", async () => {
@@ -136,8 +150,10 @@ describe("quotas", () => {
     const usage = await api.req("GET", "/v1/usage", as("default-admin"));
     expect(usage.body).toEqual({
       tenantId: "default",
-      quotas: { maxUnfinishedJobs: null, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: null },
-      usage: { unfinishedJobs: 30, schedules: 0, webhooks: 0, tokens: 1, enqueuesLastMinute: 30 },
+      quotas: { maxUnfinishedJobs: null, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: null, maxOpenBatches: null, maxJobsPerBatch: null },
+      // The batch quotas alone have a deployment default (not set by the tenant: the default applies).
+      limits: { maxUnfinishedJobs: null, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: null, maxOpenBatches: 1000, maxJobsPerBatch: 100000 },
+      usage: { unfinishedJobs: 30, schedules: 0, webhooks: 0, tokens: 1, enqueuesLastMinute: 30, openBatches: 0, largestOpenBatch: 0 },
     });
     await setQuotas("default", { maxUnfinishedJobs: 30 });
     expect((await enqueue("default")).status).toBe(429);
@@ -152,8 +168,9 @@ describe("usage", () => {
     const own = await api.req("GET", "/v1/usage", as("acme-reader"));
     expect(own.body).toEqual({
       tenantId: "acme",
-      quotas: { maxUnfinishedJobs: 10, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: null },
-      usage: { unfinishedJobs: 1, schedules: 0, webhooks: 0, tokens: 3, enqueuesLastMinute: 1 },
+      quotas: { maxUnfinishedJobs: 10, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: null, maxOpenBatches: null, maxJobsPerBatch: null },
+      limits: { maxUnfinishedJobs: 10, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: null, maxOpenBatches: 1000, maxJobsPerBatch: 100000 },
+      usage: { unfinishedJobs: 1, schedules: 0, webhooks: 0, tokens: 3, enqueuesLastMinute: 1, openBatches: 0, largestOpenBatch: 0 },
     });
     expect((await api.req("GET", "/v1/tenants/acme/usage", as("ops"))).body).toEqual(own.body);
     expect((await api.req("GET", "/v1/tenants/bravo/usage", as("acme-admin"))).status).toBe(403);

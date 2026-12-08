@@ -7,7 +7,7 @@ import { Broker } from "../../src/broker/broker.js";
 import { Maintenance } from "../../src/broker/maintenance.js";
 import { Conveyor } from "../../src/core/conveyor.js";
 import { ALL_EVENTS, type EventName } from "../../src/core/events.js";
-import type { FlowOutcome, Job } from "../../src/core/types.js";
+import type { BatchFinish, BatchRetried, FlowOutcome, Job } from "../../src/core/types.js";
 import { Scheduler } from "../../src/scheduler/scheduler.js";
 import type { Store, StoredEvent } from "../../src/storage/store.js";
 import { ManualClock } from "../../src/util/clock.js";
@@ -23,6 +23,7 @@ function fromBus(event: EventName, args: unknown[]): Entry {
   if (event === "queue.paused" || event === "queue.resumed") return [event, args[0] as string];
   if (event === "schedule.fired") return [event, args[0] as string, args[1] as string];
   if (event === "flow.completed" || event === "flow.failed") return [event, (args[0] as FlowOutcome).flowId];
+  if (event === "batch.completed" || event === "batch.failed" || event === "batch.cancelled" || event === "batch.retried") return [event, (args[0] as BatchFinish | BatchRetried).batchId];
   return [event, (args[0] as Job).id];
 }
 
@@ -30,6 +31,7 @@ function fromLog(e: StoredEvent): Entry {
   if (e.type.startsWith("queue.")) return [e.type, e.queue!];
   if (e.type === "schedule.fired") return [e.type, (e.data as { scheduleId: string }).scheduleId, e.jobId!];
   if (e.type.startsWith("flow.")) return [e.type, e.flowId!];
+  if (e.type.startsWith("batch.")) return [e.type, (e.data as { batchId: string }).batchId];
   return [e.type, e.jobId!];
 }
 
@@ -122,6 +124,23 @@ for (const spec of [sqliteFileSpec, pgliteSpec()] as StoreSpec[]) {
         ],
       });
       await conveyor.cancelFlow(cancelled.id);
+
+      // Batches: one completed by its last job (enqueueing its callback), one failed by a dead
+      // job, and one cancelled: its job cancelled while open, then finished by the close.
+      await conveyor.createBatch({ name: "ok", jobs: [{ queue: "bq", name: "x" }], callback: { queue: "bcb", name: "done" } });
+      lease = await claim("bq");
+      await broker.complete(lease.job.id, lease.token);
+      await conveyor.createBatch({ name: "bad", jobs: [{ queue: "bq2", name: "x", maxAttempts: 1 }] });
+      lease = await claim("bq2");
+      await broker.fail(lease.job.id, lease.token, "boom");
+      const off = await conveyor.createBatch({ name: "off", open: true, jobs: [{ queue: "bq3", name: "x" }] });
+      await conveyor.cancel(off.jobs[0]!.id);
+      expect((await conveyor.closeBatch(off.batch.id)).state).toBe("cancelled");
+      // A whole-batch cancel (one running job, one waiting), then a whole-batch retry of it.
+      const stop = await conveyor.createBatch({ name: "stop", jobs: [{ queue: "bq4", name: "x" }, { queue: "bq4", name: "y" }] });
+      await claim("bq4");
+      expect((await conveyor.cancelBatch(stop.batch.id)).state).toBe("cancelled");
+      expect((await conveyor.retryBatch(stop.batch.id)).state).toBe("running");
 
       // The sweep: a blocked job with nothing to wait for, stored behind Conveyor's back (its
       // caller publishes what the store recorded, as Conveyor does).

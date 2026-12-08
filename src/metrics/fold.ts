@@ -51,6 +51,13 @@ export const METRICS = {
     help: "Jobs claimed because they had aged (priority aging: ready for at least their queue's agingMs), ahead of higher priorities",
     type: "counter",
   },
+  batches: { name: "conveyor_batches_finished_total", help: "Batch finishes (a batch retried and finished again counts again), by outcome", type: "counter" },
+  batchDuration: {
+    name: "conveyor_batch_duration_seconds",
+    help: "Batch duration: from a batch's creation to its finish (each finish of a retried batch counts)",
+    type: "histogram",
+    buckets: [1, 10, 60, 300, 900, 3600, 14400, 86400, 604800],
+  },
   wait: {
     name: "conveyor_job_wait_seconds",
     help: "Queue wait: from when a job was due (its enqueue, or the run time it was given) to when a worker started it, by queue",
@@ -130,6 +137,12 @@ interface JobData {
 /** What one event changes. */
 export function foldEvent(e: StoredEvent): MetricSample[] {
   if (e.type === "flow.completed" || e.type === "flow.failed") return [counter(METRICS.flows, e.tenantId, "", `event="${e.type}"`)];
+  if (e.type === "batch.completed" || e.type === "batch.failed" || e.type === "batch.cancelled") {
+    // Bounded labels: the outcome (three values), never the batch's id or name.
+    const f = e.data as unknown as { outcome: string; createdAt?: number; at: number };
+    const outcome = ["completed", "failed", "cancelled"].includes(f.outcome) ? f.outcome : "other";
+    return [counter(METRICS.batches, e.tenantId, "", `outcome="${outcome}"`), ...(typeof f.createdAt === "number" ? observe(METRICS.batchDuration, e.tenantId, "", (f.at - f.createdAt) / 1000) : [])];
+  }
   if (!e.type.startsWith("job.")) return [];
   const { job, blockedMs, aged } = e.data as unknown as JobData;
   const q = job.queue;
