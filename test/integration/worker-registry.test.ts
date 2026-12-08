@@ -23,7 +23,7 @@ describe("SQLite: the claim's pick with labels", () => {
     const store = new SqliteStore();
     await store.migrate();
     const plan = (queues: number) =>
-      (store.db.prepare(`EXPLAIN QUERY PLAN ${pick.replace(/‹[^›]*›/, Array(queues).fill("?").join(", "))}`).all() as { detail: string }[]).map((r) => r.detail);
+      (store.db.prepare(`EXPLAIN QUERY PLAN ${pick.replace(/‹groupHasRoom[^›]*›/, "1").replace(/‹[^›]*›/, Array(queues).fill("?").join(", "))}`).all() as { detail: string }[]).map((r) => r.detail);
     expect(plan(1)[0]).toBe("SEARCH jobs USING INDEX idx_jobs_claim (tenant_id=? AND queue=? AND state=? AND group_key=?)");
     expect(plan(1)).not.toContain("USE TEMP B-TREE FOR ORDER BY");
     expect(plan(3)[0]).toBe("SEARCH jobs USING INDEX idx_jobs_claim (tenant_id=? AND queue=? AND state=? AND group_key=?)");

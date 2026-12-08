@@ -712,6 +712,42 @@ CREATE INDEX idx_jobs_retention ON {{schema}}.jobs (tenant_id, queue, state, fin
 ALTER TABLE {{schema}}.batches ADD COLUMN jobs_expired bigint NOT NULL DEFAULT 0 CHECK (jobs_expired >= 0);
 `,
   },
+  {
+    // Concurrency groups (SQLite migration 30; docs/concurrency-groups.md). The key column is
+    // nullable without a default, so adding it doesn't rewrite jobs; building the partial index
+    // reads jobs once and blocks writes to it meanwhile. group_limits is new, so its tenant_id is
+    // NOT NULL from the start (no default to drop), with the same check and trigger as the tables
+    // of migration 11. Keys and queue names compare in byte order ("C"), as in SQLite.
+    version: 30,
+    name: "concurrency groups",
+    sql: `
+ALTER TABLE {{schema}}.jobs ADD COLUMN concurrency_key text COLLATE "C";
+CREATE INDEX idx_jobs_concurrency_active ON {{schema}}.jobs (tenant_id, queue, concurrency_key)
+  WHERE state = 'active' AND concurrency_key IS NOT NULL;
+CREATE TABLE {{schema}}.group_limits (
+  queue text COLLATE "C" NOT NULL,
+  concurrency_key text COLLATE "C" NOT NULL CHECK (concurrency_key <> ''),
+  max_active bigint NOT NULL CHECK (max_active >= 1),
+  created_at bigint NOT NULL,
+  updated_at bigint NOT NULL,
+  tenant_id text COLLATE "C" NOT NULL CONSTRAINT group_limits_tenant_id_not_empty CHECK (tenant_id <> ''),
+  PRIMARY KEY (tenant_id, queue, concurrency_key)
+);
+CREATE TRIGGER group_limits_tenant_immutable BEFORE UPDATE OF tenant_id ON {{schema}}.group_limits
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.tenant_id_immutable();
+`,
+  },
+  {
+    // Schedule keys and held jobs (SQLite migration 31). The column is nullable without a default
+    // (no rewrite); building the partial index reads jobs once and blocks writes to it meanwhile.
+    version: 31,
+    name: "schedule keys and held jobs",
+    sql: `
+ALTER TABLE {{schema}}.schedules ADD COLUMN concurrency_key text COLLATE "C";
+CREATE INDEX idx_jobs_concurrency_waiting ON {{schema}}.jobs (tenant_id, queue, concurrency_key)
+  WHERE state = 'waiting' AND concurrency_key IS NOT NULL;
+`,
+  },
 ]);
 
 /** Where the runner records applied migrations (the same columns as SQLite's). */

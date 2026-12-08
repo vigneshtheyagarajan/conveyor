@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Conveyor } from "../../src/core/conveyor.js";
-import type { BatchState, Job, QueueCounts, QueueSettings } from "../../src/core/types.js";
-import { conveyorMetrics } from "../../src/metrics/conveyor-metrics.js";
+import type { BatchState, GroupGauges, Job, QueueCounts, QueueSettings } from "../../src/core/types.js";
+import { conveyorMetrics, DEPRECATED_GROUP_LIMIT_METRIC, GROUP_WAITING_CAP } from "../../src/metrics/conveyor-metrics.js";
 import { foldEvents, type MetricSample } from "../../src/metrics/fold.js";
 import type { MetricsFolder } from "../../src/metrics/folder.js";
 import { emptyCounts, type EventLogStats, type StoredEvent } from "../../src/storage/store.js";
@@ -13,8 +13,19 @@ const noEvents: EventLogStats = { rows: 0, unsequenced: 0, oldestUnsequencedAt: 
  * A conveyor whose store answers the scrape's reads. The folded metrics come from `samples` (what
  * the stores keep in metric_samples); the folder is a stub that counts its calls.
  */
-function fakeConveyor(queues: Record<string, Partial<QueueCounts>>, log: EventLogStats = noEvents, eventMaxRows = 1_000_000, samples: MetricSample[] = [], batches: Partial<Record<BatchState, number>> = {}, overdue: Record<string, number> = {}) {
+function fakeConveyor(
+  queues: Record<string, Partial<QueueCounts>>,
+  log: EventLogStats = noEvents,
+  eventMaxRows = 1_000_000,
+  samples: MetricSample[] = [],
+  batches: Partial<Record<BatchState, number>> = {},
+  overdue: Record<string, number> = {},
+  groups: GroupGauges = { groups: [], truncated: false },
+  metricsMaxGroups = 50,
+) {
+  const gaugeCalls: { limit: number; countCap: number }[] = [];
   const store = {
+    groupGauges: async (opts: { limit: number; countCap: number }) => (gaugeCalls.push(opts), groups),
     countBatches: async () => ({ open: 0, running: 0, completed: 0, failed: 0, cancelled: 0, ...batches }),
     countOverdue: async () => overdue,
     listQueues: async () => Object.keys(queues).map((name) => ({ name }) as QueueSettings),
@@ -28,7 +39,7 @@ function fakeConveyor(queues: Record<string, Partial<QueueCounts>>, log: EventLo
   const clock = { now: () => 100_000 };
   const folds = { n: 0 };
   const folder = { fold: async () => (folds.n++, 0) } as unknown as MetricsFolder;
-  return { conveyor: { store, system: store, tenant: DEFAULT_TENANT, clock, config: { eventMaxRows } } as unknown as Conveyor, queues, folder, folds };
+  return { conveyor: { store, system: store, tenant: DEFAULT_TENANT, clock, config: { eventMaxRows, metricsMaxGroups } } as unknown as Conveyor, queues, folder, folds, gaugeCalls };
 }
 
 let id = 0;
@@ -189,6 +200,41 @@ describe("conveyorMetrics", () => {
     const types = text.split("\n").filter((l) => l.startsWith("# TYPE "));
     expect(new Set(types).size).toBe(types.length);
     expect(new Set(types.map((l) => l.split(" ")[2])).size).toBe(types.length);
+  });
+
+  it("reports each group with a limit the store returns: its running and waiting jobs and its limit, and whether more were left out", async () => {
+    const groups: GroupGauges = {
+      groups: [
+        { queue: "emails", concurrencyKey: "customer:1", limit: 2, active: 2, waiting: 7 },
+        { queue: "emails", concurrencyKey: 'odd "key" \\ here\n', limit: 5, active: 1, waiting: 0 },
+      ],
+      truncated: true,
+    };
+    const { conveyor, gaugeCalls } = fakeConveyor({}, noEvents, 1_000_000, [], {}, {}, groups, 20);
+    const text = await conveyorMetrics(conveyor, { folder: fakeConveyor({}).folder }).render();
+    const lines = text.split("\n").filter((l) => l.startsWith("conveyor_group_"));
+    expect(lines).toEqual([
+      'conveyor_group_jobs{key="customer:1",queue="emails",state="active"} 2',
+      'conveyor_group_jobs{key="customer:1",queue="emails",state="waiting"} 7',
+      'conveyor_group_jobs{key="odd \\"key\\" \\\\ here\\n",queue="emails",state="active"} 1',
+      'conveyor_group_jobs{key="odd \\"key\\" \\\\ here\\n",queue="emails",state="waiting"} 0',
+      'conveyor_group_limit{key="customer:1",queue="emails"} 2',
+      'conveyor_group_limit{key="odd \\"key\\" \\\\ here\\n",queue="emails"} 5',
+      // The limit's deprecated metric, kept for one release: the same values.
+      'conveyor_group_max_active{key="customer:1",queue="emails"} 2',
+      'conveyor_group_max_active{key="odd \\"key\\" \\\\ here\\n",queue="emails"} 5',
+      "conveyor_group_metrics_truncated 1",
+    ]);
+    expect(text).toContain(`# HELP ${DEPRECATED_GROUP_LIMIT_METRIC} Deprecated: use conveyor_group_limit (the same values); removed in the next release`);
+    // The store is asked for at most CONVEYOR_METRICS_MAX_GROUPS groups, their waiting jobs counted up to the cap.
+    expect(gaugeCalls).toEqual([{ limit: 20, countCap: GROUP_WAITING_CAP }]);
+  });
+
+  it("has no group series, and asks the store nothing, with CONVEYOR_METRICS_MAX_GROUPS=0", async () => {
+    const { conveyor, gaugeCalls } = fakeConveyor({}, noEvents, 1_000_000, [], {}, {}, { groups: [{ queue: "q", concurrencyKey: "k", limit: 1, active: 1, waiting: 1 }], truncated: false }, 0);
+    const text = await conveyorMetrics(conveyor, { folder: fakeConveyor({}).folder }).render();
+    expect(text.split("\n").filter((l) => l.startsWith("conveyor_group_"))).toEqual([]);
+    expect(gaugeCalls).toEqual([]);
   });
 
   it("reports blocked jobs per queue in conveyor_queue_jobs", async () => {

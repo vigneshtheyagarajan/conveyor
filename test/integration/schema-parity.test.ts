@@ -177,7 +177,8 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
   });
 
   describe("tenants (schema version 11)", () => {
-    const TENANT_TABLES = ["api_tokens", "flow_events", "job_dependencies", "jobs", "queues", "schedules", "webhooks"];
+    // (group_limits, schema version 13, is created with its tenant and has the same guards.)
+    const TENANT_TABLES = ["api_tokens", "flow_events", "group_limits", "job_dependencies", "jobs", "queues", "schedules", "webhooks"];
     // audit_log has a tenant too, created with it (NOT NULL, and a CHECK against '' on both), and
     // an append-only trigger instead of the per-column ones: no row of it changes at all.
     // The event log's tables (schema version 12) carry a tenant as well: an event's is never empty

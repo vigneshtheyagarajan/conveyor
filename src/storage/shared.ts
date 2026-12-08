@@ -13,6 +13,9 @@ import type {
   BatchState,
   FailurePolicy,
   FlowOutcome,
+  GroupLimit,
+  GroupGauge,
+  HeldGroup,
   Job,
   JobEvent,
   JobState,
@@ -44,7 +47,7 @@ import type { BackoffStrategy } from "../util/backoff.js";
 import { safeParse, type Json } from "../util/json.js";
 import { storedErrorText, withoutNul } from "../util/text.js";
 import { DEFAULTED_QUOTAS, QUOTA_NAMES, USAGE_COUNT_CAP, type DefaultedQuota, type QuotaDefaults, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus, type TenantUsage } from "../core/tenant.js";
-import { checkRegistryWorkerId, claimQueues, MAX_CLAIM_QUEUES, MAX_LABELS, normalizeLabels } from "../util/validate.js";
+import { checkConcurrencyKey, NAME_PATTERN, checkRegistryWorkerId, claimQueues, MAX_CLAIM_QUEUES, MAX_LABELS, normalizeLabels } from "../util/validate.js";
 import type { ClaimParams, ClaimStats, Credential, EventConsumer, JobTransition, NewFlow, QueuePatch, QueueRetentionPatch, RetentionDefaults, SchedulePatch, StoredEvent } from "./store.js";
 
 /** Longest relative deadline a queue default can have: 100 years (MAX_DELAY_MS in Conveyor). */
@@ -208,9 +211,10 @@ export function dependencyFailedError(failed: Pick<ParentState, "id" | "state" |
  * Throws a ValidationError for a job no backend can store. Conveyor refuses these requests
  * first; this keeps every store consistent for callers that use one directly.
  */
-export function checkStorable(job: Pick<Job, "id" | "uniqueKey" | "group" | "requiredLabels"> & { expireAfterMs?: number | null }): void {
+export function checkStorable(job: Pick<Job, "id" | "uniqueKey" | "group" | "requiredLabels"> & { expireAfterMs?: number | null; concurrencyKey?: string | null }): void {
   if (job.uniqueKey?.includes("\0")) throw new ValidationError(`job ${job.id}: uniqueKey must not contain NUL characters`);
   if (job.group?.includes("\0")) throw new ValidationError(`job ${job.id}: group must not contain NUL characters`);
+  if (job.concurrencyKey?.includes("\0")) throw new ValidationError(`job ${job.id}: concurrencyKey must not contain NUL characters`);
   const rel = job.expireAfterMs;
   if (rel !== null && rel !== undefined && (!Number.isSafeInteger(rel) || rel < 1)) throw new ValidationError(`job ${job.id}: expireAfterMs must be a positive integer or null`);
   requiredLabelsColumn(job);
@@ -304,6 +308,75 @@ export function staleBefore(now: number, timeoutMs: number): number {
   if (!Number.isSafeInteger(now)) throw new ValidationError("now must be an integer (ms since the epoch)");
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw new ValidationError("the worker timeout must be a positive integer (ms)");
   return now - timeoutMs;
+}
+
+/** Throws a ValidationError for a schedule's concurrency key no backend can store (NUL). */
+export function checkStorableScheduleKey(concurrencyKey: string | null | undefined): void {
+  if (concurrencyKey?.includes("\0")) throw new ValidationError("concurrencyKey must not contain NUL characters");
+}
+
+/** A group limit list's cursor: the last limit's queue and key (JSON); the position it encodes. */
+export const groupLimitCursor = (l: Pick<GroupLimit, "queue" | "concurrencyKey">) => JSON.stringify([l.queue, l.concurrencyKey]);
+
+export function parseGroupLimitCursor(cursor: string | undefined): [string, string] | undefined {
+  if (cursor === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cursor);
+  } catch {
+    throw new ValidationError("invalid cursor");
+  }
+  if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" || typeof parsed[1] !== "string") throw new ValidationError("invalid cursor");
+  return [parsed[0], parsed[1]];
+}
+
+/** The held-back report's bounds, clamped: keys returned, and how far each group's waiting jobs are counted. */
+export function heldBounds(opts: { limit?: number; countCap?: number } = {}): { limit: number; countCap: number } {
+  const clamp = (v: number | undefined, dflt: number, max: number) => Math.min(Math.max(Math.trunc(v ?? dflt), 1), max);
+  return { limit: clamp(opts.limit, 50, MAX_PAGE), countCap: clamp(opts.countCap, 10_000, MAX_HELD_COUNT) };
+}
+
+/** The group metrics' bounds, clamped: groups shown (1-1000), and how far their waiting jobs are counted. */
+export function gaugeBounds(opts: { limit: number; countCap: number }): { limit: number; countCap: number } {
+  const clamp = (v: number, max: number) => Math.min(Math.max(Math.trunc(v), 1), max);
+  return { limit: clamp(opts.limit, 1000), countCap: clamp(opts.countCap, MAX_HELD_COUNT) };
+}
+
+/** A row of groupGauges' statement. */
+export function toGroupGauge(r: Row): GroupGauge {
+  return { queue: s(r.queue), concurrencyKey: s(r.concurrency_key), limit: n(r.max_active), active: n(r.active), waiting: n(r.waiting) };
+}
+
+/**
+ * Where `id` stands among `ids` (a queue's waiting, due jobs in claim order, at most cap + 1 of
+ * them): its index, or, if it isn't among them, how many there are (at least `cap` if the list
+ * was full: capped).
+ */
+export function positionIn(ids: string[], id: string, cap: number): { ahead: number; capped: boolean } {
+  const at = ids.indexOf(id);
+  if (at >= 0) return { ahead: at, capped: false }; // at <= cap: the list holds at most cap + 1
+  return ids.length > cap ? { ahead: cap, capped: true } : { ahead: ids.length, capped: false };
+}
+
+/** The most waiting jobs of one full group the held-back report counts. */
+export const MAX_HELD_COUNT = 100_000;
+
+/** A row of heldGroups' statement. */
+export function toHeldGroup(r: Row, countCap: number): HeldGroup {
+  const waiting = n(r.waiting);
+  return { concurrencyKey: s(r.concurrency_key), limit: n(r.max_active), active: n(r.active), waiting, waitingCapped: waiting >= countCap };
+}
+
+/**
+ * Throws a ValidationError for a group limit no backend stores: a queue name Conveyor wouldn't
+ * accept, an invalid concurrency key (checkConcurrencyKey), or a limit that isn't a whole
+ * number from 1. (0 is refused rather than meaning "unlimited": a group without a limit stored
+ * has none, so removing a limit is deleteGroupLimit.)
+ */
+export function checkGroupLimit(queue: string, concurrencyKey: string, limit: number): void {
+  if (typeof queue !== "string" || !NAME_PATTERN.test(queue)) throw new ValidationError("invalid queue name");
+  checkConcurrencyKey(concurrencyKey);
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new ValidationError("limit must be a positive integer");
 }
 
 /** Throws a ValidationError for a claim no backend can store (a worker id with NUL). */
@@ -403,6 +476,9 @@ export interface BatchMove {
 function jobMoves(t: Transition): { job: Job; from: JobState | null }[] {
   const chain = (ts: JobTransition[]) => ts.map(({ job, from }) => ({ job, from }));
   switch (t.kind) {
+    case "group-limit-set":
+    case "group-limit-delete":
+      return [];
     case "insert":
       return [...t.inserted.map((job) => ({ job, from: null })), ...chain(t.settled)];
     case "schedule-fire":
@@ -553,6 +629,7 @@ export function batchCallbackJob(batch: Batch, outcome: BatchOutcome, id: string
     result: null,
     lastError: null,
     uniqueKey: null,
+    concurrencyKey: null,
     scheduleId: null,
     flowId: null,
     flowKey: null,
@@ -691,7 +768,11 @@ export type Transition =
    */
   | { kind: "cancel-batch"; batch: Batch; jobs: JobTransition[]; dependents: JobTransition[]; flowOutcomes: FlowOutcome[]; at: number }
   /** retryBatch: each dead or cancelled job retried as retryJob does (with the dependents it brought back). */
-  | { kind: "retry-batch"; batch: Batch; retried: { job: Job; from: JobState; dependents: JobTransition[] }[]; at: number };
+  | { kind: "retry-batch"; batch: Batch; retried: { job: Job; from: JobState; dependents: JobTransition[] }[]; at: number }
+  /** A group's limit set (before: the one it replaced, if any). */
+  | { kind: "group-limit-set"; before: GroupLimit | undefined; after: GroupLimit; at: number }
+  /** A group's limit removed. */
+  | { kind: "group-limit-delete"; removed: GroupLimit; at: number };
 
 /** The events a transition records, in order. Pure: the stores call it inside their transactions. */
 export function eventsFor(t: Transition): DomainEvent[] {
@@ -789,7 +870,27 @@ export function eventsFor(t: Transition): DomainEvent[] {
         ...t.retried.flatMap((r): DomainEvent[] => [{ type: "job.enqueued", job: r.job, from: r.from, cause: null, at: t.at }, ...dependentEvents(r.dependents, t.at)]),
         { type: "batch.retried", retry: { tenantId: t.batch.tenantId, batchId: t.batch.id, name: t.batch.name, retried: t.retried.length, at: t.at }, at: t.at },
       ];
+    case "group-limit-set":
+      return [{ type: "group.limit_set", limit: t.after, previous: t.before?.limit ?? null, at: t.at }];
+    case "group-limit-delete":
+      return [{ type: "group.limit_removed", limit: t.removed, at: t.at }];
   }
+}
+
+/**
+ * The audit detail of a group limit's change: its key, and its limit before and after (null: none).
+ * Written with the change's audit entry, in its transaction.
+ */
+export function groupLimitDetail(concurrencyKey: string, before: GroupLimit | undefined, after: GroupLimit | undefined): Json {
+  return { concurrencyKey, before: before?.limit ?? null, after: after?.limit ?? null };
+}
+
+/**
+ * Whether a change of a group's limit can make held jobs claimable: a limit removed, or raised.
+ * (A new limit, or a lower one, only holds more back.) Workers are woken for its queue then.
+ */
+export function groupLimitFrees(t: Extract<Transition, { kind: "group-limit-set" | "group-limit-delete" }>): boolean {
+  return t.kind === "group-limit-delete" || (t.before !== undefined && t.after.limit > t.before.limit);
 }
 
 /** Dependents a change settled or brought back, then the flow verdicts it recorded. */
@@ -831,14 +932,14 @@ export interface EventRow {
 /**
  * A job as events show it: everything but its payload (large, and the producer's business), its
  * lease token (a secret that lets its holder complete the job), and its result except in
- * job.completed; its deadline (expiresAt, expireAfterMs) only if it has one.
+ * job.completed; its deadline (expiresAt, expireAfterMs) and its concurrency key only if it has them.
  */
 export function jobSnapshot(job: Job, withResult: boolean): Json {
   // batchId only for a job in a batch, so that the events of every other job are as they were.
-  const { payload: _payload, leaseToken: _token, result, backoff, batchId, expiresAt, expireAfterMs, ...rest } = job;
+  const { payload: _payload, leaseToken: _token, result, backoff, batchId, expiresAt, expireAfterMs, concurrencyKey, ...rest } = job;
   // The deadline only for a job that has one: a job without looks as it did before deadlines.
   const deadline = { ...(expiresAt !== null ? { expiresAt } : {}), ...(expireAfterMs !== null ? { expireAfterMs } : {}) };
-  return { ...rest, ...deadline, backoff: backoff as Json, ...(withResult ? { result } : {}), ...(batchId !== null && batchId !== undefined ? { batchId } : {}) } as Json;
+  return { ...rest, ...deadline, backoff: backoff as Json, ...(withResult ? { result } : {}), ...(batchId !== null && batchId !== undefined ? { batchId } : {}), ...(concurrencyKey ? { concurrencyKey } : {}) } as Json;
 }
 
 export function eventRow(e: DomainEvent): EventRow {
@@ -846,6 +947,17 @@ export function eventRow(e: DomainEvent): EventRow {
     case "queue.paused":
     case "queue.resumed":
       return { type: e.type, jobId: null, queue: e.queue, flowId: null, orderKey: `queue:${e.queue}`, data: JSON.stringify({ queue: e.queue }), traceparent: null, at: e.at };
+    case "group.limit_set":
+    case "group.limit_removed": {
+      const l = e.limit;
+      // A group's events in their order: keyed by queue and key (JSON: keys may hold any character).
+      const orderKey = `group:${JSON.stringify([l.queue, l.concurrencyKey])}`;
+      const data =
+        e.type === "group.limit_set"
+          ? { queue: l.queue, concurrencyKey: l.concurrencyKey, limit: l.limit, previousLimit: e.previous }
+          : { queue: l.queue, concurrencyKey: l.concurrencyKey, limit: null, previousLimit: l.limit };
+      return { type: e.type, jobId: null, queue: l.queue, flowId: null, orderKey, data: JSON.stringify(data), traceparent: null, at: e.at };
+    }
     case "schedule.fired":
       return {
         type: e.type,
@@ -928,6 +1040,19 @@ function jobEventExtras(e: JobDomainEvent): Record<string, Json> {
   }
 }
 
+/**
+ * A stored event's data in today's shape. Events stay in the log as they were written, so a reader
+ * (webhook fan-out, the event stream, listEvents) gets them through here: the group events written
+ * before the limit was called `limit` had `maxActive` and `previousMaxActive` instead (deprecated
+ * names, read only here). Their values are the same; nothing else changed.
+ */
+export function currentEventData(type: string, data: Json): Json {
+  if ((type !== "group.limit_set" && type !== "group.limit_removed") || data === null || typeof data !== "object" || Array.isArray(data)) return data;
+  if (!("maxActive" in data) && !("previousMaxActive" in data)) return data;
+  const { maxActive, previousMaxActive, ...rest } = data;
+  return { ...rest, limit: rest.limit ?? maxActive ?? null, previousLimit: rest.previousLimit ?? previousMaxActive ?? null };
+}
+
 export function toStoredEvent(r: Row): StoredEvent {
   return {
     tenantId: tenantOf(r),
@@ -939,7 +1064,7 @@ export function toStoredEvent(r: Row): StoredEvent {
     queue: sn(r.queue),
     flowId: sn(r.flow_id),
     orderKey: s(r.order_key),
-    data: safeParse<Json>(r.data as string, null),
+    data: currentEventData(s(r.type), safeParse<Json>(r.data as string, null)),
     traceparent: sn(r.traceparent),
     at: n(r.at),
   };
@@ -1151,7 +1276,7 @@ export function archiveReason(now: number, limits: { maxAgeMs: number }, finishe
 export function toArchivedJob(r: Row): ArchivedJob {
   const deps = safeParse<unknown>(s(r.dependencies), []);
   return {
-    job: toJob(r),
+    job: toJob({ ...r, concurrency_key: null }),
     dependencies: Array.isArray(deps) ? (deps as ArchivedJob["dependencies"]) : [],
     archivedAt: n(r.archived_at),
     reason: s(r.archive_reason) as ArchiveReason,
@@ -1379,6 +1504,15 @@ const flag = (v: unknown): boolean => v === true || Number(v) === 1;
 export const str = s;
 export const strOrNull = sn;
 
+/**
+ * A job row's concurrency key. A row without the column (a statement that named its columns and
+ * left it out) is a bug, refused loudly: reading it as "no key" would drop the key silently.
+ */
+function concurrencyKeyOf(r: Row): string | null {
+  if (!("concurrency_key" in r)) throw new Error("job row has no concurrency_key column");
+  return sn(r.concurrency_key);
+}
+
 export function toJob(r: Row): Job {
   return {
     tenantId: tenantOf(r),
@@ -1406,6 +1540,7 @@ export function toJob(r: Row): Job {
     result: safeParse<Json | null>(r.result as string | null, null),
     lastError: sn(r.last_error),
     uniqueKey: sn(r.unique_key),
+    concurrencyKey: concurrencyKeyOf(r),
     scheduleId: sn(r.schedule_id),
     flowId: sn(r.flow_id),
     flowKey: sn(r.flow_key),
@@ -1681,6 +1816,17 @@ export function countClaim(stats: ClaimStats, tenant: TenantId, seen: ClaimSeen,
 
 export const newClaimStats = (): ClaimStats => new Map();
 
+export function toGroupLimit(r: Row): GroupLimit {
+  return {
+    tenantId: tenantOf(r),
+    queue: s(r.queue),
+    concurrencyKey: s(r.concurrency_key),
+    limit: n(r.max_active), // the column keeps its first name: renaming it would need a migration
+    createdAt: n(r.created_at),
+    updatedAt: n(r.updated_at),
+  };
+}
+
 /** The column of each schedule field that updateSchedule can change. */
 export const SCHEDULE_COLUMNS: Record<keyof SchedulePatch, string> = {
   name: "name",
@@ -1695,6 +1841,7 @@ export const SCHEDULE_COLUMNS: Record<keyof SchedulePatch, string> = {
   lastRunAt: "last_run_at",
   lastJobId: "last_job_id",
   updatedAt: "updated_at",
+  concurrencyKey: "concurrency_key",
 };
 
 export function toSchedule(r: Row): Schedule {
@@ -1709,6 +1856,7 @@ export function toSchedule(r: Row): Schedule {
     timezone: s(r.timezone),
     enabled: flag(r.enabled),
     overlap: s(r.overlap) as Schedule["overlap"],
+    concurrencyKey: sn(r.concurrency_key),
     nextRunAt: n(r.next_run_at),
     lastRunAt: nn(r.last_run_at),
     lastJobId: sn(r.last_job_id),

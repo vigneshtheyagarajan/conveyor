@@ -13,6 +13,9 @@ import type {
   FailurePolicy,
   FlowOutcome,
   GroupStatus,
+  GroupLimit,
+  GroupGauges,
+  HeldBack,
   Job,
   JobEvent,
   JobFilter,
@@ -173,6 +176,17 @@ import {
   auditCursor,
   checkQuotas,
   QUOTA_COLUMNS,
+  checkGroupLimit,
+  checkStorableScheduleKey,
+  toGroupLimit,
+  groupLimitDetail,
+  groupLimitCursor,
+  parseGroupLimitCursor,
+  heldBounds,
+  toHeldGroup,
+  gaugeBounds,
+  toGroupGauge,
+  positionIn,
 } from "./shared.js";
 import {
   emptyCounts,
@@ -225,6 +239,9 @@ import {
   type TenantDelivery,
   type TenantStore,
   type TransitionResult,
+  type GroupLimitUpdate,
+  type GroupLimitRemoval,
+  type GroupLimitFilter,
   tenantShare,
   webhookConsumer,
   Credential,
@@ -917,6 +934,28 @@ export class SqliteStore implements SystemStore {
 
   async tenantUsage(id: TenantId, now: number): Promise<TenantUsage> {
     return this.view(id).usage(now);
+  }
+
+  // A tenant's group limits, whatever its status: its ungated view's, like tenantUsage. No SQL of
+  // its own here, so every statement stays in the view, bound to the tenant.
+
+  async setGroupLimit(id: TenantId, queue: string, concurrencyKey: string, limit: number, now: number, audit?: AuditInput): Promise<GroupLimitUpdate> {
+    const view = this.view(id);
+    // Tenants are never deleted, so one that exists now still does when the limit is written.
+    if (this.tenantStatus(id) === undefined) throw new NotFoundError(`tenant ${id} not found`);
+    return view.setGroupLimit(queue, concurrencyKey, limit, now, audit);
+  }
+
+  async getGroupLimit(id: TenantId, queue: string, concurrencyKey: string): Promise<GroupLimit | undefined> {
+    return this.view(id).getGroupLimit(queue, concurrencyKey);
+  }
+
+  async listGroupLimits(id: TenantId, filter?: GroupLimitFilter): Promise<Page<GroupLimit>> {
+    return this.view(id).listGroupLimits(filter);
+  }
+
+  async deleteGroupLimit(id: TenantId, queue: string, concurrencyKey: string, now: number, audit?: AuditInput): Promise<GroupLimitRemoval> {
+    return this.view(id).deleteGroupLimit(queue, concurrencyKey, now, audit);
   }
 
   /** An audit entry about a tenant (its creation, status or quotas), in the caller's transaction. */
@@ -1875,8 +1914,8 @@ class SqliteTenantStore implements TenantStore {
       `INSERT INTO jobs (id, queue, name, payload, state, priority, attempts, max_attempts, backoff,
         timeout_ms, run_at, created_at, updated_at, started_at, finished_at, worker_id, lease_token,
         lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key,
-        terminated_by, tenant_id, traceparent, group_key, batch_id, required_labels, expires_at, expire_after_ms)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        terminated_by, tenant_id, traceparent, group_key, batch_id, required_labels, expires_at, expire_after_ms, concurrency_key)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       job.id,
       job.queue,
       job.name,
@@ -1910,6 +1949,7 @@ class SqliteTenantStore implements TenantStore {
       requiredLabelsColumn(job),
       job.expiresAt ?? null,
       job.expireAfterMs ?? null,
+      job.concurrencyKey ?? null,
     );
   }
 
@@ -1983,6 +2023,10 @@ class SqliteTenantStore implements TenantStore {
     if (filter.batchId) {
       where.push("batch_id = ?");
       params.push(filter.batchId);
+    }
+    if (filter.concurrencyKey !== undefined) {
+      where.push("concurrency_key = ?");
+      params.push(filter.concurrencyKey);
     }
     if (filter.cursor) {
       where.push("id < ?");
@@ -2111,8 +2155,6 @@ class SqliteTenantStore implements TenantStore {
         p.now,
         this.tenantId,
       );
-      // Can't happen while the transaction holds the write lock; the state check is a second
-      // line of defence.
       if (!row) return undefined;
       const job = toJob(row);
       // The job's queue pays one token, read above under the same write lock.
@@ -2180,6 +2222,7 @@ class SqliteTenantStore implements TenantStore {
         `SELECT id, priority, run_at FROM jobs
           WHERE tenant_id = ? AND queue IN (${placeholders}) AND state = 'waiting' AND run_at <= ? AND group_key = ''
             AND (expires_at IS NULL OR expires_at > ?)
+            AND ${groupHasRoom("jobs")}
             AND (required_labels IS NULL OR NOT EXISTS (SELECT 1 FROM json_each(required_labels) need WHERE need.value NOT IN (SELECT have.value FROM workers w, json_each(w.labels) have WHERE w.tenant_id = ? AND w.id = ?)))
           ORDER BY priority DESC, run_at ASC, id ASC
           LIMIT 1`,
@@ -2247,6 +2290,7 @@ class SqliteTenantStore implements TenantStore {
          JOIN jobs h ON h.id = (SELECT j.id FROM jobs j
                                  WHERE j.tenant_id = ? AND j.queue = ? AND j.state = 'waiting' AND j.group_key = ? AND j.priority = lv.p
                                    AND (j.expires_at IS NULL OR j.expires_at > ?)
+                                   AND ${groupHasRoom("j")}
                                    AND (j.required_labels IS NULL OR NOT EXISTS (SELECT 1 FROM json_each(j.required_labels) need WHERE need.value NOT IN (SELECT have.value FROM workers w, json_each(w.labels) have WHERE w.tenant_id = ? AND w.id = ?)))
                                  ORDER BY j.run_at ASC, j.id ASC LIMIT 1)
         WHERE h.run_at <= ?
@@ -2292,6 +2336,7 @@ class SqliteTenantStore implements TenantStore {
          JOIN jobs h ON h.id = (SELECT j.id FROM jobs j
                                  WHERE j.tenant_id = ? AND j.queue = ? AND j.state = 'waiting' AND j.group_key = g.k AND j.run_at <= ?
                                    AND (j.expires_at IS NULL OR j.expires_at > ?)
+                                   AND ${groupHasRoom("j")}
                                    AND (j.required_labels IS NULL OR NOT EXISTS (SELECT 1 FROM json_each(j.required_labels) need WHERE need.value NOT IN (SELECT have.value FROM workers w, json_each(w.labels) have WHERE w.tenant_id = ? AND w.id = ?)))
                                  ORDER BY j.priority DESC, j.run_at ASC, j.id ASC LIMIT 1)
          LEFT JOIN job_groups t ON t.tenant_id = ? AND t.queue = ? AND t.group_key = g.k
@@ -2333,6 +2378,7 @@ class SqliteTenantStore implements TenantStore {
          JOIN jobs h ON h.id = (SELECT j.id FROM jobs j
                                  WHERE j.tenant_id = ? AND j.queue = ? AND j.state = 'waiting' AND j.group_key = g.k AND j.run_at <= ?
                                    AND (j.expires_at IS NULL OR j.expires_at > ?)
+                                   AND ${groupHasRoom("j")}
                                    AND (j.required_labels IS NULL OR NOT EXISTS (SELECT 1 FROM json_each(j.required_labels) need WHERE need.value NOT IN (SELECT have.value FROM workers w, json_each(w.labels) have WHERE w.tenant_id = ? AND w.id = ?)))
                                  ORDER BY j.priority DESC, j.run_at ASC, j.id ASC LIMIT 1)
          LEFT JOIN job_groups t ON t.tenant_id = ? AND t.queue = ? AND t.group_key = g.k
@@ -3692,7 +3738,172 @@ class SqliteTenantStore implements TenantStore {
     });
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // Concurrency group limits (docs/concurrency-groups.md). A change, its audit entry and its event
+  // are one BEGIN IMMEDIATE transaction: no claim can commit in between (the single writer).
+
+  /** The limit before, then one upsert (a group's limit is replaced in place, keeping its createdAt). */
+  async setGroupLimit(queue: string, concurrencyKey: string, limit: number, now: number, audit?: AuditInput): Promise<GroupLimitUpdate> {
+    checkGroupLimit(queue, concurrencyKey, limit);
+    return this.tx(() => {
+      const old = this.get("SELECT * FROM group_limits WHERE tenant_id = ? AND queue = ? AND concurrency_key = ?", this.tenantId, queue, concurrencyKey);
+      const before = old ? toGroupLimit(old) : undefined;
+      const row = this.get(
+        `INSERT INTO group_limits (queue, concurrency_key, max_active, created_at, updated_at, tenant_id) VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT (tenant_id, queue, concurrency_key) DO UPDATE SET max_active = excluded.max_active, updated_at = excluded.updated_at
+         RETURNING *`,
+        queue,
+        concurrencyKey,
+        limit,
+        now,
+        now,
+        this.tenantId,
+      );
+      const after = toGroupLimit(row!);
+      if (audit) this.writeAudit({ ...audit, details: groupLimitDetail(concurrencyKey, before, after) });
+      return { before, after, events: this.recordEvents({ kind: "group-limit-set", before, after, at: now }) };
+    });
+  }
+
+  async getGroupLimit(queue: string, concurrencyKey: string): Promise<GroupLimit | undefined> {
+    const row = this.get("SELECT * FROM group_limits WHERE tenant_id = ? AND queue = ? AND concurrency_key = ?", this.tenantId, queue, concurrencyKey);
+    return row ? toGroupLimit(row) : undefined;
+  }
+
+  /** Through the primary key (tenant_id, queue, concurrency_key), in its order. */
+  async listGroupLimits(filter: GroupLimitFilter = {}): Promise<Page<GroupLimit>> {
+    const limit = Math.min(Math.max(filter.limit ?? 50, 1), MAX_PAGE);
+    const after = parseGroupLimitCursor(filter.cursor);
+    const rows = this.all(
+      `SELECT * FROM group_limits
+        WHERE tenant_id = ? AND (? IS NULL OR queue = ?) AND (? IS NULL OR (queue, concurrency_key) > (?, ?))
+        ORDER BY queue, concurrency_key LIMIT ?`,
+      this.tenantId,
+      filter.queue ?? null,
+      filter.queue ?? null,
+      after ? 1 : null,
+      after?.[0] ?? null,
+      after?.[1] ?? null,
+      limit + 1,
+    );
+    const items = rows.slice(0, limit).map(toGroupLimit);
+    return { items, nextCursor: rows.length > limit ? groupLimitCursor(items[items.length - 1]!) : null };
+  }
+
+  /**
+   * One statement, through the groups' indexes only: the queue's running jobs with a key, counted
+   * per key (idx_jobs_concurrency_active); the limits of those groups (by key); the full ones, at most
+   * limit + 1 in key order; and for those, their waiting jobs, counted up to the cap
+   * (idx_jobs_concurrency_waiting). A full group always has a running job (a limit is at least 1), so
+   * starting from the running jobs misses none.
+   */
+  async heldGroups(queue: string, opts: { limit?: number; countCap?: number } = {}): Promise<HeldBack> {
+    const { limit, countCap } = heldBounds(opts);
+    const rows = this.all(
+      `SELECT f.concurrency_key, f.max_active, f.active,
+              (SELECT count(*) FROM (SELECT 1 FROM jobs w
+                 WHERE w.tenant_id = ? AND w.queue = ? AND w.concurrency_key = f.concurrency_key
+                   AND w.concurrency_key IS NOT NULL AND w.state = 'waiting' LIMIT ?)) AS waiting
+         FROM (SELECT g.concurrency_key, g.max_active, x.active
+                 FROM (SELECT r.concurrency_key, count(*) AS active FROM jobs r
+                        WHERE r.tenant_id = ? AND r.queue = ? AND r.concurrency_key IS NOT NULL AND r.state = 'active'
+                        GROUP BY r.concurrency_key) x
+                 JOIN group_limits g ON g.tenant_id = ? AND g.queue = ? AND g.concurrency_key = x.concurrency_key
+                WHERE x.active >= g.max_active
+                ORDER BY g.concurrency_key LIMIT ?) f
+        ORDER BY f.concurrency_key`,
+      this.tenantId,
+      queue,
+      countCap,
+      this.tenantId,
+      queue,
+      this.tenantId,
+      queue,
+      limit + 1,
+    );
+    return { queue, groups: rows.slice(0, limit).map((r) => toHeldGroup(r, countCap)), truncated: rows.length > limit };
+  }
+
+  /**
+   * One statement. The candidates: the full groups (the tenant's running jobs with a key, counted
+   * per group through idx_jobs_concurrency_active, joined with their limits), at most `limit`, and the
+   * first `limit` limits in queue and key order (the primary key); at most `limit` of them, full
+   * ones first. Then, for those only, their running and waiting jobs (up to the cap, through
+   * idx_jobs_concurrency_waiting). A second, bounded count says whether there are more limits.
+   */
+  async groupGauges(opts: { limit: number; countCap: number }): Promise<GroupGauges> {
+    const { limit, countCap } = gaugeBounds(opts);
+    const rows = this.all(
+      `SELECT c.queue, c.concurrency_key, c.max_active,
+              (SELECT count(*) FROM jobs a
+                WHERE a.tenant_id = ? AND a.queue = c.queue AND a.concurrency_key = c.concurrency_key
+                  AND a.concurrency_key IS NOT NULL AND a.state = 'active') AS active,
+              (SELECT count(*) FROM (SELECT 1 FROM jobs w
+                WHERE w.tenant_id = ? AND w.queue = c.queue AND w.concurrency_key = c.concurrency_key
+                  AND w.concurrency_key IS NOT NULL AND w.state = 'waiting' LIMIT ?)) AS waiting
+         FROM (SELECT u.queue, u.concurrency_key, u.max_active, max(u.is_full) AS is_full
+                 FROM (SELECT * FROM (SELECT g.queue, g.concurrency_key, g.max_active, 1 AS is_full
+                                        FROM (SELECT r.queue, r.concurrency_key, count(*) AS active FROM jobs r
+                                               WHERE r.tenant_id = ? AND r.concurrency_key IS NOT NULL AND r.state = 'active'
+                                               GROUP BY r.queue, r.concurrency_key) x
+                                        JOIN group_limits g ON g.tenant_id = ? AND g.queue = x.queue AND g.concurrency_key = x.concurrency_key
+                                       WHERE x.active >= g.max_active
+                                       ORDER BY g.queue, g.concurrency_key LIMIT ?)
+                       UNION ALL
+                       SELECT * FROM (SELECT l.queue, l.concurrency_key, l.max_active, 0 AS is_full FROM group_limits l
+                                       WHERE l.tenant_id = ? ORDER BY l.queue, l.concurrency_key LIMIT ?)) u
+                GROUP BY u.queue, u.concurrency_key, u.max_active
+                ORDER BY is_full DESC, u.queue, u.concurrency_key LIMIT ?) c
+        ORDER BY c.queue, c.concurrency_key`,
+      this.tenantId,
+      this.tenantId,
+      countCap,
+      this.tenantId,
+      this.tenantId,
+      limit,
+      this.tenantId,
+      limit,
+      limit,
+    );
+    const more = Number(this.get("SELECT count(*) AS n FROM (SELECT 1 FROM group_limits WHERE tenant_id = ? LIMIT ?)", this.tenantId, limit + 1)!.n);
+    return { groups: rows.map(toGroupGauge), truncated: more > rows.length };
+  }
+
+  async countGroupActive(queue: string, concurrencyKey: string): Promise<number> {
+    const row = this.get(
+      "SELECT count(*) AS n FROM jobs WHERE tenant_id = ? AND queue = ? AND concurrency_key = ? AND concurrency_key IS NOT NULL AND state = 'active'",
+      this.tenantId,
+      queue,
+      concurrencyKey,
+    );
+    return Number(row!.n);
+  }
+
+  /** The claim index, in claim order, at most cap + 1 entries (see TenantStore.waitingAhead). */
+  async waitingAhead(job: Pick<Job, "id" | "queue">, now: number, cap: number): Promise<{ ahead: number; capped: boolean }> {
+    const ids = this.all(
+      `SELECT id FROM jobs WHERE tenant_id = ? AND queue = ? AND state = 'waiting' AND run_at <= ?
+        ORDER BY priority DESC, run_at ASC, id ASC LIMIT ?`,
+      this.tenantId,
+      job.queue,
+      now,
+      cap + 1,
+    ).map((r) => s(r.id));
+    return positionIn(ids, job.id, cap);
+  }
+
+  async deleteGroupLimit(queue: string, concurrencyKey: string, now: number, audit?: AuditInput): Promise<GroupLimitRemoval> {
+    return this.tx(() => {
+      const row = this.get("DELETE FROM group_limits WHERE tenant_id = ? AND queue = ? AND concurrency_key = ? RETURNING *", this.tenantId, queue, concurrencyKey);
+      if (!row) return { removed: undefined, events: [] };
+      const removed = toGroupLimit(row);
+      if (audit) this.writeAudit({ ...audit, details: groupLimitDetail(concurrencyKey, removed, undefined) });
+      return { removed, events: this.recordEvents({ kind: "group-limit-delete", removed, at: now }) };
+    });
+  }
+
   async insertSchedule(s: Unscoped<Schedule>, audit?: AuditInput): Promise<void> {
+    checkStorableScheduleKey(s.concurrencyKey);
     this.tx(() => {
       this.scheduleNameFree(s.name, () => this.insertScheduleRow(s));
       this.enforce(["maxSchedules"], s.createdAt);
@@ -3719,8 +3930,8 @@ class SqliteTenantStore implements TenantStore {
     checkOwnTenant(s, this.tenantId, `schedule ${s.id}`);
     this.run(
       `INSERT INTO schedules (id, name, queue, job_name, payload, cron, timezone, enabled, overlap,
-         next_run_at, last_run_at, last_job_id, created_at, updated_at, tenant_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         next_run_at, last_run_at, last_job_id, created_at, updated_at, tenant_id, concurrency_key)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       s.id,
       s.name,
       s.queue,
@@ -3736,10 +3947,12 @@ class SqliteTenantStore implements TenantStore {
       s.createdAt,
       s.updatedAt,
       this.tenantId,
+      s.concurrencyKey ?? null,
     );
   }
 
   async updateSchedule(id: string, patch: SchedulePatch, audit?: AuditInput): Promise<boolean> {
+    checkStorableScheduleKey(patch.concurrencyKey);
     const sets: string[] = [];
     const params: SQLInputValue[] = [];
     for (const [key, value] of Object.entries(patch) as [keyof SchedulePatch, unknown][]) {
@@ -4237,6 +4450,19 @@ class SqliteTenantStore implements TenantStore {
     return { items, nextCursor: rows.length > limit ? items[items.length - 1]!.id : null };
   }
 }
+
+/**
+ * In a claim, for the candidate job (aliased `c`): it is in no concurrency group, or its group has no limit,
+ * or fewer of the group's jobs are active than the limit. The group's active jobs are counted
+ * through idx_jobs_concurrency_active (active jobs with a key only), so the count reads at most as many
+ * entries as the group has running; a job without a key reads nothing more.
+ */
+const groupHasRoom = (c: string): string => `(${c}.concurrency_key IS NULL OR NOT EXISTS (
+  SELECT 1 FROM group_limits g
+   WHERE g.tenant_id = ${c}.tenant_id AND g.queue = ${c}.queue AND g.concurrency_key = ${c}.concurrency_key
+     AND g.max_active <= (SELECT count(*) FROM jobs a
+                           WHERE a.tenant_id = ${c}.tenant_id AND a.queue = ${c}.queue AND a.concurrency_key = ${c}.concurrency_key
+                             AND a.concurrency_key IS NOT NULL AND a.state = 'active')))`;
 
 /** Quotas every job insert is held to. */
 const JOB_QUOTAS: QuotaName[] = ["maxUnfinishedJobs", "maxEnqueuePerMinute"];

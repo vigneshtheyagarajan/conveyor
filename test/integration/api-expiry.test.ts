@@ -15,7 +15,7 @@ const iso = (ms: number) => new Date(ms).toISOString();
 
 /** The fields of a job in every API response, as before deadlines: a job without one has exactly these. */
 const JOB_FIELDS = [
-  "attempts", "createdAt", "finishedAt", "flowId", "flowKey", "id", "lastError", "leaseExpiresAt", "maxAttempts", "name", "payload", "priority",
+  "attempts", "concurrencyKey", "createdAt", "finishedAt", "flowId", "flowKey", "id", "lastError", "leaseExpiresAt", "maxAttempts", "name", "payload", "priority",
   "progress", "queue", "result", "runAt", "scheduleId", "startedAt", "state", "terminatedBy", "timeoutMs", "traceparent", "uniqueKey", "workerId",
 ]; // prettier-ignore
 

@@ -436,3 +436,78 @@ event log stay (version 28 doesn't deliver them), and so do the `job.deadline` a
 `test/integration/rollback.test.ts` runs this script together with the older ones, on SQLite, PGlite
 and (with `CONVEYOR_TEST_DATABASE_URL`) a PostgreSQL server, and checks that the schema then matches
 a fresh version 12 database exactly.
+
+## The concurrency group migrations (30, 31)
+
+This release adds two migrations after version 29, on both SQLite and PostgreSQL. What the feature
+does, and what it costs, is in [concurrency-groups.md](concurrency-groups.md).
+
+| Version | Name | What it does |
+| --- | --- | --- |
+| 30 | concurrency groups | adds `jobs.concurrency_key` (empty for existing rows: no job is in a group), the partial index `idx_jobs_concurrency_active` of active jobs that have a key, and the empty `group_limits` table (per tenant, queue and key; its tenant is required, never empty and never changed, like the tables of 11) |
+| 31 | schedule keys and held jobs | adds `schedules.concurrency_key` (empty for existing schedules: their jobs get no key) and the partial index `idx_jobs_concurrency_waiting` of waiting jobs that have a key (for the held-back view) |
+
+Both columns are nullable without a default, so neither backend rewrites `jobs` or `schedules`. Each
+migration builds one partial index, which reads `jobs` once (on PostgreSQL, blocking writes to it
+meanwhile): expect it to take a while on a large table.
+
+**What changes for an existing deployment.** Nothing, until a job is enqueued with a
+`concurrencyKey` or a limit is set: no existing job has a key and no group has a limit, so claims
+are as before. New, even without using it:
+
+- A job webhook body's `data`, and a job event's snapshot (`GET /v1/events`), get a
+  `concurrencyKey` field for a job that has a key. A job without one, which is every job until you
+  use keys, gets exactly the body it had before.
+- `/metrics` has `conveyor_group_jobs`, `conveyor_group_limit` and
+  `conveyor_group_metrics_truncated` once a group has a limit (none before), at most 50 groups per
+  tenant (`CONVEYOR_METRICS_MAX_GROUPS`, `0` for none). New route `GET /v1/jobs/:id/explain` and CLI
+  command `conveyor explain <id>`. None of these needs a migration.
+- Webhooks can subscribe to `group.limit_set` and `group.limit_removed`; a limit's change is
+  written to the audit log as `group_limit.set` or `group_limit.delete`, with `details` (the key and
+  the limit before and after).
+- On PostgreSQL a queue with at least one group limit is claimed under its exclusive queue lock, as
+  a queue with a concurrency limit is. Queues without group limits claim as before.
+
+An export made before the upgrade (schema 29 or earlier) can't be imported by this release: migrate,
+then export again.
+
+### A group's `maxActive` is now `limit`
+
+If you used concurrency groups from a pre-release build, the group's limit was called `maxActive`.
+It is `limit` everywhere now. No migration: the stored limits are unchanged (the column keeps its
+first name, `max_active`), and so are stored events.
+
+| Where | Before | Now | Old name still works? |
+| --- | --- | --- | --- |
+| `PUT /v1/queues/:name/group-limit` body | `{"maxActive": n}` | `{"limit": n}` | Yes, until the next minor release. The response then has the header `conveyor-deprecation`. Both names with the same value are accepted; different values are a 400 |
+| group limit responses (`GET`/`PUT` of a limit, `GET /v1/group-limits`), `GET /v1/queues/:name/held` groups | `maxActive` | `limit` | No: read `limit` |
+| `group.limit_set` / `group.limit_removed` data (webhooks, `GET /v1/events`) | `maxActive`, `previousMaxActive` | `limit`, `previousLimit` | No: read the new names. Events already in the log are read in the new shape too |
+| `/metrics` | `conveyor_group_max_active{queue,key}` | `conveyor_group_limit{queue,key}` | Yes: both are emitted, with the same values, for this release; `conveyor_group_max_active` is removed in the next one. Move dashboards and alerts now |
+| `GET /v1/jobs/:id/explain` `group_full` details | `maxActive` | `limit` | No |
+| CLI | `group-limit-set <q> <key> <max>`; `MAXACTIVE` column; `--json` `maxActive` | `<limit>`; `LIMIT` column; `limit` | The command line is unchanged (the limit is positional); scripts that parse the table header or the JSON must read the new name |
+| TypeScript | `GroupLimit.maxActive`, `HeldGroup.maxActive`, `GroupGauge.maxActive` | `.limit` | No (the argument of `setGroupLimit` is positional and unchanged) |
+
+Checksums of migrations 30 and 31 as this release has them (`conveyor migrate --status` shows the
+ones a database recorded; a different one means a development build of the migration was applied,
+and the database must be recreated or rolled back below):
+
+| Backend | Migration 30 checksum | Migration 31 checksum |
+| --- | --- | --- |
+| SQLite | `255a12baa678b349257eaaae2225ec720aa0380bf2a7bc4bd2b75abb80f6deb4` | `691232aeafb77c697be0e876f41b4ec650269da6e06f6be2cf58745246c9ca4e` |
+| PostgreSQL | `897aed7ce7652472fa2438284b1dde44ed5948b6c6f235128e4caee6b49911fd` | `eecce4f5b217cde45ef96e71df8e6df6b5f78496a63208c34dff024e48a3eea6` |
+
+**Rolling back to schema version 29.** The release before this one refuses a database at version 31
+("newer than this version of Conveyor supports"). Restoring a backup from before the upgrade is the
+simplest way back. Otherwise stop every Conveyor process and run the script of your backend, in one
+transaction (all of it, or nothing):
+
+- SQLite: `sqlite3 conveyor.db < scripts/rollback/31-to-29.sqlite.sql`
+- PostgreSQL: `sed 's/{{schema}}/conveyor/g' scripts/rollback/31-to-29.postgres.sql | psql "$CONVEYOR_DATABASE_URL"`
+  (with your schema's name; quoted, `"My-Schema"`, if it needs quotes).
+
+It drops what migrations 30 and 31 added. Lost: every group's limit, and every job's and schedule's
+concurrency key. The `group.limit_set` and `group.limit_removed` events already in the event log
+stay (version 29 doesn't deliver them), and so do the `group_limit.*` audit entries.
+`test/integration/rollback.test.ts` runs this script together with the older ones, on SQLite, PGlite
+and (with `CONVEYOR_TEST_DATABASE_URL`) a PostgreSQL server, and checks that the schema then matches
+a fresh version 12 database exactly.

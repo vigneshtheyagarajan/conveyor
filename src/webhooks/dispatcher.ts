@@ -56,8 +56,11 @@ const FLOW_EVENTS = ["flow.completed", "flow.failed"] as const satisfies readonl
 
 const BATCH_EVENTS = ["batch.completed", "batch.failed", "batch.cancelled", "batch.retried"] as const satisfies readonly EventName[];
 
+/** A concurrency group's limit set (or changed), or removed. */
+const GROUP_EVENTS = ["group.limit_set", "group.limit_removed"] as const satisfies readonly EventName[];
+
 /** The events a webhook can subscribe to (or "*" for all of them). */
-export const WEBHOOK_EVENTS: readonly EventName[] = [...JOB_EVENTS, ...FLOW_EVENTS, ...BATCH_EVENTS, ...WORKER_EVENTS];
+export const WEBHOOK_EVENTS: readonly EventName[] = [...JOB_EVENTS, ...FLOW_EVENTS, ...BATCH_EVENTS, ...WORKER_EVENTS, ...GROUP_EVENTS];
 
 /** The header with the event's stable id: the same for every delivery (and redelivery) of an event. */
 export const EVENT_ID_HEADER = "conveyor-event-id";
@@ -556,6 +559,12 @@ export function deliveryBody(e: StoredEvent, flows: Map<string, Job[]>): string 
       },
     });
   }
+  if ((GROUP_EVENTS as readonly string[]).includes(e.type)) {
+    // The group and its limit now and before (null: none), as the log has them (eventRow; an event
+    // written before the rename comes in today's shape too: currentEventData in toStoredEvent).
+    const g = e.data as { queue: string; concurrencyKey: string; limit: number | null; previousLimit: number | null };
+    return JSON.stringify({ ...base, data: { queue: g.queue, concurrencyKey: g.concurrencyKey, limit: g.limit, previousLimit: g.previousLimit } });
+  }
   if (e.type === "batch.retried") {
     const r = e.data as unknown as BatchRetried;
     return JSON.stringify({ ...base, data: { id: r.batchId, name: r.name, retried: r.retried, retriedAt: iso(r.at) } });
@@ -597,6 +606,9 @@ export function deliveryBody(e: StoredEvent, flows: Map<string, Job[]>): string 
       ...(job.expiresAt !== undefined && job.expiresAt !== null ? { expiresAt: iso(job.expiresAt) } : {}),
       ...(job.expireAfterMs !== undefined && job.expireAfterMs !== null ? { expireAfterMs: job.expireAfterMs } : {}),
       ...(e.type === "job.expired" ? { reason: "deadline_passed" } : {}),
+      // Only for a job in a concurrency group: a job without one gets the body it always had. (The
+      // snapshot has the key only when set; an event stored with an explicit null gets none either.)
+      ...(job.concurrencyKey ? { concurrencyKey: job.concurrencyKey } : {}),
     },
   });
 }

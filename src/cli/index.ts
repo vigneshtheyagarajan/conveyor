@@ -46,13 +46,16 @@ Jobs
           [--group name]                takes turns with the queue's other groups
           [--batch id]                  add the job to an open batch
           [--label l ...]               labels a worker must have to run it (repeat for several)
+          [--concurrency-key key]       a concurrency group of the queue (see group-limit-set)
           [--expire-after duration | --expires-at time]
                                         start deadline: from when the job becomes runnable (0:
                                         none, even if the queue has a default), or an ISO time
-  jobs [--queue q] [--state s] [--limit n]
+  jobs [--queue q] [--state s] [--concurrency-key key] [--limit n]
                                         s: blocked, delayed, waiting, active, completed, dead,
                                         cancelled or expired
   job <id>                              show a job and its history
+  explain <id>                          why a job hasn't started (or what it is doing): what
+                                        holds it back, in the order a claim checks it
   cancel <id>
   retry <id> [--expire-after duration | --expires-at time]
                                         requeue a dead, cancelled or expired job; a new deadline
@@ -142,10 +145,21 @@ Retention, archive, replay and purge (docs/retention.md)
   (purges: without --confirm, only shows how many would go; --confirm must be that number, and
    they go in one transaction, at most --limit of them. times t: an ISO time, or a duration ago,
    e.g. 2h. conveyor <command> --help shows one command's help)
+Concurrency groups (a queue's jobs with the same --concurrency-key; see docs/concurrency-groups.md)
+  group-limit-set <queue> <key> <limit> at most <limit> of the group's jobs run at once (1 or more)
+  group-limit <queue> <key>             show a group's limit
+  group-limits [--queue q] [--limit n] [--cursor c]
+                                        list limits (every queue's, or one's), in key order
+  group-limit-rm <queue> <key>          remove a group's limit (the group is unlimited then)
+  held <queue> [--limit n] [--count-cap n]
+                                        the queue's full groups and how many waiting jobs each
+                                        holds back (at most --limit groups, default 50; counted up
+                                        to --count-cap, default 10000)
 
 Schedules
   schedules
   schedule-add <name> --queue q --job name --cron "expr" [--tz zone] [--payload json] [--skip-overlap]
+               [--concurrency-key key]
   schedule-rm <id>
 
 Tenants (every job, queue, schedule, webhook and token belongs to one; existing data is "default")
@@ -443,6 +457,8 @@ async function run(argv: string[], options: MainOptions = {}): Promise<number> {
       label: { type: "string", multiple: true },
       timeout: { type: "string" },
       "worker-version": { type: "string" },
+      "concurrency-key": { type: "string" },
+      "count-cap": { type: "string" },
     },
   });
 
@@ -568,6 +584,7 @@ async function run(argv: string[], options: MainOptions = {}): Promise<number> {
           ...(values.group !== undefined ? { group: values.group } : {}),
           ...(values.batch !== undefined ? { batchId: values.batch } : {}),
           ...(values.label !== undefined ? { requiredLabels: values.label } : {}),
+          ...(values["concurrency-key"] !== undefined ? { concurrencyKey: values["concurrency-key"] } : {}),
           ...deadlineOptions(values),
         }));
         print(json ? job : `enqueued ${job.id} (${job.state}${job.group !== undefined ? `, group ${job.group}` : ""})${job.batchId ? ` in batch ${job.batchId}` : ""}`, json);
@@ -676,6 +693,7 @@ async function run(argv: string[], options: MainOptions = {}): Promise<number> {
         const page = await conveyor.listJobs({
           queue: values.queue,
           state: values.state as JobState | undefined,
+          concurrencyKey: values["concurrency-key"],
           limit: num("limit", { min: 1 }) ?? 20,
         });
         print(json ? page : table(page.items as never, ["id", "queue", "name", "state", "attempts", "runAt", "lastError"]), json);
@@ -691,6 +709,17 @@ async function run(argv: string[], options: MainOptions = {}): Promise<number> {
           print(cliJson(job), false);
           print(table(events as never, ["at", "type", "data"]), false);
         }
+        return 0;
+      }
+
+      case "explain": {
+        const e = await conveyor.explainJob(need(args[0], "job id"));
+        const lines = [
+          `job ${e.jobId}: ${e.state} in queue ${e.queue}${e.concurrencyKey === null ? "" : `, concurrency key ${JSON.stringify(e.concurrencyKey)}`}${e.state === "waiting" ? (e.claimable ? " (claimable)" : " (held back)") : ""}`,
+          // Blocking reasons first (*), then notes (-).
+          ...e.reasons.map((r) => `${r.blocking ? "*" : "-"} ${r.message}`),
+        ];
+        print(json ? e : lines.join("\n"), json);
         return 0;
       }
 
@@ -959,6 +988,45 @@ async function run(argv: string[], options: MainOptions = {}): Promise<number> {
         return 0;
       }
 
+      case "group-limit-set": {
+        const [queue, key, given] = args;
+        const limit = int(need(given, "limit"), "limit", { min: 1 })!;
+        const set = await conveyor.setGroupLimit(need(queue, "queue"), need(key, "concurrency key"), limit, CLI_ACTOR);
+        print(json ? set : `${set.queue} ${JSON.stringify(set.concurrencyKey)}: limit ${set.limit} (at most ${set.limit} at once)`, json);
+        return 0;
+      }
+
+      case "group-limit": {
+        const [queue, key] = args;
+        const limit = await conveyor.getGroupLimit(need(queue, "queue"), need(key, "concurrency key"));
+        if (!limit) throw new NotFoundError(`queue ${queue} has no limit for concurrency key ${JSON.stringify(key)}`);
+        print(json ? limit : table([limit] as never, ["queue", "concurrencyKey", "limit", "createdAt", "updatedAt"]), json);
+        return 0;
+      }
+
+      case "group-limits": {
+        const page = await conveyor.listGroupLimits({ queue: values.queue, cursor: values.cursor, limit: num("limit", { min: 1 }) ?? 50 });
+        const more = page.nextCursor === null ? "" : `\n(more: --cursor '${page.nextCursor}')`;
+        print(json ? page : table(page.items as never, ["queue", "concurrencyKey", "limit", "updatedAt"]) + more, json);
+        return 0;
+      }
+
+      case "group-limit-rm": {
+        const [queue, key] = args;
+        const removed = await conveyor.deleteGroupLimit(need(queue, "queue"), need(key, "concurrency key"), CLI_ACTOR);
+        if (!removed) throw new NotFoundError(`queue ${queue} has no limit for concurrency key ${JSON.stringify(key)}`);
+        print(json ? removed : "removed", json);
+        return 0;
+      }
+
+      case "held": {
+        const held = await conveyor.heldBack(need(args[0], "queue"), { limit: num("limit", { min: 1 }), countCap: num("count-cap", { min: 1 }) });
+        const rows = held.groups.map((g) => ({ ...g, waiting: g.waitingCapped ? `${g.waiting}+` : g.waiting }));
+        const note = held.truncated ? "\n(more full groups than shown: raise --limit)" : "";
+        print(json ? held : held.groups.length === 0 ? "no full groups" : table(rows as never, ["concurrencyKey", "limit", "active", "waiting"]) + note, json);
+        return 0;
+      }
+
       case "schedules": {
         const list = await new Scheduler(conveyor).list();
         print(json ? list : table(list as never, ["id", "name", "cron", "timezone", "queue", "jobName", "enabled", "nextRunAt"]), json);
@@ -974,6 +1042,7 @@ async function run(argv: string[], options: MainOptions = {}): Promise<number> {
           timezone: values.tz,
           payload: values.payload ? JSON.parse(values.payload) : null,
           overlap: values["skip-overlap"] ? "skip" : "allow",
+          ...(values["concurrency-key"] !== undefined ? { concurrencyKey: values["concurrency-key"] } : {}),
         }, CLI_ACTOR);
         print(json ? s : `created ${s.id}; next run ${new Date(s.nextRunAt).toISOString()}`, json);
         return 0;
@@ -1050,6 +1119,9 @@ async function run(argv: string[], options: MainOptions = {}): Promise<number> {
         const action = values.action as AuditAction | undefined;
         if (action !== undefined && !AUDIT_ACTIONS.includes(action)) throw new UsageError(`--action must be one of ${AUDIT_ACTIONS.join(", ")}; got "${action}"`);
         const page = await store.listAudit({ tenantId: tenant, action, limit: num("limit", { min: 1 }) ?? 50 });
+        // details: what an entry recorded (a group limit's key, its limit before -> after).
+        const detailText = (d: unknown): string | undefined =>
+          d == null ? undefined : typeof d === "object" && "concurrencyKey" in d ? `${JSON.stringify((d as { concurrencyKey: string }).concurrencyKey)}: limit ${(d as unknown as { before: number | null }).before ?? "none"} -> ${(d as unknown as { after: number | null }).after ?? "none"}` : JSON.stringify(d);
         const rows = page.items.map((e) => ({
           id: e.id,
           at: new Date(e.at).toISOString(),
@@ -1060,14 +1132,18 @@ async function run(argv: string[], options: MainOptions = {}): Promise<number> {
           requestId: e.requestId,
           // queue.update entries: which settings changed, old and new (null: unset).
           ...(e.changes ? { changes: e.changes } : {}),
+          // group_limit entries and the like: what was changed (a group limit: its key, limit before and after).
+          ...(e.details != null ? { details: e.details } : {}),
         }));
         // The text table shows the changes column only when a row has some, as `field from->to`.
         const showChanges = rows.some((r) => r.changes);
+        const showDetails = rows.some((r) => r.details);
         const textRows = rows.map((r) => ({
           ...r,
           changes: r.changes ? Object.entries(r.changes).map(([k, c]) => `${k} ${c.from ?? "unset"}->${c.to ?? "unset"}`).join(", ") : undefined,
+          details: detailText(r.details),
         }));
-        const columns = ["id", "at", "actor", "tokenId", "action", "target", "requestId", ...(showChanges ? ["changes"] : [])];
+        const columns = ["id", "at", "actor", "tokenId", "action", "target", "requestId", ...(showChanges ? ["changes"] : []), ...(showDetails ? ["details"] : [])];
         print(json ? rows : table(textRows, columns), json);
         return 0;
       }

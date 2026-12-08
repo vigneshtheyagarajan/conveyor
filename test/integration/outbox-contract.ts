@@ -12,7 +12,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ConflictError, NotFoundError, ValidationError } from "../../src/core/errors.js";
 import type { RecordedEvent } from "../../src/core/events.js";
-import type { Job, Schedule } from "../../src/core/types.js";
+import type { AuditAction, AuditInput, Job, Schedule } from "../../src/core/types.js";
 import { PostgresStore } from "../../src/storage/postgres/postgres-store.js";
 import { EventOutsideTransactionError, eventRow } from "../../src/storage/shared.js";
 import { SqliteStore } from "../../src/storage/sqlite-store.js";
@@ -35,6 +35,9 @@ export async function rawRows(store: Store, sql: (t: (table: string) => string) 
   throw new Error("unknown store");
 }
 
+/** An audit entry for a group limit change, as Conveyor writes it. */
+const groupAudit = (action: AuditAction): AuditInput => ({ actor: { kind: "cli", tokenId: null, requestId: null }, action, targetId: "q", at: T + 1 });
+
 /** Everything a change can touch, to compare before and after. */
 async function dump(store: Store): Promise<unknown> {
   const tables: [string, string][] = [
@@ -47,6 +50,8 @@ async function dump(store: Store): Promise<unknown> {
     ["batches", "id"],
     ["events", "id"],
     ["event_sequence", "id"],
+    ["group_limits", "tenant_id, queue, concurrency_key"],
+    ["audit_log", "id"],
   ];
   const out: Record<string, unknown> = {};
   for (const [table, key] of tables) out[table] = await rawRows(store, (t) => `SELECT * FROM ${t(table)} ORDER BY ${key}`);
@@ -651,6 +656,22 @@ export function describeOutboxContract(spec: StoreSpec): void {
             const s = makeSchedule({ nextRunAt: T });
             await store.forTenant(DEFAULT_TENANT).insertSchedule(s);
             return () => store.forTenant(DEFAULT_TENANT).fireSchedule({ scheduleId: s.id, slot: T, cron: s.cron, timezone: s.timezone, nextRunAt: T + 60_000, now: T, job: makeJob({ scheduleId: s.id }) });
+          },
+        },
+        {
+          name: "setGroupLimit",
+          fails: "group.limit_set",
+          setup: async () => {
+            await store.forTenant(DEFAULT_TENANT).setGroupLimit("q", "k", 1, T);
+            return () => store.forTenant(DEFAULT_TENANT).setGroupLimit("q", "k", 3, T + 1, groupAudit("group_limit.set"));
+          },
+        },
+        {
+          name: "deleteGroupLimit",
+          fails: "group.limit_removed",
+          setup: async () => {
+            await store.forTenant(DEFAULT_TENANT).setGroupLimit("q", "k", 1, T);
+            return () => store.forTenant(DEFAULT_TENANT).deleteGroupLimit("q", "k", T + 1, groupAudit("group_limit.delete"));
           },
         },
         {

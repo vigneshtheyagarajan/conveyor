@@ -4,9 +4,9 @@ import type { DependencyInput, EnqueueRequest, JobState } from "../../core/types
 import { JOB_STATES } from "../../core/types.js";
 import { parseBackoff } from "../../util/backoff.js";
 import type { Json } from "../../util/json.js";
-import { asObject, int, str, strArray } from "../../util/validate.js";
+import { asObject, checkConcurrencyKey, int, str, strArray } from "../../util/validate.js";
 import { actorOf, tenantOf, type RequestContext, type Router } from "../router.js";
-import { jobView, linkedJobView } from "../serialize.js";
+import { explanationView, jobView, linkedJobView } from "../serialize.js";
 
 /**
  * A deadline in a request body: `expireAfterMs` (an integer, 0: none) or `expiresAt` (an ISO-8601
@@ -50,6 +50,8 @@ export function parseEnqueue(raw: unknown): EnqueueRequest {
     ...deadlineOf(o),
     uniqueKey: str(o, "uniqueKey", { max: 256 }),
     group: str(o, "group", { max: MAX_GROUP_LENGTH }),
+    // A string (checked by Conveyor, as for every job: 1-256 characters, no NUL), or null for none.
+    concurrencyKey: o.concurrencyKey === undefined ? undefined : (o.concurrencyKey as string | null),
     backoff,
     // Checked by Conveyor: ids or {jobId, onFailure}.
     dependsOn: (o.dependsOn ?? undefined) as DependencyInput[] | undefined,
@@ -114,6 +116,7 @@ export function registerJobRoutes(router: Router): void {
         state: state as JobState | undefined,
         name: query.get("name") ?? undefined,
         scheduleId: query.get("scheduleId") ?? undefined,
+        concurrencyKey: query.has("concurrencyKey") ? checkConcurrencyKey(query.get("concurrencyKey")) : undefined,
       };
       // The cursor is bound to the tenant, this list and these filters (see cursor.ts).
       const list = { list: "jobs", ...filter };
@@ -124,6 +127,10 @@ export function registerJobRoutes(router: Router): void {
   );
 
   router.get("/v1/jobs/:id", async (ctx) => ({ body: jobView(await tenantOf(ctx).conveyor.getJob(ctx.params.id!)) }), "jobs:read");
+
+  // Why the job hasn't started (or what it is doing): reasons in the order a claim checks them,
+  // then notes (see core/explain.ts).
+  router.get("/v1/jobs/:id/explain", async (ctx) => ({ body: explanationView(await tenantOf(ctx).conveyor.explainJob(ctx.params.id!)) }), "jobs:read");
 
   router.get(
     "/v1/jobs/:id/events",

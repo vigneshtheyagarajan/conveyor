@@ -47,7 +47,7 @@ The other settings (`CONVEYOR_LEASE_MS` and so on, in the README) mean the same 
 ## Migrations
 
 Both backends record every applied migration, with the SHA-256 of its SQL, in the schema's
-`schema_migrations` table, and share one schema version (12 today).
+`schema_migrations` table, and share one schema version (15 today).
 
 ```bash
 conveyor migrate              # apply what is pending

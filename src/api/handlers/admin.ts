@@ -21,6 +21,9 @@ export function registerScheduleRoutes(router: Router): void {
       enabled: bool(o, "enabled"),
       overlap: overlap as "allow" | "skip" | undefined,
       payload: o.payload as Json | undefined,
+      // The key of the jobs it enqueues: a string (checked by the scheduler, as a job's), or null
+      // for none (on a PATCH: remove it).
+      concurrencyKey: o.concurrencyKey === undefined ? undefined : (o.concurrencyKey as string | null),
     };
   };
 

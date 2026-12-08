@@ -54,6 +54,10 @@ async function multiTenantSource(file: string) {
   await new Scheduler(a).create({ name: "nightly", queue: "emails", jobName: "digest", cron: "0 3 * * *" }, byAcme);
   await new WebhookDispatcher(a).create({ url: "https://93.184.216.34/hook", events: ["*"] }, a, byAcme);
   await b.enqueue({ queue: "emails", name: "send" }); // the same queue name, another tenant
+  // Concurrency groups: the same group limited differently in two tenants, and a job in it.
+  await a.store.setGroupLimit("emails", "customer:1", 3, T);
+  await b.store.setGroupLimit("emails", "customer:1", 1, T);
+  await b.enqueue({ queue: "emails", name: "send", concurrencyKey: "customer:1" });
   await new Scheduler(b).create({ name: "nightly", queue: "emails", jobName: "digest", cron: "0 4 * * *" });
   await base.enqueue({ queue: "q", name: "x" });
   await store.setTenantStatus(BRAVO, "suspended", T + 5, entry(SYSTEM, "tenant.suspend", "bravo", T + 5));
@@ -72,6 +76,8 @@ async function tenantState(store: Store) {
       schedules: await rows("schedules"),
       webhooks: await rows("webhooks"),
       tokens: await rows("api_tokens"),
+      concurrencyKeys: (await raw(store, `SELECT id, concurrency_key FROM {jobs} WHERE tenant_id = '${id}' ORDER BY id`)).map((r) => [String(r.id), r.concurrency_key]),
+      groupLimits: (await store.listGroupLimits(id, { queue: "emails" })).items,
       audit: (await store.listAudit({ tenantId: id, limit: 500 })).items,
     };
   };
@@ -182,6 +188,10 @@ describe.each(targets)("export from SQLite with tenants, import into PostgreSQL 
     expect((await target.getTenant(BRAVO))!.status).toBe("suspended");
     // Every quota, the batch and worker quotas too.
     expect((await target.getTenant(ACME))!.quotas).toEqual({ maxUnfinishedJobs: 3, maxSchedules: null, maxWebhooks: 5, maxTokens: null, maxEnqueuePerMinute: 50, maxOpenBatches: 7, maxJobsPerBatch: 9, maxWorkers: 4, maxLabelsPerJob: 6 });
+    // Each tenant's own limit of the same group, and the job's key, in its tenant.
+    expect((await target.listGroupLimits(ACME, { queue: "emails" })).items).toMatchObject([{ tenantId: "acme", concurrencyKey: "customer:1", limit: 3 }]);
+    expect((await target.listGroupLimits(BRAVO, { queue: "emails" })).items).toMatchObject([{ tenantId: "bravo", concurrencyKey: "customer:1", limit: 1 }]);
+    expect((await raw(target, "SELECT tenant_id, concurrency_key FROM {jobs} WHERE concurrency_key IS NOT NULL")).map((r) => [r.tenant_id, r.concurrency_key])).toEqual([["bravo", "customer:1"]]);
   });
 
   it("goes on after the import: new ids after the highest, the same tokens authenticate, the same quotas hold", async () => {

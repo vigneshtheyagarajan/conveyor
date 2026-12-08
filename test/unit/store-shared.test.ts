@@ -124,8 +124,9 @@ describe("NUL", () => {
     expect(errorText("plain é \u0001")).toBe("plain é \u0001");
   });
 
-  it("checkStorable refuses only a NUL in the unique key", () => {
+  it("checkStorable refuses only a NUL in the unique key or the concurrency key", () => {
     expect(() => checkStorable(makeJob({ uniqueKey: "k\0" }))).toThrow(ValidationError);
+    expect(() => checkStorable(makeJob({ concurrencyKey: "k\0" }))).toThrow(/concurrencyKey must not contain NUL characters$/);
     expect(() => checkStorable(makeJob({ uniqueKey: "k", payload: "\0" }))).not.toThrow();
     expect(() => checkStorable(makeJob())).not.toThrow();
   });
@@ -155,6 +156,14 @@ describe("row mappers", () => {
     };
     expect(toJob(row)).toEqual(job);
     expect(toJob({ ...row, payload: "{oops", result: "nope", backoff: "[" })).toMatchObject({ payload: null, result: null, backoff: null });
+  });
+
+  it("refuses a job row without the concurrency_key column rather than reading it as no key", () => {
+    const job = makeJob({ concurrencyKey: "k" });
+    const row = Object.fromEntries(Object.entries(job).map(([k, v]) => [k.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`), v]));
+    expect(toJob({ ...row, payload: "null", concurrency_key: null }).concurrencyKey).toBeNull();
+    const { concurrency_key: _key, ...without } = row;
+    expect(() => toJob({ ...without, payload: "null" })).toThrow("job row has no concurrency_key column");
   });
 
   it("maps schedules and tokens with their JSON and nullable columns", () => {

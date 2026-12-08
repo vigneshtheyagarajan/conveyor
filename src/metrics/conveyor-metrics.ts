@@ -8,6 +8,15 @@ import { renderSamples, type MetricSample } from "./fold.js";
 import { MetricsFolder } from "./folder.js";
 import { flushClaimStats } from "./claim-stats.js";
 
+/** How far the group metrics count a group's waiting jobs (a value at this cap means at least that many). */
+export const GROUP_WAITING_CAP = 1000;
+
+/**
+ * The group limit's metric under its first name, kept for one release next to conveyor_group_limit
+ * (the same values): dashboards and alerts have that long to move. Remove it in the next release.
+ */
+export const DEPRECATED_GROUP_LIMIT_METRIC = "conveyor_group_max_active";
+
 /**
 /**
  * The metrics of /metrics for one tenant (the Conveyor's): the counters and histograms folded from
@@ -48,6 +57,13 @@ export function conveyorMetrics(
     "conveyor_unroutable_jobs",
     `Waiting jobs whose required labels no active worker has, among the ${UNROUTABLE_SCAN} newest waiting jobs that require labels (so at most ${UNROUTABLE_SCAN})`,
   );
+  const groupJobs = reg.gauge(
+    "conveyor_group_jobs",
+    `Jobs of a concurrency group with a limit, by queue, key and state (active, or waiting: counted up to ${GROUP_WAITING_CAP}); at most CONVEYOR_METRICS_MAX_GROUPS groups, full ones first`,
+  );
+  const groupLimit = reg.gauge("conveyor_group_limit", "A concurrency group's limit, by queue and key; the same groups as conveyor_group_jobs");
+  const deprecatedGroupLimit = reg.gauge(DEPRECATED_GROUP_LIMIT_METRIC, "Deprecated: use conveyor_group_limit (the same values); removed in the next release");
+  const groupsTruncated = reg.gauge("conveyor_group_metrics_truncated", "1 if the tenant has more group limits than CONVEYOR_METRICS_MAX_GROUPS (some groups have no series), else 0");
 
   let folded: MetricSample[] = [];
   reg.collect(async () => {
@@ -94,6 +110,28 @@ export function conveyorMetrics(
       backlog.set({ consumer: c.name }, c.backlog);
       backlogAge.set({ consumer: c.name }, c.oldestUnprocessedAt === null ? 0 : Math.max(0, now - c.oldestUnprocessedAt) / 1000);
     }
+  });
+
+  // Concurrency groups with a limit, read at scrape time through the groups' indexes only (the
+  // running jobs with a key, at most about 2 × the cap of limits, and the chosen groups' waiting jobs
+  // up to GROUP_WAITING_CAP each): never every waiting job of a queue. At most metricsMaxGroups
+  // groups, so at most 4 series per group (3 once the deprecated name is gone) and one more.
+  reg.collect(async () => {
+    groupJobs.reset();
+    groupLimit.reset();
+    deprecatedGroupLimit.reset();
+    groupsTruncated.reset();
+    const max = conveyor.config.metricsMaxGroups;
+    if (max === 0) return;
+    const { groups, truncated } = await conveyor.store.groupGauges({ limit: max, countCap: GROUP_WAITING_CAP });
+    for (const g of groups) {
+      const labels = { queue: g.queue, key: g.concurrencyKey };
+      groupJobs.set({ ...labels, state: "active" }, g.active);
+      groupJobs.set({ ...labels, state: "waiting" }, g.waiting);
+      groupLimit.set(labels, g.limit);
+      deprecatedGroupLimit.set(labels, g.limit);
+    }
+    groupsTruncated.set({}, truncated ? 1 : 0);
   });
 
   reg.collect(async () => {

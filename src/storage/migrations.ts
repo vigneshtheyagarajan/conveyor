@@ -796,6 +796,45 @@ export const MIGRATIONS: string[] = [
   CREATE INDEX idx_jobs_retention ON jobs (tenant_id, queue, state, finished_at, id) WHERE state IN ('completed', 'cancelled', 'dead', 'expired');
   ALTER TABLE batches ADD COLUMN jobs_expired INTEGER NOT NULL DEFAULT 0 CHECK (jobs_expired >= 0);
   `,
+  // 30 - concurrency groups (docs/concurrency-groups.md)
+  //
+  // jobs.concurrency_key puts a job in a group of its queue; NULL (every existing job) is no group.
+  // A job counts against its group while it is active: that is read from the jobs themselves,
+  // never kept in a counter, so nothing can drift. idx_jobs_concurrency_active holds only active jobs
+  // that have a key, so jobs without one add nothing to it.
+  // group_limits holds a group's limit, per tenant, queue and key; a group without a row has none.
+  // It is a new table, so tenant_id is NOT NULL without a default; an empty one is refused by a
+  // trigger, and so is a change of a row's tenant (as for the tables of migration 11). tenant_id is
+  // the last column, as everywhere.
+  `
+  ALTER TABLE jobs ADD COLUMN concurrency_key TEXT;
+  CREATE INDEX idx_jobs_concurrency_active ON jobs (tenant_id, queue, concurrency_key)
+    WHERE state = 'active' AND concurrency_key IS NOT NULL;
+  CREATE TABLE group_limits (
+    queue TEXT NOT NULL,
+    concurrency_key TEXT NOT NULL CHECK (concurrency_key <> ''),
+    max_active INTEGER NOT NULL CHECK (max_active >= 1),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    tenant_id TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, queue, concurrency_key)
+  );
+  CREATE TRIGGER group_limits_tenant_required BEFORE INSERT ON group_limits WHEN NEW.tenant_id = ''
+    BEGIN SELECT RAISE(ABORT, 'group_limits.tenant_id is required'); END;
+  CREATE TRIGGER group_limits_tenant_immutable BEFORE UPDATE OF tenant_id ON group_limits WHEN NEW.tenant_id IS NOT OLD.tenant_id
+    BEGIN SELECT RAISE(ABORT, 'group_limits.tenant_id can not change'); END;
+  `,
+  // 31 - schedule keys and held jobs
+  //
+  // schedules.concurrency_key: the concurrency key a schedule gives the jobs it enqueues (NULL, as
+  // for every existing schedule: none). idx_jobs_concurrency_waiting holds only waiting jobs that have a
+  // key, so a group's waiting jobs (what a full group holds back) are counted without reading any
+  // other waiting job; jobs without a key add nothing to it.
+  `
+  ALTER TABLE schedules ADD COLUMN concurrency_key TEXT;
+  CREATE INDEX idx_jobs_concurrency_waiting ON jobs (tenant_id, queue, concurrency_key)
+    WHERE state = 'waiting' AND concurrency_key IS NOT NULL;
+  `,
 ];
 
 
@@ -829,6 +868,8 @@ const NAMES = [
   "worker retention indexes",
   "worker list index",
   "job deadlines",
+  "concurrency groups",
+  "schedule keys and held jobs",
 ];
 
 /** MIGRATIONS as the runner takes them, read at call time (tests append to MIGRATIONS). */

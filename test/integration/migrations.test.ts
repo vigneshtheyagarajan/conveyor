@@ -82,6 +82,7 @@ const EXPECTED_OLD_JOB: Job = {
   result: null,
   lastError: "first try failed",
   uniqueKey: null,
+  concurrencyKey: null,
   scheduleId: null,
   flowId: null,
   flowKey: null,
@@ -196,6 +197,10 @@ function seed(db: DatabaseSync, version: number) {
     });
     db.prepare("UPDATE webhooks SET previous_secret = 'whsec_old', previous_secret_expires_at = ? WHERE id = 'hook-1'").run(T + 1000);
   }
+  if (version >= 30) {
+    insertRow(db, "jobs", { ...OLD_JOB, id: "job-grouped", state: "waiting", concurrency_key: "customer:1" });
+    insertRawRow(db, "group_limits", { queue: "emails", concurrency_key: "customer:1", max_active: 2, created_at: T - 7000, updated_at: T - 6000, tenant_id: "default" });
+  }
 }
 
 /** Check that everything seed(version) wrote reads back correctly through the Store. */
@@ -237,6 +242,8 @@ async function expectSeededData(store: SqliteStore, version: number) {
       timezone: "Europe/London",
       enabled: true,
       overlap: "skip",
+      // Migration 15: no schedule made before it gives its jobs a key.
+      concurrencyKey: null,
       nextRunAt: T + 3_600_000,
       lastRunAt: T - 82_800_000,
       lastJobId: "job-old",
@@ -302,6 +309,17 @@ async function expectSeededData(store: SqliteStore, version: number) {
     expect(await store.forTenant(DEFAULT_TENANT).getJob("job-child")).toMatchObject({ state: "blocked", flowId: "flow-1", flowKey: "child", terminatedBy: null });
     expect(await store.forTenant(DEFAULT_TENANT).listDependencies("job-child")).toEqual([{ jobId: "job-old", onFailure: "continue" }]);
   }
+  if (version >= 30) {
+    expect(await store.forTenant(DEFAULT_TENANT).getJob("job-grouped")).toMatchObject({ state: "waiting", concurrencyKey: "customer:1" });
+    expect(await store.forTenant(DEFAULT_TENANT).getGroupLimit("emails", "customer:1")).toEqual({
+      tenantId: DEFAULT_TENANT,
+      queue: "emails",
+      concurrencyKey: "customer:1",
+      limit: 2,
+      createdAt: T - 7000,
+      updatedAt: T - 6000,
+    });
+  }
 }
 
 describe("migrations", () => {
@@ -319,7 +337,7 @@ describe("migrations", () => {
   });
 
   it("has one entry per schema version, ending at the version every backend shares", () => {
-    expect(LATEST).toBe(29);
+    expect(LATEST).toBe(31);
     expect(LATEST).toBe(SCHEMA_VERSION);
     for (const m of MIGRATIONS) expect(m.trim().length).toBeGreaterThan(0);
   });
@@ -363,7 +381,7 @@ describe("migrations", () => {
         store = new SqliteStore(file);
         await store.migrate();
 
-        const job: Job = { ...EXPECTED_OLD_JOB, id: "job-new", uniqueKey: "k", scheduleId: "s" };
+        const job: Job = { ...EXPECTED_OLD_JOB, id: "job-new", uniqueKey: "k", concurrencyKey: "g", scheduleId: "s" };
         await store.forTenant(DEFAULT_TENANT).insertJob(job);
         await store.forTenant(DEFAULT_TENANT).appendJobEvent("job-new", "enqueued", null, T);
         expect(await store.migrate()).toBe(LATEST);
@@ -642,14 +660,23 @@ describe("migrations", () => {
       const queuesBefore = old.prepare("SELECT * FROM queues ORDER BY tenant_id, name").all() as Record<string, unknown>[];
       old.close();
       store = new SqliteStore(file);
-      expect(await store.migrate()).toBe(29);
+      expect(await store.migrate()).toBe(LATEST);
       const after = schemaOf(store.db);
       const added = after.filter((o) => !before.some((b) => b.name === o.name)).map((o) => `${String(o.type)} ${String(o.name)}`);
       // (schema_migrations: a database made by createAtVersion has only PRAGMA user_version, like one an older release left.)
-      expect(added).toEqual(["index idx_jobs_expired", "index idx_jobs_expiring", "table schema_migrations"]);
+      expect(added).toEqual([
+        "index idx_jobs_concurrency_active", // migration 30
+        "index idx_jobs_concurrency_waiting", // migration 31
+        "index idx_jobs_expired",
+        "index idx_jobs_expiring",
+        "table group_limits", // migration 30
+        "table schema_migrations",
+        "trigger group_limits_tenant_immutable",
+        "trigger group_limits_tenant_required",
+      ]);
       expect(before.filter((b) => !after.some((o) => o.name === b.name))).toEqual([]);
       const rowsAfter = store.db.prepare("SELECT * FROM jobs ORDER BY id").all() as Record<string, unknown>[];
-      expect(rowsAfter).toEqual(rowsBefore.map((r) => ({ ...r, expires_at: null, expire_after_ms: null })));
+      expect(rowsAfter).toEqual(rowsBefore.map((r) => ({ ...r, expires_at: null, expire_after_ms: null, concurrency_key: null })));
       expect(queuesBefore.length).toBeGreaterThan(0);
       expect(store.db.prepare("SELECT * FROM queues ORDER BY tenant_id, name").all()).toEqual(queuesBefore.map((q) => ({ ...q, default_expire_after_ms: 0 })));
       expect(store.db.prepare("SELECT COUNT(*) AS n FROM jobs INDEXED BY idx_jobs_expiring WHERE state IN ('waiting', 'delayed') AND expires_at IS NOT NULL").get()).toEqual({ n: 0 });
@@ -657,6 +684,41 @@ describe("migrations", () => {
       const conveyor = new Conveyor({ store, clock: new ManualClock(T) });
       const job = await conveyor.enqueue({ queue: "emails", name: "send", expireAfterMs: 10 });
       expect((await store.expireOverdue(T + 10, 10)).jobs.map((t) => t.job.id)).toEqual([job.id]);
+    });
+
+    // Migrations 30 and 31 (concurrency groups) only add: a column every existing job has empty (no
+    // group), the index of active grouped jobs, the empty group_limits table with its guards, a
+    // schedule column (no existing schedule gives a key) and the index of waiting grouped jobs.
+    it("upgrades a version-29 database: jobs and schedules gain an empty concurrency key, group_limits is added empty, nothing else changes", async () => {
+      const file = tmp.file();
+      const old = createAtVersion(file, 29);
+      seed(old, 29);
+      const before = schemaOf(old);
+      const rowsBefore = old.prepare("SELECT * FROM jobs ORDER BY id").all() as Record<string, unknown>[];
+      const schedulesBefore = old.prepare("SELECT * FROM schedules ORDER BY id").all() as Record<string, unknown>[];
+      old.close();
+      store = new SqliteStore(file);
+      await store.migrate();
+      const after = schemaOf(store.db);
+      const notIn = (a: Record<string, unknown>[], b: Record<string, unknown>[]) =>
+        a.filter((o) => !b.some((x) => JSON.stringify(x) === JSON.stringify(o))).map((o) => `${String(o.type)} ${String(o.name)}`);
+      expect(notIn(after as Record<string, unknown>[], before as Record<string, unknown>[])).toEqual([
+        "index idx_jobs_concurrency_active",
+        "index idx_jobs_concurrency_waiting",
+        "table group_limits",
+        "table jobs", // with its new column
+        "table schedules", // with its new column
+        "table schema_migrations", // the runner's own (the version-29 file was written without it)
+        "trigger group_limits_tenant_immutable",
+        "trigger group_limits_tenant_required",
+      ]);
+      expect(notIn(before as Record<string, unknown>[], after as Record<string, unknown>[])).toEqual(["table jobs", "table schedules"]);
+      expect(userVersion(store.db)).toBe(LATEST);
+      expect(store.db.prepare("SELECT * FROM jobs ORDER BY id").all()).toEqual(rowsBefore.map((r) => ({ ...r, concurrency_key: null })));
+      expect(store.db.prepare("SELECT * FROM schedules ORDER BY id").all()).toEqual(schedulesBefore.map((r) => ({ ...r, concurrency_key: null })));
+      expect(store.db.prepare("SELECT COUNT(*) AS n FROM group_limits").get()).toEqual({ n: 0 });
+      expect((await store.forTenant(DEFAULT_TENANT).getSchedule("sched-1"))?.concurrencyKey).toBeNull();
+      await expectSeededData(store, 29);
     });
 
     it("refuses a database whose applied migration was edited since, changing nothing", async () => {

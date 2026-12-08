@@ -96,6 +96,8 @@ describe("events", () => {
     await b.enqueue({ queue: "e", name: "x", expireAfterMs: 10 });
     clock.advance(10);
     expect(await new Maintenance(b).expireOverdue()).toBe(1); // expired
+    await b.setGroupLimit("q", "k", 1); // group.limit_set
+    await b.deleteGroupLimit("q", "k"); // group.limit_removed
 
     expect([...seen.keys()].sort()).toEqual([...ALL_EVENTS].sort());
     for (const [event, calls] of seen) for (const args of calls) expect(eventTenant(event, args as never), event).toBe(B);

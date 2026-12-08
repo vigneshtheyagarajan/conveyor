@@ -87,6 +87,12 @@ export interface ConveyorConfig {
    * queues seen after that are counted as queue="other". Bounds the number of series.
    */
   metricsMaxQueues: number;
+  /**
+   * Concurrency groups with a limit that get series in /metrics (conveyor_group_jobs and
+   * conveyor_group_limit), per tenant and scrape: full groups first, then the rest in queue and
+   * key order. 0: no group metrics.
+   */
+  metricsMaxGroups: number;
   maxPayloadBytes: number;
   /**
    * A postgres:// or postgresql:// URL: use PostgreSQL instead of the SQLite file at `dbPath`.
@@ -189,6 +195,7 @@ export const DEFAULT_CONFIG: ConveyorConfig = {
   streamMaxBufferBytes: 1024 * 1024,
   streamHeartbeatMs: 15_000,
   metricsMaxQueues: 100,
+  metricsMaxGroups: 50,
   maxPayloadBytes: 256 * 1024,
   databaseUrl: null,
   databaseSchema: "conveyor",
@@ -251,6 +258,7 @@ const NUMBER_SETTINGS: { key: NumericKey; env: string; min: number; max: number 
   { key: "streamMaxBufferBytes", env: "CONVEYOR_STREAM_MAX_BUFFER_BYTES", min: 1024, max: Number.MAX_SAFE_INTEGER },
   { key: "streamHeartbeatMs", env: "CONVEYOR_STREAM_HEARTBEAT_MS", min: 1, max: MAX_TIMER_MS },
   { key: "metricsMaxQueues", env: "CONVEYOR_METRICS_MAX_QUEUES", min: 1, max: 100_000 },
+  { key: "metricsMaxGroups", env: "CONVEYOR_METRICS_MAX_GROUPS", min: 0, max: 1000 },
   { key: "maxPayloadBytes", env: "CONVEYOR_MAX_PAYLOAD_BYTES", min: 1, max: Number.MAX_SAFE_INTEGER },
   { key: "databasePoolSize", env: "CONVEYOR_DATABASE_POOL_SIZE", min: 1, max: 1000 },
   { key: "databaseConnectTimeoutMs", env: "CONVEYOR_DATABASE_CONNECT_TIMEOUT_MS", min: 1, max: MAX_TIMER_MS },

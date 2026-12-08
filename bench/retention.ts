@@ -71,6 +71,7 @@ function job(over: Partial<Job>): Job {
     result: null,
     lastError: null,
     uniqueKey: null,
+    concurrencyKey: null,
     scheduleId: null,
     flowId: null,
     flowKey: null,

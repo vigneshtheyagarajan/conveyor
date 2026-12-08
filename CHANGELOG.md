@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+Concurrency groups (schema versions 30 and 31, both backends; see docs/concurrency-groups.md). A job
+can be enqueued with a `concurrencyKey` (1-256 characters, no NUL; absent or `null` is no group), kept
+for the life of the job (a retry keeps it) and shown in its events' job snapshot and in job webhook
+bodies when set (a job without a key gets exactly the snapshot and body it had before). A group's
+limit (`GroupLimit`: tenant, queue, key, `limit` from 1) is stored in the new `group_limits` table
+through `setGroupLimit`, `getGroupLimit`, `listGroupLimits` and `deleteGroupLimit` on `TenantStore`
+and `SystemStore` (with a tenant id). Claims enforce it: a job whose group is full is never leased,
+on every backend and across processes, and the claim passes over such jobs to the next claimable
+one, so a full group never blocks its queue; jobs without a key are claimed as before. In the claim
+this is one more condition of each selection query, next to the labels and the deadline. On
+PostgreSQL a queue with group limits is claimed under its exclusive queue lock, as a queue with a
+concurrency limit is, and setting or removing a limit takes that lock too. HTTP: `GET
+/v1/group-limits?queue=`, `GET|PUT|DELETE /v1/queues/:name/group-limit?key=` (`{"limit": n}`; reading
+needs jobs:read, changing admin), `GET /v1/queues/:name/held` (each full group with its waiting jobs
+counted), `GET /v1/jobs/:id/explain` ("why hasn't my job started?", with stable reason codes),
+`concurrencyKey` on jobs, bulk enqueue, flows, `GET /v1/jobs` and schedules (`schedules.concurrency_key`).
+CLI: `group-limit-set`, `group-limit`, `group-limits`, `group-limit-rm`, `held`, `explain`,
+`--concurrency-key` on `enqueue`, `jobs` and `schedule-add`, and the audit's `details` shown in a column. Setting and
+removing a limit write the audit entries `group_limit.set` and `group_limit.delete` (the queue as
+target; `details`: the key and the limit before and after) and the events `group.limit_set` and
+`group.limit_removed` (webhooks, `GET /v1/events`, the `EventBus`), in the change's transaction.
+Idle workers find a held job as soon as it may run: woken in-process when a job with a key leaves
+`active` or a limit is raised or removed (on PostgreSQL across processes by a NOTIFY). Metrics:
+`conveyor_group_jobs{queue,key,state}`, `conveyor_group_limit{queue,key}` and
+`conveyor_group_metrics_truncated`, only for groups with a limit, at most
+`CONVEYOR_METRICS_MAX_GROUPS` (default 50, `0` turns them off) per tenant. `conveyor export`/`import`
+carry `group_limits` and the jobs' and schedules' keys. A group's limit is `limit` everywhere (a
+pre-release build called it `maxActive`: `PUT` still accepts `{"maxActive": n}` for one release,
+with a `conveyor-deprecation` header, and `/metrics` emits `conveyor_group_max_active` next to
+`conveyor_group_limit`; both go in the next minor release). Breaking for `Store` implementations:
+the group methods and `groupGauges`, `countGroupActive` and `waitingAhead` are required, and job rows
+must carry `concurrency_key`. Migration 30 adds a nullable column (no rewrite), a partial index on
+`jobs` and the empty `group_limits` table; migration 31 adds a nullable column to `schedules` and a
+partial index on `jobs` (on PostgreSQL the indexes block writes to `jobs` while they are built).
+Webhooks can list up to 21 event types.
+
 Batches (schema version 21, both backends), the core: jobs submitted as one unit, with a name,
 JSON metadata and a state (`open`, `running`, `completed`, `failed`, `cancelled`).
 `Conveyor.createBatch({ name, metadata, jobs, open })` creates a batch with its jobs in one

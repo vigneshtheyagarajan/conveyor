@@ -9,6 +9,9 @@ import type {
   JobEvent,
   JobFilter,
   FlowOutcome,
+  GroupLimit,
+  GroupGauges,
+  HeldBack,
   JobState,
   LinkedJob,
   Page,
@@ -470,6 +473,27 @@ export interface QueueUpdate extends Recorded {
   after: QueueSettings;
 }
 
+/** Which group limits listGroupLimits returns: one queue's (or every queue's), a page at a time. */
+export interface GroupLimitFilter {
+  queue?: string;
+  cursor?: string;
+  limit?: number;
+}
+
+/**
+ * A group limit set by setGroupLimit: the one it replaced (undefined: the group had none) and the
+ * one stored now, with the events recorded (group.limit_set).
+ */
+export interface GroupLimitUpdate extends Recorded {
+  before: GroupLimit | undefined;
+  after: GroupLimit;
+}
+
+/** What deleteGroupLimit removed (undefined: the group had no limit; nothing was recorded). */
+export interface GroupLimitRemoval extends Recorded {
+  removed: GroupLimit | undefined;
+}
+
 /** An event as read back from the log. `data` is its JSON (eventRow in shared.ts). */
 export interface StoredEvent {
   tenantId: TenantId;
@@ -491,7 +515,7 @@ export interface StoredEvent {
  * (tables, columns, constraints) in every backend, so a migration that changes it is added to each
  * backend's list in the same change, and this number goes up by one. `migrate()` returns it.
  */
-export const SCHEMA_VERSION = 29;
+export const SCHEMA_VERSION = 31;
 
 /** A reader of the event log that keeps its place in the log (its cursor) in the database. */
 export interface EventConsumer {
@@ -1008,6 +1032,55 @@ export interface TenantStore {
    */
   retentionUsage(queue: string | undefined): Promise<QueueRetentionUsage[]>;
 
+  // concurrency groups (docs/concurrency-groups.md). A limit is stored per queue and concurrency
+  // key; a group without one is unlimited. Claims read them (claimNext).
+  /**
+   * Store a group's limit, replacing the one it had (its createdAt is kept), in one transaction with
+   * its audit entry (with the limit before and after) and group.limit_set; on PostgreSQL under the
+   * group's lock, exclusively (see claimNext), with a wake-up of the queue's workers when the limit
+   * was raised. Throws a ValidationError, storing nothing, for an invalid queue name, concurrency
+   * key or limit (checkGroupLimit in shared.ts).
+   */
+  setGroupLimit(queue: string, concurrencyKey: string, limit: number, now: number, audit?: AuditInput): Promise<GroupLimitUpdate>;
+  getGroupLimit(queue: string, concurrencyKey: string): Promise<GroupLimit | undefined>;
+  /**
+   * Group limits, one queue's or (no queue) every queue's, in queue then key order (byte order), a
+   * page at a time: after `cursor`, at most `limit` (50 by default, 1 to 500). The cursor is opaque
+   * (the last limit's queue and key); a malformed one is a ValidationError.
+   */
+  listGroupLimits(filter?: GroupLimitFilter): Promise<Page<GroupLimit>>;
+  /**
+   * What a queue's full groups hold back: each group with a limit whose running jobs are at (or
+   * above) it, with its waiting jobs counted up to `countCap` (10,000 by default, 1 to 100,000), at
+   * most `limit` groups (50 by default, 1 to 500) in key order. Read through the groups' indexes
+   * only: the queue's running jobs with a key, the limits of their groups, and the waiting jobs of
+   * the full groups returned (up to the cap each); never every waiting job of the queue.
+   */
+  heldGroups(queue: string, opts?: { limit?: number; countCap?: number }): Promise<HeldBack>;
+  /**
+   * The tenant's groups with a limit, for the metrics: at most `limit` (1 to 1000), the full ones
+   * first (from the tenant's running jobs with a key), then the others in queue and key order
+   * (through the limits' key), each with its running jobs and its waiting jobs counted up to
+   * `countCap` (1 to 100,000). Reads the running jobs with a key, at most about 2 × `limit` limits,
+   * and the chosen groups' waiting jobs up to the cap: never every waiting job of a queue.
+   */
+  groupGauges(opts: { limit: number; countCap: number }): Promise<GroupGauges>;
+  /** How many of a group's jobs are running (active) now. */
+  countGroupActive(queue: string, concurrencyKey: string): Promise<number>;
+  /**
+   * Where a waiting job stands in its queue: how many waiting, due jobs a claim would take before
+   * it (claim order: priority, then run_at, then id), reading the claim index in that order and
+   * stopping after `cap` + 1 entries. `capped`: at least `cap` are ahead (or, for a job that isn't
+   * waiting and due, `ahead` is how many due jobs there are, up to the cap).
+   */
+  waitingAhead(job: Pick<Job, "id" | "queue">, now: number, cap: number): Promise<{ ahead: number; capped: boolean }>;
+  /**
+   * Remove a group's limit (the group is then unlimited), with its audit entry and
+   * group.limit_removed, and a wake-up of the queue's workers, in one transaction. If it had none,
+   * nothing is written or recorded (removed: undefined).
+   */
+  deleteGroupLimit(queue: string, concurrencyKey: string, now: number, audit?: AuditInput): Promise<GroupLimitRemoval>;
+
   // schedules
   /** Throws a ConflictError if another schedule has the name (the unique constraint decides, so two creates at once can't both succeed). */
   /** QuotaExceededError at the tenant's maxSchedules. */
@@ -1166,6 +1239,14 @@ export interface SystemStore {
   updateTenant(id: TenantId, patch: { status?: TenantStatus; quotas?: Partial<TenantQuotas> }, now: number, audit?: AuditInput[]): Promise<Tenant | undefined>;
   /** A tenant's counts against its quotas, whatever its status (TenantStore.usage of any tenant). */
   tenantUsage(id: TenantId, now: number): Promise<TenantUsage>;
+
+  // A tenant's concurrency group limits, whatever its status (for system tokens and the CLI): the
+  // TenantStore methods of the same names, run in that tenant (see TenantStore).
+  /** TenantStore.setGroupLimit in tenant `id`. Throws a NotFoundError if there is no such tenant. */
+  setGroupLimit(id: TenantId, queue: string, concurrencyKey: string, limit: number, now: number, audit?: AuditInput): Promise<GroupLimitUpdate>;
+  getGroupLimit(id: TenantId, queue: string, concurrencyKey: string): Promise<GroupLimit | undefined>;
+  listGroupLimits(id: TenantId, filter?: GroupLimitFilter): Promise<Page<GroupLimit>>;
+  deleteGroupLimit(id: TenantId, queue: string, concurrencyKey: string, now: number, audit?: AuditInput): Promise<GroupLimitRemoval>;
   /** The audit log, newest first: one tenant's, or every tenant's. The cursor is an entry's id. */
   listAudit(filter: { tenantId?: TenantId; action?: AuditAction; cursor?: string; limit?: number }): Promise<Page<AuditEntry>>;
   /** Retention: delete at most `limit` audit entries older than `ts` (oldest first). */

@@ -4,9 +4,9 @@
 import { describe, expect, it } from "vitest";
 import { ValidationError } from "../../src/core/errors.js";
 import { busArgs, domainEventTenant, type DomainEvent } from "../../src/core/events.js";
-import type { Batch, FlowOutcome, Job, JobState } from "../../src/core/types.js";
+import type { Batch, FlowOutcome, GroupLimit, Job, JobState } from "../../src/core/types.js";
 import { DEFAULT_TENANT } from "../../src/core/tenant.js";
-import { BATCH_EVENTS, batchCallbackJob, batchFinishEvents, defaultQueue, eventRow, eventsFor, jobSnapshot, mergeQueueSettings, type Transition } from "../../src/storage/shared.js";
+import { BATCH_EVENTS, batchCallbackJob, batchFinishEvents, currentEventData, defaultQueue, eventRow, eventsFor, groupLimitFrees, jobSnapshot, mergeQueueSettings, type Transition } from "../../src/storage/shared.js";
 import type { JobTransition } from "../../src/storage/store.js";
 
 const T = 1_000_000;
@@ -38,6 +38,7 @@ function job(id: string, over: Partial<Job> = {}): Job {
     result: null,
     lastError: null,
     uniqueKey: null,
+    concurrencyKey: null,
     scheduleId: null,
     flowId: null,
     flowKey: null,
@@ -244,8 +245,10 @@ describe("eventsFor", () => {
       "cancel-batch",
       "retry-batch",
       "worker-release",
+      "group-limit-set",
+      "group-limit-delete",
     ];
-    expect(new Set(kinds).size).toBe(19);
+    expect(new Set(kinds).size).toBe(21);
   });
 
   it("worker-release: one event per job taken, job.released (with its reason) or job.dead, then what dying settled", () => {
@@ -352,6 +355,21 @@ describe("batches in the log", () => {
   it("a close records nothing of its own: what it decides is the store's (recordEvents settles the batch)", () => {
     expect(eventsFor({ kind: "batch-closed", batch: batch({ state: "running" }), at: T })).toEqual([]);
   });
+
+  it("a group limit's change: group.limit_set with the limit before (null: none), group.limit_removed with the limit removed", () => {
+    const limit = (n: number): GroupLimit => ({ tenantId: DEFAULT_TENANT, queue: "q", concurrencyKey: "k", limit: n, createdAt: T, updatedAt: T });
+    expect(eventsFor({ kind: "group-limit-set", before: undefined, after: limit(2), at: T })).toEqual([{ type: "group.limit_set", limit: limit(2), previous: null, at: T }]);
+    expect(eventsFor({ kind: "group-limit-set", before: limit(2), after: limit(5), at: T })).toEqual([{ type: "group.limit_set", limit: limit(5), previous: 2, at: T }]);
+    expect(eventsFor({ kind: "group-limit-delete", removed: limit(5), at: T })).toEqual([{ type: "group.limit_removed", limit: limit(5), at: T }]);
+    // On the bus: the limit (it names its tenant), and the one before.
+    const [set] = eventsFor({ kind: "group-limit-set", before: limit(2), after: limit(5), at: T });
+    expect(busArgs(set!)).toEqual([limit(5), 2]);
+    // Only a removal or a raise can free held jobs (workers are woken for those).
+    expect(groupLimitFrees({ kind: "group-limit-set", before: undefined, after: limit(1), at: T })).toBe(false);
+    expect(groupLimitFrees({ kind: "group-limit-set", before: limit(3), after: limit(1), at: T })).toBe(false);
+    expect(groupLimitFrees({ kind: "group-limit-set", before: limit(1), after: limit(3), at: T })).toBe(true);
+    expect(groupLimitFrees({ kind: "group-limit-delete", removed: limit(1), at: T })).toBe(true);
+  });
 });
 
 describe("eventRow: what the log stores", () => {
@@ -366,6 +384,20 @@ describe("eventRow: what the log stores", () => {
     expect(cancelled.job).not.toHaveProperty("result");
   });
 
+  it("a job's concurrency key is in its snapshot only when it has one: a job without one has exactly the fields it had before groups", () => {
+    const before = [
+      "tenantId", "id", "queue", "name", "state", "priority", "attempts", "maxAttempts", "backoff", "timeoutMs", "runAt", "createdAt",
+      "updatedAt", "startedAt", "finishedAt", "workerId", "leaseExpiresAt", "progress", "lastError", "uniqueKey", "scheduleId",
+      "flowId", "flowKey", "terminatedBy", "traceparent",
+    ].sort(); // prettier-ignore
+    const plain = JSON.parse(eventRow({ type: "job.enqueued", job: job("a"), from: null, cause: null, at: T }).data);
+    expect(Object.keys(plain.job).sort()).toEqual(before);
+    const keyed = JSON.parse(eventRow({ type: "job.enqueued", job: job("b", { concurrencyKey: "customer:1" }), from: null, cause: null, at: T }).data);
+    expect(keyed.job.concurrencyKey).toBe("customer:1");
+    expect(Object.keys(keyed.job).sort()).toEqual([...before, "concurrencyKey"].sort());
+    expect(jobSnapshot(job("c", { concurrencyKey: "k" }), true)).toMatchObject({ concurrencyKey: "k", result: null });
+  });
+
   it("has the job, queue and flow of the event, and a key for ordering", () => {
     const j = job("a", { flowId: "f" });
     expect(eventRow({ type: "job.failed", job: j, from: "active", cause: null, error: "e", at: T })).toMatchObject({
@@ -378,12 +410,42 @@ describe("eventRow: what the log stores", () => {
     });
     expect(JSON.parse(eventRow({ type: "job.failed", job: j, from: "active", cause: null, error: "e", at: T }).data)).toMatchObject({ error: "e", from: "active" });
     expect(eventRow({ type: "queue.paused", queue: "q", tenantId: DEFAULT_TENANT, at: T })).toEqual({ type: "queue.paused", jobId: null, queue: "q", flowId: null, orderKey: "queue:q", data: '{"queue":"q"}', traceparent: null, at: T });
+    const limit: GroupLimit = { tenantId: DEFAULT_TENANT, queue: "q", concurrencyKey: "a:b", limit: 3, createdAt: T, updatedAt: T };
+    expect(eventRow({ type: "group.limit_set", limit, previous: 1, at: T })).toEqual({
+      type: "group.limit_set",
+      jobId: null,
+      queue: "q",
+      flowId: null,
+      orderKey: 'group:["q","a:b"]',
+      data: '{"queue":"q","concurrencyKey":"a:b","limit":3,"previousLimit":1}',
+      traceparent: null,
+      at: T,
+    });
+    expect(JSON.parse(eventRow({ type: "group.limit_removed", limit, at: T }).data)).toEqual({ queue: "q", concurrencyKey: "a:b", limit: null, previousLimit: 3 });
     expect(eventRow({ type: "flow.failed", outcome: { ...verdict("f", "flow.failed"), reason: "dead", jobId: "a" }, at: T })).toMatchObject({
       jobId: "a",
       flowId: "f",
       orderKey: "flow:f",
     });
     expect(eventRow({ type: "schedule.fired", scheduleId: "s", job: j, at: T })).toMatchObject({ jobId: "a", orderKey: "schedule:s" });
+  });
+
+  it("currentEventData: a group event stored before the rename (maxActive, previousMaxActive) in today's shape; anything else as it is", () => {
+    const old = { queue: "q", concurrencyKey: "k", maxActive: 3, previousMaxActive: 1 };
+    expect(currentEventData("group.limit_set", old)).toEqual({ queue: "q", concurrencyKey: "k", limit: 3, previousLimit: 1 });
+    expect(currentEventData("group.limit_removed", { queue: "q", concurrencyKey: "k", maxActive: null, previousMaxActive: 3 })).toEqual({
+      queue: "q",
+      concurrencyKey: "k",
+      limit: null,
+      previousLimit: 3,
+    });
+    const current = { queue: "q", concurrencyKey: "k", limit: 3, previousLimit: null };
+    expect(currentEventData("group.limit_set", current)).toBe(current);
+    // Another event's data is never touched, whatever its fields.
+    const job = { job: { id: "a", maxActive: 1 } };
+    expect(currentEventData("job.enqueued", job)).toBe(job);
+    expect(currentEventData("queue.paused", { queue: "q", maxActive: 1 })).toEqual({ queue: "q", maxActive: 1 });
+    expect(currentEventData("group.limit_set", null)).toBeNull();
   });
 
   it("carries the job's traceparent on job events and schedule.fired, none on queue and flow events", () => {

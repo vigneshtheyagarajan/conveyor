@@ -148,7 +148,7 @@ describe.each(targets)("export and import of deadlines, into PostgreSQL ($name)"
   it("carries deadlines, expired jobs, queue defaults and audit details, per tenant; a job without a deadline as before", async () => {
     const header = JSON.parse(exported.split("\n")[0]!) as ExportHeader;
     const cols = (name: string) => header.tables.find((x) => x.name === name)!.columns;
-    expect(cols("jobs").slice(-2)).toEqual(["expires_at", "expire_after_ms"]);
+    expect(cols("jobs").slice(-2)).toEqual(["expire_after_ms", "concurrency_key"]);
     expect(cols("queues").at(-1)).toBe("default_expire_after_ms");
     expect(cols("audit_log").at(-1)).toBe("details");
     const target = await open();

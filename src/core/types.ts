@@ -159,6 +159,12 @@ export interface Job {
   result: Json | null;
   lastError: string | null;
   uniqueKey: string | null;
+  /**
+   * The concurrency group the job belongs to within its queue (one customer, one outside API),
+   * or null for none. A group's limit (GroupLimit) caps how many of its jobs run at once; a job
+   * without a key is in no group. Set at enqueue and never changed.
+   */
+  concurrencyKey: string | null;
   scheduleId: string | null;
   /** The flow this job was submitted in, and its key there. Null for jobs enqueued on their own. */
   flowId: string | null;
@@ -319,6 +325,11 @@ export interface EnqueueOptions {
    */
   expiresAt?: number;
   uniqueKey?: string;
+  /**
+   * Put the job in this concurrency group of its queue (1-256 characters, no NUL). Absent or null:
+   * no group. See Job.concurrencyKey.
+   */
+  concurrencyKey?: string | null;
   scheduleId?: string;
   /**
    * Jobs that must finish first. The job stays `blocked` until they have; see FailurePolicy for
@@ -352,6 +363,8 @@ export interface JobFilter {
   scheduleId?: string;
   /** Only the jobs of this batch. */
   batchId?: string;
+  /** Only jobs with this concurrency key. */
+  concurrencyKey?: string;
   /** Return jobs with id < cursor (ids are time-sortable). */
   cursor?: string;
   limit?: number;
@@ -543,6 +556,59 @@ export type RetainedState = (typeof RETAINED_STATES)[number];
  * deleted, never archived.
  */
 export type FinishedGroupState = RetainedState | "expired";
+/**
+ * The limit of one concurrency group: at most `limit` jobs of `queue` whose concurrencyKey is
+ * `concurrencyKey` are active at once, in the tenant. A group with no limit stored has none.
+ */
+export interface GroupLimit {
+  tenantId: TenantId;
+  queue: string;
+  concurrencyKey: string;
+  /** How many of the group's jobs may be active at once: a whole number from 1. */
+  limit: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** A full concurrency group of a queue, and what it holds back (see TenantStore.heldGroups). */
+export interface HeldGroup {
+  concurrencyKey: string;
+  /** The group's limit. */
+  limit: number;
+  /** Its jobs running now (at or above its limit: the group is full). */
+  active: number;
+  /** Its waiting jobs, which no claim takes while it is full; counted up to the count cap. */
+  waiting: number;
+  /** True if `waiting` stopped at the count cap: there are at least that many. */
+  waitingCapped: boolean;
+}
+
+/** What a queue's full concurrency groups hold back. */
+export interface HeldBack {
+  queue: string;
+  /** Full groups, in key order (byte order), at most the limit asked for. */
+  groups: HeldGroup[];
+  /** True if more groups are full than were returned. */
+  truncated: boolean;
+}
+
+/** One concurrency group with a limit, as the group metrics show it (TenantStore.groupGauges). */
+export interface GroupGauge {
+  queue: string;
+  concurrencyKey: string;
+  /** The group's limit. */
+  limit: number;
+  active: number;
+  /** Waiting jobs, counted up to the count cap (at the cap: at least that many). */
+  waiting: number;
+}
+
+/** The groups the metrics show: full ones first, then the rest in queue and key order. */
+export interface GroupGauges {
+  groups: GroupGauge[];
+  /** True if the tenant has more limits than were returned. */
+  truncated: boolean;
+}
 
 export type QueueCounts = Record<JobState, number>;
 
@@ -565,6 +631,8 @@ export interface Schedule {
   enabled: boolean;
   /** "skip" does not enqueue if the previous run is still unfinished. */
   overlap: OverlapPolicy;
+  /** The concurrency key the schedule's jobs are enqueued with; null: none (see Job.concurrencyKey). */
+  concurrencyKey: string | null;
   nextRunAt: number;
   lastRunAt: number | null;
   lastJobId: string | null;
@@ -780,6 +848,8 @@ export const AUDIT_ACTIONS = [
   "worker.resume",
   /** A job retried with a new deadline; details: its deadline before and after. */
   "job.deadline",
+  "group_limit.set",
+  "group_limit.delete",
 ] as const;
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 

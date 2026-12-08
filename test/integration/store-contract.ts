@@ -6,15 +6,18 @@
 // backend-specific test may pin one order.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { Broker } from "../../src/broker/broker.js";
+import { Maintenance } from "../../src/broker/maintenance.js";
+import { Scheduler } from "../../src/scheduler/scheduler.js";
 import { Conveyor, MAX_DELAY_MS, MAX_RUN_AT, MAX_TIMEOUT_MS } from "../../src/core/conveyor.js";
-import { ConflictError, ValidationError } from "../../src/core/errors.js";
-import type { ApiToken, EnqueueRequest, FailurePolicy, Job, JobState, QueueSettings, Schedule, Webhook, WebhookDelivery } from "../../src/core/types.js";
+import { ConflictError, NotFoundError, ValidationError } from "../../src/core/errors.js";
+import type { ApiToken, EnqueueRequest, FailurePolicy, GroupLimit, Job, JobState, QueueSettings, Schedule, Webhook, WebhookDelivery } from "../../src/core/types.js";
 import { isVisibleToDependent } from "../../src/core/dependencies.js";
 import { FAILURE_POLICIES, JOB_STATES } from "../../src/core/types.js";
 import { SCHEMA_VERSION, type ClaimParams, type Store, type TenantStore } from "../../src/storage/store.js";
-import { DEFAULT_TENANT } from "../../src/core/tenant.js";
+import { DEFAULT_TENANT, tenantId } from "../../src/core/tenant.js";
 import { ManualClock } from "../../src/util/clock.js";
 import type { StoreHarness, StoreSpec } from "../store-specs.js";
+import { raw, writeGroupEventsAsBeforeRename } from "../raw-sql.js";
 
 export type { StoreHarness, StoreSpec } from "../store-specs.js";
 
@@ -50,6 +53,7 @@ export function makeJob(over: Partial<Job> = {}): Job {
     result: null,
     lastError: null,
     uniqueKey: null,
+    concurrencyKey: null,
     scheduleId: null,
     flowId: null,
     flowKey: null,
@@ -87,6 +91,7 @@ export function makeSchedule(over: Partial<Schedule> = {}): Schedule {
     timezone: "UTC",
     enabled: true,
     overlap: "allow",
+    concurrencyKey: null,
     nextRunAt: T,
     lastRunAt: null,
     lastJobId: null,
@@ -2427,6 +2432,769 @@ export function describeStoreContract(spec: StoreSpec): void {
         expect(await get(job.id)).toEqual(dead);
         expect((await store.listJobEvents(job.id)).at(-1)!.data).toEqual({ error: "disk\uFFFDfull", attempts: 1 });
         expect(emitted).toEqual(["disk\uFFFDfull"]);
+      });
+    });
+
+    // Concurrency groups (docs/concurrency-groups.md): the key a job is enqueued with, and the
+    // limits stored per tenant, queue and key. Claims don't read either yet.
+    describe("concurrency groups: keys and limits", () => {
+      let conveyor: Conveyor;
+      const enqueue = (over: Partial<EnqueueRequest> = {}) => conveyor.enqueue({ queue: "q", name: "x", ...over });
+      const limit = (over: Partial<GroupLimit> = {}): GroupLimit => ({ tenantId: DEFAULT_TENANT, queue: "q", concurrencyKey: "k", limit: 1, createdAt: T, updatedAt: T, ...over });
+
+      beforeEach(() => {
+        conveyor = new Conveyor({ store: system, clock: new ManualClock(T) });
+      });
+
+      describe("enqueue", () => {
+        it("stores a job's key and reads it back; a job enqueued without one (or with null) has none", async () => {
+          const keyed = await enqueue({ concurrencyKey: "customer:42" });
+          const plain = await enqueue();
+          const explicitNull = await enqueue({ concurrencyKey: null });
+          expect(keyed.concurrencyKey).toBe("customer:42");
+          expect(plain.concurrencyKey).toBeNull();
+          expect(explicitNull.concurrencyKey).toBeNull();
+          for (const job of [keyed, plain, explicitNull]) expect(await get(job.id)).toEqual(job);
+          expect((await store.listJobs({})).items.map((j) => j.concurrencyKey)).toEqual([null, null, "customer:42"]);
+        });
+
+        it("stores each job's own key in a bulk enqueue and in a flow", async () => {
+          const bulk = await conveyor.enqueueBulk([
+            { queue: "q", name: "x", concurrencyKey: "a" },
+            { queue: "q", name: "x" },
+            { queue: "other", name: "x", concurrencyKey: "a" },
+          ]);
+          expect(bulk.map((j) => [j.queue, j.concurrencyKey])).toEqual([["q", "a"], ["q", null], ["other", "a"]]);
+          const flow = await conveyor.enqueueFlow({
+            jobs: [
+              { key: "first", queue: "q", name: "x", concurrencyKey: "api:stripe" },
+              { key: "then", queue: "q", name: "x", dependsOn: ["first"] },
+            ],
+          });
+          expect(flow.jobs.map((j) => j.concurrencyKey)).toEqual(["api:stripe", null]);
+          for (const job of [...bulk, ...flow.jobs]) expect((await get(job.id)).concurrencyKey).toBe(job.concurrencyKey);
+        });
+
+        it("keeps the key through a claim, a failure and a retry (the same row)", async () => {
+          const job = await enqueue({ concurrencyKey: "k", maxAttempts: 1 });
+          const broker = new Broker(conveyor, { random: () => 0.5 });
+          const lease = (await broker.claim(["q"], "w"))!;
+          expect(lease.job.concurrencyKey).toBe("k");
+          expect((await broker.fail(job.id, lease.token, "boom")).concurrencyKey).toBe("k");
+          expect((await conveyor.retry(job.id)).concurrencyKey).toBe("k");
+          expect(await get(job.id)).toMatchObject({ state: "waiting", concurrencyKey: "k" });
+        });
+
+        it("accepts a key of exactly 256 characters, and any characters but NUL", async () => {
+          for (const key of ["k".repeat(256), "ä 📨 \u00a0/:?#", "a"]) expect((await get((await enqueue({ concurrencyKey: key })).id)).concurrencyKey).toBe(key);
+        });
+
+        it.each<[string, unknown, string]>([
+          ["an empty key", "", "concurrencyKey must be 1-256 characters"],
+          ["a key of 257 characters", "k".repeat(257), "concurrencyKey must be 1-256 characters"],
+          ["a NUL in the key", "customer\0:1", "concurrencyKey must not contain NUL characters"],
+          ["a key that isn't a string", 42, "concurrencyKey must be a string"],
+        ])("rejects %s with a ValidationError, storing nothing", async (_label, concurrencyKey, message) => {
+          const request = { concurrencyKey } as Partial<EnqueueRequest>;
+          await expect(enqueue(request)).rejects.toThrow(new ValidationError(message));
+          await expect(conveyor.enqueueBulk([{ queue: "q", name: "ok" }, { queue: "q", name: "x", ...request }])).rejects.toThrow(message);
+          await expect(conveyor.enqueueFlow({ jobs: [{ key: "a", queue: "q", name: "x", ...request }] })).rejects.toThrow(message);
+          expect((await store.listJobs({})).items).toEqual([]);
+        });
+
+        it("the store refuses a NUL in a key with a ValidationError, storing nothing, on every insert path", async () => {
+          const bad = () => makeJob({ concurrencyKey: "a\0b" });
+          const schedule = makeSchedule({ nextRunAt: T });
+          await store.insertSchedule(schedule);
+          const attempts: (() => Promise<unknown>)[] = [
+            () => store.insertJob(bad()),
+            () => store.insertJobs([makeJob(), bad()], []),
+            () => store.insertFlow({ id: "fn", jobs: [{ ...bad(), flowId: "fn", flowKey: "k" }], dependencies: [], events: [] }),
+            () => store.fireSchedule({ scheduleId: schedule.id, slot: T, cron: schedule.cron, timezone: schedule.timezone, nextRunAt: T + 60_000, now: T, job: bad() }),
+          ];
+          for (const attempt of attempts) {
+            const err = await attempt().then(() => undefined, (e: unknown) => e);
+            expect(err).toBeInstanceOf(ValidationError);
+            expect((err as Error).message).toMatch(/concurrencyKey must not contain NUL characters$/);
+          }
+          expect((await store.listJobs({})).items).toEqual([]);
+          expect((await store.getSchedule(schedule.id))?.nextRunAt).toBe(T);
+        });
+      });
+
+      describe("limits", () => {
+        it("stores a limit and reads it back; a group without one has none", async () => {
+          expect(await store.getGroupLimit("q", "k")).toBeUndefined();
+          expect(bare(await store.setGroupLimit("q", "k", 3, T))).toEqual({ before: undefined, after: limit({ limit: 3 }) });
+          expect(await store.getGroupLimit("q", "k")).toEqual(limit({ limit: 3 }));
+          // The same key in another queue, or another key in the queue, is another group.
+          expect(await store.getGroupLimit("other", "k")).toBeUndefined();
+          expect(await store.getGroupLimit("q", "K")).toBeUndefined();
+        });
+
+        it("updating replaces limit and updatedAt and keeps createdAt, touching no other group", async () => {
+          await store.setGroupLimit("q", "k", 3, T);
+          await store.setGroupLimit("q", "other", 5, T);
+          await store.setGroupLimit("q2", "k", 7, T);
+          expect(bare(await store.setGroupLimit("q", "k", 1, T + 10))).toEqual({ before: limit({ limit: 3 }), after: limit({ limit: 1, updatedAt: T + 10 }) });
+          expect(await store.getGroupLimit("q", "k")).toEqual(limit({ limit: 1, updatedAt: T + 10 }));
+          expect(await store.getGroupLimit("q", "other")).toEqual(limit({ concurrencyKey: "other", limit: 5 }));
+          expect(await store.getGroupLimit("q2", "k")).toEqual(limit({ queue: "q2", limit: 7 }));
+        });
+
+        it("removes a limit once: true, then false; the group has none afterwards and the others keep theirs", async () => {
+          await store.setGroupLimit("q", "k", 3, T);
+          await store.setGroupLimit("q", "kept", 2, T);
+          expect(bare(await store.deleteGroupLimit("q", "k", T + 1))).toEqual({ removed: limit({ limit: 3 }) });
+          expect(await store.deleteGroupLimit("q", "k", T + 2)).toEqual({ removed: undefined, events: [] });
+          expect(await store.deleteGroupLimit("q", "never", T + 2)).toEqual({ removed: undefined, events: [] });
+          expect(await store.getGroupLimit("q", "k")).toBeUndefined();
+          expect(await store.getGroupLimit("q", "kept")).toEqual(limit({ concurrencyKey: "kept", limit: 2 }));
+          // Set again after removal: a new limit, created now.
+          expect((await store.setGroupLimit("q", "k", 4, T + 20)).after).toEqual(limit({ limit: 4, createdAt: T + 20, updatedAt: T + 20 }));
+        });
+
+        it("lists a queue's limits in byte order of their keys, a page at a time", async () => {
+          for (const key of ["ä", "b", "B", "a", "a1"]) await store.setGroupLimit("q", key, 1, T);
+          await store.setGroupLimit("other", "a", 1, T);
+          const all = await store.listGroupLimits({ queue: "q" });
+          expect(all).toEqual({ items: ["B", "a", "a1", "b", "ä"].map((k) => limit({ concurrencyKey: k })), nextCursor: null });
+          const first = await store.listGroupLimits({ queue: "q", limit: 2 });
+          expect(first).toEqual({ items: [limit({ concurrencyKey: "B" }), limit({ concurrencyKey: "a" })], nextCursor: JSON.stringify(["q", "a"]) });
+          const second = await store.listGroupLimits({ queue: "q", cursor: first.nextCursor!, limit: 2 });
+          expect(second.items.map((l) => l.concurrencyKey)).toEqual(["a1", "b"]);
+          const third = await store.listGroupLimits({ queue: "q", cursor: second.nextCursor!, limit: 2 });
+          expect(third).toEqual({ items: [limit({ concurrencyKey: "ä" })], nextCursor: null });
+          // Clamped to 1..500; a queue without limits lists none.
+          expect((await store.listGroupLimits({ queue: "q", limit: 0 })).items).toHaveLength(1);
+          expect(await store.listGroupLimits({ queue: "none" })).toEqual({ items: [], nextCursor: null });
+        });
+
+        it("lists every queue's limits without a queue, in queue then key order, paging across queues", async () => {
+          for (const [queue, key] of [["b", "x"], ["a", "z"], ["a", "y"], ["c", "a"]]) await store.setGroupLimit(queue!, key!, 1, T);
+          const seen: string[] = [];
+          let cursor: string | undefined;
+          for (let i = 0; i < 10; i++) {
+            const page = await store.listGroupLimits({ cursor, limit: 3 });
+            seen.push(...page.items.map((l) => `${l.queue}/${l.concurrencyKey}`));
+            if (!page.nextCursor) break;
+            cursor = page.nextCursor;
+          }
+          expect(seen).toEqual(["a/y", "a/z", "b/x", "c/a"]);
+          await expect(store.listGroupLimits({ cursor: "not json" })).rejects.toThrow(new ValidationError("invalid cursor"));
+          await expect(store.listGroupLimits({ cursor: "[1,2]" })).rejects.toThrow(ValidationError);
+        });
+
+        it("stores limit up to the largest safe integer exactly", async () => {
+          await store.setGroupLimit("q", "k", Number.MAX_SAFE_INTEGER, MAX_RUN_AT);
+          expect(await store.getGroupLimit("q", "k")).toEqual(limit({ limit: Number.MAX_SAFE_INTEGER, createdAt: MAX_RUN_AT, updatedAt: MAX_RUN_AT }));
+        });
+
+        it.each<[string, [string, string, number], string]>([
+          ["limit 0 (no limit is deleteGroupLimit)", ["q", "k", 0], "limit must be a positive integer"],
+          ["a negative limit", ["q", "k", -1], "limit must be a positive integer"],
+          ["a fractional limit", ["q", "k", 1.5], "limit must be a positive integer"],
+          ["a NaN limit", ["q", "k", Number.NaN], "limit must be a positive integer"],
+          ["limit beyond the safe integers", ["q", "k", 2 ** 53], "limit must be a positive integer"],
+          ["an empty key", ["q", "", 1], "concurrencyKey must be 1-256 characters"],
+          ["a key of 257 characters", ["q", "k".repeat(257), 1], "concurrencyKey must be 1-256 characters"],
+          ["a NUL in the key", ["q", "k\0", 1], "concurrencyKey must not contain NUL characters"],
+          ["an invalid queue name", ["bad queue", "k", 1], "invalid queue name"],
+        ])("refuses %s with a ValidationError, storing nothing", async (_label, [queue, key, value], message) => {
+          await store.setGroupLimit("q", "k", 2, T);
+          await expect(store.setGroupLimit(queue, key, value, T + 1)).rejects.toThrow(new ValidationError(message));
+          expect(await store.listGroupLimits({ queue: "q" })).toEqual({ items: [limit({ limit: 2 })], nextCursor: null });
+        });
+
+        it("setting or changing a limit records group.limit_set with the limit before, and an audit entry with both values", async () => {
+          const who = { actor: { kind: "tenant" as const, tokenId: "tok-1", requestId: "req-1" }, action: "group_limit.set" as const, targetId: "q", at: T + 1 };
+          const first = await store.setGroupLimit("q", "k", 2, T + 1, who);
+          expect(first.events.map((e) => e.type === "group.limit_set" && [e.limit, e.previous])).toEqual([[limit({ limit: 2, createdAt: T + 1, updatedAt: T + 1 }), null]]);
+          const second = await store.setGroupLimit("q", "k", 5, T + 2, { ...who, at: T + 2 });
+          expect(second.events.map((e) => e.type === "group.limit_set" && [e.limit.limit, e.previous])).toEqual([[5, 2]]);
+          // In the log too, with the tenant, queue, key and values.
+          await system.sequenceEvents(100);
+          expect((await store.listEvents()).map((e) => [e.type, e.queue, e.data])).toEqual([
+            ["group.limit_set", "q", { queue: "q", concurrencyKey: "k", limit: 2, previousLimit: null }],
+            ["group.limit_set", "q", { queue: "q", concurrencyKey: "k", limit: 5, previousLimit: 2 }],
+          ]);
+          expect((await store.listAudit({})).items.map(({ actor, action, targetId, at, requestId, details }) => ({ actor, action, targetId, at, requestId, details }))).toEqual([
+            { actor: { kind: "tenant", tokenId: "tok-1" }, action: "group_limit.set", targetId: "q", at: T + 2, requestId: "req-1", details: { concurrencyKey: "k", before: 2, after: 5 } },
+            { actor: { kind: "tenant", tokenId: "tok-1" }, action: "group_limit.set", targetId: "q", at: T + 1, requestId: "req-1", details: { concurrencyKey: "k", before: null, after: 2 } },
+          ]);
+        });
+
+        it("removing a limit records group.limit_removed with the limit it had, and an audit entry; removing none records nothing", async () => {
+          await store.setGroupLimit("q", "k", 3, T);
+          const who = { actor: { kind: "cli" as const, tokenId: null, requestId: null }, action: "group_limit.delete" as const, targetId: "q", at: T + 1 };
+          const removed = await store.deleteGroupLimit("q", "k", T + 1, who);
+          expect(removed.events.map((e) => e.type === "group.limit_removed" && e.limit)).toEqual([limit({ limit: 3 })]);
+          expect(await store.deleteGroupLimit("q", "k", T + 2, { ...who, at: T + 2 })).toEqual({ removed: undefined, events: [] });
+          await system.sequenceEvents(100);
+          expect((await store.listEvents()).map((e) => [e.type, e.data])).toEqual([
+            ["group.limit_set", { queue: "q", concurrencyKey: "k", limit: 3, previousLimit: null }],
+            ["group.limit_removed", { queue: "q", concurrencyKey: "k", limit: null, previousLimit: 3 }],
+          ]);
+          expect((await store.listAudit({})).items.map((e) => [e.action, e.details])).toEqual([["group_limit.delete", { concurrencyKey: "k", before: 3, after: null }]]);
+        });
+
+        it("group events written before the rename (maxActive, previousMaxActive) read in today's shape: the log is never rewritten", async () => {
+          await store.setGroupLimit("q", "k", 2, T);
+          await store.setGroupLimit("q", "k", 5, T + 1);
+          await store.deleteGroupLimit("q", "k", T + 2);
+          await system.sequenceEvents(100);
+          await writeGroupEventsAsBeforeRename(system);
+          const stored = await raw(system, "SELECT data FROM {events} ORDER BY id");
+          expect(stored.map((r) => JSON.parse(r.data as string))).toEqual([
+            { queue: "q", concurrencyKey: "k", maxActive: 2, previousMaxActive: null },
+            { queue: "q", concurrencyKey: "k", maxActive: 5, previousMaxActive: 2 },
+            { queue: "q", concurrencyKey: "k", maxActive: null, previousMaxActive: 5 },
+          ]);
+          expect((await store.listEvents()).map((e) => [e.type, e.data])).toEqual([
+            ["group.limit_set", { queue: "q", concurrencyKey: "k", limit: 2, previousLimit: null }],
+            ["group.limit_set", { queue: "q", concurrencyKey: "k", limit: 5, previousLimit: 2 }],
+            ["group.limit_removed", { queue: "q", concurrencyKey: "k", limit: null, previousLimit: 5 }],
+          ]);
+        });
+
+        it("through Conveyor: the actor is audited (the library by default), and the events are published once committed", async () => {
+          const seen: unknown[] = [];
+          conveyor.events.on("group.limit_set", (l, previous) => seen.push(["set", l.limit, previous]));
+          conveyor.events.on("group.limit_removed", (l) => seen.push(["removed", l.limit]));
+          expect(await conveyor.setGroupLimit("q", "k", 2)).toEqual(limit({ limit: 2 }));
+          await conveyor.setGroupLimit("q", "k", 4, { kind: "system", tokenId: "sys-1", requestId: "r" });
+          expect(await conveyor.deleteGroupLimit("q", "k")).toEqual(limit({ limit: 4 }));
+          expect(await conveyor.deleteGroupLimit("q", "k")).toBeUndefined();
+          expect(seen).toEqual([["set", 2, null], ["set", 4, 2], ["removed", 4]]);
+          expect((await store.listAudit({})).items.map((e) => [e.action, e.actor.kind, e.details])).toEqual([
+            ["group_limit.delete", "library", { concurrencyKey: "k", before: 4, after: null }],
+            ["group_limit.set", "system", { concurrencyKey: "k", before: 2, after: 4 }],
+            ["group_limit.set", "library", { concurrencyKey: "k", before: null, after: 2 }],
+          ]);
+        });
+
+        it("is independent of jobs: setting or removing a limit changes no job, and jobs need no limit", async () => {
+          const job = await enqueue({ concurrencyKey: "k" });
+          await store.setGroupLimit("q", "k", 1, T + 1);
+          await store.deleteGroupLimit("q", "k", T + 2);
+          expect(await get(job.id)).toEqual(job);
+        });
+
+        it("through the system store: in the named tenant, whatever its status; setting one for no such tenant is a NotFoundError", async () => {
+          const acme = tenantId("acme");
+          await system.insertTenant({ id: acme, name: "acme", status: "suspended", createdAt: T, updatedAt: T });
+          expect((await system.setGroupLimit(acme, "q", "k", 2, T)).after).toEqual(limit({ tenantId: acme, limit: 2 }));
+          expect(await system.getGroupLimit(acme, "q", "k")).toEqual(limit({ tenantId: acme, limit: 2 }));
+          expect(await system.listGroupLimits(acme, { queue: "q" })).toEqual({ items: [limit({ tenantId: acme, limit: 2 })], nextCursor: null });
+          // Another tenant's group of the same name is its own.
+          expect(await store.getGroupLimit("q", "k")).toBeUndefined();
+          await system.setGroupLimit(DEFAULT_TENANT, "q", "k", 5, T);
+          expect(await store.getGroupLimit("q", "k")).toEqual(limit({ limit: 5 }));
+          expect((await system.deleteGroupLimit(acme, "q", "k", T)).removed).toEqual(limit({ tenantId: acme, limit: 2 }));
+          expect(await system.getGroupLimit(acme, "q", "k")).toBeUndefined();
+          expect(await store.getGroupLimit("q", "k")).toEqual(limit({ limit: 5 }));
+          await expect(system.setGroupLimit(tenantId("nobody"), "q", "k", 1, T)).rejects.toThrow(new NotFoundError("tenant nobody not found"));
+          expect(await system.listGroupLimits(tenantId("nobody"), { queue: "q" })).toEqual({ items: [], nextCursor: null });
+        });
+      });
+
+      // What a queue's full groups hold back (heldGroups): only full groups, their waiting jobs
+      // counted, with a cap on the groups returned and on each count.
+      describe("held back", () => {
+        const running = (key: string, over: Partial<Job> = {}) => makeJob({ concurrencyKey: key, state: "active", leaseToken: `t-${Math.random()}`, attempts: 1, startedAt: T, ...over });
+        const waiting = (key: string | null, over: Partial<Job> = {}) => makeJob({ concurrencyKey: key, ...over });
+        const held = (concurrencyKey: string, limit: number, active: number, n: number, waitingCapped = false) => ({ concurrencyKey, limit, active, waiting: n, waitingCapped });
+
+        it("reports each full group with its waiting jobs, and nothing else: groups with room, groups without a limit, jobs without a key, other queues", async () => {
+          await store.setGroupLimit("q", "full1", 1, T);
+          await store.setGroupLimit("q", "full2", 2, T);
+          await store.setGroupLimit("q", "roomy", 5, T);
+          await store.setGroupLimit("r", "full1", 1, T);
+          await insert(
+            running("full1"), waiting("full1"), waiting("full1"), waiting("full1"),
+            waiting("full1", { state: "delayed", runAt: T + 60_000 }), // not waiting: not counted
+            running("full2"), running("full2"), waiting("full2"),
+            running("roomy"), waiting("roomy"), waiting("roomy"),
+            running("free"), waiting("free"), // no limit: never full
+            waiting(null), waiting(null), waiting(null),
+            running("full1", { queue: "r" }), waiting("full1", { queue: "r" }),
+          );
+          expect(await store.heldGroups("q")).toEqual({ queue: "q", groups: [held("full1", 1, 1, 3), held("full2", 2, 2, 1)], truncated: false });
+          expect(await store.heldGroups("r")).toEqual({ queue: "r", groups: [held("full1", 1, 1, 1)], truncated: false });
+          expect(await store.heldGroups("empty")).toEqual({ queue: "empty", groups: [], truncated: false });
+        });
+
+        it("a group with a lowered limit and more running than it is full; a group with a limit and nothing running is not", async () => {
+          await store.setGroupLimit("q", "over", 1, T);
+          await store.setGroupLimit("q", "idle", 1, T);
+          await insert(running("over"), running("over"), running("over"), waiting("over"), waiting("idle"), waiting("idle"));
+          expect((await store.heldGroups("q")).groups).toEqual([held("over", 1, 3, 1)]);
+        });
+
+        it("returns at most `limit` groups, in key order (truncated: there are more), and counts each group's waiting jobs up to the cap", async () => {
+          for (const key of ["c", "a", "b"]) {
+            await store.setGroupLimit("q", key, 1, T);
+            await insert(running(key), waiting(key), waiting(key), waiting(key));
+          }
+          expect(await store.heldGroups("q", { limit: 2 })).toEqual({ queue: "q", groups: [held("a", 1, 1, 3), held("b", 1, 1, 3)], truncated: true });
+          expect(await store.heldGroups("q", { countCap: 2 })).toEqual({ queue: "q", groups: ["a", "b", "c"].map((k) => held(k, 1, 1, 2, true)), truncated: false });
+          expect((await store.heldGroups("q", { countCap: 3 })).groups.every((g) => g.waiting === 3 && g.waitingCapped)).toBe(true); // at the cap: "at least"
+          expect((await store.heldGroups("q", { countCap: 4 })).groups.every((g) => g.waiting === 3 && !g.waitingCapped)).toBe(true);
+        });
+
+        it("through Conveyor: validates the queue and the bounds", async () => {
+          await expect(conveyor.heldBack("bad queue")).rejects.toThrow(new ValidationError("invalid queue name"));
+          await expect(conveyor.heldBack("q", { limit: 0 })).rejects.toThrow(new ValidationError("limit must be a whole number from 1 to 500"));
+          await expect(conveyor.heldBack("q", { limit: 501 })).rejects.toThrow(ValidationError);
+          await expect(conveyor.heldBack("q", { countCap: 100_001 })).rejects.toThrow(new ValidationError("countCap must be a whole number from 1 to 100000"));
+          expect(await conveyor.heldBack("q", { limit: 500, countCap: 100_000 })).toEqual({ queue: "q", groups: [], truncated: false });
+        });
+      });
+
+      describe("schedules and lists", () => {
+        it("a schedule keeps its key (set, changed, removed), and the jobs it fires or triggers carry it", async () => {
+          const clock = new ManualClock(T);
+          const c = new Conveyor({ store: system, clock });
+          const scheduler = new Scheduler(c);
+          const s = await scheduler.create({ name: "every-minute", queue: "q", jobName: "x", cron: "* * * * *", concurrencyKey: "customer:1" });
+          expect(s.concurrencyKey).toBe("customer:1");
+          expect(await store.getSchedule(s.id)).toEqual(s);
+          const triggered = await c.getJob(await scheduler.trigger(s.id));
+          expect(triggered).toMatchObject({ concurrencyKey: "customer:1", scheduleId: s.id });
+          clock.advance(s.nextRunAt - T);
+          const [fired] = await scheduler.tick();
+          expect((await c.getJob(fired!)).concurrencyKey).toBe("customer:1");
+          expect((await scheduler.update(s.id, { concurrencyKey: "customer:2" })).concurrencyKey).toBe("customer:2");
+          expect((await scheduler.update(s.id, { enabled: true })).concurrencyKey).toBe("customer:2"); // a patch without it keeps it
+          expect((await scheduler.update(s.id, { concurrencyKey: null })).concurrencyKey).toBeNull();
+          expect((await c.getJob(await scheduler.trigger(s.id))).concurrencyKey).toBeNull();
+          await expect(scheduler.create({ name: "bad", queue: "q", jobName: "x", cron: "* * * * *", concurrencyKey: "" })).rejects.toThrow(new ValidationError("concurrencyKey must be 1-256 characters"));
+          await expect(scheduler.update(s.id, { concurrencyKey: "k\0" })).rejects.toThrow(new ValidationError("concurrencyKey must not contain NUL characters"));
+          // The store refuses a NUL too, on insert and on update.
+          await expect(store.insertSchedule(makeSchedule({ concurrencyKey: "a\0" }))).rejects.toThrow(ValidationError);
+          await expect(store.updateSchedule(s.id, { concurrencyKey: "a\0" })).rejects.toThrow(ValidationError);
+        });
+
+        it("lists jobs by concurrency key (with the other filters, and paged)", async () => {
+          const [a1, , a2] = await insert(makeJob({ concurrencyKey: "a" }), makeJob({ concurrencyKey: "b" }), makeJob({ concurrencyKey: "a", queue: "r" }), makeJob());
+          expect((await store.listJobs({ concurrencyKey: "a" })).items.map((j) => j.id)).toEqual([a2!.id, a1!.id]);
+          expect((await store.listJobs({ concurrencyKey: "a", queue: "q" })).items.map((j) => j.id)).toEqual([a1!.id]);
+          const first = await store.listJobs({ concurrencyKey: "a", limit: 1 });
+          expect((await store.listJobs({ concurrencyKey: "a", limit: 1, cursor: first.nextCursor! })).items.map((j) => j.id)).toEqual([a1!.id]);
+          expect((await store.listJobs({ concurrencyKey: "none" })).items).toEqual([]);
+        });
+      });
+
+      // What watchers see: the key in job events, the group gauges behind /metrics, and where a job
+      // stands (explainJob).
+      describe("visibility", () => {
+        /** A job's snapshot fields in job events, as they were before concurrency groups (a job without a key gets exactly these). */
+        const SNAPSHOT_FIELDS = [
+          "tenantId", "id", "queue", "name", "state", "priority", "attempts", "maxAttempts", "backoff", "timeoutMs", "runAt", "createdAt",
+          "updatedAt", "startedAt", "finishedAt", "workerId", "leaseExpiresAt", "progress", "lastError", "uniqueKey", "scheduleId",
+          "flowId", "flowKey", "terminatedBy", "traceparent",
+        ].sort(); // prettier-ignore
+
+        it("every job event of a job with a key carries it; a job without one has exactly the fields it had before", async () => {
+          const broker = new Broker(conveyor, { random: () => 0.5 });
+          const keyed = await conveyor.enqueue({ queue: "q", name: "x", concurrencyKey: "customer:1", priority: 1 });
+          const plain = await conveyor.enqueue({ queue: "q", name: "x" });
+          for (let i = 0; i < 2; i++) {
+            const lease = (await broker.claim(["q"], "w"))!;
+            await broker.complete(lease.job.id, lease.token, null);
+          }
+          await system.sequenceEvents(100);
+          const events = (await store.listEvents()).filter((e) => e.type.startsWith("job."));
+          const of = (id: string) => events.filter((e) => e.jobId === id).map((e) => (e.data as { job: Record<string, unknown> }).job);
+          expect(of(keyed.id).map((j) => j.concurrencyKey)).toEqual(["customer:1", "customer:1", "customer:1"]); // enqueued, claimed, completed
+          for (const j of of(plain.id)) {
+            expect("concurrencyKey" in j).toBe(false);
+            expect(Object.keys(j).filter((k) => k !== "result").sort()).toEqual(SNAPSHOT_FIELDS);
+          }
+          expect(Object.keys(of(keyed.id)[0]!).sort()).toEqual([...SNAPSHOT_FIELDS, "concurrencyKey"].sort());
+        });
+
+        it("groupGauges: the tenant's groups with a limit, full ones first, each with its running and waiting jobs; at most the limit, and whether more were left out", async () => {
+          const running = (queue: string, key: string) => makeJob({ queue, concurrencyKey: key, state: "active", leaseToken: `t-${Math.random()}`, attempts: 1 });
+          const waiting = (queue: string, key: string | null) => makeJob({ queue, concurrencyKey: key });
+          for (const [queue, key, max] of [["a", "x", 5], ["a", "y", 5], ["b", "full", 1], ["c", "z", 2]] as const) await store.setGroupLimit(queue, key, max, T);
+          await insert(
+            running("b", "full"), waiting("b", "full"), waiting("b", "full"),
+            running("a", "x"), waiting("a", "x"),
+            waiting("c", "z"), waiting("c", "z"), waiting("c", "z"),
+            waiting("a", "free"), waiting("a", null), running("a", "unlimited"),
+          );
+          const gauge = (queue: string, concurrencyKey: string, limit: number, active: number, n: number) => ({ queue, concurrencyKey, limit, active, waiting: n });
+          expect(await store.groupGauges({ limit: 10, countCap: 100 })).toEqual({
+            groups: [gauge("a", "x", 5, 1, 1), gauge("a", "y", 5, 0, 0), gauge("b", "full", 1, 1, 2), gauge("c", "z", 2, 0, 3)],
+            truncated: false,
+          });
+          // At most 2: the full group first, then the first in queue and key order; more were left out.
+          expect(await store.groupGauges({ limit: 2, countCap: 100 })).toEqual({ groups: [gauge("a", "x", 5, 1, 1), gauge("b", "full", 1, 1, 2)], truncated: true });
+          // Waiting jobs counted up to the cap.
+          expect((await store.groupGauges({ limit: 10, countCap: 2 })).groups.find((g) => g.concurrencyKey === "z")).toEqual(gauge("c", "z", 2, 0, 2));
+          expect(await store.groupGauges({ limit: 4, countCap: 100 })).toMatchObject({ truncated: false });
+        });
+
+        it("countGroupActive and waitingAhead: a group's running jobs, and a job's place among its queue's waiting, due jobs in claim order", async () => {
+          await insert(makeJob({ concurrencyKey: "k", state: "active", leaseToken: "t" }), makeJob({ concurrencyKey: "k", state: "active", leaseToken: "u" }), makeJob({ concurrencyKey: "k" }));
+          expect(await store.countGroupActive("q", "k")).toBe(2);
+          expect(await store.countGroupActive("q", "other")).toBe(0);
+          const [high, , mine, , notDue] = await insert(
+            makeJob({ queue: "w", priority: 5 }),
+            makeJob({ queue: "w", priority: 0, runAt: T - 10 }),
+            makeJob({ queue: "w", priority: 0 }),
+            makeJob({ queue: "w", priority: -1 }),
+            makeJob({ queue: "w", runAt: T + 60_000 }),
+          );
+          expect(await store.waitingAhead(high!, T, 100)).toEqual({ ahead: 0, capped: false });
+          expect(await store.waitingAhead(mine!, T, 100)).toEqual({ ahead: 2, capped: false });
+          expect(await store.waitingAhead(mine!, T, 1)).toEqual({ ahead: 1, capped: true });
+          expect(await store.waitingAhead(mine!, T, 2)).toEqual({ ahead: 2, capped: false });
+          // Not due yet: every due job is ahead of it.
+          expect(await store.waitingAhead(notDue!, T, 100)).toEqual({ ahead: 4, capped: false });
+        });
+
+        describe("explainJob: why a job hasn't started", () => {
+          const codes = async (id: string) => (await conveyor.explainJob(id)).reasons.map((r) => `${r.blocking ? "*" : "-"}${r.code}`);
+
+          it("a waiting job nothing holds back: ready, and claimable", async () => {
+            const job = await enqueue();
+            const e = await conveyor.explainJob(job.id);
+            expect(e).toMatchObject({ jobId: job.id, state: "waiting", queue: "q", concurrencyKey: null, claimable: true, checkedAt: T });
+            expect(e.reasons.map((r) => r.code)).toEqual(["ready", "workers"]);
+          });
+
+          it("behind other jobs: how many (capped at 1000), not blocking", async () => {
+            await enqueue({ priority: 5 });
+            await enqueue({ priority: 5 });
+            const job = await enqueue();
+            const e = await conveyor.explainJob(job.id);
+            expect(e.claimable).toBe(true);
+            expect(e.reasons[0]).toMatchObject({ code: "jobs_ahead", blocking: false, details: { ahead: 2, capped: false } });
+          });
+
+          it("a paused queue, a full queue and a full group: each named, blocking, with its numbers", async () => {
+            const broker = new Broker(conveyor, { random: () => 0.5 });
+            await conveyor.setGroupLimit("q", "k", 1);
+            await conveyor.updateQueue("q", { concurrency: 2 });
+            await enqueue({ concurrencyKey: "k", priority: 9 });
+            await enqueue({ priority: 8 });
+            await broker.claim(["q"], "w");
+            await broker.claim(["q"], "w");
+            const held = await enqueue({ concurrencyKey: "k" });
+            expect(await codes(held.id)).toEqual(["*queue_full", "*group_full"]); // no workers note while something blocks it
+            const e = await conveyor.explainJob(held.id);
+            expect(e.claimable).toBe(false);
+            expect(e.reasons.find((r) => r.code === "group_full")?.details).toEqual({ concurrencyKey: "k", active: 1, limit: 1 });
+            expect(e.reasons.find((r) => r.code === "queue_full")?.details).toEqual({ active: 2, concurrency: 2 });
+            await conveyor.pause("q");
+            expect(await codes(held.id)).toEqual(["*queue_paused", "*queue_full", "*group_full"]);
+            await conveyor.updateQueue("q", { paused: false, concurrency: 0, rateLimitMax: 5, rateLimitIntervalMs: 1000 });
+            expect(await codes(held.id)).toEqual(["*group_full", "-rate_limit"]);
+          });
+
+          it("blocked on dependencies (with the unfinished ones), delayed, retrying after a failure, running, and finished", async () => {
+            const broker = new Broker(conveyor, { random: () => 0.5 });
+            const parent = await enqueue({ queue: "p" });
+            const child = await enqueue({ dependsOn: [parent.id] });
+            const blocked = await conveyor.explainJob(child.id);
+            expect(blocked.reasons).toMatchObject([{ code: "blocked", blocking: true, details: { unfinished: [{ jobId: parent.id, state: "waiting", onFailure: "fail" }] } }]);
+            const later = await enqueue({ delayMs: 60_000 });
+            expect(await codes(later.id)).toEqual(["*delayed"]);
+            const flaky = await enqueue({ queue: "f", maxAttempts: 3 });
+            const lease = (await broker.claim(["f"], "w"))!;
+            expect((await conveyor.explainJob(flaky.id)).reasons).toMatchObject([{ code: "running", details: { workerId: "w" } }]);
+            await broker.fail(flaky.id, lease.token, "boom", { retryInMs: 5000 });
+            const retry = await conveyor.explainJob(flaky.id);
+            expect(retry.reasons).toMatchObject([{ code: "retry_backoff", blocking: true }]);
+            expect(retry.reasons[0]!.message).toContain("boom");
+            const p = (await broker.claim(["p"], "w"))!;
+            await broker.complete(parent.id, p.token, null);
+            expect(await codes(parent.id)).toEqual(["*finished"]);
+          });
+
+          it("a running job whose lease expired: its worker stopped, and the reaper will retry it", async () => {
+            const [job] = await insert(makeJob({ state: "active", leaseToken: "t", leaseExpiresAt: T - 1, workerId: "gone", attempts: 1 }));
+            expect(await codes(job!.id)).toEqual(["*running", "*lease_expired"]);
+          });
+
+          it("an unknown job is a NotFoundError", async () => {
+            await expect(conveyor.explainJob("nope")).rejects.toThrow(NotFoundError);
+          });
+        });
+      });
+
+      // Claims and group limits: a job whose group is full is never leased; the claim passes over
+      // it to the next claimable job. A job counts against its group only while it is active.
+      describe("claims", () => {
+        /** A waiting job in queue q (unless given), with a key (or null). */
+        const job = (key: string | null, over: Partial<Job> = {}) => makeJob({ concurrencyKey: key, ...over });
+        const claimedIds = async (queues = ["q"]) => {
+          const out: string[] = [];
+          for (let c = await claimFrom(queues); c; c = await claimFrom(queues)) out.push(c.id);
+          return out;
+        };
+        const activeIn = async (key: string, queue = "q") => (await store.listJobs({ queue, state: "active", limit: 500 })).items.filter((j) => j.concurrencyKey === key).length;
+
+        it("a limit of one lets one claim in and holds the group's next job back, waiting", async () => {
+          await store.setGroupLimit("q", "k", 1, T);
+          const [a, b] = await insert(job("k"), job("k"));
+          expect((await claimFrom(["q"]))?.id).toBe(a!.id);
+          expect(await claimFrom(["q"])).toBeUndefined();
+          expect(await get(b!.id)).toEqual(b);
+          expect(await activeIn("k")).toBe(1);
+        });
+
+        it("passes over a full group to other keys and to jobs without a key, whatever their priority", async () => {
+          await store.setGroupLimit("q", "k", 1, T);
+          await store.setGroupLimit("q", "k2", 1, T);
+          const [a, , other, plain, k2] = await insert(
+            job("k", { priority: 10 }),
+            job("k", { priority: 10 }),
+            job("other", { priority: 5 }),
+            job(null, { priority: 1 }),
+            job("k2", { priority: 0 }),
+          );
+          expect(await claimedIds()).toEqual([a!.id, other!.id, plain!.id, k2!.id]);
+        });
+
+        it("a full group doesn't hide a ready job behind it: many held jobs first, then one that can run", async () => {
+          await store.setGroupLimit("q", "k", 1, T);
+          const held = await insert(...Array.from({ length: 30 }, (_, i) => job("k", { priority: 100, runAt: T - 1000 + i })));
+          const [ready] = await insert(job(null, { priority: -100 }));
+          expect((await claimFrom(["q"]))?.id).toBe(held[0]!.id);
+          expect((await claimFrom(["q"]))?.id).toBe(ready!.id);
+          expect(await claimFrom(["q"])).toBeUndefined();
+        });
+
+        it("across several queues too: the full group's queue doesn't hold up another queue's job", async () => {
+          await store.setGroupLimit("q", "k", 1, T);
+          const [first] = await insert(job("k", { priority: 9 }), job("k", { priority: 9 }));
+          const [elsewhere] = await insert(job("k", { queue: "r", priority: 1 }));
+          expect(await claimedIds(["q", "r"])).toEqual([first!.id, elsewhere!.id]);
+        });
+
+        it("raising the limit lets the held job through; removing it lifts the limit", async () => {
+          await store.setGroupLimit("q", "k", 1, T);
+          const [a, b, c, d] = await insert(job("k"), job("k"), job("k"), job("k"));
+          expect(await claimedIds()).toEqual([a!.id]);
+          await store.setGroupLimit("q", "k", 2, T + 1);
+          expect(await claimedIds()).toEqual([b!.id]);
+          expect((await store.deleteGroupLimit("q", "k", T + 2)).removed).toBeDefined();
+          expect(await claimedIds()).toEqual([c!.id, d!.id]);
+          expect(await activeIn("k")).toBe(4);
+        });
+
+        it("lowering the limit below the jobs running stops none of them, and takes no new job until the group is below it", async () => {
+          await store.setGroupLimit("q", "k", 3, T);
+          const jobs = await insert(job("k"), job("k"), job("k"), job("k"));
+          const leased = [(await claimFrom(["q"]))!, (await claimFrom(["q"]))!, (await claimFrom(["q"]))!];
+          await store.setGroupLimit("q", "k", 1, T + 1);
+          expect(await claimFrom(["q"])).toBeUndefined();
+          await store.completeJob(leased[0]!.id, leased[0]!.leaseToken!, null, T + 2);
+          expect(await claimFrom(["q"])).toBeUndefined(); // 2 running, limit 1
+          await store.completeJob(leased[1]!.id, leased[1]!.leaseToken!, null, T + 2);
+          expect(await claimFrom(["q"])).toBeUndefined(); // 1 running, limit 1
+          await store.completeJob(leased[2]!.id, leased[2]!.leaseToken!, null, T + 2);
+          expect((await claimFrom(["q"]))?.id).toBe(jobs[3]!.id);
+        });
+
+        it("limits are per tenant and per queue: the same key elsewhere is another group", async () => {
+          const acme = tenantId("acme");
+          await system.insertTenant({ id: acme, name: "acme", status: "active", createdAt: T, updatedAt: T });
+          const theirs = system.forTenant(acme);
+          await store.setGroupLimit("q", "k", 1, T);
+          await insert(job("k"), job("k"));
+          const [otherQueue] = await insert(job("k", { queue: "r" }), job("k", { queue: "r" }));
+          for (const j of [job("k", { tenantId: acme }), job("k", { tenantId: acme })]) await theirs.insertJob(j);
+          expect(await claimFrom(["q"])).toBeDefined();
+          expect(await claimFrom(["q"])).toBeUndefined();
+          // Queue r has no limit for k; acme's q/k has none either.
+          expect((await claimFrom(["r"]))?.id).toBe(otherQueue!.id);
+          expect(await claimFrom(["r"])).toBeDefined();
+          const acmeClaim = () => theirs.claimNext({ queues: ["q"], workerId: "wa", leaseToken: `a-${Math.random()}`, leaseExpiresAt: T + 1000, now: T });
+          expect(await acmeClaim()).toBeDefined();
+          expect(await acmeClaim()).toBeDefined();
+          // acme's own limit holds acme's jobs only.
+          await theirs.setGroupLimit("q", "k", 1, T);
+          await theirs.insertJob(job("k", { tenantId: acme }));
+          expect(await acmeClaim()).toBeUndefined();
+          expect(await store.getGroupLimit("q", "k")).toMatchObject({ limit: 1 });
+        });
+
+        it("only active jobs count: the group's waiting, delayed, blocked and finished jobs hold no slot", async () => {
+          await store.setGroupLimit("q", "k", 1, T);
+          await insert(
+            job("k", { state: "delayed", runAt: T + 60_000 }),
+            job("k", { state: "blocked" }),
+            job("k", { state: "completed", finishedAt: T }),
+            job("k", { state: "dead", finishedAt: T }),
+            job("k", { state: "cancelled", finishedAt: T }),
+          );
+          const [ready] = await insert(job("k"));
+          expect((await claimFrom(["q"]))?.id).toBe(ready!.id);
+        });
+
+        it("a job still active after its lease was renewed counts once", async () => {
+          await store.setGroupLimit("q", "k", 2, T);
+          const [a, b, c] = await insert(job("k"), job("k"), job("k"));
+          const leased = (await claimFrom(["q"]))!;
+          expect(leased.id).toBe(a!.id);
+          for (let i = 1; i <= 3; i++) expect(await store.extendLease(a!.id, leased.leaseToken!, T + 1000 * (i + 1), T + i)).toBe(true);
+          expect(await activeIn("k")).toBe(1);
+          expect((await claimFrom(["q"]))?.id).toBe(b!.id);
+          expect(await claimFrom(["q"])).toBeUndefined();
+          expect(await get(c!.id)).toMatchObject({ state: "waiting" });
+        });
+
+        it("a job claimed, failed and claimed again (retried) counts once each time, never twice", async () => {
+          await store.setGroupLimit("q", "k", 2, T);
+          const [a, b, c] = await insert(job("k", { priority: 1 }), job("k"), job("k"));
+          // Failed with attempts left: delayed until its retry, holding no slot meanwhile.
+          let lease = (await claimFrom(["q"]))!;
+          expect(lease.id).toBe(a!.id);
+          await store.scheduleRetry(a!.id, lease.leaseToken!, "boom", T, T + 1);
+          expect(await activeIn("k")).toBe(0);
+          await system.promoteDelayed(T + 2, 10);
+          lease = (await claimFrom(["q"]))!;
+          expect(lease).toMatchObject({ id: a!.id, attempts: 2 });
+          expect(await activeIn("k")).toBe(1);
+          expect((await claimFrom(["q"]))?.id).toBe(b!.id);
+          expect(await claimFrom(["q"])).toBeUndefined();
+          // Dead, retried from dead, claimed again: still one slot.
+          await store.markDead(a!.id, lease.leaseToken!, "gave up", T + 3);
+          await store.retryJob(a!.id, T + 4); // waiting again, due from T + 4
+          expect(await activeIn("k")).toBe(1);
+          expect((await claimFrom(["q"], { now: T + 4 }))?.id).toBe(a!.id);
+          expect(await activeIn("k")).toBe(2);
+          expect(await claimFrom(["q"], { now: T + 4 })).toBeUndefined();
+          expect(await get(c!.id)).toMatchObject({ state: "waiting" });
+        });
+
+        it.each<[string, (j: Job) => Promise<unknown>]>([
+          ["completed", (j) => store.completeJob(j.id, j.leaseToken!, null, T + 1)],
+          ["failed with attempts left", (j) => store.scheduleRetry(j.id, j.leaseToken!, "x", T + 60_000, T + 1)],
+          ["dead", (j) => store.markDead(j.id, j.leaseToken!, "x", T + 1)],
+          ["released", (j) => store.releaseLease(j.id, j.leaseToken!, T + 1)],
+          ["cancelled", (j) => store.cancelJob(j.id, T + 1)],
+          ["reaped", (j) => store.expireLease({ id: j.id, leaseToken: j.leaseToken!, leaseExpiresAt: j.leaseExpiresAt!, now: T + 5000, error: "lease expired", retryAt: T + 60_000, event: null })],
+        ])("the slot comes back when the running job is %s", async (_how, leave) => {
+          await store.setGroupLimit("q", "k", 1, T);
+          await insert(job("k", { priority: 1 }), job("k"));
+          const running = (await claimFrom(["q"]))!;
+          expect(await claimFrom(["q"])).toBeUndefined();
+          expect(await leave(running)).toBeTruthy();
+          expect(await activeIn("k")).toBe(0);
+          // The next claim gets the slot (a released job, back to waiting, may be that one), and only one does.
+          expect(await claimFrom(["q"])).toBeDefined();
+          expect(await claimFrom(["q"])).toBeUndefined();
+          expect(await activeIn("k")).toBe(1);
+        });
+
+        // The ways a job stops running, end to end (Conveyor, Broker, Maintenance), each giving its slot back.
+        describe("every way a running job stops gives its slot back", () => {
+          let clock: ManualClock;
+          let c: Conveyor;
+          let broker: Broker;
+          let maintenance: Maintenance;
+          beforeEach(async () => {
+            clock = new ManualClock(T);
+            c = new Conveyor({ store: system, clock, config: { leaseMs: 1000, heartbeatMs: 100 } });
+            broker = new Broker(c, { random: () => 0.5 });
+            maintenance = new Maintenance(c, { random: () => 0.5 });
+            await c.setGroupLimit("q", "k", 1);
+          });
+
+          it("a worker that crashes holding the slot: its lease runs out, the reaper ends it, and the held job gets the slot", async () => {
+            const first = await c.enqueue({ queue: "q", name: "x", concurrencyKey: "k", priority: 1 });
+            const held = await c.enqueue({ queue: "q", name: "x", concurrencyKey: "k" });
+            expect((await broker.claim(["q"], "doomed"))?.job.id).toBe(first.id); // then the worker dies: no heartbeat, no completion
+            clock.advance(999);
+            expect(await maintenance.reap()).toBe(0);
+            expect(await broker.claim(["q"], "w")).toBeUndefined(); // still counted while its lease lasts
+            clock.advance(2);
+            expect(await maintenance.reap()).toBe(1);
+            expect(await activeIn("k")).toBe(0);
+            expect((await broker.claim(["q"], "w"))?.job.id).toBe(held.id);
+            expect(await broker.claim(["q"], "w")).toBeUndefined();
+          });
+
+          it("a job cancelled while it runs: the slot comes back at once, and its worker's lease is lost", async () => {
+            const first = await c.enqueue({ queue: "q", name: "x", concurrencyKey: "k", priority: 1 });
+            const held = await c.enqueue({ queue: "q", name: "x", concurrencyKey: "k" });
+            const lease = (await broker.claim(["q"], "w1"))!;
+            await c.cancel(first.id);
+            expect((await broker.claim(["q"], "w2"))?.job.id).toBe(held.id);
+            expect(await broker.heartbeat(first.id, lease.token).then(() => "kept", () => "lost")).toBe("lost");
+          });
+
+          it("a flow cancelled while its job with a key runs gives the slot back", async () => {
+            const flow = await c.enqueueFlow({ jobs: [{ key: "a", queue: "q", name: "x", concurrencyKey: "k", priority: 1 }] });
+            const held = await c.enqueue({ queue: "q", name: "x", concurrencyKey: "k" });
+            expect((await broker.claim(["q"], "w1"))?.job.flowId).toBe(flow.id);
+            await c.cancelFlow(flow.id);
+            expect((await broker.claim(["q"], "w2"))?.job.id).toBe(held.id);
+          });
+
+          it("retention never removes a job that still counts; once finished it may go, and the slot is free already", async () => {
+            const first = await c.enqueue({ queue: "q", name: "x", concurrencyKey: "k", priority: 1 });
+            const held = await c.enqueue({ queue: "q", name: "x", concurrencyKey: "k" });
+            const lease = (await broker.claim(["q"], "w"))!;
+            // However old, an active job is not retention's: it stays, and keeps its slot.
+            expect(await system.deleteFinishedBefore(MAX_RUN_AT, 100)).toBe(0);
+            expect(await get(first.id)).toMatchObject({ state: "active" });
+            expect(await broker.claim(["q"], "w")).toBeUndefined();
+            await broker.complete(first.id, lease.token, null);
+            expect(await system.deleteFinishedBefore(MAX_RUN_AT, 100)).toBe(1);
+            expect(await store.getJob(first.id)).toBeUndefined();
+            expect((await broker.claim(["q"], "w"))?.job.id).toBe(held.id);
+            expect(await activeIn("k")).toBe(1);
+          });
+
+          it("a worker that shuts down hands its job back: the slot is free, and the job is claimable again", async () => {
+            const first = await c.enqueue({ queue: "q", name: "x", concurrencyKey: "k", priority: 1 });
+            const lease = (await broker.claim(["q"], "w1"))!;
+            await broker.release(first.id, lease.token);
+            expect(await activeIn("k")).toBe(0);
+            expect((await broker.claim(["q"], "w2"))?.job).toMatchObject({ id: first.id, attempts: 1 });
+          });
+
+          it("a limit lowered below the jobs running stops none of them, and the group takes no job until it is below the new limit", async () => {
+            await c.setGroupLimit("q", "k", 3);
+            for (let i = 0; i < 4; i++) await c.enqueue({ queue: "q", name: "x", concurrencyKey: "k" });
+            const leases = [(await broker.claim(["q"], "w"))!, (await broker.claim(["q"], "w"))!, (await broker.claim(["q"], "w"))!];
+            await c.setGroupLimit("q", "k", 1);
+            for (const l of leases) expect(await broker.heartbeat(l.job.id, l.token).then(() => "running", () => "stopped")).toBe("running");
+            for (const l of leases.slice(0, 2)) {
+              await broker.complete(l.job.id, l.token, null);
+              expect(await broker.claim(["q"], "w")).toBeUndefined();
+            }
+            await broker.complete(leases[2]!.job.id, leases[2]!.token, null);
+            expect(await broker.claim(["q"], "w")).toBeDefined();
+          });
+        });
+
+        it("queue limits, pauses and excluded (rate-limited) queues still apply on top", async () => {
+          await store.setGroupLimit("q", "k", 5, T);
+          await store.updateQueue("q", { concurrency: 1 }, T);
+          await insert(job("k"), job("k"));
+          expect(await claimFrom(["q"])).toBeDefined();
+          expect(await claimFrom(["q"])).toBeUndefined(); // the queue's limit, not the group's
+          await store.setGroupLimit("p", "k", 5, T);
+          await store.updateQueue("p", { paused: true }, T);
+          await insert(job("k", { queue: "p" }));
+          expect(await claimFrom(["p"])).toBeUndefined();
+          await insert(job("k", { queue: "x" }));
+          expect(await claimFrom(["x"], { exclude: ["x"] })).toBeUndefined();
+          expect(await claimFrom(["x"])).toBeDefined();
+        });
+
+        it("jobs without a key are claimed exactly as before, whatever limits their queue's groups have", async () => {
+          await store.setGroupLimit("q", "k", 1, T);
+          const plain = await insert(job(null, { priority: 2 }), job(null, { priority: 1 }), job(null));
+          expect(await claimedIds()).toEqual(plain.map((j) => j.id));
+        });
       });
     });
   });

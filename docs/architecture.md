@@ -104,6 +104,8 @@ backend (`outbox-contract.ts`).
 | deadline passed (expiry sweep) | `job.expired`, one per job, earliest deadline first; then their dependents; then verdicts |
 | reconcile sweep | the jobs it settled, then verdicts |
 | queue settings | `queue.paused` / `queue.resumed`, only when `paused` was given and changed (decided from the locked row) |
+| group limit set or changed | `group.limit_set` (the limit now, and the one before: null if none) |
+| group limit removed | `group.limit_removed` (the limit it had); nothing if the group had none |
 
 A dependent's event carries the job that caused it (`cause`). `job.progress` is **not** recorded:
 progress changes too often to write each one, so it stays an in-process event of the process that
@@ -223,6 +225,11 @@ queue out of tokens is left out, so it doesn't hold up the other queues of the
 claim. The claim also takes a queue's job groups in turns, applies per-group
 limits and priority aging; the rules, the settings and what they cost are in
 [fairness.md](fairness.md).
+
+Concurrency groups (a job's `concurrencyKey`, a limit per tenant, queue and key) are decided in
+the same claim: a job whose group is full is never leased, and the claim passes over such jobs to
+the best one after them, so a full group never blocks its queue. See
+[concurrency-groups.md](concurrency-groups.md) for how, on each backend, and what it costs.
 Blocked jobs and the dependents of a finishing job are settled in the same transaction (see
 [Dependencies](#dependencies)).
 
@@ -497,6 +504,13 @@ transition record a second verdict.
   send `flow.completed`.
 - Results have no size limit yet (`maxResultBytes` is a follow-up). A job with many large
   dependency results loads them all in `ctx.dependencies()`; over HTTP they are paged.
+- Concurrency groups: while a group is full, every claim of its queue examines each of the group's
+  waiting jobs ahead of the first claimable one (with a group lookup for each keyed one), and on
+  SQLite reads their rows: measured at about 4 buffers per held job on PostgreSQL (200 held jobs:
+  855 buffers against 39; see [concurrency-groups.md](concurrency-groups.md#cost)). Idle workers
+  polling queues that hold only jobs of full groups pay it on every poll (on SQLite under the write
+  lock). They are woken when a slot of a group comes back or a limit is raised or removed: in the
+  same process always, from another process on PostgreSQL only (SQLite: by polling).
 
 ## Batches
 
@@ -793,7 +807,9 @@ transaction and gives a new queue its own label only while there are fewer than
 exact (one writer). On PostgreSQL two transactions adding different new queues at once can both
 see room, so the cap can be passed by a few labels; it is a bound on growth, not an exact limit.
 
-Gauges (queue depth, deliveries, the event log) are read from the database at scrape time. A few
+Gauges (queue depth, deliveries, the event log, concurrency groups with a limit) are read from
+the database at scrape time; the group gauges are bounded by `CONVEYOR_METRICS_MAX_GROUPS` and a
+per-group waiting cap (concurrency-groups.md, "Metrics"). A few
 metrics are the serve process's own: webhook attempts it made and its event streams.
 
 ## Trace context
@@ -922,10 +938,11 @@ in `schema_migrations` with the SHA-256 of their SQL. A SQLite database migrated
 release, which has only `user_version`, gets its history recorded (without applied times) the first
 time a release with the runner opens it.
 
-Both backends are at the same `SCHEMA_VERSION` (19). SQLite has its full history (migrations
-1-19); PostgreSQL starts at a baseline that creates the version-9 schema in one step, and from then
+Both backends are at the same `SCHEMA_VERSION` (31). SQLite has its full history (migrations
+1-31); PostgreSQL starts at a baseline that creates the version-9 schema in one step, and from then
 on every migration is added to both (10: token expiry and rotation; 11: tenants; 12: the event log;
-13-19: the worker registry and job labels, see [upgrading.md](upgrading.md);
+13-29: fair claiming, retention, batches, the worker registry, job deadlines, see [upgrading.md](upgrading.md);
+30-31: concurrency groups, see [concurrency-groups.md](concurrency-groups.md);
 `schema-parity.test.ts` compares the two schemas).
 
 ### Tenants
@@ -1099,13 +1116,15 @@ a retry (and the dependents it revives). A schedule at its tenant's job quota sk
 (`fireSchedule` returns `"quota"`) and moves on to its next slot. Claims, completions and the other
 lease calls make no quota checks.
 
-**Audit log.** `audit_log` (tenant, actor kind and token id, action, target id, time, request id)
-is written by the store in the same transaction as the change it records: the `TenantStore` and
+**Audit log.** `audit_log` (tenant, actor kind and token id, action, target id, time, request id,
+and `detail`: the values a change of settings changed, as JSON, so far only for group limits, with
+their key and their limit before and after; schema version 14) is written by the store in the same transaction as the change it records: the `TenantStore` and
 `SystemStore` methods that make audited changes take an optional `AuditInput`. The entry is only
 written if something changed (revoking an unknown token writes none), and it rolls back with the
 change (a write refused by a quota leaves none). Callers name the actor: the API a tenant's or the
 system's token (`actorOf`), the CLI `cli`, and code calling the library without one `library`.
-Secrets, signatures and payloads never reach it; it has no column for them. A trigger refuses
+Secrets, signatures and payloads never reach it; it has no column for them (`detail` holds limits
+and keys only). The API's and the CLI's audit listings don't show `detail` yet. A trigger refuses
 every `UPDATE` on both backends, a CHECK refuses an empty tenant, and a trigger refuses the
 `DELETE` of an entry at or after the retention cutoff: `audit_retention` holds one row whose cutoff
 the sweep moves forward (a trigger keeps it from moving back, or the row from being deleted) in the
@@ -1151,6 +1170,7 @@ lock, and every decision that reads and then writes happens under it:
 | --- | --- | --- |
 | A job is leased to one worker at a time | The claim's read and update run in one `BEGIN IMMEDIATE` transaction; no other writer can run in between. | The claim picks the job with `FOR NO KEY UPDATE SKIP LOCKED` (a job another claim is taking is skipped, not waited for) and activates it with an `UPDATE` that repeats `state = 'waiting'`, which PostgreSQL re-checks against the latest row. |
 | Queue concurrency limits | Counting a queue's active jobs and activating one happen under the write lock. | Claims take a per-queue (per tenant) advisory lock: exclusive for a queue with a limit, so counting its active jobs and activating one can't interleave with another claim; shared for a queue without one. |
+| Concurrency group limits | The group's count and the activation happen under the write lock. | A claim of a keyed job takes an advisory lock per group (tenant, queue, key) after picking the job and before the `UPDATE` that decides: exclusive while the group has a limit, shared while it has none (that claim then activates only if the group still has no limit). Setting or removing a limit takes it exclusively, so once `setGroupLimit` returns every later claim sees it. |
 | Pause is strict (once `pauseQueue` returns, no claim from that queue commits) | Pausing waits for the write lock, so a claim that read the queue as running has already committed. | Changing a queue's settings takes the queue's advisory lock exclusively, so it waits for every claim holding it (even shared); a later claim reads the queue paused. |
 | Changes to a queue's settings don't undo each other | `updateQueue` reads, merges, checks and writes (only the given columns) in one `BEGIN IMMEDIATE` transaction. | `updateQueue` takes the queue's advisory lock exclusively, reads the row `FOR UPDATE` in a new statement (so it sees the update before it), merges, checks, and writes only the given columns. |
 | A change's events commit with it | The event rows are written inside the change's `BEGIN IMMEDIATE` transaction. | The event rows are written through the change's transaction client, before its function returns. |
@@ -1209,6 +1229,7 @@ Nothing reads state in one call and then writes by id in another.
 | --- | --- | --- |
 | A job is leased to one worker at a time, however many loops, HTTP workers and processes claim | `claimNext` picks and activates the job in one `BEGIN IMMEDIATE` transaction; the `UPDATE` also requires `state = 'waiting'` | `claim-race.test.ts` (processes), store contract `claimNext`, `worker.test.ts` "runs each job once when its loops claim at the same moment" |
 | A queue's concurrency limit holds across processes, and paused queues are skipped | The limit and the pause are checked inside that transaction; the lock-free pre-check is only a hint | `claim-race.test.ts`, `sqlite-store.test.ts` "claimNext against a claim committed by another process", `broker.test.ts` |
+| A concurrency group never has more active jobs than its limit, and a full group doesn't block its queue | The claim's `UPDATE` activates a job only if its group has room, inside that transaction (the single writer covers every process) | store contract "concurrency groups: keys and limits > claims" (every backend), `postgres-group-races.test.ts` |
 | Only the current lease holder can change a running job (heartbeat, progress, complete, fail, release) | Each `UPDATE` requires `state = 'active' AND lease_token = ?`; no row changed means `LeaseLostError` | `broker-stale-worker.test.ts`, store contract "without the lease" |
 | An expired lease is ended at most once, and only if it is unchanged since the reaper read it: a heartbeat or completion in between wins, and any number of reapers can run | `expireLease` requires the same token and `lease_expires_at`; only a reaper whose update applied logs and emits | `lifecycle-races.test.ts` "a reaper whose expired lease changed", `claim-race.test.ts` "reapers in several processes" |
 | An expired lease is a failed attempt: retried after backoff, dead after `maxAttempts` | The reaper decides from the attempts it read; the decision is valid because the lease (and so the attempt count) is unchanged when its update applies | `maintenance.test.ts` |
@@ -1252,8 +1273,9 @@ finishes.
 
 ### Not enforced across processes
 
-- **Wake-ups from other processes need PostgreSQL.** `job.enqueued` and `queue.resumed` are
-  in-process events. With SQLite, a worker notices work that appears through another process (for
+- **Wake-ups from other processes need PostgreSQL.** `job.enqueued`, `queue.resumed`, and what
+  frees a held job of a concurrency group (a job with a key leaving `active`, a limit raised or
+  removed), are in-process events. With SQLite, a worker notices work that appears through another process (for
   example `conveyor enqueue`, or the API of a separate `serve`) only by polling, within `pollMs` to
   `maxPollMs` (5s by default). With PostgreSQL, every change that can make a job claimable sends a
   NOTIFY on the schema's channel (payload: `<tenant>:<queue>`) in its own transaction, so it is delivered
