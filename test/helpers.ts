@@ -11,8 +11,9 @@ import { SqliteStore } from "../src/storage/sqlite-store.js";
 import type { Store } from "../src/storage/store.js";
 import { ManualClock, type Clock } from "../src/util/clock.js";
 
-export async function setup(opts: { clock?: Clock; config?: Partial<ConveyorConfig>; logger?: Logger } = {}) {
-  const store = new SqliteStore(":memory:");
+/** A migrated Conveyor (and Broker) over a new in-memory SQLite store, or over `store` if given. */
+export async function setup<S extends Store = SqliteStore>(opts: { clock?: Clock; config?: Partial<ConveyorConfig>; logger?: Logger; store?: S } = {}) {
+  const store = (opts.store ?? new SqliteStore(":memory:")) as S;
   const conveyor = new Conveyor({
     store,
     clock: opts.clock,

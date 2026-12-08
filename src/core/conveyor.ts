@@ -21,14 +21,14 @@ import type {
   QueueSettings,
   QueueStats,
 } from "./types.js";
-import { FAILURE_POLICIES, LIBRARY_ACTOR, type AuditActor } from "./types.js";
+import { FAILURE_POLICIES, LIBRARY_ACTOR, WORKER_STATES, type AuditActor, type NewWorker, type WorkerRecord } from "./types.js";
 import { assertUpToDate } from "../storage/migrate.js";
-import type { InsertOptions, JobTransition, QueuePatch, SystemStore, TenantStore } from "../storage/store.js";
-import { DEFAULT_TENANT, type TenantId } from "./tenant.js";
+import type { InsertOptions, JobTransition, QueuePatch, SystemStore, TenantStore, WorkerFilter } from "../storage/store.js";
+import { DEFAULT_TENANT, type QuotaDefaults, type TenantId } from "./tenant.js";
 import { systemClock, type Clock } from "../util/clock.js";
 import { jobId } from "../util/ids.js";
 import { DEFAULT_BACKOFF } from "../util/backoff.js";
-import { checkJsonSize, NAME_PATTERN } from "../util/validate.js";
+import { checkJsonSize, LABEL_PATTERN, LABEL_RULE, NAME_PATTERN, normalizeLabels } from "../util/validate.js";
 import { normalizeTraceparent } from "../util/traceparent.js";
 
 export interface ConveyorOptions {
@@ -198,7 +198,7 @@ export class Conveyor {
       jobs,
       jobs.map((job) => ({ jobId: job.id, type: "enqueued", data: { state: job.state }, at: now })),
       edges,
-      options,
+      { ...options, defaults: this.quotaDefaults() },
     );
     this.publish(events);
     const latest = new Map(settled.map((t) => [t.job.id, t.job]));
@@ -248,6 +248,8 @@ export class Conveyor {
       terminatedBy: null,
       // Kept only if valid: an invalid traceparent is ignored, not an error.
       traceparent: normalizeTraceparent(req.traceparent),
+      // Only when there are some: a job without labels is the same as before labels existed.
+      ...(req.requiredLabels !== undefined && req.requiredLabels.length > 0 ? { requiredLabels: req.requiredLabels } : {}),
     };
   }
 
@@ -308,12 +310,15 @@ export class Conveyor {
       parentId: "key" in e.parent ? ids.get(e.parent.key)! : e.parent.jobId,
       onFailure: e.onFailure,
     }));
-    const { events } = await this.store.insertFlow({
-      id: flowId,
-      jobs,
-      dependencies,
-      events: jobs.map((job) => ({ jobId: job.id, type: "enqueued", data: { state: job.state, flowId }, at: now })),
-    });
+    const { events } = await this.store.insertFlow(
+      {
+        id: flowId,
+        jobs,
+        dependencies,
+        events: jobs.map((job) => ({ jobId: job.id, type: "enqueued", data: { state: job.state, flowId }, at: now })),
+      },
+      { defaults: this.quotaDefaults() },
+    );
     this.publish(events);
     this.logger.debug("flow enqueued", { flowId, jobs: jobs.length });
     return this.getFlow(flowId);
@@ -466,6 +471,107 @@ export class Conveyor {
     };
   }
 
+  // The worker registry, in this Conveyor's tenant. A worker of another tenant is, here, a worker
+  // that doesn't exist (NotFoundError). Changes are published like job changes: exactly what the
+  // store recorded, once it returned.
+
+  /**
+   * Register a worker (or register it again): it is active, with these labels, queues and details.
+   * A QuotaExceededError (maxWorkers) for a worker that would take a new slot over the tenant's
+   * limit. Audited, as done by `actor`.
+   */
+  async registerWorker(worker: NewWorker, actor: AuditActor = LIBRARY_ACTOR): Promise<WorkerRecord> {
+    const now = this.clock.now();
+    const res = await this.store.registerWorker(worker, now, {
+      defaults: this.quotaDefaults(),
+      audit: { actor, action: "worker.register", targetId: worker.id, at: now },
+    });
+    this.publish(res.events);
+    return res.worker;
+  }
+
+  /**
+   * A worker's heartbeat: returns it, its state telling it whether to drain. A NotFoundError for
+   * a worker that isn't registered, and a ConflictError for one that is stale or has left: it must
+   * register again.
+   */
+  async heartbeatWorker(id: string): Promise<WorkerRecord> {
+    return (await this.store.heartbeatWorker(id, this.clock.now())) ?? this.workerRefused(id, "can't send heartbeats");
+  }
+
+  async getWorker(id: string): Promise<WorkerRecord> {
+    const w = await this.store.getWorker(id);
+    if (!w) throw new NotFoundError(`worker ${id} not found`);
+    return w;
+  }
+
+  /** A page of workers by id, optionally of one state or with one label. */
+  async listWorkers(filter: WorkerFilter = {}): Promise<Page<WorkerRecord>> {
+    if (filter.state !== undefined && !WORKER_STATES.includes(filter.state)) throw new ValidationError(`state must be one of ${WORKER_STATES.join(", ")}`);
+    if (filter.label !== undefined && !LABEL_PATTERN.test(filter.label)) throw new ValidationError(`invalid label ${JSON.stringify(filter.label)}: ${LABEL_RULE}`);
+    return this.store.findWorkers(filter);
+  }
+
+  /** The jobs a worker is running now (NotFoundError for a worker that isn't registered). */
+  async workerJobs(id: string): Promise<Job[]> {
+    await this.getWorker(id);
+    return this.store.listWorkerJobs(id);
+  }
+
+  /** Waiting jobs that no active worker can run (TenantStore.listUnroutableJobs). */
+  async listUnroutableJobs(page: { cursor?: string; limit?: number } = {}): Promise<Page<Job>> {
+    return this.store.listUnroutableJobs(page);
+  }
+
+  /**
+   * Drain a worker: it claims nothing more and keeps its running jobs. Those still running at the
+   * deadline (`deadline`, ms since the epoch, or `timeoutMs` from now; default
+   * config.drainTimeoutMs from now) are handed over by the worker sweep, each using its attempt;
+   * once they have all finished, or been handed over, the worker has left. A NotFoundError for a
+   * worker that isn't registered, and a ConflictError for one that is stale or has left (it must
+   * register again). A worker already draining keeps its deadline.
+   */
+  async drainWorker(id: string, opts: { timeoutMs?: number; deadline?: number } = {}, actor: AuditActor = LIBRARY_ACTOR): Promise<WorkerRecord> {
+    if (opts.timeoutMs !== undefined && opts.deadline !== undefined) throw new ValidationError("give a deadline or a timeout, not both");
+    const now = this.clock.now();
+    let deadline: number;
+    if (opts.deadline !== undefined) {
+      if (!Number.isSafeInteger(opts.deadline)) throw new ValidationError("deadline must be a time (ms since the epoch)");
+      deadline = opts.deadline;
+    } else {
+      const timeoutMs = opts.timeoutMs ?? this.config.drainTimeoutMs;
+      if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0) throw new ValidationError("timeoutMs must be a non-negative integer");
+      deadline = now + timeoutMs;
+    }
+    const res = await this.store.drainWorker(id, now, { deadline, audit: { actor, action: "worker.drain", targetId: id, at: now } });
+    if (!res) return this.workerRefused(id, "can't be drained");
+    this.publish(res.events);
+    return res.worker;
+  }
+
+  /** Put a draining worker back in service (it claims again). Errors as drainWorker's. Audited. */
+  async resumeWorker(id: string, actor: AuditActor = LIBRARY_ACTOR): Promise<WorkerRecord> {
+    const now = this.clock.now();
+    const res = await this.store.resumeWorker(id, now, { audit: { actor, action: "worker.resume", targetId: id, at: now } });
+    if (!res) return this.workerRefused(id, "can't be resumed");
+    this.publish(res.events);
+    return res.worker;
+  }
+
+  /** The deployment's defaults of the tenant quotas maxWorkers and maxLabelsPerJob (the config). */
+  quotaDefaults(): QuotaDefaults {
+    return { maxWorkers: this.config.maxWorkers === 0 ? null : this.config.maxWorkers, maxLabelsPerJob: this.config.maxLabelsPerJob };
+  }
+
+  /** Why a registry call changed nothing: no such worker, or one that must register again. */
+  private async workerRefused(id: string, what: string): Promise<never> {
+    const w = await this.store.getWorker(id);
+    if (!w) throw new NotFoundError(`worker ${id} not found`);
+    throw new ConflictError(`worker ${id} ${w.state === "left" ? "has left" : `is ${w.state}`} and ${what}: it must register again`);
+  }
+
+
+
   /**
    * Change some of a queue's settings. One store call (KB-28): the current settings are read,
    * patched, checked and written in one transaction, so a change made at the same moment by
@@ -554,6 +660,9 @@ export class Conveyor {
     // PostgreSQL can't store NUL in text, so no backend accepts it.
     if (req.uniqueKey?.includes("\0")) throw new ValidationError("uniqueKey must not contain NUL characters");
     checkJsonSize(req.payload, "payload", this.config.maxPayloadBytes);
+    // In the one form the store takes (sorted, no duplicates); none is the same as an empty list.
+    // How many is the tenant's quota (maxLabelsPerJob: 429), checked where the job is stored.
+    if (req.requiredLabels !== undefined) out.requiredLabels = normalizeLabels(req.requiredLabels, "requiredLabels", Number.POSITIVE_INFINITY);
     return { req: out, deps: parseDependencies(req.dependsOn) };
   }
 }

@@ -20,6 +20,8 @@ function fakeConveyor(queues: Record<string, Partial<QueueCounts>>, log: EventLo
     eventLogStats: async () => log,
     countDeliveries: async () => ({}),
     listMetricSamples: async () => samples,
+    countWorkers: async () => ({ active: 0, draining: 0, stale: 0, left: 0 }),
+    countUnroutableJobs: async () => 0,
   };
   const clock = { now: () => 100_000 };
   const folds = { n: 0 };

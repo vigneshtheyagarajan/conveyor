@@ -55,11 +55,31 @@ export interface TenantQuotas {
   maxTokens: number | null;
   /** Jobs created (enqueued or fired by a schedule) in the last 60 seconds. */
   maxEnqueuePerMinute: number | null;
+  /**
+   * Registered workers that are active or draining. Null: the deployment's default
+   * (config.maxWorkers, 0 there for none). A worker that is already active or draining and
+   * registers again takes no new slot, and is never refused.
+   */
+  maxWorkers: number | null;
+  /**
+   * How many labels a job may require (0 to MAX_LABELS). Null: the deployment's default
+   * (config.maxLabelsPerJob, MAX_LABELS unless set lower).
+   */
+  maxLabelsPerJob: number | null;
 }
 
 export type QuotaName = keyof TenantQuotas;
-export const QUOTA_NAMES: QuotaName[] = ["maxUnfinishedJobs", "maxSchedules", "maxWebhooks", "maxTokens", "maxEnqueuePerMinute"];
-export const NO_QUOTAS: TenantQuotas = { maxUnfinishedJobs: null, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: null };
+export const QUOTA_NAMES: QuotaName[] = ["maxUnfinishedJobs", "maxSchedules", "maxWebhooks", "maxTokens", "maxEnqueuePerMinute", "maxWorkers", "maxLabelsPerJob"];
+/** Quotas whose null means "the deployment's default", not "unlimited". */
+export const DEFAULTED_QUOTAS: QuotaName[] = ["maxWorkers", "maxLabelsPerJob"];
+export const NO_QUOTAS: TenantQuotas = { maxUnfinishedJobs: null, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: null, maxWorkers: null, maxLabelsPerJob: null };
+
+/** The deployment's defaults of DEFAULTED_QUOTAS (from the config), which a call passes to the store. */
+export interface QuotaDefaults {
+  /** Null: unlimited. */
+  maxWorkers: number | null;
+  maxLabelsPerJob: number;
+}
 
 /** A tenant's counts against its quotas (see TenantStore.usage). */
 export interface TenantUsage {
@@ -68,4 +88,6 @@ export interface TenantUsage {
   webhooks: number;
   tokens: number;
   enqueuesLastMinute: number;
+  /** Registered workers that are active or draining (maxWorkers). */
+  workers: number;
 }

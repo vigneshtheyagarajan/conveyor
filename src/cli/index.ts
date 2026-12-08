@@ -7,7 +7,7 @@ import { Maintenance } from "../broker/maintenance.js";
 import { loadConfig } from "../core/config.js";
 import { Conveyor } from "../core/conveyor.js";
 import { createLogger } from "../core/logger.js";
-import { JOB_STATES, type FailurePolicy, type Flow, type FlowRequest, type JobState, type Scope } from "../core/types.js";
+import { JOB_STATES, type FailurePolicy, type Flow, type FlowRequest, type JobState, type Page, type Scope, type WorkerStatus } from "../core/types.js";
 import { createRuntime } from "../runtime.js";
 import { Scheduler } from "../scheduler/scheduler.js";
 import { chooseStore, createStore } from "../storage/create-store.js";
@@ -16,7 +16,7 @@ import { exportSqlite, ImportMismatch, importPostgres, type ImportReport } from 
 import { SqliteStore } from "../storage/sqlite-store.js";
 import { createSystemToken, createToken, revokeToken, rotateToken } from "../api/auth.js";
 import { NotFoundError, ValidationError } from "../core/errors.js";
-import { DEFAULT_TENANT, tenantId, type TenantId, type TenantQuotas } from "../core/tenant.js";
+import { DEFAULT_TENANT, tenantId, type QuotaDefaults, type TenantId, type TenantQuotas, type TenantUsage } from "../core/tenant.js";
 import { AUDIT_ACTIONS, type AuditAction, type AuditActor, type AuditInput } from "../core/types.js";
 import { HandlerRegistry } from "../worker/handlers.js";
 import { Worker } from "../worker/worker.js";
@@ -32,14 +32,35 @@ Server
                                         and pending migrations, --dry-run what would run
   serve                                 run API, scheduler, reaper and webhooks
   worker --handlers <file> --queues a,b [--concurrency n]
+         [--name name] [--label l ...] [--worker-version v]
+                                        with --name or --label the worker registers, heartbeats,
+                                        runs jobs that require its labels, and exits once an
+                                        operator has drained it
 
 Jobs
   enqueue <queue> <name> [--payload json] [--delay ms] [--priority n] [--unique key]
           [--depends-on id,id] [--on-failure fail|ignore|continue] [--traceparent value]
+          [--label l ...]               labels a worker must have to run it (repeat for several)
   jobs [--queue q] [--state s] [--limit n]
   job <id>                              show a job and its history
   cancel <id>
   retry <id>
+
+Workers (the registry: workers started with --name or --label)
+  workers [--state s] [--label l] [--limit n]
+                                        registered workers (default 50), by id; states: active,
+                                        draining, stale (missed heartbeats), left
+  worker-show <id>                      a worker and the jobs it is running
+  worker-drain <id> [--timeout ms]      it takes no new job; jobs still running after --timeout
+                                        (default CONVEYOR_DRAIN_TIMEOUT_MS) are handed over
+  worker-resume <id>                    put a draining worker back in service
+  unroutable [--limit n]                waiting jobs whose labels no active worker has
+  labels: 1-63 lower case letters, digits and _ . : = - (e.g. gpu, region=eu); a job requiring
+  labels runs only on a registered worker that has all of them; one requiring none runs anywhere
+  e.g.  worker --handlers h.js --queues render --name gpu-1 --label gpu --label region=eu
+        enqueue render frame --label gpu
+        workers --state active --label gpu    (ids: host:pid:random; --name is for display)
+        worker-drain <id> --timeout 60000     then worker-show <id> until it has left
 
 Flows
   flow-submit <file.json>               submit a flow ({"jobs": [...]}); - reads stdin
@@ -50,7 +71,8 @@ Moving to PostgreSQL
   export [--out file]                   write the SQLite database (--db / CONVEYOR_DB) to a file
                                         (default: stdout), streamed
   import <file|->                       load an export into the (empty) PostgreSQL schema of
-                                        CONVEYOR_DATABASE_URL, in one transaction, and verify it
+                                        CONVEYOR_DATABASE_URL, in one transaction, and verify it;
+                                        workers aren't imported: they register when started there
   import <file|-> --verify-only         compare an import with its export, changing nothing
 
 Queues
@@ -72,6 +94,9 @@ Tenants (every job, queue, schedule, webhook and token belongs to one; existing 
   tenants suspend <id> | tenants resume <id>    a suspended tenant's tokens get 403
   tenants quota <id> [--max-jobs n] [--max-schedules n] [--max-webhooks n] [--max-tokens n]
                      [--max-enqueue-rate n]    limits (a number, or unlimited); unset: unlimited
+                     [--max-workers n] [--max-labels-per-job n]
+                                        (a number, or default: CONVEYOR_MAX_WORKERS and
+                                        CONVEYOR_MAX_LABELS_PER_JOB; unset: the default)
   tenants usage <id>                          counts against the quotas
 
 Audit log
@@ -161,7 +186,12 @@ async function run(argv: string[]): Promise<number> {
       "max-webhooks": { type: "string" },
       "max-tokens": { type: "string" },
       "max-enqueue-rate": { type: "string" },
+      "max-workers": { type: "string" },
+      "max-labels-per-job": { type: "string" },
       action: { type: "string" },
+      label: { type: "string", multiple: true },
+      timeout: { type: "string" },
+      "worker-version": { type: "string" },
     },
   });
 
@@ -246,12 +276,15 @@ async function run(argv: string[]): Promise<number> {
         const broker = new Broker(conveyor);
         const maintenance = new Maintenance(conveyor);
         const sequencer = new EventSequencer(conveyor);
-        const worker = new Worker(broker, { queues, handlers, concurrency });
+        const labels = values.label;
+        const registry = values.name !== undefined || labels !== undefined ? { name: values.name, labels, version: values["worker-version"] } : {};
+        const worker = new Worker(broker, { queues, handlers, concurrency, ...registry });
         logger.info("database ready", { backend: choice.backend, location: choice.location });
         maintenance.start();
         sequencer.start();
         worker.start();
-        await waitForSignal();
+        // Until a signal, or (a registered worker) until an operator drained it and it finished.
+        await Promise.race([waitForSignal(), worker.done]);
         await worker.stop();
         await maintenance.stop();
         await sequencer.stop();
@@ -274,8 +307,46 @@ async function run(argv: string[]): Promise<number> {
             .map((jobId) => ({ jobId, onFailure: (values["on-failure"] ?? "fail") as FailurePolicy })),
           // W3C trace context for the job; an invalid value is ignored (the job has none).
           ...(values.traceparent !== undefined ? { traceparent: values.traceparent } : {}),
+          ...(values.label !== undefined ? { requiredLabels: values.label } : {}),
         });
         print(json ? job : `enqueued ${job.id} (${job.state})`, json);
+        return 0;
+      }
+
+      case "workers": {
+        if (values.label !== undefined && values.label.length > 1) throw new UsageError("workers takes one --label");
+        const filter = { state: values.state as WorkerStatus | undefined, label: values.label?.[0] };
+        const page = await upTo(num("limit", { min: 1 }) ?? 50, (cursor, limit) => conveyor.listWorkers({ ...filter, cursor, limit }));
+        print(json ? page : table(page.items as never, ["id", "state", "name", "labels", "queues", "lastHeartbeatAt", "drainDeadline"]), json);
+        return 0;
+      }
+
+      case "worker-show": {
+        const worker = await conveyor.getWorker(need(args[0], "worker id"));
+        const running = await conveyor.workerJobs(worker.id);
+        if (json) print({ worker, running }, true);
+        else {
+          print(cliJson(worker), false);
+          print(table(running as never, ["id", "queue", "name", "attempts", "startedAt", "leaseExpiresAt"]), false);
+        }
+        return 0;
+      }
+
+      case "worker-drain": {
+        const worker = await conveyor.drainWorker(need(args[0], "worker id"), { timeoutMs: num("timeout", { min: 0 }) }, CLI_ACTOR);
+        print(json ? worker : `draining; jobs still running at ${new Date(worker.drainDeadline!).toISOString()} are handed over`, json);
+        return 0;
+      }
+
+      case "worker-resume": {
+        const worker = await conveyor.resumeWorker(need(args[0], "worker id"), CLI_ACTOR);
+        print(json ? worker : "resumed", json);
+        return 0;
+      }
+
+      case "unroutable": {
+        const page = await upTo(num("limit", { min: 1 }) ?? 50, (cursor, limit) => conveyor.listUnroutableJobs({ cursor, limit }));
+        print(json ? page : table(page.items as never, ["id", "queue", "name", "requiredLabels", "runAt"]), json);
         return 0;
       }
 
@@ -523,7 +594,9 @@ async function run(argv: string[]): Promise<number> {
         if (sub === "quota") {
           const quotas = quotaOptions(values);
           if (Object.keys(quotas).length === 0) {
-            throw new UsageError("tenants quota needs at least one of --max-jobs, --max-schedules, --max-webhooks, --max-tokens, --max-enqueue-rate (a number, or unlimited)");
+            throw new UsageError(
+              "tenants quota needs at least one of --max-jobs, --max-schedules, --max-webhooks, --max-tokens, --max-enqueue-rate (a number, or unlimited), --max-workers, --max-labels-per-job (a number, or default)",
+            );
           }
           const updated = await store.updateTenant(id, { quotas }, now, [entry("tenant.quota")]);
           if (!updated) throw new NotFoundError(`tenant ${id} not found`);
@@ -531,7 +604,7 @@ async function run(argv: string[]): Promise<number> {
           print(
             json
               ? updated
-              : `tenant ${id} quotas: max jobs ${show(updated.quotas.maxUnfinishedJobs)}, max schedules ${show(updated.quotas.maxSchedules)}, max webhooks ${show(updated.quotas.maxWebhooks)}, max tokens ${show(updated.quotas.maxTokens)}, max enqueue rate ${show(updated.quotas.maxEnqueuePerMinute)}/min`,
+              : `tenant ${id} quotas: max jobs ${show(updated.quotas.maxUnfinishedJobs)}, max schedules ${show(updated.quotas.maxSchedules)}, max webhooks ${show(updated.quotas.maxWebhooks)}, max tokens ${show(updated.quotas.maxTokens)}, max enqueue rate ${show(updated.quotas.maxEnqueuePerMinute)}/min, max workers ${byDefault(updated.quotas.maxWorkers)}, max labels per job ${byDefault(updated.quotas.maxLabelsPerJob)}`,
             json,
           );
           return 0;
@@ -540,7 +613,14 @@ async function run(argv: string[]): Promise<number> {
           const tenant = await store.getTenant(id);
           if (!tenant) throw new NotFoundError(`tenant ${id} not found`);
           const usage = await store.tenantUsage(id, now);
-          print(json ? { tenant: id, quotas: tenant.quotas, usage } : table(usageRows(tenant.quotas, usage), ["quota", "used", "limit"]), json);
+          const retention = { workerRetentionMs: config.workerRetentionMs };
+          const kept = retention.workerRetentionMs === 0 ? "forever" : `${retention.workerRetentionMs} ms`;
+          print(
+            json
+              ? { tenant: id, quotas: tenant.quotas, usage, retention }
+              : `${table(usageRows(tenant.quotas, usage, conveyor.quotaDefaults()), ["quota", "used", "limit"])}\nstale and left workers are kept ${kept} (CONVEYOR_WORKER_RETENTION_MS)`,
+            json,
+          );
           return 0;
         }
         throw new UsageError(`unknown tenants command ${sub}: use list, create, suspend, resume, quota or usage`);
@@ -600,18 +680,33 @@ function quotaOptions(values: Record<string, unknown>): Partial<TenantQuotas> {
     if (raw === undefined) continue;
     out[key] = raw.trim() === "unlimited" ? null : int(raw, `--${flag}`, { min: 0 })!;
   }
+  // These two default to the deployment's setting (null), which "default" asks for.
+  for (const [flag, key] of [
+    ["max-workers", "maxWorkers"],
+    ["max-labels-per-job", "maxLabelsPerJob"],
+  ] as const) {
+    const raw = values[flag] as string | undefined;
+    if (raw === undefined) continue;
+    if (raw.trim() === "unlimited") throw new UsageError(`--${flag} takes a number, or default (the deployment's CONVEYOR_${flag.replaceAll("-", "_").toUpperCase()})`);
+    out[key] = raw.trim() === "default" ? null : int(raw, `--${flag}`, { min: 0 })!;
+  }
   return out;
 }
 
-/** A tenant's usage against its quotas, as table rows. */
-function usageRows(q: TenantQuotas, u: { unfinishedJobs: number; schedules: number; webhooks: number; tokens: number; enqueuesLastMinute: number }) {
+/** A defaulted quota (maxWorkers, maxLabelsPerJob) as the CLI shows it. */
+const byDefault = (v: number | null) => (v === null ? "default" : String(v));
+
+/** A tenant's usage against its quotas, as table rows (a defaulted quota shows the limit it is at). */
+function usageRows(q: TenantQuotas, u: TenantUsage, defaults: QuotaDefaults) {
   const limit = (v: number | null) => (v === null ? "unlimited" : v);
+  const workers = q.maxWorkers ?? defaults.maxWorkers;
   return [
     { quota: "unfinished jobs", used: u.unfinishedJobs, limit: limit(q.maxUnfinishedJobs) },
     { quota: "schedules", used: u.schedules, limit: limit(q.maxSchedules) },
     { quota: "webhooks", used: u.webhooks, limit: limit(q.maxWebhooks) },
     { quota: "tokens", used: u.tokens, limit: limit(q.maxTokens) },
     { quota: "enqueues in the last minute", used: u.enqueuesLastMinute, limit: limit(q.maxEnqueuePerMinute) },
+    { quota: "workers (active or draining)", used: u.workers, limit: q.maxWorkers === null ? `${limit(workers)} (default)` : limit(workers) },
   ];
 }
 
@@ -669,6 +764,39 @@ const ACTIVE_JOBS_NOTE = (n: number) =>
   "They keep their leases; their workers can't reach the new database, so when a lease expires the reaper there ends it like a crashed worker's: " +
   "the job is retried after its backoff (the attempt counts) or, with no attempts left, dead. Stop every worker on the old database before exporting to avoid this.";
 
+/**
+ * Up to `limit` items of a list whose pages can be short (each call examines a bounded number of
+ * rows: the unroutable jobs, workers by label), following the cursor until there are that many
+ * or the list ends. nextCursor: where the rest starts (null: nothing more).
+ */
+async function upTo<T>(limit: number, fetch: (cursor: string | undefined, limit: number) => Promise<Page<T>>): Promise<Page<T>> {
+  const items: T[] = [];
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await fetch(cursor, limit - items.length);
+    items.push(...page.items);
+    if (page.nextCursor === null || items.length >= limit) return { items, nextCursor: page.nextCursor };
+    cursor = page.nextCursor;
+  }
+}
+
+/** What an import tells about workers: none came along; and the retention setting, if it differs. */
+export function workerNotes(report: ImportReport, retentionMs: number): string[] {
+  const notes = [
+    "workers are not imported (they are processes of the old database): start the workers against the new one and they register there" +
+      (report.labelledWaitingJobs > 0
+        ? `. Until a worker with their labels registers, ${report.labelledWaitingJobs} waiting job${report.labelledWaitingJobs === 1 ? " requires" : "s require"} labels no worker offers (conveyor unroutable lists them)`
+        : ""),
+  ];
+  const source = report.header.settings?.workerRetentionMs;
+  if (source !== undefined && source !== retentionMs) {
+    notes.push(`the old deployment kept stale and left workers ${describeRetention(source)}, this one ${describeRetention(retentionMs)}: set CONVEYOR_WORKER_RETENTION_MS to keep the old setting`);
+  }
+  return notes;
+}
+
+const describeRetention = (ms: number) => (ms === 0 ? "forever" : `for ${ms} ms`);
+
 /** `conveyor export`: the SQLite database, streamed as JSON lines (see storage/transfer.ts). */
 async function exportCommand(config: ReturnType<typeof loadConfig>, opts: { dbPathGiven: boolean; out?: string }): Promise<number> {
   if (chooseStore(config, { dbPathGiven: opts.dbPathGiven }).backend !== "sqlite") {
@@ -679,7 +807,7 @@ async function exportCommand(config: ReturnType<typeof loadConfig>, opts: { dbPa
   const db = new DatabaseSync(config.dbPath, { readOnly: true });
   const out = opts.out && opts.out !== "-" ? privateFile(opts.out) : process.stdout;
   try {
-    const footer = await exportSqlite(db, out);
+    const footer = await exportSqlite(db, out, Date.now(), { settings: { workerRetentionMs: config.workerRetentionMs } });
     if (out !== process.stdout) await new Promise<void>((resolve, reject) => (out as WriteStream).end((err?: Error | null) => (err ? reject(err) : resolve())));
     const total = Object.values(footer.tables).reduce((n, t) => n + t.rows, 0);
     process.stderr.write(`exported ${total} rows from ${config.dbPath}: ${Object.entries(footer.tables).map(([t, s]) => `${t} ${s.rows}`).join(", ")}\n`);
@@ -702,7 +830,10 @@ async function importCommand(
   try {
     let report: ImportReport;
     try {
-      report = await importPostgres(store as PostgresStore, input, { verifyOnly: opts.verifyOnly });
+      report = await importPostgres(store as PostgresStore, input, {
+        verifyOnly: opts.verifyOnly,
+        defaults: { maxWorkers: config.maxWorkers === 0 ? null : config.maxWorkers, maxLabelsPerJob: config.maxLabelsPerJob },
+      });
     } catch (err) {
       if (!(err instanceof ImportMismatch)) throw err;
       report = err.report;
@@ -725,6 +856,7 @@ async function importCommand(
       if (!report.ok) process.stderr.write(`error: ${new ImportMismatch(report).message}\n`);
       else process.stdout.write(opts.verifyOnly ? "the target matches the export\n" : "imported and verified\n");
       if (report.activeJobs > 0 && !opts.verifyOnly) process.stderr.write(`note: ${ACTIVE_JOBS_NOTE(report.activeJobs)}\n`);
+      if (report.ok && !opts.verifyOnly) for (const note of workerNotes(report, config.workerRetentionMs)) process.stderr.write(`note: ${note}\n`);
     }
     return report.ok ? 0 : 1;
   } finally {

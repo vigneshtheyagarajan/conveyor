@@ -3,7 +3,7 @@ import type { DependencyInput, EnqueueRequest, JobState } from "../../core/types
 import { JOB_STATES } from "../../core/types.js";
 import { parseBackoff } from "../../util/backoff.js";
 import type { Json } from "../../util/json.js";
-import { asObject, int, str } from "../../util/validate.js";
+import { asObject, int, str, strArray } from "../../util/validate.js";
 import { tenantOf, type RequestContext, type Router } from "../router.js";
 import { jobView, linkedJobView } from "../serialize.js";
 
@@ -34,6 +34,8 @@ export function parseEnqueue(raw: unknown): EnqueueRequest {
     backoff,
     // Checked by Conveyor: ids or {jobId, onFailure}.
     dependsOn: (o.dependsOn ?? undefined) as DependencyInput[] | undefined,
+    // Checked by Conveyor: at most MAX_LABELS labels, each a valid label (LABEL_PATTERN).
+    requiredLabels: strArray(o, "requiredLabels"),
   };
 }
 

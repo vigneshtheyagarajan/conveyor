@@ -493,6 +493,103 @@ export const MIGRATIONS: string[] = [
   -- Only the old way of delivering verdicts looked for undelivered ones.
   DROP INDEX idx_flow_events_pending;
   `,
+  // 13 - the worker registry, and labels a job requires of the worker that claims it
+  //
+  // workers: one row per worker a tenant has registered, keyed (tenant_id, id), id being the
+  // worker id it claims with. labels and queues are JSON arrays (labels sorted, no duplicates).
+  // state: active, draining, or stale (no heartbeat within the timeout; set by a single conditional
+  // UPDATE, never by a read followed by a write). tenant_id is last, never empty (a CHECK, as on
+  // the event log's tables), and part of the key, so no statement has a reason to change it.
+  //
+  // jobs.required_labels: NULL when a job requires no labels (every job until now), otherwise a
+  // JSON array of labels the claiming worker must all have (in its workers row). The claim index
+  // is rebuilt with the column last, so the claim's pick still reads only the index (it was a
+  // covering index, and the pick now also looks at required_labels). Rebuilding it reads the
+  // whole jobs table once, under the migration's write lock.
+  `
+  CREATE TABLE workers (
+    id TEXT NOT NULL,
+    labels TEXT NOT NULL,
+    queues TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('active', 'draining', 'stale')),
+    registered_at INTEGER NOT NULL,
+    last_heartbeat_at INTEGER NOT NULL,
+    state_changed_at INTEGER NOT NULL,
+    tenant_id TEXT NOT NULL CHECK (tenant_id <> ''),
+    PRIMARY KEY (tenant_id, id)
+  );
+  ALTER TABLE jobs ADD COLUMN required_labels TEXT;
+  DROP INDEX idx_jobs_claim;
+  CREATE INDEX idx_jobs_claim ON jobs (tenant_id, queue, state, priority DESC, run_at, id, required_labels);
+  `,
+  // 14 - finding stale workers and their running jobs without scanning tables
+  //
+  // The stale sweep (releaseStaleWorkers) looks for workers whose heartbeat is overdue, among
+  // those not yet stale (stale ones pile up until they register again), and for the running jobs
+  // of stale workers. Both are partial indexes: only rows the sweep can act on are in them. The
+  // jobs index has the id too, so the sweep's pick of running jobs reads the index only.
+  `
+  CREATE INDEX idx_workers_heartbeat ON workers (tenant_id, last_heartbeat_at) WHERE state <> 'stale';
+  CREATE INDEX idx_jobs_worker ON jobs (tenant_id, worker_id, id) WHERE state = 'active';
+  `,
+  // 15 - draining workers, and finding jobs no worker can run
+  //
+  // workers.state gains 'left' (a drained worker) and workers.drain_deadline (when a draining
+  // worker's running jobs are handed over; NULL: not draining, or no deadline). SQLite can't change
+  // a CHECK constraint, so the table is rebuilt (it is small, and nothing references it), with the
+  // new column after tenant_id, where PostgreSQL's ADD COLUMN puts it. The heartbeat index is
+  // recreated for the workers that can still go stale (active and draining: not left ones).
+  // idx_jobs_labelled holds the waiting jobs that require labels: the only jobs that can be
+  // unroutable (listUnroutableJobs), newest first within a tenant.
+  `
+  ALTER TABLE workers RENAME TO workers_v14;
+  CREATE TABLE workers (
+    id TEXT NOT NULL,
+    labels TEXT NOT NULL,
+    queues TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('active', 'draining', 'stale', 'left')),
+    registered_at INTEGER NOT NULL,
+    last_heartbeat_at INTEGER NOT NULL,
+    state_changed_at INTEGER NOT NULL,
+    tenant_id TEXT NOT NULL CHECK (tenant_id <> ''),
+    drain_deadline INTEGER,
+    PRIMARY KEY (tenant_id, id)
+  );
+  INSERT INTO workers (id, labels, queues, state, registered_at, last_heartbeat_at, state_changed_at, tenant_id, drain_deadline)
+    SELECT id, labels, queues, state, registered_at, last_heartbeat_at, state_changed_at, tenant_id, NULL FROM workers_v14;
+  DROP TABLE workers_v14;
+  CREATE INDEX idx_workers_heartbeat ON workers (tenant_id, last_heartbeat_at) WHERE state IN ('active', 'draining');
+  CREATE INDEX idx_jobs_labelled ON jobs (tenant_id, id) WHERE state = 'waiting' AND required_labels IS NOT NULL;
+  `,
+  // 16 - what a worker says about itself when it registers (all optional, NULL when not given):
+  // a display name, its software version, its host and how many jobs it runs at once.
+  `
+  ALTER TABLE workers ADD COLUMN name TEXT;
+  ALTER TABLE workers ADD COLUMN version TEXT;
+  ALTER TABLE workers ADD COLUMN host TEXT;
+  ALTER TABLE workers ADD COLUMN concurrency INTEGER;
+  `,
+  // 17 - two tenant quotas for workers: how many may be active or draining, and how many labels a
+  // job may require. NULL: the deployment's default (the config), unlike the other quotas, where
+  // NULL is unlimited. A job holds at most 32 labels whatever the quota (the store's own limit).
+  `
+  ALTER TABLE tenants ADD COLUMN max_workers INTEGER CHECK (max_workers >= 0);
+  ALTER TABLE tenants ADD COLUMN max_labels_per_job INTEGER CHECK (max_labels_per_job BETWEEN 0 AND 32);
+  `,
+  // 18 - worker rows that pile up: stale and left workers stay until retention removes them (old
+  // enough, running nothing), and a tenant may have many. So what reads workers goes through an
+  // index of the rows it can need: the active ones (which jobs can be run: the unroutable view),
+  // and the stale and left ones by state and age (retention, and their counts).
+  `
+  CREATE INDEX idx_workers_active ON workers (tenant_id, id) WHERE state = 'active';
+  CREATE INDEX idx_workers_gone ON workers (tenant_id, state, state_changed_at) WHERE state IN ('stale', 'left');
+  `,
+  // 19 - the worker list by state (GET /v1/workers?state=...): a page of one state's workers, by
+  // id, reads only that page, however many workers of other states come before it in id order
+  // (without it, a page of the few stale workers among many that have left walked them all).
+  `
+  CREATE INDEX idx_workers_state ON workers (tenant_id, state, id);
+  `,
 ];
 
 const NAMES = [
@@ -508,6 +605,13 @@ const NAMES = [
   "token expiry and rotation, webhook secret rotation",
   "tenants",
   "event log",
+  "worker registry and job labels",
+  "stale worker indexes",
+  "worker drain and unroutable jobs",
+  "worker details",
+  "worker quotas",
+  "worker retention indexes",
+  "worker list index",
 ];
 
 /** MIGRATIONS as the runner takes them, read at call time (tests append to MIGRATIONS). */

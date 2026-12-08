@@ -7,7 +7,7 @@ import { Broker } from "../../src/broker/broker.js";
 import { Maintenance } from "../../src/broker/maintenance.js";
 import { Conveyor } from "../../src/core/conveyor.js";
 import { ALL_EVENTS, type EventName } from "../../src/core/events.js";
-import type { FlowOutcome, Job } from "../../src/core/types.js";
+import type { FlowOutcome, Job, WorkerRecord } from "../../src/core/types.js";
 import { Scheduler } from "../../src/scheduler/scheduler.js";
 import type { Store, StoredEvent } from "../../src/storage/store.js";
 import { ManualClock } from "../../src/util/clock.js";
@@ -23,6 +23,7 @@ function fromBus(event: EventName, args: unknown[]): Entry {
   if (event === "queue.paused" || event === "queue.resumed") return [event, args[0] as string];
   if (event === "schedule.fired") return [event, args[0] as string, args[1] as string];
   if (event === "flow.completed" || event === "flow.failed") return [event, (args[0] as FlowOutcome).flowId];
+  if (event.startsWith("worker.")) return [event, (args[0] as WorkerRecord).id];
   return [event, (args[0] as Job).id];
 }
 
@@ -30,6 +31,7 @@ function fromLog(e: StoredEvent): Entry {
   if (e.type.startsWith("queue.")) return [e.type, e.queue!];
   if (e.type === "schedule.fired") return [e.type, (e.data as { scheduleId: string }).scheduleId, e.jobId!];
   if (e.type.startsWith("flow.")) return [e.type, e.flowId!];
+  if (e.type.startsWith("worker.")) return [e.type, (e.data as { workerId: string }).workerId];
   return [e.type, e.jobId!];
 }
 
@@ -47,7 +49,7 @@ for (const spec of [sqliteFileSpec, pgliteSpec()] as StoreSpec[]) {
       await spec.teardown?.();
     });
 
-    it("through every path: enqueue, flows, claims, completion, failure, retry, dead, cancel, the reaper, release, promotion, schedules, queues, verdicts, the sweep", async () => {
+    it("through every path: enqueue, flows, claims, completion, failure, retry, dead, cancel, the reaper, release, promotion, schedules, queues, verdicts, the sweep, the worker registry", async () => {
       const clock = new ManualClock(T);
       const conveyor = new Conveyor({ store, clock, config: { leaseMs: 1000, heartbeatMs: 100 } });
       await conveyor.init();
@@ -128,6 +130,21 @@ for (const spec of [sqliteFileSpec, pgliteSpec()] as StoreSpec[]) {
       const stuck: Job = { ...(await conveyor.getJob(a.id)), id: "stuck-job", state: "blocked", queue: "sweep", finishedAt: null, result: null };
       conveyor.publish(await store.forTenant(DEFAULT_TENANT).insertJob(stuck));
       expect(await maintenance.reconcile()).toBe(1);
+
+      // The worker registry: registered, drained, resumed, drained again and left (once it has
+      // heard of the drain, running nothing); another one gone stale, its running job taken back.
+      await conveyor.registerWorker({ id: "wr", labels: [], queues: ["wq"] });
+      await conveyor.drainWorker("wr");
+      await conveyor.resumeWorker("wr");
+      await conveyor.drainWorker("wr");
+      clock.advance(1);
+      await conveyor.heartbeatWorker("wr");
+      expect(await maintenance.sweepWorkers()).toMatchObject({ left: 1 });
+      await conveyor.registerWorker({ id: "ws", labels: [], queues: ["wq"] });
+      await conveyor.enqueue({ queue: "wq", name: "x" });
+      expect(await broker.claim(["wq"], "ws")).toBeDefined();
+      clock.advance(conveyor.config.workerTimeoutMs + 1);
+      expect(await maintenance.sweepWorkers()).toEqual({ stale: 1, left: 0, released: 1 });
 
       await store.sequenceEvents(100_000);
       const log = (await store.listEvents()).map(fromLog);

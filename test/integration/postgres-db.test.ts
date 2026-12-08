@@ -199,6 +199,7 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
         "tenants",
         "webhook_deliveries",
         "webhooks",
+        "workers",
       ]);
       expect(store.schema).not.toBe("public");
     });

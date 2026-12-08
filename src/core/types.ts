@@ -145,9 +145,22 @@ export interface Job {
    * invalid one) was. Its events, its worker's log lines and its webhook deliveries carry the trace.
    */
   traceparent: string | null;
+  /**
+   * Labels a worker must have, every one of them, to claim this job (see WorkerRecord.labels):
+   * sorted, without duplicates, each matching LABEL_PATTERN. Absent when the job requires none,
+   * which any worker can claim, registered or not: such a job is stored, claimed and reported
+   * exactly as before labels existed (its event snapshots and webhook bodies have no such key).
+   */
+  requiredLabels?: string[];
 }
 
 export interface EnqueueOptions {
+  /**
+   * Labels a worker must have to claim the job (Job.requiredLabels): at most MAX_LABELS, each a
+   * valid label (LABEL_PATTERN, e.g. "gpu" or "region=eu"). Any order; stored sorted, without
+   * duplicates. Empty or left out: any worker can claim it.
+   */
+  requiredLabels?: string[];
   priority?: number;
   /** Delay in ms from now. Ignored if runAt is set. */
   delayMs?: number;
@@ -325,6 +338,63 @@ export interface JobEvent {
  * A row as a caller hands it to a tenant's store: without its tenant (the store sets it), or with
  * it, in which case it must be the store's own.
  */
+/**
+ * A registered worker's state. Only an `active` worker can claim: the claim itself refuses any
+ * other (a worker that never registered claims as it always did).
+ * - `active`: heartbeating; claims as usual.
+ * - `draining`: told by an operator to take no new work; it keeps its running jobs. It leaves
+ *   (`left`) once they have finished, or at its drain deadline, when the jobs still running are
+ *   handed over. It can be resumed (back to `active`) until then.
+ * - `stale`: no heartbeat within the timeout; its running jobs were taken back.
+ * - `left`: drained. Nothing brings a stale or left worker back but registering again.
+ */
+export type WorkerStatus = "active" | "draining" | "stale" | "left";
+export const WORKER_STATES: WorkerStatus[] = ["active", "draining", "stale", "left"];
+
+/** A worker in the registry (the workers table), within its tenant. */
+export interface WorkerRecord {
+  tenantId: TenantId;
+  /** The id it claims with (ClaimParams.workerId). */
+  id: string;
+  /** What it offers: it may claim a job only if it has every one of the job's requiredLabels. Sorted, no duplicates. */
+  labels: string[];
+  /** The queues it takes work from, as it registered them (informational). */
+  queues: string[];
+  state: WorkerStatus;
+  /** When it (last) registered. */
+  registeredAt: number;
+  lastHeartbeatAt: number;
+  /** When `state` last changed (registering counts as a change to active). */
+  stateChangedAt: number;
+  /** While draining: when the jobs it still runs are handed over (null: it waits for them). Null otherwise. */
+  drainDeadline: number | null;
+  /** What it said about itself when it registered (null: not given). */
+  name: string | null;
+  version: string | null;
+  host: string | null;
+  /** How many jobs it runs at once. */
+  concurrency: number | null;
+}
+
+/** What a worker registers with. */
+export interface NewWorker {
+  id: string;
+  /** Any order, duplicates allowed: stored sorted and de-duplicated. */
+  labels: string[];
+  queues: string[];
+  /** A display name (1-200 characters). */
+  name?: string | null;
+  /** Its software's version (1-100 characters). */
+  version?: string | null;
+  /** The host it runs on (1-255 characters). */
+  host?: string | null;
+  /** How many jobs it runs at once (1-10000). */
+  concurrency?: number | null;
+}
+
+/** The registry's events (recorded in the event log with the change, like job events). */
+export type WorkerEventType = "worker.registered" | "worker.draining" | "worker.resumed" | "worker.stale" | "worker.left";
+
 export type Unscoped<T extends { tenantId: TenantId }> = Omit<T, "tenantId"> & { tenantId?: TenantId };
 
 /** Who made a change: a tenant's token, a system token, the CLI, or code using the library. */
@@ -355,6 +425,16 @@ export const AUDIT_ACTIONS = [
   "queue.pause",
   "queue.resume",
   "queue.update",
+  /** The maintenance sweep took a job from a worker that stopped sending heartbeats (target: the job). */
+  "job.stale_release",
+  /** The maintenance sweep handed over a job its draining worker had not finished by the drain deadline (target: the job). */
+  "job.drain_handover",
+  /** A worker registered (or registered again) (target: the worker). */
+  "worker.register",
+  /** A worker was drained (target: the worker). */
+  "worker.drain",
+  /** A draining worker was put back in service (target: the worker). */
+  "worker.resume",
 ] as const;
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 
@@ -377,6 +457,9 @@ export interface AuditEntry {
   at: number;
   requestId: string | null;
 }
+
+/** Conveyor itself (a maintenance sweep), acting for no one. */
+export const SYSTEM_ACTOR: AuditActor = { kind: "system", tokenId: null, requestId: null };
 
 /** Code using the library directly, with no token (the default actor). */
 export const LIBRARY_ACTOR: AuditActor = { kind: "library", tokenId: null, requestId: null };

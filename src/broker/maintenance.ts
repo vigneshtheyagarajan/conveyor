@@ -19,14 +19,30 @@ export interface MaintenanceOptions {
   random?: () => number;
 }
 
-// reaper: expired leases -> delayed (retry with backoff) or dead, promoter: delayed -> waiting,
-// janitor: retention for completed and cancelled jobs (dead jobs are kept),
+// reaper: expired leases -> delayed (retry with backoff) or dead, worker sweep: workers without a
+// heartbeat for workerTimeoutMs -> stale, drained workers -> left, and the running jobs of both
+// back at once, promoter: delayed -> waiting,
+// janitor: retention for completed and cancelled jobs (dead jobs are kept), and for workers that
+// went stale or left (workerRetentionMs),
 // reconciler: safety net for blocked jobs whose dependencies have settled,
 // event log: retention of processed events, and warnings about backlogs and the row cap
 // (every tenant's: the log is one, with one order)
 
 /** Batches of audit entries deleted per run, at most. */
 const AUDIT_BATCHES = 20;
+
+/** Batches of the worker sweep per tenant per run, at most; the rest wait for the next run. */
+const SWEEP_BATCHES = 20;
+
+/** What one worker sweep did, over every active tenant. */
+export interface WorkerSweepResult {
+  /** Workers marked stale (no heartbeat within workerTimeoutMs). */
+  stale: number;
+  /** Draining workers that left: their jobs had finished, or their drain deadline had passed. */
+  left: number;
+  /** Jobs taken back from stale or left workers (waiting again, or dead when out of attempts). */
+  released: number;
+}
 
 /** What one pass over the event log did and found (Maintenance.eventLog). */
 export interface EventLogCheck {
@@ -56,10 +72,14 @@ export class Maintenance {
     this.running = true;
     const cfg = this.conveyor.config;
     this.every(this.opts.reaperIntervalMs ?? cfg.reaperIntervalMs, () => this.reap());
+    this.every(this.opts.reaperIntervalMs ?? cfg.reaperIntervalMs, () => this.sweepWorkers());
     this.every(this.opts.promoteIntervalMs ?? 500, () => this.promote());
     this.every(this.opts.reconcileIntervalMs ?? 5_000, () => this.reconcile());
     if (cfg.retentionMs > 0) {
       this.every(this.opts.janitorIntervalMs ?? 60_000, () => this.cleanup());
+    }
+    if (cfg.workerRetentionMs > 0) {
+      this.every(this.opts.janitorIntervalMs ?? 60_000, () => this.cleanupWorkers());
     }
     if (cfg.auditRetentionMs > 0) {
       this.every(this.opts.janitorIntervalMs ?? 60_000, () => this.cleanupAudit());
@@ -140,6 +160,48 @@ export class Maintenance {
     // job.reaped, job.failed, job.dead or job.retrying, then its dependents and flow verdicts.
     owner.publish(res.events);
     return true;
+  }
+
+  /**
+   * The worker sweep (TenantStore.sweepWorkers, one atomic batch at a time): registered workers
+   * with no heartbeat for workerTimeoutMs are marked stale; draining workers whose jobs have all
+   * finished, or whose drain deadline has passed, have left; and the running jobs of stale and
+   * left workers are taken back at once, each using its attempt, instead of waiting for their
+   * leases to expire. Tenant by tenant, through each active tenant's own view; a suspended
+   * tenant's workers are left alone, like every sweep leaves its rows. Any number of processes can
+   * run this at once: each batch skips rows another one holds, and nothing is taken twice.
+   */
+  async sweepWorkers(): Promise<WorkerSweepResult> {
+    const { system, clock, config } = this.conveyor;
+    const batch = Math.min(this.opts.batchSize ?? 100, 1000);
+    const total: WorkerSweepResult = { stale: 0, left: 0, released: 0 };
+    for (const tenant of await system.listTenants()) {
+      if (tenant.status !== "active") continue;
+      const owner = this.conveyor.sibling(tenant.id);
+      for (let pass = 0; pass < SWEEP_BATCHES; pass++) {
+        let res;
+        try {
+          res = await owner.store.sweepWorkers({ now: clock.now(), timeoutMs: config.workerTimeoutMs, limit: batch });
+        } catch (err) {
+          // One tenant's failure (suspended since the list was read, say) doesn't stop the others'.
+          this.logger.error("worker sweep failed for a tenant", { tenant: tenant.id, err });
+          break;
+        }
+        total.stale += res.stale.length;
+        total.left += res.left.length;
+        total.released += res.released.length;
+        for (const w of res.stale) this.logger.warn("worker went stale: no heartbeat within the timeout", { tenant: tenant.id, workerId: w.id, lastHeartbeatAt: w.lastHeartbeatAt });
+        for (const w of res.left) this.logger.info("drained worker left", { tenant: tenant.id, workerId: w.id, deadline: w.drainDeadline });
+        for (const r of res.released) {
+          const fields = { tenant: tenant.id, jobId: r.job.id, workerId: r.workerId, reason: r.reason, attempts: r.job.attempts };
+          if (r.job.state === "dead") this.logger.error("job taken from its worker is dead: out of attempts", fields);
+          else this.logger.warn("job taken from its worker, waiting again", fields);
+        }
+        owner.publish(res.events);
+        if (res.stale.length < batch && res.left.length < batch && res.released.length < batch) break;
+      }
+    }
+    return total;
   }
 
   /** Make delayed jobs whose time has come waiting. Returns how many. */
@@ -225,6 +287,36 @@ export class Maintenance {
     const deleted = await system.deleteFinishedBefore(cutoff, this.opts.batchSize ?? 1000);
     if (deleted) this.logger.info("deleted finished jobs", { deleted });
     return deleted;
+  }
+
+  /**
+   * Retention of the worker registry: stale and left workers gone for longer than
+   * workerRetentionMs, and running nothing, are removed (TenantStore.deleteOldWorkers), tenant by
+   * tenant through each active tenant's view, in batches, at most SWEEP_BATCHES a tenant per run.
+   * Their jobs are left as they are. Returns how many were removed.
+   */
+  async cleanupWorkers(): Promise<number> {
+    const { system, clock, config } = this.conveyor;
+    if (config.workerRetentionMs <= 0) return 0;
+    const batch = Math.min(this.opts.batchSize ?? 1000, 1000);
+    let removed = 0;
+    for (const tenant of await system.listTenants()) {
+      if (tenant.status !== "active") continue;
+      const store = this.conveyor.sibling(tenant.id).store;
+      for (let pass = 0; pass < SWEEP_BATCHES; pass++) {
+        let ids: string[];
+        try {
+          ids = await store.deleteOldWorkers(clock.now() - config.workerRetentionMs, batch);
+        } catch (err) {
+          this.logger.error("worker retention failed for a tenant", { tenant: tenant.id, err });
+          break;
+        }
+        removed += ids.length;
+        if (ids.length < batch) break;
+      }
+    }
+    if (removed) this.logger.info("removed old workers (stale or left)", { removed });
+    return removed;
   }
 
   /**

@@ -49,7 +49,7 @@ describe("quotas", () => {
     expect((await api.req("PATCH", "/v1/tenants/acme", { ...as("acme-admin"), body: { quotas: { maxUnfinishedJobs: 1 } } })).status).toBe(403);
     const set = await setQuotas("acme", { maxUnfinishedJobs: 5, maxEnqueuePerMinute: 100 });
     expect(set.status).toBe(200);
-    expect(set.body.quotas).toEqual({ maxUnfinishedJobs: 5, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: 100 });
+    expect(set.body.quotas).toEqual({ maxUnfinishedJobs: 5, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: 100, maxWorkers: null, maxLabelsPerJob: null });
     for (const bad of [{ maxUnfinishedJobs: -1 }, { maxUnfinishedJobs: 1.5 }, { maxUnfinishedJobs: "5" }, { maxJobs: 5 }]) {
       expect((await setQuotas("acme", bad as never)).status).toBe(400);
     }
@@ -136,8 +136,9 @@ describe("quotas", () => {
     const usage = await api.req("GET", "/v1/usage", as("default-admin"));
     expect(usage.body).toEqual({
       tenantId: "default",
-      quotas: { maxUnfinishedJobs: null, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: null },
-      usage: { unfinishedJobs: 30, schedules: 0, webhooks: 0, tokens: 1, enqueuesLastMinute: 30 },
+      quotas: { maxUnfinishedJobs: null, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: null, maxWorkers: null, maxLabelsPerJob: null },
+      usage: { unfinishedJobs: 30, schedules: 0, webhooks: 0, tokens: 1, enqueuesLastMinute: 30, workers: 0 },
+      retention: { workerRetentionMs: 604_800_000 },
     });
     await setQuotas("default", { maxUnfinishedJobs: 30 });
     expect((await enqueue("default")).status).toBe(429);
@@ -152,8 +153,9 @@ describe("usage", () => {
     const own = await api.req("GET", "/v1/usage", as("acme-reader"));
     expect(own.body).toEqual({
       tenantId: "acme",
-      quotas: { maxUnfinishedJobs: 10, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: null },
-      usage: { unfinishedJobs: 1, schedules: 0, webhooks: 0, tokens: 3, enqueuesLastMinute: 1 },
+      quotas: { maxUnfinishedJobs: 10, maxSchedules: null, maxWebhooks: null, maxTokens: null, maxEnqueuePerMinute: null, maxWorkers: null, maxLabelsPerJob: null },
+      usage: { unfinishedJobs: 1, schedules: 0, webhooks: 0, tokens: 3, enqueuesLastMinute: 1, workers: 0 },
+      retention: { workerRetentionMs: 604_800_000 },
     });
     expect((await api.req("GET", "/v1/tenants/acme/usage", as("ops"))).body).toEqual(own.body);
     expect((await api.req("GET", "/v1/tenants/bravo/usage", as("acme-admin"))).status).toBe(403);

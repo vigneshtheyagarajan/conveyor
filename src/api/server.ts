@@ -107,7 +107,7 @@ export class ApiServer {
     registerScheduleRoutes(this.router);
     registerWebhookRoutes(this.router);
     registerTokenRoutes(this.router);
-    registerTenantRoutes(this.router, conveyor.system, conveyor.clock, this.cursors);
+    registerTenantRoutes(this.router, conveyor.system, conveyor.clock, this.cursors, conveyor.config);
     this.streams = opts.streams ?? new EventStreams(conveyor);
     // The tenant's event log as Server-Sent Events (src/api/event-stream.ts).
     this.router.get("/v1/events", (ctx) => this.streams.handle(ctx), "jobs:read");

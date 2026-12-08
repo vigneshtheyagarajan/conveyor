@@ -11,6 +11,34 @@ export interface ConveyorConfig {
   leaseMs: number;
   /** How often workers extend the lease of running jobs. */
   heartbeatMs: number;
+  /**
+   * A registered worker that sends no heartbeat for longer than this is stale: the maintenance
+   * sweep (every reaperIntervalMs) marks it so and takes its running jobs back at once, without
+   * waiting for their leases to expire. Must be longer than heartbeatMs.
+   */
+  workerTimeoutMs: number;
+  /**
+   * How long a drained worker gets to finish its running jobs (the drain deadline, unless the
+   * drain names one). After it, the worker sweep hands the jobs still running over to other
+   * workers, each using an attempt, and the worker has left.
+   */
+  drainTimeoutMs: number;
+  /**
+   * The deployment's default of the tenant quota maxWorkers (registered workers active or
+   * draining), for a tenant without its own. 0: unlimited.
+   */
+  maxWorkers: number;
+  /**
+   * The deployment's default of the tenant quota maxLabelsPerJob (how many labels a job may
+   * require), for a tenant without its own: 0 to 32 (a job holds at most 32).
+   */
+  maxLabelsPerJob: number;
+  /**
+   * Retention of the worker registry: a stale or left worker (one that isn't coming back without
+   * registering again) is removed this long after it went stale or left, unless it still holds a
+   * running job. Its jobs are left as they are. 0 keeps them forever.
+   */
+  workerRetentionMs: number;
   reaperIntervalMs: number;
   schedulerIntervalMs: number;
   webhookTimeoutMs: number;
@@ -119,6 +147,11 @@ export const DEFAULT_CONFIG: ConveyorConfig = {
   logLevel: "info",
   leaseMs: 30_000,
   heartbeatMs: 10_000,
+  workerTimeoutMs: 30_000,
+  drainTimeoutMs: 300_000,
+  maxWorkers: 0,
+  maxLabelsPerJob: 32,
+  workerRetentionMs: 7 * 24 * 60 * 60 * 1000,
   reaperIntervalMs: 5_000,
   schedulerIntervalMs: 1_000,
   webhookTimeoutMs: 5_000,
@@ -165,6 +198,13 @@ const NUMBER_SETTINGS: { key: NumericKey; env: string; min: number; max: number 
   // These end up in timers, which can't wait longer than MAX_TIMER_MS.
   { key: "leaseMs", env: "CONVEYOR_LEASE_MS", min: 1, max: MAX_TIMER_MS },
   { key: "heartbeatMs", env: "CONVEYOR_HEARTBEAT_MS", min: 1, max: MAX_TIMER_MS },
+  { key: "workerTimeoutMs", env: "CONVEYOR_WORKER_TIMEOUT_MS", min: 1, max: MAX_TIMER_MS },
+  { key: "drainTimeoutMs", env: "CONVEYOR_DRAIN_TIMEOUT_MS", min: 1, max: MAX_TIMER_MS },
+  // 0: unlimited.
+  { key: "maxWorkers", env: "CONVEYOR_MAX_WORKERS", min: 0, max: Number.MAX_SAFE_INTEGER },
+  { key: "maxLabelsPerJob", env: "CONVEYOR_MAX_LABELS_PER_JOB", min: 0, max: 32 },
+  // 0 keeps them forever.
+  { key: "workerRetentionMs", env: "CONVEYOR_WORKER_RETENTION_MS", min: 0, max: Number.MAX_SAFE_INTEGER },
   { key: "reaperIntervalMs", env: "CONVEYOR_REAPER_INTERVAL_MS", min: 1, max: MAX_TIMER_MS },
   { key: "schedulerIntervalMs", env: "CONVEYOR_SCHEDULER_INTERVAL_MS", min: 1, max: MAX_TIMER_MS },
   { key: "webhookTimeoutMs", env: "CONVEYOR_WEBHOOK_TIMEOUT_MS", min: 1, max: MAX_TIMER_MS },
@@ -346,6 +386,10 @@ export function loadConfig(
   validateConfig(config);
   if (config.heartbeatMs >= config.leaseMs) {
     throw new Error("heartbeatMs must be smaller than leaseMs");
+  }
+  // A worker heartbeating on time must never look stale between two heartbeats.
+  if (config.heartbeatMs >= config.workerTimeoutMs) {
+    throw new Error("heartbeatMs must be smaller than workerTimeoutMs");
   }
   return config;
 }

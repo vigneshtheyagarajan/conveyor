@@ -9,6 +9,24 @@ export interface EventFilter {
   events: string[];
   /** Queues; empty: every queue. A flow verdict matches if any of the flow's jobs is in one. */
   queues: string[];
+  /**
+   * Workers (the event stream's `worker`); empty or left out: every event. An event matches if it
+   * is about one of them: a worker event of it, or a job event whose worker it is (eventWorkerId).
+   */
+  workers?: string[];
+}
+
+/**
+ * The worker an event is about: a worker event's own id, the worker of job.claimed or
+ * job.released (workerId), or the worker the job's snapshot names (the one running it, or that
+ * last ran it). Null for events about no worker (queue, schedule and flow events, a job never
+ * claimed).
+ */
+export function eventWorkerId(e: StoredEvent): string | null {
+  const d = e.data as { workerId?: unknown; job?: { workerId?: unknown } } | null;
+  if (typeof d?.workerId === "string") return d.workerId;
+  if (typeof d?.job?.workerId === "string") return d.job.workerId;
+  return null;
 }
 
 /** Thrown by eventMatches for a flow event whose jobs weren't loaded (see loadFlows). */
@@ -33,6 +51,10 @@ export function typeMatches(patterns: string[], type: string): boolean {
  */
 export function eventMatches(filter: EventFilter, e: StoredEvent, flows: Map<string, Job[]>): boolean {
   if (!typeMatches(filter.events, e.type)) return false;
+  if (filter.workers && filter.workers.length > 0) {
+    const worker = eventWorkerId(e);
+    if (worker === null || !filter.workers.includes(worker)) return false;
+  }
   if (filter.queues.length === 0) return true;
   if (isFlowEvent(e.type)) {
     const jobs = flows.get(e.flowId!);

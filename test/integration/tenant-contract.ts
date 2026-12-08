@@ -32,7 +32,7 @@ import { makeDelivery, makeJob, makeQueue, makeSchedule, makeToken, makeWebhook,
 
 export const A = tenantId("acme");
 export const B = tenantId("bravo");
-const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "events", "event_consumers", "metric_samples"];
+const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "events", "event_consumers", "metric_samples", "workers"];
 
 type MethodName = Exclude<keyof TenantStore, "tenantId">;
 
@@ -84,6 +84,18 @@ async function seed(store: Store, tenant: TenantId, p: "a" | "b"): Promise<void>
   await v.insertWebhook(makeWebhook({ tenantId: tenant, id: `${p}-hook` }));
   await v.insertDelivery(makeDelivery(`${p}-hook`, { id: `${p}-delivery` }));
   await v.insertToken(makeToken({ tenantId: tenant, id: `${p}-token`, name: "ops", hash: `${p}-hash` }));
+  // Workers: one of the tenant's own, and one whose id both tenants use, with the label only in A.
+  // The job that requires it is the best one in "emails": a claim that read A's registry row for
+  // B's worker would take B's labelled job instead of its plain one.
+  await v.registerWorker({ id: `${p}-worker`, labels: ["x"], queues: ["work"] }, T);
+  await v.registerWorker({ id: "w-shared", labels: p === "a" ? ["gpu"] : [], queues: ["emails"], name: "shared name" }, T);
+  await v.insertJob(job({ id: `${p}-gpu`, queue: "emails", requiredLabels: ["gpu"], priority: 1000, runAt: T + older }));
+  // A running job of "w-shared": the stale sweep of one tenant must not take the other's.
+  await v.insertJob(job({ id: `${p}-held`, queue: "work", state: "active", leaseToken: `${p}-held-lease`, leaseExpiresAt: T + 600_000, attempts: 1, workerId: "w-shared", startedAt: T }));
+  // A worker that has left, by the same id in both: retention's. (Made so behind the store's back:
+  // one statement instead of a drain and a sweep, so the seed, run twice a case, stays cheap.)
+  await v.registerWorker({ id: "w-old", labels: [], queues: ["work"] }, T);
+  await raw(store, `UPDATE {workers} SET state = 'left', state_changed_at = ${T + 2} WHERE tenant_id = '${tenant}' AND id = 'w-old'`);
 }
 
 /** An audit entry as the API would write it (a tenant admin's token). */
@@ -115,7 +127,27 @@ const CASES: Record<MethodName, (b: TenantStore) => Promise<unknown>> = {
   countJobs: (b) => b.countJobs("emails"),
   countActive: (b) => b.countActive("work"),
   oldestWaiting: (b) => b.oldestWaiting("emails"),
-  claimNext: (b) => b.claimNext({ queues: ["emails"], workerId: "wb", leaseToken: "tb", leaseExpiresAt: T + 1000, now: T + 5 }),
+  // As "w-shared", which has the label in A only (see seed).
+  claimNext: (b) => b.claimNext({ queues: ["emails"], workerId: "w-shared", leaseToken: "tb", leaseExpiresAt: T + 1000, now: T + 5 }),
+  // the worker registry (A has "a-worker", and both have "w-shared")
+  registerWorker: (b) => b.registerWorker({ id: "w-shared", labels: ["cpu"], queues: ["emails"] }, T + 5),
+  heartbeatWorker: (b) => b.heartbeatWorker("a-worker", T + 5),
+  drainWorker: (b) => b.drainWorker("a-worker", T + 5),
+  findWorkers: async (b) => ({ all: await b.findWorkers({}), labelled: await b.findWorkers({ label: "gpu" }), draining: await b.findWorkers({ state: "draining" }) }),
+  // A's "w-shared" runs "a-held"; B's runs "b-held".
+  listWorkerJobs: (b) => b.listWorkerJobs("w-shared"),
+  countWorkers: (b) => b.countWorkers(),
+  // B's "w-old" goes; A's, by the same id, stays.
+  deleteOldWorkers: (b) => b.deleteOldWorkers(T + 10, 100),
+  // A's "w-shared" has gpu, B's doesn't: B's "b-gpu" is unroutable in B whatever A has.
+  countUnroutableJobs: (b) => b.countUnroutableJobs(1000),
+  // B's workers go stale and B's running job of "w-shared" is taken back; A's, by the same ids, stay.
+  sweepWorkers: (b) => b.sweepWorkers({ now: T + 100_000, timeoutMs: 1_000, limit: 100 }),
+  resumeWorker: (b) => b.resumeWorker("a-worker", T + 5),
+  // B's "b-gpu" needs "gpu", which only A's "w-shared" has: unroutable in B, whatever A has.
+  listUnroutableJobs: (b) => b.listUnroutableJobs({ limit: 50 }),
+  getWorker: (b) => b.getWorker("a-worker"),
+  listWorkers: (b) => b.listWorkers(),
   // leases and transitions on A's active job, with A's lease token
   extendLease: (b) => b.extendLease("a-active", "a-lease", T + 99_000, T + 5),
   updateProgress: (b) => b.updateProgress("a-active", "a-lease", 0.5, T + 5),

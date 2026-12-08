@@ -25,8 +25,12 @@ import type {
   AuditAction,
   AuditEntry,
   AuditInput,
+  NewWorker,
+  WorkerRecord,
 } from "../core/types.js";
+import { SYSTEM_ACTOR, WORKER_STATES, type WorkerStatus } from "../core/types.js";
 import { UNFINISHED_STATES } from "../core/types.js";
+import { checkRegistryWorkerId } from "../util/validate.js";
 import type { Json } from "../util/json.js";
 import { isDone, migrationStatus, runMigrations, type Migration, type MigrationState, type MigrationStatus } from "./migrate.js";
 import { SQLITE_SCHEMA_MIGRATIONS, sqliteMigrations } from "./migrations.js";
@@ -34,6 +38,24 @@ import {
   checkClaim,
   checkFlow,
   checkStorable,
+  requiredLabelsColumn,
+  staleBefore,
+  toWorker,
+  byWorkerId,
+  sweepBatch,
+  effectiveQuota,
+  checkLabelQuota,
+  releaseHistory,
+  releaseReason,
+  RELEASE_RECORDS,
+  AFTER_EVERY_ID,
+  UNROUTABLE_SCAN,
+  WORKER_LABEL_SCAN,
+  labelScanPage,
+  GONE_WORKERS_COUNTED,
+  unroutablePage,
+  drainDeadline,
+  workerRegistration,
   errorText,
   decideChild,
   decideRelease,
@@ -116,6 +138,12 @@ import {
   tenantShare,
   webhookConsumer,
   Credential,
+  type WorkerChange,
+  type WorkerFilter,
+  type WorkerRegisterOptions,
+  type WorkerRelease,
+  type WorkerSweep,
+  type WorkerSweepParams,
 } from "./store.js";
 import { isTenantId, NO_QUOTAS, QUOTA_NAMES, type NewTenant, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus, type TenantUsage } from "../core/tenant.js";
 import { TenantGate } from "./tenant-gate.js";
@@ -578,7 +606,7 @@ export class SqliteStore implements SystemStore {
     try {
       this.tx(() => {
         this.run(
-          `INSERT INTO tenants (id, name, status, created_at, updated_at, ${QUOTA_SELECT}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO tenants (id, name, status, created_at, updated_at, ${QUOTA_SELECT}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           t.id,
           t.name,
           t.status,
@@ -620,6 +648,8 @@ export class SqliteStore implements SystemStore {
            ${QUOTA_COLUMNS.maxWebhooks} = CASE WHEN ? THEN ? ELSE ${QUOTA_COLUMNS.maxWebhooks} END,
            ${QUOTA_COLUMNS.maxTokens} = CASE WHEN ? THEN ? ELSE ${QUOTA_COLUMNS.maxTokens} END,
            ${QUOTA_COLUMNS.maxEnqueuePerMinute} = CASE WHEN ? THEN ? ELSE ${QUOTA_COLUMNS.maxEnqueuePerMinute} END,
+           ${QUOTA_COLUMNS.maxWorkers} = CASE WHEN ? THEN ? ELSE ${QUOTA_COLUMNS.maxWorkers} END,
+           ${QUOTA_COLUMNS.maxLabelsPerJob} = CASE WHEN ? THEN ? ELSE ${QUOTA_COLUMNS.maxLabelsPerJob} END,
            updated_at = ?
          WHERE id = ? RETURNING *`,
         patch.status ?? null,
@@ -1039,9 +1069,10 @@ class SqliteTenantStore implements TenantStore {
     return { ...changed, events: this.recordEvents(t) };
   }
 
-  async insertJob(job: Unscoped<Job>): Promise<RecordedEvent[]> {
+  async insertJob(job: Unscoped<Job>, options: InsertOptions = {}): Promise<RecordedEvent[]> {
     checkStorable(job);
     return this.tx(() => {
+      this.labelQuota([job], options);
       this.insertJobRow(job);
       this.enforce(JOB_QUOTAS, job.createdAt);
       return this.recordEvents({ kind: "insert", inserted: [{ ...job, tenantId: this.tenantId }], settled: [] });
@@ -1050,19 +1081,26 @@ class SqliteTenantStore implements TenantStore {
 
   async insertJobs(jobs: Unscoped<Job>[], events: NewJobEvent[], dependencies: DependencyEdge[] = [], options: InsertOptions = {}): Promise<InsertResult> {
     return this.tx(() => {
+      this.labelQuota(jobs, options);
       const { stored, inserted, settled } = this.insertBatch(jobs, events, dependencies, true);
       this.enforce(JOB_QUOTAS, latest(jobs));
       return { jobs: stored, settled, events: this.recordEvents({ kind: "insert", inserted, settled, firedSchedule: options.firedSchedule }) };
     });
   }
 
-  async insertFlow(flow: NewFlow): Promise<InsertFlowResult> {
+  async insertFlow(flow: NewFlow, options: InsertOptions = {}): Promise<InsertFlowResult> {
     return this.tx(() => {
       checkFlow(flow);
+      this.labelQuota(flow.jobs, options);
       const { inserted, settled } = this.insertBatch(flow.jobs, flow.events, flow.dependencies, false);
       this.enforce(JOB_QUOTAS, latest(flow.jobs));
       return { settled, events: this.recordEvents({ kind: "insert", inserted, settled }) };
     });
+  }
+
+  /** The tenant's maxLabelsPerJob, for jobs that require labels (the tenant's row is read only then). */
+  private labelQuota(jobs: Pick<Job, "requiredLabels">[], options: InsertOptions): void {
+    if (jobs.some((j) => j.requiredLabels !== undefined)) checkLabelQuota(jobs, this.quotas(), options.defaults);
   }
 
   /**
@@ -1185,8 +1223,8 @@ class SqliteTenantStore implements TenantStore {
       `INSERT INTO jobs (id, queue, name, payload, state, priority, attempts, max_attempts, backoff,
         timeout_ms, run_at, created_at, updated_at, started_at, finished_at, worker_id, lease_token,
         lease_expires_at, progress, result, last_error, unique_key, schedule_id, flow_id, flow_key,
-        terminated_by, tenant_id, traceparent)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        terminated_by, tenant_id, traceparent, required_labels)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       job.id,
       job.queue,
       job.name,
@@ -1215,6 +1253,7 @@ class SqliteTenantStore implements TenantStore {
       job.terminatedBy ?? null,
       this.tenantId,
       job.traceparent ?? null,
+      requiredLabelsColumn(job),
     );
   }
 
@@ -1360,14 +1399,30 @@ class SqliteTenantStore implements TenantStore {
     const queues = [...new Set(p.queues)].filter((q) => !p.exclude?.includes(q) && this.hasRoom(q));
     if (queues.length === 0) return undefined;
     const placeholders = queues.map(() => "?").join(", ");
+    // The worker: one registered in this tenant may claim only while active (not draining, stale
+    // or left); one that never registered claims as it always did. One lookup of its row by key,
+    // once per statement. Claims and the registry's changes are serialized by the write lock
+    // (the claim is decided inside the transaction), so no state change slips between them.
+    // Labels: a job that requires none passes on its NULL, without the subquery (OR stops there),
+    // and the index holds required_labels, so for it the pick reads the index only, as before.
+    // Otherwise every required label must be among the worker's, read from its registry row in
+    // this tenant (no row: no labels). The list subquery is run at most once per statement.
     const row = this.get(
       `SELECT id FROM jobs
         WHERE tenant_id = ? AND queue IN (${placeholders}) AND state = 'waiting' AND run_at <= ?
+          AND NOT EXISTS (SELECT 1 FROM workers me WHERE me.tenant_id = ? AND me.id = ? AND me.state <> 'active')
+          AND (required_labels IS NULL OR NOT EXISTS (
+                SELECT 1 FROM json_each(jobs.required_labels) need
+                 WHERE need.value NOT IN (SELECT have.value FROM workers w, json_each(w.labels) have WHERE w.tenant_id = ? AND w.id = ?)))
         ORDER BY priority DESC, run_at ASC, id ASC
         LIMIT 1`,
       this.tenantId,
       ...queues,
       p.now,
+      this.tenantId,
+      p.workerId,
+      this.tenantId,
+      p.workerId,
     );
     return row ? String(row.id) : undefined;
   }
@@ -1379,6 +1434,310 @@ class SqliteTenantStore implements TenantStore {
     if (Number(q.paused) === 1) return false;
     const limit = Number(q.concurrency);
     return limit <= 0 || this.activeIn(queue) < limit;
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // The worker registry: one statement per call (see TenantStore)
+
+  async registerWorker(worker: NewWorker, now: number, opts: WorkerRegisterOptions = {}): Promise<WorkerChange> {
+    const w = workerRegistration(worker);
+    return this.tx(() => {
+      // Under the write lock: whether it holds a slot already, then the write, then the count.
+      const limit = effectiveQuota(this.quotas(), "maxWorkers", opts.defaults);
+      const held = limit !== null && this.get("SELECT 1 AS x FROM workers WHERE tenant_id = ? AND id = ? AND state IN ('active', 'draining')", this.tenantId, w.id) !== undefined;
+      const row = this.get(
+        `INSERT INTO workers (id, labels, queues, state, registered_at, last_heartbeat_at, state_changed_at, tenant_id, drain_deadline, name, version, host, concurrency)
+         VALUES (?, ?, ?, 'active', ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+         ON CONFLICT (tenant_id, id) DO UPDATE SET labels = excluded.labels, queues = excluded.queues, state = 'active',
+           registered_at = excluded.registered_at, last_heartbeat_at = excluded.last_heartbeat_at, state_changed_at = excluded.state_changed_at,
+           drain_deadline = NULL, name = excluded.name, version = excluded.version, host = excluded.host, concurrency = excluded.concurrency
+         RETURNING *`,
+        w.id,
+        w.labels,
+        w.queues,
+        now,
+        now,
+        now,
+        this.tenantId,
+        w.name,
+        w.version,
+        w.host,
+        w.concurrency,
+      );
+      if (limit !== null && !held) overQuota("maxWorkers", limit, this.count("maxWorkers", now, limit + 1));
+      const registered = toWorker(row!);
+      if (opts.audit) this.writeAudit(opts.audit);
+      return { worker: registered, events: this.recordEvents({ kind: "worker", type: "worker.registered", worker: registered, at: now }) };
+    });
+  }
+
+  async heartbeatWorker(id: string, now: number): Promise<WorkerRecord | undefined> {
+    checkRegistryWorkerId(id);
+    const row = this.get(
+      "UPDATE workers SET last_heartbeat_at = max(last_heartbeat_at, ?) WHERE tenant_id = ? AND id = ? AND state IN ('active', 'draining') RETURNING *",
+      now,
+      this.tenantId,
+      id,
+    );
+    return row ? toWorker(row) : undefined;
+  }
+
+  async drainWorker(id: string, now: number, opts: { deadline?: number | null; audit?: AuditInput } = {}): Promise<WorkerChange | undefined> {
+    checkRegistryWorkerId(id);
+    const deadline = drainDeadline(opts.deadline);
+    // In one write transaction: the change if the worker is active, else the worker as it is if
+    // it is draining already (no change, no event).
+    return this.tx(() => {
+      const row = this.get(
+        "UPDATE workers SET state = 'draining', state_changed_at = ?, drain_deadline = ? WHERE tenant_id = ? AND id = ? AND state = 'active' RETURNING *",
+        now,
+        deadline,
+        this.tenantId,
+        id,
+      );
+      if (row) {
+        const worker = toWorker(row);
+        if (opts.audit) this.writeAudit(opts.audit);
+        return { worker, events: this.recordEvents({ kind: "worker", type: "worker.draining", worker, at: now }) };
+      }
+      const already = this.get("SELECT * FROM workers WHERE tenant_id = ? AND id = ? AND state = 'draining'", this.tenantId, id);
+      return already ? { worker: toWorker(already), events: [] } : undefined;
+    });
+  }
+
+  async resumeWorker(id: string, now: number, opts: { audit?: AuditInput } = {}): Promise<WorkerChange | undefined> {
+    checkRegistryWorkerId(id);
+    return this.tx(() => {
+      const row = this.get(
+        "UPDATE workers SET state = 'active', state_changed_at = ?, drain_deadline = NULL WHERE tenant_id = ? AND id = ? AND state = 'draining' RETURNING *",
+        now,
+        this.tenantId,
+        id,
+      );
+      if (row) {
+        const worker = toWorker(row);
+        if (opts.audit) this.writeAudit(opts.audit);
+        return { worker, events: this.recordEvents({ kind: "worker", type: "worker.resumed", worker, at: now }) };
+      }
+      const already = this.get("SELECT * FROM workers WHERE tenant_id = ? AND id = ? AND state = 'active'", this.tenantId, id);
+      return already ? { worker: toWorker(already), events: [] } : undefined;
+    });
+  }
+
+  async sweepWorkers(p: WorkerSweepParams): Promise<WorkerSweep> {
+    const before = staleBefore(p.now, p.timeoutMs);
+    const limit = sweepBatch(p.limit);
+    // One write transaction: it holds the database's only write lock from its first statement, so
+    // nothing commits in between (no claim either). Each update states its own condition; nothing
+    // is read first and then written.
+    return this.tx(() => {
+      // Overdue workers, active or draining (a draining worker that stops heartbeating is stale).
+      const stale = this.all(
+        `UPDATE workers SET state = 'stale', state_changed_at = ?
+          WHERE tenant_id = ? AND id IN (
+            SELECT id FROM workers WHERE tenant_id = ? AND state IN ('active', 'draining') AND last_heartbeat_at < ? ORDER BY last_heartbeat_at, id LIMIT ?)
+          RETURNING *`,
+        p.now,
+        this.tenantId,
+        this.tenantId,
+        before,
+        limit,
+      )
+        .map(toWorker)
+        .sort(byWorkerId);
+      // Draining workers done draining: past their deadline, or with no running job left once
+      // they have heartbeat since the drain began (so a live worker hears it is draining before
+      // it is found gone); not overdue (those are stale, above, even beyond this batch's limit).
+      // (The first state term only lets SQLite use the index of active and draining workers.)
+      const left = this.all(
+        `UPDATE workers SET state = 'left', state_changed_at = ?
+          WHERE tenant_id = ? AND id IN (
+            SELECT w.id FROM workers w
+             WHERE w.tenant_id = ? AND w.state IN ('active', 'draining') AND w.state = 'draining' AND w.last_heartbeat_at >= ?
+               AND (w.drain_deadline < ?
+                    OR (w.last_heartbeat_at > w.state_changed_at
+                        AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.tenant_id = ? AND j.state = 'active' AND j.worker_id = w.id)))
+             ORDER BY w.id LIMIT ?)
+          RETURNING *`,
+        p.now,
+        this.tenantId,
+        this.tenantId,
+        before,
+        p.now,
+        this.tenantId,
+        limit,
+      )
+        .map(toWorker)
+        .sort(byWorkerId);
+      // Running jobs of stale or left workers (changed just now, or left over by an earlier
+      // batch), through the index of running jobs by worker (only running jobs are in it). Any of
+      // them, in no particular order: ordering by id would make the planner walk every job of the
+      // tenant. The claim counted the attempt; it stays used.
+      const jobs = this.all(
+        `UPDATE jobs SET state = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'waiting' END,
+                run_at = CASE WHEN attempts >= max_attempts THEN run_at ELSE ? END,
+                finished_at = CASE WHEN attempts >= max_attempts THEN ? ELSE NULL END,
+                last_error = 'worker ' || worker_id || CASE (SELECT g.state FROM workers g WHERE g.tenant_id = ? AND g.id = jobs.worker_id)
+                  WHEN 'left' THEN ' did not finish draining by its deadline (handed over)' ELSE ' stopped sending heartbeats (stale)' END,
+                updated_at = ?, lease_token = NULL, lease_expires_at = NULL
+          WHERE tenant_id = ? AND state = 'active' AND id IN (
+            SELECT j.id FROM jobs j
+             WHERE j.tenant_id = ? AND j.state = 'active'
+               AND EXISTS (SELECT 1 FROM workers w WHERE w.tenant_id = ? AND w.id = j.worker_id AND w.state IN ('stale', 'left'))
+             LIMIT ?)
+          RETURNING *`,
+        p.now,
+        p.now,
+        this.tenantId,
+        p.now,
+        this.tenantId,
+        this.tenantId,
+        this.tenantId,
+        limit,
+      )
+        .map(toJob)
+        .sort(byWorkerId);
+      // Why each was taken: its worker's state, as the updates above left it (under the same lock).
+      const states = new Map(
+        this.all("SELECT id, state FROM workers WHERE tenant_id = ? AND id IN (SELECT value FROM json_each(?))", this.tenantId, JSON.stringify([...new Set(jobs.map((j) => j.workerId))])).map(
+          (r) => [s(r.id), s(r.state)],
+        ),
+      );
+      const released: WorkerRelease[] = [];
+      for (const job of jobs) {
+        const reason = releaseReason(states.get(job.workerId!) ?? "");
+        const h = releaseHistory(job, reason);
+        this.insertEventRow(job.id, h.type, h.data, p.now);
+        this.writeAudit({ actor: SYSTEM_ACTOR, action: RELEASE_RECORDS[reason].audit, targetId: job.id, at: p.now });
+        const dead = job.state === "dead";
+        const changed = this.transitioned(job.id, "active", dead ? this.settleDependents(job.id, p.now) : [], dead ? p.now : undefined);
+        released.push({ ...changed, workerId: job.workerId!, reason });
+      }
+      const workers = [...stale.map((worker) => ({ type: "worker.stale" as const, worker })), ...left.map((worker) => ({ type: "worker.left" as const, worker }))];
+      return { stale, left, released, events: this.recordEvents({ kind: "worker-release", workers, released, at: p.now }) };
+    });
+  }
+
+  async getWorker(id: string): Promise<WorkerRecord | undefined> {
+    checkRegistryWorkerId(id);
+    const row = this.get("SELECT * FROM workers WHERE tenant_id = ? AND id = ?", this.tenantId, id);
+    return row ? toWorker(row) : undefined;
+  }
+
+  async listWorkers(): Promise<WorkerRecord[]> {
+    return this.all("SELECT * FROM workers WHERE tenant_id = ? ORDER BY id", this.tenantId).map(toWorker);
+  }
+
+  async findWorkers(filter: WorkerFilter): Promise<Page<WorkerRecord>> {
+    const limit = Math.min(Math.max(filter.limit ?? 50, 1), MAX_PAGE);
+    const after = filter.cursor ?? "";
+    // By id; of one state through the index of (state, id), so a page reads only itself however
+    // many workers of other states (old ones, that have left) come before it.
+    const byId = (what: string, n: number) =>
+      filter.state === undefined
+        ? this.all(`SELECT ${what} FROM workers WHERE tenant_id = ? AND id > ? ORDER BY id LIMIT ?`, this.tenantId, after, n)
+        : this.all(`SELECT ${what} FROM workers WHERE tenant_id = ? AND state = ? AND id > ? ORDER BY id LIMIT ?`, this.tenantId, filter.state, after, n);
+    if (filter.label === undefined) {
+      const rows = byId("*", limit + 1);
+      const items = rows.slice(0, limit).map(toWorker);
+      return { items, nextCursor: rows.length > limit ? items[items.length - 1]!.id : null };
+    }
+    // A label is in no index: the page looks at the next WORKER_LABEL_SCAN workers at most (a
+    // bounded read, however many lack the label), and keeps those that have it.
+    const examined = byId("id", WORKER_LABEL_SCAN).map((r) => s(r.id));
+    if (examined.length === 0) return { items: [], nextCursor: null };
+    const items = this.all(
+      `SELECT * FROM workers
+        WHERE tenant_id = ? AND id IN (SELECT value FROM json_each(?))
+          AND EXISTS (SELECT 1 FROM json_each(workers.labels) l WHERE l.value = ?)
+        ORDER BY id LIMIT ?`,
+      this.tenantId,
+      JSON.stringify(examined),
+      filter.label,
+      limit + 1,
+    ).map(toWorker);
+    return labelScanPage(items, limit, examined);
+  }
+
+  async countWorkers(): Promise<Record<WorkerStatus, number>> {
+    const counts = Object.fromEntries(WORKER_STATES.map((st) => [st, 0])) as Record<WorkerStatus, number>;
+    // Active and draining through their index; stale and left through theirs, bounded.
+    for (const r of this.all("SELECT state, count(*) AS n FROM workers WHERE tenant_id = ? AND state IN ('active', 'draining') GROUP BY state", this.tenantId)) {
+      counts[s(r.state) as WorkerStatus] = Number(r.n);
+    }
+    for (const state of ["stale", "left"] as const) {
+      counts[state] = Number(
+        this.get("SELECT count(*) AS n FROM (SELECT 1 FROM workers WHERE tenant_id = ? AND state IN ('stale', 'left') AND state = ? LIMIT ?)", this.tenantId, state, GONE_WORKERS_COUNTED)!.n,
+      );
+    }
+    return counts;
+  }
+
+  async deleteOldWorkers(before: number, limit: number): Promise<string[]> {
+    // One statement, its conditions checked by the write (under the write lock, nothing changes
+    // between the pick and the delete): gone (stale or left) for long enough, and running nothing.
+    // Through the index of gone workers, in no particular order (an order would sort every old
+    // row before the limit: any old enough will do); the rows picked are deleted by key.
+    return this.all(
+      `DELETE FROM workers
+        WHERE tenant_id = ? AND id IN (
+          SELECT g.id FROM workers g
+           WHERE g.tenant_id = ? AND g.state IN ('stale', 'left') AND g.state_changed_at < ?
+             AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.tenant_id = ? AND j.state = 'active' AND j.worker_id = g.id)
+           LIMIT ?)
+        RETURNING id`,
+      this.tenantId,
+      this.tenantId,
+      before,
+      this.tenantId,
+      sweepBatch(limit),
+    ).map((r) => s(r.id));
+  }
+
+  async countUnroutableJobs(limit: number): Promise<number> {
+    const row = this.get(
+      `SELECT count(*) AS n FROM (SELECT id, required_labels FROM jobs WHERE tenant_id = ? AND state = 'waiting' AND required_labels IS NOT NULL ORDER BY id DESC LIMIT ?) c
+        WHERE NOT EXISTS (
+          SELECT 1 FROM workers w
+           WHERE w.tenant_id = ? AND w.state = 'active'
+             AND NOT EXISTS (SELECT 1 FROM json_each(c.required_labels) need WHERE need.value NOT IN (SELECT have.value FROM json_each(w.labels) have)))`,
+      this.tenantId,
+      Math.max(0, Math.min(limit, UNROUTABLE_SCAN)),
+      this.tenantId,
+    );
+    return Number(row?.n ?? 0);
+  }
+
+  async listWorkerJobs(id: string): Promise<Job[]> {
+    checkRegistryWorkerId(id);
+    return this.all("SELECT * FROM jobs WHERE tenant_id = ? AND state = 'active' AND worker_id = ? ORDER BY id LIMIT ?", this.tenantId, id, MAX_PAGE).map(toJob);
+  }
+
+  async listUnroutableJobs(page: { cursor?: string; limit?: number }): Promise<Page<Job>> {
+    const limit = Math.min(Math.max(page.limit ?? 50, 1), MAX_PAGE);
+    // The candidates, newest first and bounded, from the index of labelled waiting jobs only.
+    const examined = this.all(
+      "SELECT id FROM jobs WHERE tenant_id = ? AND state = 'waiting' AND required_labels IS NOT NULL AND id < ? ORDER BY id DESC LIMIT ?",
+      this.tenantId,
+      page.cursor ?? AFTER_EVERY_ID,
+      UNROUTABLE_SCAN,
+    ).map((r) => s(r.id));
+    if (examined.length === 0) return { items: [], nextCursor: null };
+    // Those no active worker of the tenant can take: for every one, some required label is missing.
+    const items = this.all(
+      `SELECT * FROM jobs j
+        WHERE j.tenant_id = ? AND j.id IN (SELECT value FROM json_each(?)) AND j.state = 'waiting' AND j.required_labels IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM workers w
+             WHERE w.tenant_id = ? AND w.state = 'active'
+               AND NOT EXISTS (SELECT 1 FROM json_each(j.required_labels) need WHERE need.value NOT IN (SELECT have.value FROM json_each(w.labels) have)))
+        ORDER BY j.id DESC LIMIT ?`,
+      this.tenantId,
+      JSON.stringify(examined),
+      this.tenantId,
+      limit,
+    ).map(toJob);
+    return unroutablePage(items, limit, examined);
   }
 
   // Lease calls: each changes the job only while it is active and still holds the caller's
@@ -2279,6 +2638,11 @@ class SqliteTenantStore implements TenantStore {
             cap,
           ),
         );
+      case "maxWorkers":
+        // Through the index of active and draining workers (stale and left ones pile up).
+        return n(this.get("SELECT count(*) AS n FROM (SELECT 1 FROM workers WHERE tenant_id = ? AND state IN ('active', 'draining') LIMIT ?)", this.tenantId, cap));
+      case "maxLabelsPerJob":
+        throw new Error("maxLabelsPerJob limits each job, not a count");
     }
   }
 
@@ -2289,6 +2653,7 @@ class SqliteTenantStore implements TenantStore {
       webhooks: this.count("maxWebhooks", now),
       tokens: this.count("maxTokens", now),
       enqueuesLastMinute: this.count("maxEnqueuePerMinute", now),
+      workers: this.count("maxWorkers", now),
     };
   }
 

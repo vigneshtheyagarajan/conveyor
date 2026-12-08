@@ -35,6 +35,11 @@ export const METRICS = {
     type: "counter",
   },
   flows: { name: "conveyor_flows_finished_total", help: "Flow verdicts recorded, by event", type: "counter" },
+  workerReleased: {
+    name: "conveyor_worker_jobs_released_total",
+    help: "Running jobs the worker sweep took from their workers, by queue and reason (worker_stale, drain_deadline), waiting again or (out of attempts) dead",
+    type: "counter",
+  },
   wait: {
     name: "conveyor_job_wait_seconds",
     help: "Queue wait: from when a job was due (its enqueue, or the run time it was given) to when a worker started it, by queue",
@@ -89,15 +94,22 @@ export function observe(m: FoldedMetric, tenantId: TenantId, queue: string, seco
 interface JobData {
   job: { queue: string; runAt: number; startedAt: number | null; finishedAt: number | null; terminatedBy: string | null };
   blockedMs?: number;
+  /** A job the worker sweep took (job.released, job.dead): why. Only these two values become a label. */
+  reason?: string;
 }
+
+/** The release reasons that become a label value: a fixed set, whatever the data holds. */
+const RELEASE_REASONS = new Set(["worker_stale", "drain_deadline"]);
 
 /** What one event changes. */
 export function foldEvent(e: StoredEvent): MetricSample[] {
   if (e.type === "flow.completed" || e.type === "flow.failed") return [counter(METRICS.flows, e.tenantId, "", `event="${e.type}"`)];
   if (!e.type.startsWith("job.")) return [];
-  const { job, blockedMs } = e.data as unknown as JobData;
+  const { job, blockedMs, reason } = e.data as unknown as JobData;
   const q = job.queue;
   const t = e.tenantId;
+  // Taken from its worker by the sweep (a job.released, or a job.dead out of attempts).
+  const released = reason !== undefined && RELEASE_REASONS.has(reason) ? [counter(METRICS.workerReleased, t, q, `reason="${reason}"`)] : [];
   switch (e.type) {
     case "job.enqueued":
       return [counter(METRICS.enqueued, t, q)];
@@ -108,7 +120,9 @@ export function foldEvent(e: StoredEvent): MetricSample[] {
     case "job.failed":
       return [counter(METRICS.failed, t, q)];
     case "job.dead":
-      return [counter(METRICS.dead, t, q)];
+      return [counter(METRICS.dead, t, q), ...released];
+    case "job.released":
+      return released;
     case "job.reaped":
       return [counter(METRICS.reaped, t, q)];
     case "job.unblocked":

@@ -159,7 +159,7 @@ for (const spec of specs) {
           event: "job.completed",
           position: completed!.position,
           createdAt: new Date(T).toISOString(),
-          data: { id: job.id, queue: "q", name: "send", state: "completed", attempts: 1, result: { ok: true }, lastError: null },
+          data: { id: job.id, queue: "q", name: "send", state: "completed", attempts: 1, result: { ok: true }, lastError: null, workerId: "w" },
         });
         expect(call.headers).toMatchObject({
           "content-type": "application/json",

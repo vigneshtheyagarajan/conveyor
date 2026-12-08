@@ -41,7 +41,7 @@ export type Backend = "sqlite" | "postgres";
 export type Verdict = "tenant" | "parent" | "lock-key" | "control" | "exempt" | "gap";
 
 /** Tables with a tenant_id column. */
-export const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "audit_log", "events", "event_consumers", "metric_samples"];
+export const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "audit_log", "events", "event_consumers", "metric_samples", "workers"];
 /** Tables without one, and the parent through which a statement must reach the tenant. */
 export const CHILD_TABLES: Record<string, string> = { job_events: "jobs", webhook_deliveries: "webhooks" };
 const ALL_TABLES = [...TENANT_TABLES, ...Object.keys(CHILD_TABLES), "event_sequence", "tenants", "system_tokens", "audit_retention", "schema_migrations", "sqlite_master", "pg_namespace"];

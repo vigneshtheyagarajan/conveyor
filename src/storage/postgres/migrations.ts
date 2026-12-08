@@ -405,6 +405,93 @@ UPDATE {{schema}}.flow_events SET dispatched_at = at WHERE dispatched_at IS NULL
 DROP INDEX {{schema}}.idx_flow_events_pending;
 `,
   },
+  {
+    // The worker registry and the labels a job requires (SQLite migration 13; see there). Adding
+    // a nullable column without a default changes only the catalog: no table rewrite. Unlike
+    // SQLite, the claim index is left as it is: the pick already reads its candidate rows from the
+    // table (it locks the one it takes), so looking at required_labels there reads nothing more.
+    version: 13,
+    name: "worker registry and job labels",
+    sql: `
+CREATE TABLE {{schema}}.workers (
+  id text COLLATE "C" NOT NULL,
+  labels text NOT NULL,
+  queues text NOT NULL,
+  state text COLLATE "C" NOT NULL CHECK (state IN ('active', 'draining', 'stale')),
+  registered_at bigint NOT NULL,
+  last_heartbeat_at bigint NOT NULL,
+  state_changed_at bigint NOT NULL,
+  tenant_id text COLLATE "C" NOT NULL CONSTRAINT workers_tenant_id_not_empty CHECK (tenant_id <> ''),
+  PRIMARY KEY (tenant_id, id)
+);
+ALTER TABLE {{schema}}.jobs ADD COLUMN required_labels text;
+`,
+  },
+  {
+    // Finding stale workers and their running jobs without scanning tables (SQLite migration 14).
+    // Building idx_jobs_worker reads jobs once and blocks writes to it while it runs.
+    version: 14,
+    name: "stale worker indexes",
+    sql: `
+CREATE INDEX idx_workers_heartbeat ON {{schema}}.workers (tenant_id, last_heartbeat_at) WHERE state <> 'stale';
+CREATE INDEX idx_jobs_worker ON {{schema}}.jobs (tenant_id, worker_id, id) WHERE state = 'active';
+`,
+  },
+  {
+    // Draining workers, and finding jobs no worker can run (SQLite migration 15). The state check
+    // (named by PostgreSQL after the column) is replaced in place; the new column needs no rewrite.
+    // Building idx_jobs_labelled reads jobs once and blocks writes to it meanwhile.
+    version: 15,
+    name: "worker drain and unroutable jobs",
+    sql: `
+ALTER TABLE {{schema}}.workers
+  DROP CONSTRAINT workers_state_check,
+  ADD CONSTRAINT workers_state_check CHECK (state IN ('active', 'draining', 'stale', 'left')),
+  ADD COLUMN drain_deadline bigint;
+DROP INDEX {{schema}}.idx_workers_heartbeat;
+CREATE INDEX idx_workers_heartbeat ON {{schema}}.workers (tenant_id, last_heartbeat_at) WHERE state IN ('active', 'draining');
+CREATE INDEX idx_jobs_labelled ON {{schema}}.jobs (tenant_id, id) WHERE state = 'waiting' AND required_labels IS NOT NULL;
+`,
+  },
+  {
+    // What a worker says about itself when it registers (SQLite migration 16). No rewrite.
+    version: 16,
+    name: "worker details",
+    sql: `
+ALTER TABLE {{schema}}.workers
+  ADD COLUMN name text,
+  ADD COLUMN version text,
+  ADD COLUMN host text,
+  ADD COLUMN concurrency bigint;
+`,
+  },
+  {
+    // Worker quotas (SQLite migration 17; NULL: the deployment's default). No rewrite.
+    version: 17,
+    name: "worker quotas",
+    sql: `
+ALTER TABLE {{schema}}.tenants
+  ADD COLUMN max_workers bigint CHECK (max_workers >= 0),
+  ADD COLUMN max_labels_per_job bigint CHECK (max_labels_per_job BETWEEN 0 AND 32);
+`,
+  },
+  {
+    // Indexes for worker rows that pile up (SQLite migration 18). Small: workers only.
+    version: 18,
+    name: "worker retention indexes",
+    sql: `
+CREATE INDEX idx_workers_active ON {{schema}}.workers (tenant_id, id) WHERE state = 'active';
+CREATE INDEX idx_workers_gone ON {{schema}}.workers (tenant_id, state, state_changed_at) WHERE state IN ('stale', 'left');
+`,
+  },
+  {
+    // The worker list by state (SQLite migration 19). Small: workers only.
+    version: 19,
+    name: "worker list index",
+    sql: `
+CREATE INDEX idx_workers_state ON {{schema}}.workers (tenant_id, state, id);
+`,
+  },
 ]);
 
 /** Where the runner records applied migrations (the same columns as SQLite's). */

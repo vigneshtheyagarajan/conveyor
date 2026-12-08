@@ -1,7 +1,8 @@
 import type { Conveyor } from "../core/conveyor.js";
 import type { WebhookDispatcher } from "../webhooks/dispatcher.js";
 import type { EventStreams } from "../api/event-stream.js";
-import { JOB_STATES } from "../core/types.js";
+import { JOB_STATES, WORKER_STATES } from "../core/types.js";
+import { GONE_WORKERS_COUNTED, UNROUTABLE_SCAN } from "../storage/shared.js";
 import { MetricsRegistry } from "./registry.js";
 import { renderSamples, type MetricSample } from "./fold.js";
 import { MetricsFolder } from "./folder.js";
@@ -34,6 +35,16 @@ export function conveyorMetrics(
   const streamBytes = reg.counter("conveyor_event_stream_bytes_total", "Bytes this process wrote to event streams");
   const streamsSlow = reg.counter("conveyor_event_streams_closed_slow_total", "Event streams this process closed because their client didn't keep up");
   const backlogAge = reg.gauge("conveyor_event_consumer_backlog_seconds", "Age of an event consumer's oldest unprocessed event (0 if none), by consumer");
+  // The worker registry. Labels are fixed sets (a worker's state); never a worker's id, name or
+  // labels, which are unbounded.
+  const workers = reg.gauge(
+    "conveyor_workers",
+    `Registered workers by state (active, draining, stale, left; stale and left, kept until retention removes them, counted up to ${GONE_WORKERS_COUNTED} each)`,
+  );
+  const unroutable = reg.gauge(
+    "conveyor_unroutable_jobs",
+    `Waiting jobs whose required labels no active worker has, among the ${UNROUTABLE_SCAN} newest waiting jobs that require labels (so at most ${UNROUTABLE_SCAN})`,
+  );
 
   let folded: MetricSample[] = [];
   reg.collect(async () => {
@@ -77,6 +88,12 @@ export function conveyorMetrics(
       backlog.set({ consumer: c.name }, c.backlog);
       backlogAge.set({ consumer: c.name }, c.oldestUnprocessedAt === null ? 0 : Math.max(0, now - c.oldestUnprocessedAt) / 1000);
     }
+  });
+
+  reg.collect(async () => {
+    const byState = await conveyor.store.countWorkers();
+    for (const state of WORKER_STATES) workers.set({ state }, byState[state]);
+    unroutable.set({}, await conveyor.store.countUnroutableJobs(UNROUTABLE_SCAN));
   });
 
   reg.collect(async () => {

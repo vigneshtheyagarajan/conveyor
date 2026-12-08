@@ -1,6 +1,7 @@
 // Tenant administration (system tokens only: a tenant's token gets 403 here, and a system token
 // gets 403 on every tenant route), a tenant's usage against its quotas, and the audit log.
 // System tokens themselves are created by the CLI only.
+import type { ConveyorConfig } from "../../core/config.js";
 import { NotFoundError, ValidationError } from "../../core/errors.js";
 import { isTenantId, QUOTA_NAMES, tenantId, type Tenant, type TenantId, type TenantQuotas, type TenantStatus } from "../../core/tenant.js";
 import type { AuditInput, Scope } from "../../core/types.js";
@@ -34,11 +35,15 @@ function parseQuotas(raw: unknown): Partial<TenantQuotas> {
   return out;
 }
 
-function usageView(tenant: Tenant, usage: Awaited<ReturnType<SystemStore["tenantUsage"]>>) {
-  return { tenantId: tenant.id, quotas: tenant.quotas, usage };
+/**
+ * A tenant's quotas, its counts against them, and the retention the deployment applies to its
+ * rows (workerRetentionMs: how long a stale or left worker is kept; 0: forever).
+ */
+function usageView(tenant: Tenant, usage: Awaited<ReturnType<SystemStore["tenantUsage"]>>, config: Pick<ConveyorConfig, "workerRetentionMs">) {
+  return { tenantId: tenant.id, quotas: tenant.quotas, usage, retention: { workerRetentionMs: config.workerRetentionMs } };
 }
 
-export function registerTenantRoutes(router: Router, system: SystemStore, clock: Clock, cursors: CursorCodec): void {
+export function registerTenantRoutes(router: Router, system: SystemStore, clock: Clock, cursors: CursorCodec, config: Pick<ConveyorConfig, "workerRetentionMs">): void {
   const get = async (id: TenantId) => {
     const t = await system.getTenant(id);
     if (!t) throw new NotFoundError(`tenant ${id} not found`);
@@ -108,7 +113,7 @@ export function registerTenantRoutes(router: Router, system: SystemStore, clock:
     "/v1/tenants/:id/usage",
     async ({ params }) => {
       const tenant = await get(pathTenant(params.id));
-      return { body: usageView(tenant, await system.tenantUsage(tenant.id, clock.now())) };
+      return { body: usageView(tenant, await system.tenantUsage(tenant.id, clock.now()), config) };
     },
     "system",
   );
@@ -118,7 +123,7 @@ export function registerTenantRoutes(router: Router, system: SystemStore, clock:
     "/v1/usage",
     async (ctx) => {
       const { id, conveyor } = tenantOf(ctx);
-      return { body: usageView(await get(id), await conveyor.store.usage(clock.now())) };
+      return { body: usageView(await get(id), await conveyor.store.usage(clock.now()), config) };
     },
     "jobs:read",
   );

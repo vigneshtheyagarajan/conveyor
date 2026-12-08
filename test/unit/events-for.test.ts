@@ -217,8 +217,39 @@ describe("eventsFor", () => {
       "reconcile",
       "schedule-fire",
       "queue-update",
+      "worker-release",
     ];
-    expect(new Set(kinds).size).toBe(14);
+    expect(new Set(kinds).size).toBe(15);
+  });
+
+  it("worker-release: one event per job taken, job.released (with its reason) or job.dead, then what dying settled", () => {
+    const back = job("a", { state: "waiting", workerId: "w1", attempts: 1 });
+    const died = job("b", { state: "dead", workerId: "w1", attempts: 3, lastError: "worker w1 stopped sending heartbeats (stale)" });
+    const child = job("c", { state: "cancelled", terminatedBy: "b" });
+    const handed = job("d", { state: "waiting", workerId: "w2", attempts: 1 });
+    const events = eventsFor({
+      kind: "worker-release",
+      workers: [],
+      released: [
+        { job: back, from: "active", workerId: "w1", reason: "worker_stale", dependents: [], flowOutcomes: [] },
+        { job: died, from: "active", workerId: "w1", reason: "worker_stale", dependents: [{ job: child, from: "blocked", cause: "b" }], flowOutcomes: [] },
+        { job: handed, from: "active", workerId: "w2", reason: "drain_deadline", dependents: [], flowOutcomes: [] },
+      ],
+      at: T,
+    });
+    expect(events.map((e) => [e.type, "job" in e ? e.job.id : null])).toEqual([
+      ["job.released", "a"],
+      ["job.dead", "b"],
+      ["job.cancelled", "c"],
+      ["job.released", "d"],
+    ]);
+    expect(JSON.parse(eventRow(events[0]!).data)).toMatchObject({ workerId: "w1", reason: "worker_stale", from: "active" });
+    expect(JSON.parse(eventRow(events[3]!).data)).toMatchObject({ workerId: "w2", reason: "drain_deadline", from: "active" });
+    expect(JSON.parse(eventRow(events[1]!).data)).toMatchObject({ error: "worker w1 stopped sending heartbeats (stale)" });
+    expect(busArgs(events[0]!)).toEqual([back, "w1"]);
+    // A worker's own hand-back is logged as it always was: no reason key.
+    const own = eventsFor({ kind: "release", job: back, workerId: "w1", at: T })[0]!;
+    expect(Object.keys(JSON.parse(eventRow(own).data))).not.toContain("reason");
   });
 });
 
