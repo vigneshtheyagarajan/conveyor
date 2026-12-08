@@ -25,6 +25,8 @@ function job(id: string, over: Partial<Job> = {}): Job {
     backoff: null,
     timeoutMs: 0,
     runAt: T,
+    expiresAt: null,
+    expireAfterMs: null,
     createdAt: T,
     updatedAt: T,
     startedAt: null,
@@ -175,6 +177,25 @@ describe("eventsFor", () => {
     ]);
   });
 
+  it("expire: one job.expired per job (from waiting or delayed, no cause), then their dependents, then verdicts", () => {
+    const events = eventsFor({
+      kind: "expire",
+      jobs: [dep(job("a", { state: "expired" }), "delayed", null), dep(job("b", { state: "expired" }), "waiting", null)],
+      dependents: [dep(job("c", { state: "cancelled" }), "blocked", "a"), dep(job("d"), "blocked", "b", 3)],
+      flowOutcomes: [verdict("f", "flow.failed")],
+      at: T,
+    });
+    expect(shape(events)).toEqual([
+      ["job.expired", "a", "delayed", null],
+      ["job.expired", "b", "waiting", null],
+      ["job.cancelled", "c", "blocked", "a"],
+      ["job.unblocked", "d", "blocked", "b"],
+      ["flow.failed", "f"],
+    ]);
+    expect(busArgs(events[0]!)).toEqual([job("a", { state: "expired" })]);
+    expect(eventsFor({ kind: "expire", jobs: [], dependents: [], flowOutcomes: [], at: T })).toEqual([]);
+  });
+
   it("reconcile: the jobs the sweep settled, then verdicts", () => {
     expect(shape(eventsFor({ kind: "reconcile", jobs: [dep(job("a"), "blocked", null, 9)], flowOutcomes: [], at: T }))).toEqual([["job.unblocked", "a", "blocked", null]]);
   });
@@ -215,6 +236,7 @@ describe("eventsFor", () => {
       "retry",
       "release",
       "promote",
+      "expire",
       "reconcile",
       "schedule-fire",
       "queue-update",
@@ -223,7 +245,7 @@ describe("eventsFor", () => {
       "retry-batch",
       "worker-release",
     ];
-    expect(new Set(kinds).size).toBe(18);
+    expect(new Set(kinds).size).toBe(19);
   });
 
   it("worker-release: one event per job taken, job.released (with its reason) or job.dead, then what dying settled", () => {
@@ -265,7 +287,7 @@ describe("batches in the log", () => {
     metadata: { secret: "metadata" },
     state: "failed",
     callback: { queue: "done", name: "cb", data: { to: "ops" }, maxAttempts: 4, backoff: null },
-    counts: { blocked: 0, delayed: 0, waiting: 0, active: 0, completed: 2, dead: 1, cancelled: 0 },
+    counts: { blocked: 0, delayed: 0, waiting: 0, active: 0, completed: 2, dead: 1, cancelled: 0, expired: 0 },
     total: 3,
     createdAt: T,
     updatedAt: T + 5,

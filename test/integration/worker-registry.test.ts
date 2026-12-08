@@ -17,16 +17,16 @@ describe("SQLite: the claim's pick with labels", () => {
   // one queue and for several (which also sort). The registry subquery is in the plan but runs
   // only for a candidate with labels ("never reads the worker registry" in the contract). The
   // statement is the store's own, as the SQL audit reads it from the source.
-  it("still reads only the claim index, as before labels", async () => {
+  it("still walks the claim index in its order, as before labels (not covering: the deadline is checked on the row)", async () => {
     const pick = audit().statements.find((s) => s.id === "SqliteTenantStore.pickClaimable#1")!.sql;
     expect(pick).toContain("required_labels IS NULL OR");
     const store = new SqliteStore();
     await store.migrate();
     const plan = (queues: number) =>
       (store.db.prepare(`EXPLAIN QUERY PLAN ${pick.replace(/‹[^›]*›/, Array(queues).fill("?").join(", "))}`).all() as { detail: string }[]).map((r) => r.detail);
-    expect(plan(1)[0]).toBe("SEARCH jobs USING COVERING INDEX idx_jobs_claim (tenant_id=? AND queue=? AND state=? AND group_key=?)");
+    expect(plan(1)[0]).toBe("SEARCH jobs USING INDEX idx_jobs_claim (tenant_id=? AND queue=? AND state=? AND group_key=?)");
     expect(plan(1)).not.toContain("USE TEMP B-TREE FOR ORDER BY");
-    expect(plan(3)[0]).toBe("SEARCH jobs USING COVERING INDEX idx_jobs_claim (tenant_id=? AND queue=? AND state=? AND group_key=?)");
+    expect(plan(3)[0]).toBe("SEARCH jobs USING INDEX idx_jobs_claim (tenant_id=? AND queue=? AND state=? AND group_key=?)");
     await store.close();
   });
 });

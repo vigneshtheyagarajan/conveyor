@@ -768,6 +768,34 @@ export const MIGRATIONS: string[] = [
   `
   CREATE INDEX idx_workers_state ON workers (tenant_id, state, id);
   `,
+  // 29 - job deadlines (expiry)
+  //
+  // expires_at: no attempt of the job starts at or after it (NULL: no deadline). The claim checks
+  // it in its own statements; the expiry sweep finds a tenant's overdue jobs through
+  // idx_jobs_expiring, which holds only jobs that have a deadline and could still be claimed, so
+  // it stays small and the sweep never scans the table. expire_after_ms: a relative deadline, from
+  // which every transition that makes the job runnable sets expires_at (NULL: the deadline, if
+  // any, is absolute). queues.default_expire_after_ms: the relative deadline of jobs enqueued
+  // without their own (0: none), copied onto each job. idx_jobs_expired counts a tenant's expired
+  // jobs for its usage (like idx_jobs_unfinished). Existing jobs have no deadline, so the new
+  // indexes start empty. (The old and new values a deadline change records go to audit_log.details,
+  // which migration 20 added.) A new job state, expired, is also counted by batches
+  // (batches.jobs_expired) and kept by retention: idx_jobs_retention and idx_jobs_finished cover
+  // it (an index can't be altered: dropped and created again, which reads the table once).
+  // Appended last, as PostgreSQL's migration 29 does (export/import compares column lists).
+  `
+  ALTER TABLE jobs ADD COLUMN expires_at INTEGER;
+  ALTER TABLE jobs ADD COLUMN expire_after_ms INTEGER;
+  ALTER TABLE queues ADD COLUMN default_expire_after_ms INTEGER NOT NULL DEFAULT 0;
+  CREATE INDEX idx_jobs_expiring ON jobs (tenant_id, expires_at, id) WHERE state IN ('waiting', 'delayed') AND expires_at IS NOT NULL;
+  CREATE INDEX idx_jobs_expired ON jobs (tenant_id) WHERE state = 'expired';
+  -- Retention deletes expired jobs: its indexes cover them.
+  DROP INDEX idx_jobs_finished;
+  CREATE INDEX idx_jobs_finished ON jobs (tenant_id, finished_at, id) WHERE state IN ('completed', 'cancelled', 'expired');
+  DROP INDEX idx_jobs_retention;
+  CREATE INDEX idx_jobs_retention ON jobs (tenant_id, queue, state, finished_at, id) WHERE state IN ('completed', 'cancelled', 'dead', 'expired');
+  ALTER TABLE batches ADD COLUMN jobs_expired INTEGER NOT NULL DEFAULT 0 CHECK (jobs_expired >= 0);
+  `,
 ];
 
 
@@ -800,6 +828,7 @@ const NAMES = [
   "worker quotas",
   "worker retention indexes",
   "worker list index",
+  "job deadlines",
 ];
 
 /** MIGRATIONS as the runner takes them, read at call time (tests append to MIGRATIONS). */

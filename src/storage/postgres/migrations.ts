@@ -692,6 +692,26 @@ CREATE INDEX idx_workers_gone ON {{schema}}.workers (tenant_id, state, state_cha
 CREATE INDEX idx_workers_state ON {{schema}}.workers (tenant_id, state, id);
 `,
   },
+  {
+    // Job deadlines (SQLite migration 29). Adding a nullable column without a default changes no
+    // row. The index holds only jobs with a deadline that could still be claimed (none, at first),
+    // but building it reads the table once while writes to jobs wait: on a very large jobs table,
+    // run `conveyor migrate` at a quiet time.
+    version: 29,
+    name: "job deadlines",
+    sql: `
+ALTER TABLE {{schema}}.jobs ADD COLUMN expires_at bigint, ADD COLUMN expire_after_ms bigint;
+ALTER TABLE {{schema}}.queues ADD COLUMN default_expire_after_ms bigint NOT NULL DEFAULT 0;
+CREATE INDEX idx_jobs_expiring ON {{schema}}.jobs (tenant_id, expires_at, id) WHERE state IN ('waiting', 'delayed') AND expires_at IS NOT NULL;
+CREATE INDEX idx_jobs_expired ON {{schema}}.jobs (tenant_id) WHERE state = 'expired';
+-- Retention deletes expired jobs: its indexes cover them.
+DROP INDEX {{schema}}.idx_jobs_finished;
+CREATE INDEX idx_jobs_finished ON {{schema}}.jobs (tenant_id, finished_at, id) WHERE state IN ('completed', 'cancelled', 'expired');
+DROP INDEX {{schema}}.idx_jobs_retention;
+CREATE INDEX idx_jobs_retention ON {{schema}}.jobs (tenant_id, queue, state, finished_at, id) WHERE state IN ('completed', 'cancelled', 'dead', 'expired');
+ALTER TABLE {{schema}}.batches ADD COLUMN jobs_expired bigint NOT NULL DEFAULT 0 CHECK (jobs_expired >= 0);
+`,
+  },
 ]);
 
 /** Where the runner records applied migrations (the same columns as SQLite's). */

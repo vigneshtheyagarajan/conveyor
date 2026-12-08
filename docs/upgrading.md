@@ -384,3 +384,55 @@ PostgreSQL: drop the schema). `conveyor migrate --status` shows the recorded and
 
 A development database at 27 whose 22 to 27 match only needs migration 28, which `conveyor migrate`
 applies.
+
+## Migration 29 (job deadlines)
+
+Migration 29 ("job deadlines", after the worker registry's 22 to 28) is one transaction on both
+backends. It only **adds** (and widens two indexes): no existing row changes, and nothing expires on
+its own after the upgrade, since existing jobs and queues have no deadline.
+
+| Change | For |
+| --- | --- |
+| `jobs.expires_at` (the deadline, ms) and `jobs.expire_after_ms` (a relative deadline's duration) | every job; NULL (no deadline) for existing ones |
+| `queues.default_expire_after_ms`, NOT NULL DEFAULT 0 | a queue's default deadline; 0 (none) for existing ones |
+| `batches.jobs_expired`, NOT NULL DEFAULT 0 | the batches' count of expired jobs; 0 for existing ones |
+| index `idx_jobs_expiring` (`tenant_id, expires_at, id` where waiting or delayed with a deadline) | the expiry sweep, the overdue gauge, usage; starts empty |
+| index `idx_jobs_expired` (`tenant_id` where expired) | usage; starts empty |
+| indexes `idx_jobs_finished` and `idx_jobs_retention` recreated to cover `expired` too | the janitor: it deletes expired jobs like cancelled ones |
+
+Every API body, CLI output, webhook body and stream event of a job without a deadline is as before
+(a batch's `counts` now has `expired`, 0 for existing batches). The new columns are added without
+rewriting a row; the two recreated indexes are built by reading `jobs` once (they hold what they held
+before), and the two new ones start empty. On a very large `jobs` table, run `conveyor migrate` at a
+quiet time: writes to `jobs` wait while it runs. One cost to know about: the claim now checks a job's
+deadline on the row itself, so its pick reads each candidate job's row, not only the claim index
+(docs/architecture.md, "Expiry").
+
+An export made before the upgrade (schema 28 or earlier) can't be imported by this release:
+migrate, then export again.
+
+Checksums of migration 29 as this release has it (`conveyor migrate --status` shows the one a
+database recorded; a different one means a development build of the migration was applied, and the
+database must be recreated or rolled back below):
+
+| Backend | Migration 29 checksum (this release) |
+| --- | --- |
+| SQLite | `7446b8c671504ea3955d0e512382942e3b2c4462e04be90ed9d790da3952deac` |
+| PostgreSQL | `08a70d6e204fa868630a27747fbaa57858f1bf6c18ca5212e427c504c0dc6a47` |
+
+**Rolling back to schema version 28.** The release before this one refuses a database at version 29
+("newer than this version of Conveyor supports"). Restoring a backup from before the upgrade is the
+simplest way back. Otherwise stop every Conveyor process and run the script of your backend, in one
+transaction (all of it, or nothing):
+
+- SQLite: `sqlite3 conveyor.db < scripts/rollback/29-to-28.sqlite.sql`
+- PostgreSQL: `sed 's/{{schema}}/conveyor/g' scripts/rollback/29-to-28.postgres.sql | psql "$CONVEYOR_DATABASE_URL"`
+  (with your schema's name; quoted, `"My-Schema"`, if it needs quotes).
+
+It turns expired jobs into cancelled ones (version 28 has no `expired` state; a batch's expired jobs
+are counted as cancelled) and drops what migration 29 added, restoring the two indexes. Lost:
+every job's deadline and the queues' default deadlines. The `job.expired` events already in the
+event log stay (version 28 doesn't deliver them), and so do the `job.deadline` audit entries.
+`test/integration/rollback.test.ts` runs this script together with the older ones, on SQLite, PGlite
+and (with `CONVEYOR_TEST_DATABASE_URL`) a PostgreSQL server, and checks that the schema then matches
+a fresh version 12 database exactly.

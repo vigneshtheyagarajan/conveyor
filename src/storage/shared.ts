@@ -4,6 +4,7 @@
 // differ only in how they read, lock and write.
 import { ConflictError, QuotaExceededError, ValidationError } from "../core/errors.js";
 import type {
+  Unscoped,
   ApiToken,
   Batch,
   BatchCallback,
@@ -20,6 +21,7 @@ import type {
   QueueRetention,
   QueueSettings,
   RetainedState,
+  FinishedGroupState,
   Schedule,
   Scope,
   SystemToken,
@@ -35,21 +37,107 @@ import type {
   WorkerRecord,
   WorkerStatus,
 } from "../core/types.js";
-import { FINISHED_BATCH_STATES, JOB_STATES, RETAINED_STATES, UNFINISHED_STATES, type AuditActor, type AuditInput } from "../core/types.js";
+import { FINISHED_BATCH_STATES, JOB_STATES, RETAINED_STATES, TERMINAL_STATES, UNFINISHED_STATES, type AuditActor, type AuditInput } from "../core/types.js";
 import { labelledSamples, METRICS, type FoldedMetric, type MetricSample } from "../metrics/fold.js";
 import type { DomainEvent, JobDomainEvent, WorkerReleaseReason } from "../core/events.js";
 import type { BackoffStrategy } from "../util/backoff.js";
 import { safeParse, type Json } from "../util/json.js";
 import { storedErrorText, withoutNul } from "../util/text.js";
-import { DEFAULTED_QUOTAS, QUOTA_NAMES, type DefaultedQuota, type QuotaDefaults, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus } from "../core/tenant.js";
+import { DEFAULTED_QUOTAS, QUOTA_NAMES, USAGE_COUNT_CAP, type DefaultedQuota, type QuotaDefaults, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus, type TenantUsage } from "../core/tenant.js";
 import { checkRegistryWorkerId, claimQueues, MAX_CLAIM_QUEUES, MAX_LABELS, normalizeLabels } from "../util/validate.js";
 import type { ClaimParams, ClaimStats, Credential, EventConsumer, JobTransition, NewFlow, QueuePatch, QueueRetentionPatch, RetentionDefaults, SchedulePatch, StoredEvent } from "./store.js";
+
+/** Longest relative deadline a queue default can have: 100 years (MAX_DELAY_MS in Conveyor). */
+const MAX_DEADLINE_MS = 100 * 365.25 * 24 * 60 * 60 * 1000;
 
 /** Largest page listJobs and listDependentJobs return. */
 export const MAX_PAGE = 500;
 
-/** The states a dependency can end in other than completed. */
-export const FAILED_STATES: JobState[] = ["dead", "cancelled"];
+/** The states a dependency can end in other than completed: dead, cancelled and expired. */
+export const FAILED_STATES: JobState[] = TERMINAL_STATES.filter((st) => st !== "completed");
+
+/**
+ * The states retryJob brings a job back from: every way a job can end other than completing. An
+ * expired job comes back with a new deadline (see retryDeadline).
+ */
+export const RETRYABLE_STATES: JobState[] = ["dead", "cancelled", "expired"];
+
+/**
+ * The finished states retention (deleteFinishedBefore) deletes, after CONVEYOR_RETENTION_MS: every
+ * one but dead (kept for inspection). Expired is here: a job that never ran, like a cancelled one.
+ * Written as idx_jobs_finished's WHERE is, so that the planner can use it.
+ */
+export const FINISHED_RETAINED_STATES: JobState[] = ["completed", "cancelled", "expired"];
+
+/** The states a job's deadline applies to: it hasn't started (again) yet, and could be claimed. */
+export const EXPIRABLE_STATES: JobState[] = ["waiting", "delayed"];
+
+// ---------------------------------------------------------------------------------------------
+// Deadlines: when a relative one (expireAfterMs) is counted from
+//
+// A relative deadline is counted from the moment the job becomes runnable, and every transition
+// that makes a job runnable sets expires_at in its own statement (the stores write
+// `expires_at = CASE WHEN expire_after_ms IS NULL THEN expires_at ELSE <runnable at> + expire_after_ms END`),
+// so a job is never waiting or delayed without its deadline. An absolute one (expire_after_ms
+// NULL) is never changed. A blocked job has no relative deadline: it gets one when its last
+// dependency settles, so a blocked job whose dependencies never finish never expires.
+
+/** When a job inserted in this state becomes runnable: now (its creation) or its later run time; null if blocked. */
+function runnableAtInsert(job: Pick<Job, "state" | "runAt" | "createdAt">): number | null {
+  return job.state === "waiting" || job.state === "delayed" ? Math.max(job.runAt, job.createdAt) : null;
+}
+
+/**
+ * The deadline a job is inserted with. Relative: counted from when it becomes runnable if it is
+ * waiting or delayed; none while blocked; as given in any other state (a row copied as it was).
+ * Absolute: as given.
+ */
+export function insertDeadline(job: Pick<Job, "state" | "runAt" | "createdAt" | "expiresAt"> & { expireAfterMs?: number | null }): number | null {
+  if (job.expireAfterMs === null || job.expireAfterMs === undefined) return job.expiresAt ?? null;
+  if (job.state === "blocked") return null;
+  const from = runnableAtInsert(job);
+  return from === null ? (job.expiresAt ?? null) : from + job.expireAfterMs;
+}
+
+/** A deadline given with a retry: relative (expireAfterMs), absolute (expiresAt), or none (both null). */
+export interface RetryDeadline {
+  expireAfterMs: number | null;
+  expiresAt: number | null;
+}
+
+/**
+ * The deadline a retried job (dead, cancelled or expired) comes back with. One given with the
+ * retry replaces the job's own (checked: ValidationError). Otherwise the job keeps its own: a
+ * relative one counts again from when the job becomes runnable (retriedExpiresAt); an absolute one
+ * is kept while it is still ahead, and once it has passed the retry is refused (ConflictError),
+ * since the job could only expire again.
+ */
+export function retryDeadline(job: Pick<Job, "id" | "expireAfterMs" | "expiresAt">, given: RetryDeadline | undefined, now: number): RetryDeadline {
+  if (given) {
+    if (given.expireAfterMs !== null && given.expiresAt !== null) throw new ValidationError("give expireAfterMs or expiresAt, not both");
+    if (given.expireAfterMs !== null && (!Number.isSafeInteger(given.expireAfterMs) || given.expireAfterMs < 1)) throw new ValidationError("expireAfterMs must be a positive integer");
+    if (given.expiresAt !== null && (!Number.isSafeInteger(given.expiresAt) || given.expiresAt <= now)) throw new ValidationError("expiresAt must be later than now");
+    return given;
+  }
+  if (job.expireAfterMs !== null) return { expireAfterMs: job.expireAfterMs, expiresAt: null };
+  if (job.expiresAt !== null && job.expiresAt <= now) throw new ConflictError(retryDeadlinePassed(job.id, job.expiresAt));
+  return { expireAfterMs: null, expiresAt: job.expiresAt };
+}
+
+/** The expires_at a retried job is stored with: a relative deadline from now if it comes back waiting, none while blocked. */
+export function retriedExpiresAt(d: RetryDeadline, state: JobState, now: number): number | null {
+  if (d.expireAfterMs === null) return d.expiresAt;
+  return state === "waiting" ? now + d.expireAfterMs : null;
+}
+
+/**
+ * A job as the stores insert it: checked (checkStorable), and with the deadline it must have in
+ * its state (insertDeadline), so no caller can insert a runnable job without it.
+ */
+export function storableJob<J extends Unscoped<Job>>(job: J): J {
+  checkStorable(job);
+  return { ...job, expireAfterMs: job.expireAfterMs ?? null, expiresAt: insertDeadline(job) };
+}
 
 // ---------------------------------------------------------------------------------------------
 // Dependencies: the child check
@@ -109,6 +197,7 @@ export function dependencyFailedError(failed: Pick<ParentState, "id" | "state" |
   if (failed.state === null) return `dependency ${failed.id} no longer exists`;
   // The dependency's error may predate NUL replacement (a row written by an older version).
   if (failed.state === "dead") return `dependency ${failed.id} is dead${failed.lastError === null ? "" : `: ${withoutNul(failed.lastError)}`}`;
+  if (failed.state === "expired") return `dependency ${failed.id} expired before it started`;
   return `dependency ${failed.id} was cancelled`;
 }
 
@@ -119,9 +208,11 @@ export function dependencyFailedError(failed: Pick<ParentState, "id" | "state" |
  * Throws a ValidationError for a job no backend can store. Conveyor refuses these requests
  * first; this keeps every store consistent for callers that use one directly.
  */
-export function checkStorable(job: Pick<Job, "id" | "uniqueKey" | "group" | "requiredLabels">): void {
+export function checkStorable(job: Pick<Job, "id" | "uniqueKey" | "group" | "requiredLabels"> & { expireAfterMs?: number | null }): void {
   if (job.uniqueKey?.includes("\0")) throw new ValidationError(`job ${job.id}: uniqueKey must not contain NUL characters`);
   if (job.group?.includes("\0")) throw new ValidationError(`job ${job.id}: group must not contain NUL characters`);
+  const rel = job.expireAfterMs;
+  if (rel !== null && rel !== undefined && (!Number.isSafeInteger(rel) || rel < 1)) throw new ValidationError(`job ${job.id}: expireAfterMs must be a positive integer or null`);
   requiredLabelsColumn(job);
 }
 
@@ -231,6 +322,7 @@ export const errorText = storedErrorText;
 /** A flow's jobs summarised: the smallest dead and cancelled job ids, and how many have not completed. */
 export interface FlowSummary {
   deadId: string | null;
+  /** The smallest id of a job that is cancelled or expired (the stores count both: see decideFlowVerdict). */
   cancelledId: string | null;
   notCompleted: number;
 }
@@ -239,7 +331,9 @@ export type FlowVerdict = Pick<FlowOutcome, "event" | "reason" | "jobId">;
 
 /**
  * flow.failed as soon as a job is dead (reason "dead") or cancelled (reason "cancelled"),
- * flow.completed once every job has completed; otherwise no verdict yet.
+ * flow.completed once every job has completed; otherwise no verdict yet. An expired job counts as
+ * cancelled (the verdict table's reasons are dead and cancelled only), and the verdict's jobId
+ * names it, so the cause is there to see.
  */
 export function decideFlowVerdict(summary: FlowSummary): FlowVerdict | undefined {
   if (summary.deadId !== null) return { event: "flow.failed", reason: "dead", jobId: summary.deadId };
@@ -292,6 +386,7 @@ export const BATCH_COUNT_COLUMNS: Record<JobState, string> = {
   completed: "jobs_completed",
   dead: "jobs_dead",
   cancelled: "jobs_cancelled",
+  expired: "jobs_expired",
 };
 
 /** What one transaction changes in one batch's counts. */
@@ -329,6 +424,8 @@ function jobMoves(t: Transition): { job: Job; from: JobState | null }[] {
       return [...chain(t.jobs), ...chain(t.dependents)];
     case "reconcile":
       return chain(t.jobs);
+    case "expire":
+      return [...chain(t.jobs), ...chain(t.dependents)];
     case "cancel-batch":
       return [...chain(t.jobs), ...chain(t.dependents)];
     case "retry-batch":
@@ -376,7 +473,7 @@ function emptyStateCounts(): Record<JobState, number> {
 /**
  * The state a batch must move to, given its state, its (already updated) counts and whether it was
  * cancelled as a whole, or undefined if it stays. Closed (running) with no unfinished job:
- * finished, as cancelled if it was cancelled, else failed if a job is dead, cancelled if one is
+ * finished, as cancelled if it was cancelled, else failed if a job is dead or expired, cancelled if one is
  * cancelled, otherwise completed. Finished with an unfinished
  * job (one was retried): running again. Stores call it on the batch row their transaction has
  * just updated, and so holds locked, and write the change only if the state is still the one
@@ -387,7 +484,7 @@ export function nextBatchState(state: BatchState, counts: Record<JobState, numbe
   const unfinished = UNFINISHED_STATES.reduce((n, st) => n + counts[st], 0);
   // A batch cancelled as a whole (cancelBatch) ends cancelled, even with a dead job: the cancel
   // is what ended it (its counts still show what each job did).
-  if (state === "running" && unfinished === 0) return cancelled ? "cancelled" : counts.dead > 0 ? "failed" : counts.cancelled > 0 ? "cancelled" : "completed";
+  if (state === "running" && unfinished === 0) return cancelled ? "cancelled" : counts.dead + counts.expired > 0 ? "failed" : counts.cancelled > 0 ? "cancelled" : "completed";
   if (FINISHED_BATCH_STATES.includes(state) && unfinished > 0) return "running";
   return undefined;
 }
@@ -461,6 +558,8 @@ export function batchCallbackJob(batch: Batch, outcome: BatchOutcome, id: string
     flowKey: null,
     terminatedBy: null,
     traceparent: null,
+    expiresAt: null,
+    expireAfterMs: null,
     batchId: null,
   };
 }
@@ -576,6 +675,8 @@ export type Transition =
   /** A worker registered, was drained or resumed. */
   | { kind: "worker"; type: "worker.registered" | "worker.draining" | "worker.resumed"; worker: WorkerRecord; at: number }
   | { kind: "promote"; jobs: Job[]; at: number }
+  /** Waiting or delayed jobs whose deadline passed (expireOverdue), then their dependents and the verdicts those decided. */
+  | { kind: "expire"; jobs: JobTransition[]; dependents: JobTransition[]; flowOutcomes: FlowOutcome[]; at: number }
   | { kind: "reconcile"; jobs: JobTransition[]; flowOutcomes: FlowOutcome[]; at: number }
   | { kind: "schedule-fire"; scheduleId: string; job: Job; at: number }
   | { kind: "queue-update"; tenantId: TenantId; before: QueueSettings | undefined; after: QueueSettings; patch: QueuePatch; at: number }
@@ -656,6 +757,11 @@ export function eventsFor(t: Transition): DomainEvent[] {
       ];
     case "promote":
       return t.jobs.map((job) => ({ type: "job.promoted", job, from: "delayed", cause: null, at: t.at }));
+    case "expire":
+      return [
+        ...t.jobs.map((e): DomainEvent => ({ type: "job.expired", job: e.job, from: e.from, cause: null, at: t.at })),
+        ...consequences(t, t.at),
+      ];
     case "reconcile":
       return [...dependentEvents(t.jobs, t.at), ...flowEvents(t.flowOutcomes)];
     case "schedule-fire":
@@ -725,12 +831,14 @@ export interface EventRow {
 /**
  * A job as events show it: everything but its payload (large, and the producer's business), its
  * lease token (a secret that lets its holder complete the job), and its result except in
- * job.completed.
+ * job.completed; its deadline (expiresAt, expireAfterMs) only if it has one.
  */
 export function jobSnapshot(job: Job, withResult: boolean): Json {
   // batchId only for a job in a batch, so that the events of every other job are as they were.
-  const { payload: _payload, leaseToken: _token, result, backoff, batchId, ...rest } = job;
-  return { ...rest, backoff: backoff as Json, ...(withResult ? { result } : {}), ...(batchId !== null && batchId !== undefined ? { batchId } : {}) } as Json;
+  const { payload: _payload, leaseToken: _token, result, backoff, batchId, expiresAt, expireAfterMs, ...rest } = job;
+  // The deadline only for a job that has one: a job without looks as it did before deadlines.
+  const deadline = { ...(expiresAt !== null ? { expiresAt } : {}), ...(expireAfterMs !== null ? { expireAfterMs } : {}) };
+  return { ...rest, ...deadline, backoff: backoff as Json, ...(withResult ? { result } : {}), ...(batchId !== null && batchId !== undefined ? { batchId } : {}) } as Json;
 }
 
 export function eventRow(e: DomainEvent): EventRow {
@@ -879,6 +987,7 @@ export const QUEUE_COLUMNS: Record<keyof QueuePatch, string> = {
   groupRateLimitMax: "group_rate_limit_max",
   groupRateLimitIntervalMs: "group_rate_limit_interval_ms",
   agingMs: "aging_ms",
+  defaultExpireAfterMs: "default_expire_after_ms",
 };
 
 /** The per-group limits, each present only when set (0 = none). */
@@ -915,6 +1024,12 @@ export function mergeQueueSettings(current: QueueSettings, patch: QueuePatch, no
   if (!Number.isSafeInteger(next.defaultMaxAttempts) || next.defaultMaxAttempts < 1) {
     throw new ValidationError("defaultMaxAttempts must be a positive integer");
   }
+  // 0: no default deadline (the field is then left out). At most 100 years, like every delay.
+  const deadline = next.defaultExpireAfterMs ?? 0;
+  if (!Number.isSafeInteger(deadline) || deadline < 0 || deadline > MAX_DEADLINE_MS) {
+    throw new ValidationError(`defaultExpireAfterMs must be an integer from 0 to ${MAX_DEADLINE_MS}`);
+  }
+  if (deadline === 0) delete next.defaultExpireAfterMs;
   if (next.rateLimitMax > 0 && next.rateLimitIntervalMs === 0) {
     throw new ValidationError("rateLimitIntervalMs is required when rateLimitMax is set");
   }
@@ -986,7 +1101,8 @@ export function mergeQueueRetention(current: QueueRetention, patch: QueueRetenti
 }
 
 /** The limits that apply to a queue's jobs in `state`: its own, or the default age. maxAgeMs 0: no age limit. */
-export function retentionLimits(state: RetainedState, q: QueueRetention, defaults: RetentionDefaults): { maxAgeMs: number; maxCount: number | null } {
+export function retentionLimits(group: FinishedGroupState, q: QueueRetention, defaults: RetentionDefaults): { maxAgeMs: number; maxCount: number | null } {
+  const state: RetainedState = group === "expired" ? "cancelled" : group; // expired jobs follow the cancelled limits
   return { maxAgeMs: q[`${state}MaxAgeMs`] ?? defaults[`${state}MaxAgeMs`], maxCount: q[`${state}MaxCount`] };
 }
 
@@ -1132,17 +1248,24 @@ export const RETENTION_ACTOR: AuditActor = { kind: "system", tokenId: null, requ
 
 /** What a retention pass did in one tenant: jobs deleted without a copy, and archived, by state, and where. */
 export class CleanupTally {
-  deleted: Record<RetainedState, number> = { completed: 0, cancelled: 0, dead: 0 };
+  deleted: Record<FinishedGroupState, number> = { completed: 0, cancelled: 0, dead: 0, expired: 0 };
   archived: Record<RetainedState, number> = { completed: 0, cancelled: 0, dead: 0 };
   queues = new Set<string>();
 
-  add(queue: string, state: RetainedState, archived: boolean): void {
-    (archived ? this.archived : this.deleted)[state]++;
+  add(queue: string, state: FinishedGroupState, archived: boolean): void {
+    if (archived && state !== "expired") this.archived[state]++;
+    else this.deleted[state]++;
     this.queues.add(queue);
   }
 
   get empty(): boolean {
     return this.queues.size === 0;
+  }
+
+  /** What was deleted, by state; expired only if some were (it is not a state the other counts always show). */
+  private deletedCounts(): Record<string, number> {
+    const { expired, ...rest } = this.deleted;
+    return expired > 0 ? { ...rest, expired } : { ...rest };
   }
 
   /** The pass's audit entry for the tenant (retention.cleanup): at most one per pass. */
@@ -1153,14 +1276,14 @@ export class CleanupTally {
       action: "retention.cleanup",
       targetId: queues.length === 1 ? queues[0]! : "*",
       at,
-      details: { deleted: { ...this.deleted }, archived: { ...this.archived }, queues: queues.slice(0, 50), queueCount: queues.length },
+      details: { deleted: this.deletedCounts(), archived: { ...this.archived }, queues: queues.slice(0, 50), queueCount: queues.length },
     };
   }
 
   /** Its metric increments: the counters, and the archive gauge. */
   samples(tenant: TenantId): MetricSample[] {
     return [
-      ...labelledSamples(METRICS.deleted, tenant, "state", this.deleted),
+      ...labelledSamples(METRICS.deleted, tenant, "state", this.deletedCounts()),
       ...labelledSamples(METRICS.archived, tenant, "state", this.archived),
       ...labelledSamples(METRICS.archiveSize, tenant, "state", this.archived),
     ];
@@ -1234,6 +1357,9 @@ export function retryMissingDependencies(jobId: string, missing: string[]): stri
 
 export const retryFailedDependency = (failed: Pick<ParentState, "id" | "state">) => `dependency ${failed.id} is ${failed.state}; retry it first`;
 
+export const retryDeadlinePassed = (jobId: string, expiresAt: number) =>
+  `job ${jobId} can't be retried: its deadline (${new Date(expiresAt).toISOString()}) has passed; give a new expireAfterMs or expiresAt with the retry`;
+
 export const retryKeyHeld = (jobId: string, holderId: string, uniqueKey: string) =>
   `job ${jobId} cannot be retried: job ${holderId} with the same unique key "${uniqueKey}" is unfinished`;
 
@@ -1267,6 +1393,8 @@ export function toJob(r: Row): Job {
     backoff: safeParse<BackoffStrategy | null>(r.backoff as string | null, null),
     timeoutMs: n(r.timeout_ms),
     runAt: n(r.run_at),
+    expiresAt: nn(r.expires_at),
+    expireAfterMs: nn(r.expire_after_ms),
     createdAt: n(r.created_at),
     updatedAt: n(r.updated_at),
     startedAt: nn(r.started_at),
@@ -1421,6 +1549,8 @@ export function toQueue(r: Row): QueueSettings {
     rateLimitMax: n(r.rate_limit_max),
     rateLimitIntervalMs: n(r.rate_limit_interval_ms),
     defaultMaxAttempts: n(r.default_max_attempts),
+    // Only when the queue has one: a queue without looks as it did before deadlines.
+    ...(Number(r.default_expire_after_ms ?? 0) > 0 ? { defaultExpireAfterMs: n(r.default_expire_after_ms) } : {}),
     createdAt: n(r.created_at),
     updatedAt: n(r.updated_at),
     // Present only when set (0 = none), like a job's group.
@@ -1762,11 +1892,31 @@ export function queueChanges(before: QueueSettings | undefined, after: QueueSett
   const from = before ?? defaultQueue(after.name, after.createdAt);
   const changes: AuditChanges = {};
   for (const key of patchedKeys(patch)) {
-    const was = from[key] ?? null;
-    const is = after[key] ?? null;
+    // An unset default deadline is 0 (none), as the setting is stored, though queue bodies omit it.
+    const unset = key === "defaultExpireAfterMs" ? 0 : null;
+    const was = from[key] ?? unset;
+    const is = after[key] ?? unset;
     if (was !== is) changes[key] = { from: was, to: is };
   }
   return Object.keys(changes).length > 0 ? changes : undefined;
+}
+
+/**
+ * The usage view's deadline counts from counts made up to USAGE_COUNT_CAP + 1: each only when
+ * there are some, at most the cap, and deadlineCountsCapped when one went past it.
+ */
+export function deadlineUsageOf(expired: number, withDeadline: number): Pick<TenantUsage, "expiredJobs" | "jobsWithDeadline" | "deadlineCountsCapped"> {
+  const capped = expired > USAGE_COUNT_CAP || withDeadline > USAGE_COUNT_CAP;
+  return {
+    ...(expired > 0 ? { expiredJobs: Math.min(expired, USAGE_COUNT_CAP) } : {}),
+    ...(withDeadline > 0 ? { jobsWithDeadline: Math.min(withDeadline, USAGE_COUNT_CAP) } : {}),
+    ...(capped ? { deadlineCountsCapped: true as const } : {}),
+  };
+}
+
+/** The audit entry of a retry given a new deadline: `audit` with the job's deadline before and after. */
+export function retryAudit(audit: AuditInput, before: Pick<Job, "expireAfterMs" | "expiresAt">, after: Pick<Job, "expireAfterMs" | "expiresAt">): AuditInput {
+  return { ...audit, details: { from: { expireAfterMs: before.expireAfterMs, expiresAt: before.expiresAt }, to: { expireAfterMs: after.expireAfterMs, expiresAt: after.expiresAt } } };
 }
 
 /** An audit cursor (an entry's id) as a number; ValidationError if it isn't one. */

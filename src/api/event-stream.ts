@@ -343,8 +343,8 @@ export class EventStreams {
 }
 
 /**
- * `types` (comma list: "*", event types, or prefixes ending in "*"), `queue` (comma list), `batch`
- * (a batch id) and `worker` (repeated).
+ * `types` (comma list: "*", event types, or prefixes ending in "*"), `queue` and `jobId` (comma lists),
+ * `batch` (a batch id) and `worker` (repeated).
  */
 function parseFilter(query: URLSearchParams): EventFilter {
   const list = (name: string) =>
@@ -367,7 +367,10 @@ function parseFilter(query: URLSearchParams): EventFilter {
   const workers = query.getAll("worker");
   if (workers.length > MAX_STREAM_WORKERS) throw new ValidationError(`a stream can name at most ${MAX_STREAM_WORKERS} workers`);
   for (const w of workers) checkRegistryWorkerId(w);
-  return { events: events.length > 0 ? events : ["*"], queues, ...(batch !== null ? { batchId: batch } : {}), workers };
+  const jobIds = list("jobId");
+  if (jobIds.length > 100) throw new ValidationError("jobId can list at most 100 jobs");
+  for (const id of jobIds) if (id.length > 128) throw new ValidationError(`invalid job id ${id.slice(0, 20)}...`);
+  return { events: events.length > 0 ? events : ["*"], queues, ...(batch !== null ? { batchId: batch } : {}), workers, ...(jobIds.length > 0 ? { jobIds } : {}) };
 }
 
 /** The most workers one stream can filter on. */

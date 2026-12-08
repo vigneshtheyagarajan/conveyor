@@ -241,11 +241,42 @@ describe("POST /v1/jobs/:id/cancel and /retry", () => {
     expect(retried.body).toMatchObject({ id: job.id, state: "waiting", attempts: 0, finishedAt: null });
   });
 
+  it("retries an expired job: 409 when its absolute deadline has passed, 200 with a new expiresAt or expireAfterMs in the body", async () => {
+    const t0 = Date.parse(T);
+    expect(api.clock.now()).toBe(t0);
+    const job = await api.conveyor.enqueue({ queue: "q", name: "x", expiresAt: t0 + 1_000 });
+    api.clock.advance(1_000);
+    expect((await api.system.expireOverdue(api.clock.now(), 10)).jobs.map((t) => t.job.id)).toEqual([job.id]);
+    const refused = await api.req("POST", `/v1/jobs/${job.id}/retry`);
+    expect(refused.status).toBe(409);
+    expect(refused.body).toEqual(errorBody("conflict", `job ${job.id} can't be retried: its deadline (${new Date(t0 + 1_000).toISOString()}) has passed; give a new expireAfterMs or expiresAt with the retry`));
+    expect((await api.conveyor.getJob(job.id)).state).toBe("expired");
+    const bodies: [Record<string, unknown>, string][] = [
+      [{ expiresAt: "soon" }, "expiresAt must be an ISO-8601 timestamp"],
+      [{ expiresAt: new Date(t0 + 1_000).toISOString() }, "expiresAt must be later than now"],
+      [{ expireAfterMs: -1 }, "expireAfterMs must be >= 0"],
+      [{ expireAfterMs: 5, expiresAt: new Date(t0 + 9_000).toISOString() }, "give expireAfterMs or expiresAt, not both"],
+    ];
+    for (const [body, message] of bodies) {
+      const bad = await api.req("POST", `/v1/jobs/${job.id}/retry`, { body });
+      expect(bad.status).toBe(400);
+      expect(bad.body).toEqual(errorBody("validation_error", message));
+    }
+    const retried = await api.req("POST", `/v1/jobs/${job.id}/retry`, { body: { expiresAt: new Date(t0 + 60_000).toISOString() } });
+    expect(retried.status).toBe(200);
+    expect(retried.body).toMatchObject({ id: job.id, state: "waiting", attempts: 0, finishedAt: null });
+    expect(await api.conveyor.getJob(job.id)).toMatchObject({ expiresAt: t0 + 60_000, expireAfterMs: null });
+    // Again, relative this time.
+    await api.conveyor.cancel(job.id);
+    expect((await api.req("POST", `/v1/jobs/${job.id}/retry`, { body: { expireAfterMs: 5_000 } })).status).toBe(200);
+    expect(await api.conveyor.getJob(job.id)).toMatchObject({ expiresAt: api.clock.now() + 5_000, expireAfterMs: 5_000 });
+  });
+
   it("answers 409 when the job is in the wrong state", async () => {
     const job = await api.conveyor.enqueue({ queue: "q", name: "x" });
     const retry = await api.req("POST", `/v1/jobs/${job.id}/retry`);
     expect(retry.status).toBe(409);
-    expect(retry.body).toEqual(errorBody("conflict", "only dead or cancelled jobs can be retried (job is waiting)"));
+    expect(retry.body).toEqual(errorBody("conflict", "only dead, cancelled or expired jobs can be retried (job is waiting)"));
     await api.conveyor.cancel(job.id);
     const cancel = await api.req("POST", `/v1/jobs/${job.id}/cancel`);
     expect(cancel.status).toBe(409);

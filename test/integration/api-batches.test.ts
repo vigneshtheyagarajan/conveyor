@@ -63,7 +63,7 @@ for (const spec of [sqliteFileSpec, pgliteSpec()] as StoreSpec[]) {
         name: "import",
         metadata: { file: "a.csv" },
         state: "running",
-        counts: { blocked: 0, delayed: 1, waiting: 1, active: 0, completed: 0, dead: 0, cancelled: 0 },
+        counts: { blocked: 0, delayed: 1, waiting: 1, active: 0, completed: 0, dead: 0, cancelled: 0, expired: 0 },
         total: 2,
         callback: { queue: "after", name: "notify", data: { to: "ops" } },
         createdAt: new Date(api.clock.now()).toISOString(),

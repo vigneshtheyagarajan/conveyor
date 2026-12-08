@@ -17,10 +17,22 @@ function fmt(v: unknown): string {
  * JSON as the CLI prints it. Rows carry their tenantId, but the CLI doesn't show tenants yet
  * (every command works in the default tenant), so it is left out and output is as before. A job
  * shows its batchId only when it is in a batch (as the API does), so every other job prints as
- * it always did.
+ * it always did. So are the deadline fields where there is no deadline: a job's expireAfterMs and
+ * expiresAt when null (a job is the row with expireAfterMs; an API token's expiresAt null is
+ * kept), and a queue's defaultExpireAfterMs when 0 (none).
  */
 export function cliJson(value: unknown): string {
-  return JSON.stringify(value, (key, v) => (key === "tenantId" || (key === "batchId" && v === null) ? undefined : v), 2);
+  return JSON.stringify(
+    value,
+    function (this: Record<string, unknown>, key, v) {
+      if (key === "tenantId" || (key === "batchId" && v === null)) return undefined;
+      if (key === "expireAfterMs" && v === null) return undefined;
+      if (key === "expiresAt" && v === null && "expireAfterMs" in this) return undefined;
+      if (key === "defaultExpireAfterMs" && v === 0) return undefined;
+      return v;
+    },
+    2,
+  );
 }
 
 export function print(value: unknown, json: boolean): void {

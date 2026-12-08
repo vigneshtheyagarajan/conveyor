@@ -365,6 +365,22 @@ export function describeOutboxContract(spec: StoreSpec): void {
         ]);
       });
 
+      it("expireOverdue (the sweep and a tenant's view): one job.expired per job, earliest deadline first, then its dependents", async () => {
+        const [later, sooner, notYet] = await insert(makeJob({ expiresAt: T - 1 }), makeJob({ state: "delayed", runAt: T + 5, expiresAt: T - 5 }), makeJob({ expiresAt: T + 5 }));
+        const kid = await child([later!]);
+        const res = await store.expireOverdue(T, 10);
+        await expectRecorded(res.events, [
+          ["job.expired", sooner!.id, null],
+          ["job.expired", later!.id, null],
+          ["job.cancelled", kid.id, later!.id],
+        ]);
+        const [mine] = await insert(makeJob({ expiresAt: T + 1 }));
+        await expectRecorded((await store.forTenant(DEFAULT_TENANT).expireOverdue(T + 5, 10)).events, [
+          ["job.expired", mine!.id, null],
+          ["job.expired", notYet!.id, null],
+        ]);
+      });
+
       it("reconcileBlocked", async () => {
         // Blocked with nothing to wait for: only the sweep can release it.
         const [stuck] = await insert(makeJob({ state: "blocked" }));
@@ -423,11 +439,13 @@ export function describeOutboxContract(spec: StoreSpec): void {
         expect(await store.forTenant(DEFAULT_TENANT).getJob(j!.id)).toMatchObject({ state: "active", leaseToken: "tok" });
       });
 
-      it("nothing to claim, promote, reconcile, cancel or retry", async () => {
+      it("nothing to claim, promote, reconcile, expire, cancel or retry", async () => {
         const [done] = await insert(makeJob({ state: "completed" }));
         expect(await store.forTenant(DEFAULT_TENANT).claimNext({ queues: ["empty"], workerId: "w", leaseToken: "t", leaseExpiresAt: T + 1, now: T })).toBeUndefined();
         expect(await store.promoteDelayed(T, 10)).toEqual({ jobs: [], events: [] });
         expect(await store.reconcileBlocked(T, 10)).toEqual({ jobs: [], flowOutcomes: [], events: [] });
+        expect(await store.expireOverdue(T, 10)).toEqual({ jobs: [], dependents: [], flowOutcomes: [], events: [] });
+        expect(await store.forTenant(DEFAULT_TENANT).expireOverdue(T, 10)).toEqual({ jobs: [], dependents: [], flowOutcomes: [], events: [] });
         expect(await store.forTenant(DEFAULT_TENANT).cancelJob(done!.id, T)).toBeUndefined();
         expect(await store.forTenant(DEFAULT_TENANT).retryJob(done!.id, T)).toBeUndefined();
         expect(await store.forTenant(DEFAULT_TENANT).cancelFlow("nope", T)).toBeUndefined();
@@ -600,6 +618,22 @@ export function describeOutboxContract(spec: StoreSpec): void {
           setup: async () => {
             await insert(makeJob({ state: "delayed", runAt: T - 1 }));
             return () => store.promoteDelayed(T, 10);
+          },
+        },
+        {
+          name: "expireOverdue",
+          fails: "job.expired",
+          setup: async () => {
+            await insert(makeJob({ expiresAt: T - 1 }));
+            return () => store.expireOverdue(T, 10);
+          },
+        },
+        {
+          name: "expireOverdue (a tenant's view)",
+          fails: "job.expired",
+          setup: async () => {
+            await insert(makeJob({ state: "delayed", runAt: T + 5, expiresAt: T - 1 }));
+            return () => store.forTenant(DEFAULT_TENANT).expireOverdue(T, 10);
           },
         },
         {

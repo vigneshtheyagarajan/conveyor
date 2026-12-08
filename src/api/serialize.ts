@@ -1,4 +1,4 @@
-import type { ApiToken, AuditEntry, Batch, Flow, GroupStatus, Job, LinkedJob, Schedule, Webhook, WebhookDelivery, WorkerRecord } from "../core/types.js";
+import type { ApiToken, AuditEntry, Batch, Flow, GroupStatus, Job, LinkedJob, QueueSettings, Schedule, Webhook, WebhookDelivery, WorkerRecord } from "../core/types.js";
 import type { Tenant } from "../core/tenant.js";
 
 const iso = (ms: number | null) => (ms == null ? null : new Date(ms).toISOString());
@@ -23,6 +23,9 @@ export function jobView(j: Job) {
     terminatedBy: j.terminatedBy,
     timeoutMs: j.timeoutMs,
     runAt: iso(j.runAt),
+    // Only for a job that has a deadline: a job without one looks as it did before deadlines.
+    ...(j.expireAfterMs !== null ? { expireAfterMs: j.expireAfterMs } : {}),
+    ...(j.expiresAt !== null ? { expiresAt: iso(j.expiresAt) } : {}),
     createdAt: iso(j.createdAt),
     startedAt: iso(j.startedAt),
     finishedAt: iso(j.finishedAt),
@@ -80,6 +83,15 @@ export function batchView(b: Batch) {
 /** One group of a queue (GET /v1/queues/:name/groups). */
 export function groupView(g: GroupStatus) {
   return { ...g, lastServedAt: iso(g.lastServedAt) };
+}
+
+/**
+ * A queue's settings (and stats) as the API shows them: defaultExpireAfterMs only when a queue has
+ * a default deadline (0: none), so a queue without one looks as it did before deadlines.
+ */
+export function queueView<Q extends QueueSettings>(q: Q): Omit<Q, "defaultExpireAfterMs"> & { defaultExpireAfterMs?: number } {
+  const { defaultExpireAfterMs, ...rest } = q;
+  return (defaultExpireAfterMs ?? 0) > 0 ? { ...rest, defaultExpireAfterMs } : rest;
 }
 
 /** A job at the other end of a dependency edge. */
@@ -164,5 +176,5 @@ export function tenantView(t: Tenant) {
 
 /** An audit entry: ids only (token id, never a secret; no bodies). */
 export function auditView(e: AuditEntry) {
-  return { id: e.id, tenantId: e.tenantId, actor: e.actor, action: e.action, targetId: e.targetId, at: iso(e.at), requestId: e.requestId, ...(e.changes ? { changes: e.changes } : {}) };
+  return { id: e.id, tenantId: e.tenantId, actor: e.actor, action: e.action, targetId: e.targetId, at: iso(e.at), requestId: e.requestId, ...(e.changes ? { changes: e.changes } : {}), ...(e.details != null ? { details: e.details } : {}) };
 }

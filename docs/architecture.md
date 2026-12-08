@@ -26,7 +26,7 @@
 | `src/core/dependencies.ts` | What a running job sees of its dependencies (`dependencyResult`, `isVisibleToDependent`, `DependencyError`) |
 | `src/storage/` | `Store` interface, SQLite implementation, migrations, and the logic every backend shares (`shared.ts`: the child check, flow verdicts, flow-order validation, error texts, row mapping) |
 | `src/broker/broker.ts` | Lease protocol used by every kind of worker |
-| `src/broker/maintenance.ts` | Reaper (expired leases), worker sweep (stale workers and their jobs, finished drains, drain deadlines), promoter (delayed → waiting), janitor (retention per queue: deletes, or archives, finished jobs past their queue's limits; dead jobs are kept unless a queue sets a limit; docs/retention.md; and old stale and left workers), reconcile sweep (blocked jobs whose dependencies settled) |
+| `src/broker/maintenance.ts` | Reaper (expired leases), worker sweep (stale workers and their jobs, finished drains, drain deadlines), promoter (delayed → waiting), janitor (retention per queue: deletes, or archives, finished jobs past their queue's limits; dead jobs are kept unless a queue sets a limit; docs/retention.md; and old stale and left workers), expiry sweep (overdue waiting and delayed jobs → expired), reconcile sweep (blocked jobs whose dependencies settled) |
 | `src/worker/` | In-process worker (optionally registered, with labels; drains when told), handler registry, worker-thread runner |
 | `src/scheduler/` | Cron parser and the scheduler that turns schedules into jobs |
 | `src/ratelimit/` | An in-memory token bucket and per-queue limiter: an optional extra, per-process limit a `Broker` can be given (deprecated). Queue rate limits, groups, group limits and aging are in the store's claim: [fairness.md](fairness.md) |
@@ -53,9 +53,10 @@
                  └──no attempts left / unrecoverable──> dead
 
  cancel(): blocked | delayed | waiting | active ──> cancelled
- retry():  dead | cancelled ──> waiting (blocked while a dependency is unfinished)
+ retry():  dead | cancelled | expired ──> waiting (blocked while a dependency is unfinished)
  worker sweep: active (its registered worker stale, or past its drain deadline)
                ──attempts left──> waiting (at once) | ──none left──> dead
+  sweep:    waiting | delayed ──(deadline passed before it started)──> expired
 ```
 
 Every transition is applied by a store update whose `WHERE` clause repeats the state (and,
@@ -100,6 +101,7 @@ backend (`outbox-contract.ts`).
 | retry | `job.enqueued`, then dependents brought back (`job.enqueued` from `cancelled`) |
 | release | `job.released` (new) |
 | delayed job due (promoter) | `job.promoted` (new), one per job |
+| deadline passed (expiry sweep) | `job.expired`, one per job, earliest deadline first; then their dependents; then verdicts |
 | reconcile sweep | the jobs it settled, then verdicts |
 | queue settings | `queue.paused` / `queue.resumed`, only when `paused` was given and changed (decided from the locked row) |
 
@@ -475,9 +477,9 @@ dozen bytes. The child check treats a missing dependency as fatal for the same r
 ### Retention
 
 Per queue since schema version 18: a queue can set its own max age and max count for completed,
-cancelled and dead jobs, falling back to `CONVEYOR_RETENTION_MS` (dead jobs are kept unless the queue
+cancelled and dead jobs (expired ones use the cancelled limits), falling back to `CONVEYOR_RETENTION_MS` (dead jobs are kept unless the queue
 says otherwise). How a pass is bounded and safe from several processes is in docs/retention.md. By
-default, the janitor deletes completed and cancelled jobs older than the retention period, except those
+default, the janitor deletes completed, cancelled and expired jobs older than the retention period, except those
 an unfinished job depends on: that job may still read their results. Once every dependent has
 finished, normal retention applies, measured from when the job itself finished, so a job that was
 kept past its time goes at the next cleanup. A flow verdict is deleted once its flow has no jobs
@@ -619,6 +621,97 @@ cancel committing meanwhile left the jobs it cancelled out of the retry (a state
 two gives; `batch-quota-races.test.ts` found it). The price: a retry can deadlock with a job of the
 same batch that completes while it is a dependency of a dead one; PostgreSQL breaks the deadlock
 and the retry runs again.
+
+## Expiry (job deadlines)
+
+A job can have a deadline to **start** by. It is stored as `jobs.expires_at` (ms since the epoch;
+NULL: none) and, for a relative one, `jobs.expire_after_ms` (the duration it is counted from). No
+attempt starts at or after it; an attempt already running is never interrupted (that is
+`timeoutMs`).
+
+**States.** `expired` is terminal, like `completed`, `dead` and `cancelled`: the job frees its
+unique key, counts toward no quota, and is a failure for its dependents (`fail`: cancelled,
+`terminatedBy` naming it; `ignore`: released, and left out of what they see; `continue`: released,
+seeing it as `expired`). In a flow the verdict is `flow.failed` with reason `cancelled` and the
+expired job as `jobId` (`flow_events.reason` keeps its two values).
+
+**When a relative deadline counts from.** Every transition that makes a job runnable sets
+`expires_at` in the same statement, so a job is never waiting or delayed without its deadline:
+
+| The job becomes runnable | `expires_at` is |
+| --- | --- |
+| inserted waiting | its creation + duration (a run time in the past doesn't count) |
+| inserted delayed | its run time + duration |
+| its last dependency settles | that moment (or its run time, if later) + duration |
+| a retry after a failed attempt (`fail`, the reaper) | the retry's run time + duration |
+| a released lease, a manual retry | that moment + duration |
+| blocked (inserted, revived by a retry) | NULL: no deadline yet, so a blocked job whose dependencies never finish never expires |
+
+An absolute `expiresAt` never moves. A queue's `defaultExpireAfterMs` is copied onto each job
+enqueued without its own (`expireAfterMs: 0` turns it off), so changing it never changes queued jobs.
+
+**The claim refuses it.** Both the statement that picks the next job and the one that makes it
+active check `expires_at IS NULL OR expires_at > now`: an overdue job is never claimed, whether or
+not the sweep has run.
+
+**The sweep.** `Store.expireOverdue` (run by `Maintenance` every second, 500 a pass, a fair share
+per tenant) finds overdue waiting and delayed jobs through `idx_jobs_expiring` (`tenant_id,
+expires_at, id` where the job could still be claimed and has a deadline), marks them expired, writes
+a history row and one `job.expired` event each, and settles their dependents, in one transaction.
+PostgreSQL picks them `FOR UPDATE SKIP LOCKED`, then updates them by id: a job a claim holds is
+left to the claim. The sweep across tenants reads the tenant list from the registry and checks
+each tenant is active in the statements themselves; it writes no audit entries.
+
+**Retry.** A dead, cancelled or expired job can be retried: back to waiting (or blocked), attempts
+reset, dependents cancelled because of it revived. A relative deadline counts again; an absolute
+one that has passed is refused unless the retry gives a new `expireAfterMs` or `expiresAt`. A
+retry is refused, changing nothing, while a newer job holds its unique key or when the tenant's
+`maxUnfinishedJobs` is full.
+
+**Retention.** The janitor deletes expired jobs after `CONVEYOR_RETENTION_MS` like completed and
+cancelled ones (`idx_jobs_finished` covers the three), not while a dependent is unfinished; the
+deletion records no event, and the job's `job.expired` stays in the event log until the log's own
+retention.
+
+**Tenants, audit, metrics.** Every deadline statement is its tenant's (the SQL audit classifies
+them `tenant`; none is exempt). A queue's default deadline is one of the settings in a `queue.update`
+entry's `changes` (old and new value), and retrying with a new deadline writes a `job.deadline`
+entry with `details` of the old and new deadline, each in the change's transaction. `conveyor_jobs_expired_total{queue}` is folded from
+`job.expired`; `conveyor_jobs_overdue{queue}` is read at scrape time through `idx_jobs_expiring`.
+
+**Races** (`test/integration/expiry-races.test.ts`, on a real server, each order forced): a claim
+racing the sweep at the deadline ends claimed or expired, never both; a retry racing the janitor
+and a second retry ends with exactly one retry or the deletion; two sweeps give each job one
+`job.expired` and one history row; a retry and an enqueue racing for the last unfinished-job slot
+leave exactly one of them done.
+
+### Bounded work
+
+Counted, never timed, by `test/integration/expiry-bounds.test.ts` at two sizes each (statements on
+both backends, the tenant-status check of each call included; table rows and index entries read on
+PostgreSQL, from PGlite's statistics, with every table analyzed as on a running server):
+
+| Operation | Sizes | SQLite statements | PostgreSQL statements | PostgreSQL rows read | PostgreSQL index entries read |
+| --- | --- | --- | --- | --- | --- |
+| sweep, limit 100 | 1,000 / 10,000 overdue | 504 / 504 | 106 / 106 | 404 / 404 | 600 / 600 |
+| usage view + overdue gauge | 5,000 / 50,000 expired | 10 / 10 | 9 / 9 | 1,003 / 1,003 | 0 / 0 |
+| janitor, batch 100 | 1,000 / 10,000 old expired | 3 / 3 | 3 / 3 | 202 / 202 | 200 / 200 |
+| claim behind overdue jobs not swept yet | 1,000 / 10,000 overdue ahead | 9 / 9 | 6 / 6 | 1,008 / 10,008 | 7 / 7 |
+
+Two of these took work to bound. The sweep used to update its picked rows through a join the
+planner could turn into a scan of every job; it now updates them by id, and history rows look their
+job up by key. The usage view counts expired jobs and jobs with a deadline up to 1,000 each
+(`deadlineCountsCapped: true` past that): an exact count would read every one.
+
+**The claim is not bounded** by the overdue jobs ahead of it: it reads each waiting job it passes
+in (priority, run time) order, and filters out the overdue ones, until it finds one it may take.
+It can't skip them through an index: the claim's order and the deadline are different orders. It
+could be fixed by having the claim expire the overdue jobs it passes (then each would be read once),
+but that changes what a claim does (it would write `job.expired` events, and could come back empty
+with claimable work behind a large backlog), so it wasn't done here. What bounds it in practice is
+the sweep: overdue jobs stay ahead only until it reaches them (500 a second per process running
+maintenance, by default). A burst of many overdue jobs at a queue's head costs each claim up to
+that many rows for the seconds the sweep needs; `expireIntervalMs` and `batchSize` shorten that.
 
 ## Webhook delivery
 

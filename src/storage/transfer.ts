@@ -9,7 +9,11 @@
 // flat however big the database is.
 //
 // Tenants travel with everything else: the tenants table (status and quotas), system tokens, API
-// tokens with their tenant, the audit log. The import refuses a file with a row whose tenant isn't
+// tokens with their tenant, the audit log (with its details). So do job deadlines (expires_at,
+// expire_after_ms), expired jobs and queues' default deadlines, as stored: a job whose deadline
+// passed before the import is imported waiting (or delayed) as it was, the claim refuses it, and
+// the first sweep expires it. Deadline data no Conveyor can have written is refused
+// (deadlineProblem). The import refuses a file with a row whose tenant isn't
 // among the file's tenants, and sets the identity sequences (job_events, audit_log) past the
 // highest id imported, so the restored database goes on without reusing an id.
 //
@@ -292,6 +296,59 @@ async function summarizeTarget(q: Queryable, qualified: string, spec: TableSpec,
   }
 }
 
+/**
+ * The checks of what job deadlines (schema version 13) added, per row: a file with deadline data
+ * that Conveyor can't have written is refused, as inconsistent, before anything is kept. Returns
+ * what is wrong with the row, or undefined. A job without a deadline passes as it always has.
+ *
+ * - jobs: expires_at a whole number or null; expire_after_ms null or a whole number of at least 1;
+ *   an expired job has a deadline and no worker or lease; a waiting or delayed job with a relative
+ *   deadline has its deadline, after its run time (every transition that makes a job runnable sets
+ *   it so); a blocked one has none yet. (An absolute deadline can legitimately be at or before the
+ *   run time: a retry scheduled past it. Such a job is imported as it is, and expires.)
+ * - queues: default_expire_after_ms a whole number, 0 or more.
+ * - audit_log: details null or JSON text.
+ */
+export function deadlineProblem(table: string, columns: string[], r: Value[]): string | undefined {
+  const at = (name: string) => {
+    const i = columns.indexOf(name);
+    return i < 0 ? undefined : r[i];
+  };
+  const whole = (v: Value | undefined) => typeof v === "number" && Number.isSafeInteger(v);
+  if (table === "jobs") {
+    const state = at("state");
+    const expiresAt = at("expires_at") ?? null;
+    const expireAfterMs = at("expire_after_ms") ?? null;
+    if (expiresAt !== null && !whole(expiresAt)) return `expires_at ${JSON.stringify(expiresAt)} is not a whole number of ms`;
+    if (expireAfterMs !== null && !(whole(expireAfterMs) && (expireAfterMs as number) >= 1)) return `expire_after_ms ${JSON.stringify(expireAfterMs)} is not a whole number of ms of at least 1`;
+    if (state === "expired") {
+      if (expiresAt === null) return "it is expired but has no deadline";
+      if ((at("worker_id") ?? null) !== null || (at("lease_token") ?? null) !== null) return "it is expired but has a worker or a lease";
+    }
+    if (expireAfterMs !== null && (state === "waiting" || state === "delayed")) {
+      if (expiresAt === null) return `it is ${state} with a relative deadline (expire_after_ms) but no expires_at`;
+      if ((expiresAt as number) <= (at("run_at") as number)) return `it is ${state} with a relative deadline that is not after its run time`;
+    }
+    if (expireAfterMs !== null && state === "blocked" && expiresAt !== null) return "it is blocked with a relative deadline already counted (expires_at is set only once it is released)";
+  }
+  if (table === "queues") {
+    const d = at("default_expire_after_ms");
+    if (d !== undefined && !(whole(d) && (d as number) >= 0)) return `default_expire_after_ms ${JSON.stringify(d)} is not a whole number of ms of 0 or more`;
+  }
+  if (table === "audit_log") {
+    const details = at("details") ?? null;
+    if (details !== null) {
+      try {
+        if (typeof details !== "string") throw new Error();
+        JSON.parse(details);
+      } catch {
+        return "its details are not JSON";
+      }
+    }
+  }
+  return undefined;
+}
+
 /** Insert one table's batch of rows. */
 async function insertBatch(q: Queryable, qualified: string, spec: TableSpec, columns: string[], rows: Value[][]): Promise<void> {
   const boolAt = booleanMask(spec, columns);
@@ -512,6 +569,11 @@ export async function importPostgres(store: PostgresStore, input: Readable, opts
           throw new Error(`the export has a ${spec.name} row of tenant ${JSON.stringify(tenant)}, which is not among its tenants: the file is inconsistent; nothing was imported`);
         }
         if (spec.name === "jobs") checkJob(line.r, tenant);
+      }
+      const problem = deadlineProblem(spec.name, columnsOf.get(spec.name)!, line.r);
+      if (problem) {
+        const key = spec.key.map((k) => line.r![columnsOf.get(spec.name)!.indexOf(k)]).join("/");
+        throw new Error(`the export has an inconsistent ${spec.name} row (${key}): ${problem}; nothing was imported`);
       }
       fileHashers.get(spec.name)!.add(line.r);
       batch.push(line.r);

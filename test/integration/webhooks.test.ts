@@ -5,6 +5,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { deliveryView } from "../../src/api/serialize.js";
 import { Broker } from "../../src/broker/broker.js";
+import { Maintenance } from "../../src/broker/maintenance.js";
 import { Conveyor } from "../../src/core/conveyor.js";
 import { NotFoundError, ValidationError } from "../../src/core/errors.js";
 import { conveyorMetrics } from "../../src/metrics/conveyor-metrics.js";
@@ -226,7 +227,7 @@ for (const spec of specs) {
             id: made.batch.id,
             name: "import",
             outcome: "completed",
-            counts: { blocked: 0, delayed: 0, waiting: 0, active: 0, completed: 1, dead: 0, cancelled: 0 },
+            counts: { blocked: 0, delayed: 0, waiting: 0, active: 0, completed: 1, dead: 0, cancelled: 0, expired: 0 },
             total: 1,
             callbackJobId: callbackJob.id,
             finishedAt: new Date(T).toISOString(),
@@ -433,6 +434,60 @@ for (const spec of specs) {
           ["job.enqueued", job.id],
           ["job.cancelled", job.id],
         ]);
+      });
+    });
+
+    describe("job.expired", () => {
+      it("is delivered to a webhook of its queue and to one of *, signed, with the deadline and the reason; a retry sends the same event id", async () => {
+        const ofQueue = await hook({ url: "https://example.test/late", secret: SECRET, events: ["job.expired"], queues: ["late"] });
+        const all = await hook({ secret: SECRET, events: ["*"] });
+        const elsewhere = await hook({ secret: SECRET, events: ["job.expired"], queues: ["other"] });
+        const job = await conveyor.enqueue({ queue: "late", name: "report", expireAfterMs: 1_000 });
+        clock.advance(1_000);
+        expect(await new Maintenance(conveyor).expireOverdue()).toBe(1);
+        await store.sequenceEvents(10_000); // PostgreSQL: events are listed once they have positions
+        const [expired] = (await store.listEvents()).filter((e) => e.type === "job.expired");
+        // The queue's webhook fails once, then succeeds; the * webhook gets it at once.
+        let failOnce = true;
+        respond = (call) => {
+          if (failOnce && call.url === "https://example.test/late" && call.headers["conveyor-event"] === "job.expired") {
+            failOnce = false;
+            return new Response("down", { status: 503 });
+          }
+          return new Response("ok");
+        };
+        await pump();
+        clock.advance(60_000);
+        await d.deliverDue();
+        const expiredCalls = calls.filter((c) => c.headers["conveyor-event"] === "job.expired");
+        // The queue's webhook twice (the failure, then the retry), * once; the other queue's never.
+        expect(expiredCalls).toHaveLength(3);
+        const body = {
+          id: expired!.uid,
+          event: "job.expired",
+          position: expired!.position,
+          createdAt: new Date(T + 1_000).toISOString(),
+          data: { id: job.id, queue: "late", name: "report", state: "expired", attempts: 0, result: null, lastError: null, expiresAt: new Date(T + 1_000).toISOString(), expireAfterMs: 1_000, reason: "deadline_passed", workerId: null },
+        };
+        for (const call of expiredCalls) {
+          expect(JSON.parse(call.body)).toEqual(body);
+          expect(call.headers[EVENT_ID_HEADER]).toBe(expired!.uid);
+          expect(verify(SECRET, call.body, call.headers[SIGNATURE_HEADER]!, Math.floor(clock.now() / 1000))).toBe(true);
+        }
+        expect((await d.deliveries(ofQueue.id)).map((x) => [x.event, x.status, x.attempts, x.eventUid])).toEqual([["job.expired", "succeeded", 2, expired!.uid]]);
+        expect((await d.deliveries(all.id)).filter((x) => x.event === "job.expired").map((x) => [x.status, x.eventUid])).toEqual([["succeeded", expired!.uid]]);
+        expect(await d.deliveries(elsewhere.id)).toEqual([]);
+      });
+
+      it("is an event a webhook can subscribe to by name; a job without a deadline has no deadline fields in its bodies", async () => {
+        await expect(hook({ events: ["job.expired", "job.dead"] })).resolves.toMatchObject({ events: ["job.expired", "job.dead"] });
+        await expect(hook({ events: ["job.claimed"] })).rejects.toThrow(
+          new ValidationError("event job.claimed is not delivered to webhooks; use one of job.enqueued, job.completed, job.failed, job.retrying, job.dead, job.cancelled, job.released, job.expired, flow.completed, flow.failed, batch.completed, batch.failed, batch.cancelled, batch.retried, worker.registered, worker.draining, worker.resumed, worker.stale, worker.left or *"),
+        );
+        await hook({ events: ["job.enqueued"] });
+        await conveyor.enqueue({ queue: "q", name: "plain" });
+        await pump();
+        expect(Object.keys(JSON.parse(calls.at(-1)!.body).data).sort()).toEqual(["attempts", "id", "lastError", "name", "queue", "result", "state", "workerId"]);
       });
     });
 

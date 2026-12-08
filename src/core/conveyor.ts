@@ -44,6 +44,7 @@ import { systemClock, type Clock } from "../util/clock.js";
 import { jobId } from "../util/ids.js";
 import { DEFAULT_BACKOFF } from "../util/backoff.js";
 import { checkJsonSize, int, LABEL_PATTERN, LABEL_RULE, NAME_PATTERN, normalizeLabels, str, strArray } from "../util/validate.js";
+import { insertDeadline } from "../storage/shared.js";
 import { importedQueue, parseSettingsImport, settingsExport, type QueueSettingsExport, type QueueSettingsImportResult } from "./queue-settings-transfer.js";
 import { normalizeTraceparent } from "../util/traceparent.js";
 import type { Json } from "../util/json.js";
@@ -246,19 +247,33 @@ export class Conveyor {
 
   private newJob(req: EnqueueRequest, queue: QueueSettings, now: number, blocked: boolean): Job {
     const runAt = req.runAt ?? now + (req.delayMs ?? 0);
+    // An absolute deadline at or before the job may first run (or already past) would only ever expire it.
+    if (req.expiresAt !== undefined && (req.expiresAt <= now || req.expiresAt <= runAt)) {
+      throw new ValidationError("expiresAt must be later than now and than the job's run time");
+    }
+    // Relative: the job's own (0: none, whatever the queue says), else the queue's default (0:
+    // none), copied onto the job so that changing the default later leaves it as it is. An
+    // absolute deadline of its own replaces both.
+    const expireAfterMs = req.expiresAt !== undefined ? null : (req.expireAfterMs ?? queue.defaultExpireAfterMs) || null;
+    const state = blocked ? "blocked" : runAt > now ? "delayed" : "waiting";
+    // The deadline it starts with is the store's rule (insertDeadline): from when it becomes
+    // runnable; none yet while blocked (set when its last dependency settles).
+    const expiresAt = insertDeadline({ state, runAt, createdAt: now, expiresAt: req.expiresAt ?? null, expireAfterMs });
     return {
       tenantId: this.tenant,
       id: jobId(now),
       queue: req.queue,
       name: req.name,
       payload: req.payload ?? null,
-      state: blocked ? "blocked" : runAt > now ? "delayed" : "waiting",
+      state,
       priority: req.priority ?? 0,
       attempts: 0,
       maxAttempts: req.maxAttempts ?? queue.defaultMaxAttempts,
       backoff: req.backoff ?? DEFAULT_BACKOFF,
       timeoutMs: req.timeoutMs ?? 0,
       runAt,
+      expiresAt,
+      expireAfterMs,
       createdAt: now,
       updatedAt: now,
       startedAt: null,
@@ -496,7 +511,14 @@ export class Conveyor {
       if (!queue) queues.set(node.queue, (queue = await this.queueSettings(node.queue)));
       const key = node.key;
       // Created in dependency order, so ids (which sort by creation) do too.
-      const job = { ...this.newJob(checked.get(key)!, queue, now, blocked.has(key)), flowId, flowKey: key };
+      let built: Job;
+      try {
+        built = this.newJob(checked.get(key)!, queue, now, blocked.has(key));
+      } catch (err) {
+        // newJob only throws ValidationErrors (an absolute deadline too early): name the job.
+        throw new ValidationError(`job ${key}: ${(err as Error).message}`);
+      }
+      const job = { ...built, flowId, flowKey: key };
       ids.set(key, job.id);
       jobs.push(job);
     }
@@ -597,16 +619,33 @@ export class Conveyor {
   }
 
   /**
-   * Re-run a dead or cancelled job from scratch. Checked and applied in one step: of two
+   * Re-run a dead, cancelled or expired job from scratch. Checked and applied in one step: of two
    * concurrent retries, one requeues the job and the other gets a ConflictError. A job whose
-   * unique key a newer unfinished job holds is refused (ConflictError) until that job finishes.
-   * Dependents that were cancelled because it failed come back too, blocked until it finishes.
+   * unique key a newer unfinished job holds is refused (ConflictError) until that job finishes,
+   * and so is one that would take the tenant over maxUnfinishedJobs (QuotaExceededError).
+   * Dependents that were cancelled because it failed or expired come back too, blocked until it
+   * finishes. A refused retry changes nothing.
+   *
+   * The deadline: `deadline` replaces the job's own (expireAfterMs 0: none). Without it, a relative
+   * deadline counts again from when the job becomes runnable, and an absolute one that has already
+   * passed is refused (ConflictError): give a new one.
    */
-  async retry(id: string): Promise<Job> {
-    const res = await this.store.retryJob(id, this.clock.now());
+  async retry(
+    id: string,
+    deadline: { expireAfterMs?: number; expiresAt?: number } = {},
+    /** Who retries it, for the audit entry of a new deadline (default: code using the library). */
+    actor: AuditActor = LIBRARY_ACTOR,
+  ): Promise<Job> {
+    const now = this.clock.now();
+    const d = checkDeadline(deadline);
+    if (d.expiresAt !== undefined && d.expiresAt <= now) throw new ValidationError("expiresAt must be later than now");
+    const given = d.expireAfterMs !== undefined ? { expireAfterMs: d.expireAfterMs || null, expiresAt: null } : d.expiresAt !== undefined ? { expireAfterMs: null, expiresAt: d.expiresAt } : undefined;
+    // A new deadline is audited (job.deadline, with the old and new one), in the retry's transaction.
+    const audit = given ? { actor, action: "job.deadline" as const, targetId: id, at: now } : undefined;
+    const res = await this.store.retryJob(id, now, given, audit);
     if (!res) {
       const job = await this.getJob(id);
-      throw new ConflictError(`only dead or cancelled jobs can be retried (job is ${job.state})`);
+      throw new ConflictError(`only dead, cancelled or expired jobs can be retried (job is ${job.state})`);
     }
     this.publish(res.events);
     return res.job;
@@ -782,7 +821,10 @@ export class Conveyor {
   ): Promise<QueueSettings> {
     if (!NAME_PATTERN.test(name)) throw new ValidationError("invalid queue name");
     const keys = Object.keys(patch).filter((k) => patch[k as keyof QueuePatch] !== undefined);
-    const action = keys.length === 1 && keys[0] === "paused" ? (patch.paused ? "queue.pause" : "queue.resume") : "queue.update";
+    // A pause or a resume on its own, or anything else as an update (its `changes` have the old and
+    // new value of each setting that changed, the default deadline's included).
+    const only = keys.length === 1 ? keys[0] : undefined;
+    const action = only === "paused" ? (patch.paused ? "queue.pause" : "queue.resume") : "queue.update";
     const now = this.clock.now();
     const { after, events } = await this.store.updateQueue(name, patch, now, { actor, action, targetId: name, at: now });
     this.publish(events);
@@ -1031,7 +1073,7 @@ export class Conveyor {
   }
 
   /**
-   * Check a request. Returns it with its times (delayMs, runAt, timeoutMs, backoff) rounded to
+   * Check a request. Returns it with its times (delayMs, runAt, timeoutMs, backoff, the deadline) rounded to
    * whole milliseconds, and its dependencies in normal form.
    */
   private validate(req: EnqueueRequest): { req: EnqueueRequest; deps: { jobId: string; onFailure: FailurePolicy }[] } {
@@ -1064,6 +1106,8 @@ export class Conveyor {
       out.timeoutMs = wholeDelay(req.timeoutMs, "timeoutMs");
       if (out.timeoutMs > MAX_TIMEOUT_MS) throw new ValidationError(`timeoutMs must be at most ${MAX_TIMEOUT_MS} (about 24.8 days)`);
     }
+    // Whether an absolute deadline is later than now and the run time is checked with the job (newJob).
+    Object.assign(out, checkDeadline(req));
     if (req.uniqueKey !== undefined && (req.uniqueKey.length === 0 || req.uniqueKey.length > 256)) {
       throw new ValidationError("uniqueKey must be 1-256 characters");
     }
@@ -1086,6 +1130,23 @@ function checkBatchName(name: unknown): string {
   if (typeof name !== "string" || name.trim().length === 0 || name.length > 256) throw new ValidationError("batch name must be 1-256 characters");
   if (name.includes("\0")) throw new ValidationError("batch name must not contain NUL characters");
   return name;
+}
+
+/**
+ * A deadline as given to enqueue or retry, checked and rounded to whole milliseconds: relative or
+ * absolute, not both (unlike delayMs and runAt, where runAt wins: a deadline given twice is more
+ * likely a mistake than a default being overridden). expireAfterMs 0 is allowed: no deadline.
+ */
+function checkDeadline(d: { expireAfterMs?: number; expiresAt?: number }): { expireAfterMs?: number; expiresAt?: number } {
+  if (d.expireAfterMs !== undefined && d.expiresAt !== undefined) throw new ValidationError("give expireAfterMs or expiresAt, not both");
+  if (d.expireAfterMs !== undefined) return { expireAfterMs: wholeDelay(d.expireAfterMs, "expireAfterMs") };
+  if (d.expiresAt !== undefined) {
+    if (typeof d.expiresAt !== "number" || !Number.isFinite(d.expiresAt)) throw new ValidationError("expiresAt must be a finite timestamp (ms since epoch)");
+    const expiresAt = wholeMs(d.expiresAt);
+    if (d.expiresAt < 0 || expiresAt > MAX_RUN_AT) throw new ValidationError(`expiresAt must be ${RUN_AT_RANGE}`);
+    return { expiresAt };
+  }
+  return {};
 }
 
 function parseDependencies(raw: DependencyInput[] | undefined): { jobId: string; onFailure: FailurePolicy }[] {

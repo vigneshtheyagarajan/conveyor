@@ -15,6 +15,7 @@ TypeScript and backed by SQLite.
   unroutable. Per-tenant quotas `maxWorkers` and `maxLabelsPerJob`.
 - **Recurring jobs**: cron expressions with IANA timezones and an overlap policy.
 - **Unique jobs**: `uniqueKey` stops the same job being queued twice.
+- **Job deadlines**: a job can be given a deadline to start by (`expireAfterMs`, counted from when it becomes runnable, or `expiresAt`; queues can have a default); a job that hasn't started by then is never run and is marked `expired` (see [Enqueue options](#enqueue-options)).
 - **Job dependencies and flows**: a job can wait for other jobs, and a whole graph of jobs can be submitted at once; failures and cancellations propagate by policy.
 - **Batches**: many jobs submitted as one unit, with per-state counts, one `batch.completed` / `batch.failed` / `batch.cancelled` event per finish, an optional callback job, whole-batch cancel and retry, and per-tenant quotas (see [Batches](#batches)).
 - **Queue controls**: pause and resume, concurrency limits and token-bucket rate limits that hold across all processes, job groups (a customer, a source) that take turns, each with its own concurrency and rate limit, and priority aging. Operators: **[docs/fairness.md](docs/fairness.md)** has the settings, the claim order, the metrics and what to check.
@@ -92,7 +93,7 @@ Jobs can depend on other jobs; see [Dependencies and flows](#dependencies-and-fl
 
 | Term | Meaning |
 | --- | --- |
-| Queue | A named stream of jobs. Created on first use; settings via `PUT /v1/queues/:name` (whole numbers: `concurrency`, `rateLimitMax` and `rateLimitIntervalMs` are 0 or more, `defaultMaxAttempts` 1 or more). Its `concurrency` limit and its rate limit (`rateLimitMax` per `rateLimitIntervalMs`, a token bucket kept in the database) hold across all processes sharing the database. A throttled or full queue doesn't hold up the other queues of a claim. |
+| Queue | A named stream of jobs. Created on first use; settings via `PUT /v1/queues/:name` (whole numbers: `concurrency`, `rateLimitMax` and `rateLimitIntervalMs` are 0 or more, `defaultMaxAttempts` 1 or more, `defaultExpireAfterMs` 0 (none) or more: the start deadline of jobs enqueued without one, copied onto each job). Its `concurrency` limit and its rate limit (`rateLimitMax` per `rateLimitIntervalMs`, a token bucket kept in the database) hold across all processes sharing the database. A throttled or full queue doesn't hold up the other queues of a claim. |
 | Group | An optional `group` of a job within its queue (a customer, a source). A queue's ready jobs are taken in turns across its groups, the group served longest ago first (jobs without a group are one more group); priority and order apply inside a group. Per-group limits, optional queue settings applied to each group on its own: `groupConcurrency` (jobs of one group running at once) and `groupRateLimitMax` per `groupRateLimitIntervalMs` (a token bucket per group). A group at a limit is passed over for the next one in turn; jobs without a group are held to the queue's limits only. Settings without a value are left out of responses. Priority aging, also a queue setting: with `agingMs` (CLI `queue-set --aging 10m`, `0` or `none` turns it off), a job ready for that long counts as the highest priority in its group, oldest first, so a steady stream of higher-priority jobs can't hold it back forever. `GET /v1/queues/:name/groups` lists a queue's groups, each with `waiting`, `running`, `atConcurrencyLimit`, `atRateLimit` and `lastServedAt` (`?limit=` up to 500 and `?cursor=`, like the other lists). See [docs/fairness.md](docs/fairness.md). |
 | Job | `{queue, name, payload}` plus options. `name` selects the handler. |
 | Lease | Time-limited claim on a job by one worker, extended by heartbeats. |
@@ -112,6 +113,7 @@ Delivery is **at-least-once**. Write idempotent handlers. See [docs/architecture
 | `maxAttempts` | queue default (3) | Including the first attempt; a positive integer up to 2^53 - 1 |
 | `backoff` | exponential 1s → 10m, jitter | `{type: "fixed"|"linear"|"exponential", ...}`; each delay setting is at most 100 years |
 | `timeoutMs` | `0` (none) | Per-attempt limit, at most 2147483647 ms (about 24.8 days, the longest a timer can wait). The handler's signal aborts; the failure is recorded, and the retry can start, only once the handler has stopped |
+| `expireAfterMs` / `expiresAt` | queue's `defaultExpireAfterMs` (0: none) | Deadline to **start** by. `expireAfterMs` counts from when the job becomes runnable: its enqueue, its run time if delayed, the moment its last dependency settles if blocked, or when its retry comes due (a blocked job has no deadline yet, so one whose dependencies never finish never expires). `expireAfterMs: 0` turns the queue's default off; `expiresAt` is an absolute time that never moves (one or the other). No attempt starts at or after the deadline: the claim refuses the job, and the expiry sweep marks it `expired` (terminal: it frees its unique key and counts toward no quota; a failure for its dependents; in a flow, the verdict is `flow.failed` with reason `cancelled`, naming the expired job). An attempt already running is never interrupted (that is `timeoutMs`). An expired job can be retried (`POST /v1/jobs/:id/retry`), like a dead one: a relative deadline counts again from when it becomes runnable; an absolute one that has passed is refused unless the retry gives a new `expireAfterMs` or `expiresAt`; the retry is also refused while a newer job holds its unique key, or when `maxUnfinishedJobs` is full. In the API, `expiresAt` is an ISO-8601 time (`POST /v1/jobs`, `/v1/jobs/bulk`, `/v1/flows` per job, `/v1/jobs/:id/retry`); in the CLI, `--expire-after 30m` or `--expires-at <time>` |
 | `uniqueKey` | – | 1-256 characters, no NUL. Return the existing job while one with this key is unfinished (in the same queue; enforced by the database, across processes). A dead or cancelled job can't be retried while a newer job holds its key. A `blocked` job holds its key too |
 | `dependsOn` | – | Job ids (or `{jobId, onFailure}`) that must finish first; at most 1000. The job is `blocked` until they have |
 | `group` | – (none) | At most 128 characters, no NUL; `""` means none. The job's group within its queue and tenant (see Group above). Shown on the job only when it has one |
@@ -299,8 +301,16 @@ nothing). The CLI has `retention`, `retention-set`, `retention-usage`, `archive`
 for each). The operator guide is [docs/retention.md](docs/retention.md). None of this is in the HTTP
 API yet.
 
+Expired jobs are finished jobs: the janitor deletes them after `CONVEYOR_RETENTION_MS`, counted from
+when they expired, and a queue's own cancelled-job limits (`cancelledMaxAgeMs`, `cancelledMaxCount`)
+apply to them too (there is no setting of their own). The same rules hold: not while a dependent
+is unfinished, and a flow's verdict goes once the flow has no jobs left. Expired jobs are deleted,
+never archived. Deleting one records no event; its `job.expired` stays in the event log until the
+log's own retention, and its history (`GET /v1/jobs/:id/events`) goes with the job, as for any
+deleted job. A retried expired job is open again and is not deleted.
+
 Batches: retention never deletes a job of an unfinished (open or running) batch, however old.
-Once a batch has finished, its completed and cancelled jobs go like any other (dead ones are
+Once a batch has finished, its completed, cancelled and expired jobs go like any other (dead ones are
 kept); the batch's counts and outcome don't change, since they are stored on the batch, and its
 jobs list shows what is left. A finished batch itself is deleted after the same retention period,
 once no job points to it (so never while a dead job of it is kept), in the same bounded passes,
@@ -400,12 +410,18 @@ it) and fires again at its next slot. `GET /v1/usage` returns the caller's tenan
 counts against them (`unfinishedJobs`, `schedules`, `webhooks`, `tokens`, `enqueuesLastMinute`,
 `openBatches`, `largestOpenBatch`, `workers`), with `limits`: the quotas that apply (the defaulted
 quotas' defaults filled in), and the retention applied to its rows (`retention.workerRetentionMs`);
-`GET /v1/tenants/:id/usage` the same for any tenant, for system tokens.
+`GET /v1/tenants/:id/usage` the same for any tenant, for system tokens. With deadlines, it
+also has `expiredJobs` and `jobsWithDeadline` (waiting and delayed jobs that can still expire),
+each only when there are some and counted up to 1,000: past that it shows 1,000 and
+`"deadlineCountsCapped": true`, so the view stays cheap however many there are. An expired job counts
+toward no quota; retrying it makes it open again, so the retry is refused (changing nothing) when
+`maxUnfinishedJobs` is full. A retry creates no job, so `maxEnqueuePerMinute` doesn't count it.
 
 **Audit log.** Token create, rotate and revoke; tenant create, suspend, resume and quota changes;
 webhook create, secret rotation and delete; schedule create, update and delete; queue pause,
 resume and settings changes; batch create, close, cancel and retry (a job joining a batch isn't
-an entry of its own); worker register, drain and resume (and, by the system, each running job
+an entry of its own); a job retried with a new deadline (`job.deadline`, with `details` of the old
+and new values; a queue's default deadline is part of a `queue.update`'s `changes`); worker register, drain and resume (and, by the system, each running job
 taken from a stale worker, `job.stale_release`, or handed over at a drain deadline,
 `job.drain_handover`) are recorded with who made them (the token's id, never its secret,
 or `cli`), the tenant, the action, the target's id, the time and the request's `x-request-id`. Each
@@ -524,14 +540,21 @@ it); error text is cut to 8 KiB (marked `[truncated]`); a schedule's payload is 
 `CONVEYOR_MAX_PAYLOAD_BYTES` like a job's; JSON nested too deeply to store is a 400. Two requests
 creating a schedule with the same name at once get one 201 and one 409.
 
+`GET /v1/jobs?state=` takes any job state: `blocked`, `delayed`, `waiting`, `active`, `completed`,
+`dead`, `cancelled` or `expired`. A job's deadline shows as `expireAfterMs` and `expiresAt` (ISO-8601)
+only for a job that has one, and a queue's `defaultExpireAfterMs` only when it is set (not 0): jobs
+and queues without a deadline look as they always have. `POST /v1/jobs/:id/retry` takes an optional
+body, `{"expireAfterMs": n}` or `{"expiresAt": "<time>"}`, replacing the job's deadline.
+
 `examples/http-worker.mjs` is a complete worker that uses only the HTTP protocol.
 
 ### Webhook signatures
 
 Webhooks can subscribe to `job.enqueued`, `job.completed`, `job.failed`,
-`job.retrying`, `job.dead`, `job.cancelled`, `flow.completed`, `flow.failed`,
+`job.retrying`, `job.dead`, `job.cancelled`, `job.expired`, `flow.completed`, `flow.failed`,
 `batch.completed`, `batch.failed`, `batch.cancelled` and `batch.retried`, or `*` for all of them. A job event's
-`data` has `batchId` when the job is in a batch (and only then). A batch event's `data` is the
+`data` has `batchId` when the job is in a batch (and only then), and `expiresAt` (and
+`expireAfterMs`) if it has a deadline; `job.expired` adds `"reason": "deadline_passed"`. A batch event's `data` is the
 batch's `id`, `name`, `outcome`, final `counts` and `total`, the `callbackJobId` it enqueued (or
 null) and `finishedAt`; a webhook limited to some queues doesn't get batch events.
 
@@ -591,6 +614,8 @@ const res = await fetch("http://127.0.0.1:7420/v1/events?types=job.*&queue=email
   `queue`: a comma list of queues (a flow verdict matches if one of the flow's jobs is in one; a
   batch event never does). They mean what a webhook's event types and queues mean. `batch`: one
   batch id: that batch's own events and its jobs' (not its callback job's, which is in no batch).
+  `jobId`: a comma list of up to 100 job ids, for the events of those jobs only (`job.expired`
+  included; a flow verdict by the job it names).
 - **Heartbeats.** A comment line every `CONVEYOR_STREAM_HEARTBEAT_MS` (15 s). It also carries the
   position the stream has looked at as its `id`, so a client whose filters matched nothing for a
   while doesn't rescan those events when it reconnects.
@@ -631,7 +656,7 @@ Each scrape first folds what is new, so they are up to date when scraped.
 
 | Metric | Type | What |
 | --- | --- | --- |
-| `conveyor_jobs_enqueued_total`, `_completed_total`, `_failed_total`, `_dead_total`, `_reaped_total`, `_cancelled_by_dependency_total` | counter | by `queue` (failed counts attempts; a retry counts as enqueued again) |
+| `conveyor_jobs_enqueued_total`, `_completed_total`, `_failed_total`, `_dead_total`, `_reaped_total`, `_cancelled_by_dependency_total`, `_expired_total` | counter | by `queue` (failed counts attempts; a retry counts as enqueued again; expired counts `job.expired`) |
 | `conveyor_flows_finished_total` | counter | by `event` (`flow.completed`, `flow.failed`) |
 | `conveyor_jobs_claimed_aged_total` | counter | jobs claimed because they had aged (priority aging), no labels ([docs/fairness.md](docs/fairness.md)) |
 | `conveyor_batches_finished_total` | counter | by `outcome` (`completed`, `failed`, `cancelled`); each finish of a retried batch counts |
@@ -651,7 +676,9 @@ At most `CONVEYOR_METRICS_MAX_QUEUES` (100) queues get their own `queue` label; 
 queues seen after that are counted under `queue="other"`.
 
 Gauges are read from the database at scrape time: `conveyor_queue_jobs{queue,state}`,
-`conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`,
+`conveyor_jobs_overdue{queue}` (waiting and delayed jobs past their deadline that the expiry sweep
+hasn't marked yet; read through the deadline index, so it costs only those jobs),
+`conveyor_jobs_expired_total{queue}`, `conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`,
 `conveyor_event_consumer_backlog*`, `conveyor_workers{state}` (registered workers by state) and
 `conveyor_unroutable_jobs` (waiting jobs no active worker can run, among the 1000 newest that
 require labels; stale and left counted up to 10000 each, so a scrape reads a bounded number of
@@ -686,14 +713,16 @@ conveyor enqueue <queue> <name> [--payload json] [--delay ms] [--priority n] [--
                  [--group name]
                  [--batch id]
                  [--label key=value ...]
+                 [--expire-after 30m | --expires-at 2030-01-31T12:00:00Z]   (0: no deadline)
 conveyor workers [--state s] [--label l] [--limit n] | worker-show <id>
 conveyor worker-drain <id> [--timeout ms] | worker-resume <id> | unroutable [--limit n]
 conveyor flow-submit <file.json | -> | flow <id> | flow-cancel <id>
 conveyor batch-create [--name n] [--metadata json] [--callback-queue q --callback-name n [--callback-data json]]
 conveyor batch-show <id> | batch-list [--state s] [--limit n]
 conveyor batch-close <id> | batch-cancel <id> | batch-retry <id>
-conveyor jobs [--queue q] [--state s] | job <id> | cancel <id> | retry <id>
-conveyor queues | pause <q> | resume <q> | queue-set <q> [...] | dlq <q> [--retry]
+conveyor jobs [--queue q] [--state s] | job <id> | cancel <id>
+conveyor retry <id> [--expire-after 30m | --expires-at time]   (a new deadline replaces the job's)
+conveyor queues | pause <q> | resume <q> | queue-set <q> [... | --default-expire-after 30m | 0] | dlq <q> [--retry]
 conveyor queue-set <q> [--group-concurrency n] [--group-rate-max n --group-rate-interval ms]   (0 clears)
 conveyor groups <q> [--limit n] [--cursor c]
 conveyor queues-export [--out file] | queues-import <file|->   (a tenant's fairness settings)
@@ -729,6 +758,25 @@ has left can't be drained or resumed (`error: worker <id> has left and can't be 
 register again`: restart it). An invalid label is refused with the rule, before anything is
 written (a `worker` with one doesn't start).
 
+Deadlines (`--expire-after` takes a duration with `s`, `m`, `h` or `d`, at most `36525d`; `0` is
+none; `--expires-at` an ISO-8601 time in the future; one or the other):
+
+```bash
+conveyor enqueue reports build --expire-after 15m              # must start within 15 minutes of being runnable
+conveyor enqueue reports build --expires-at 2030-01-31T12:00:00Z
+conveyor enqueue reports build --expire-after 0                # no deadline, whatever the queue's default
+conveyor queue-set reports --default-expire-after 1h           # jobs enqueued without one get 1h
+conveyor queue-set reports --default-expire-after 0            # clears it (queued jobs keep theirs)
+conveyor jobs --queue reports --state expired                  # the jobs that expired
+conveyor retry <id> --expire-after 30m                         # back to waiting, with a new deadline
+conveyor retry <id> --expires-at 2030-02-01T00:00:00Z          # needed once an absolute one has passed
+conveyor tenants usage <id>                                    # expiredJobs, jobsWithDeadline (when there are some)
+conveyor audit --action queue.update                           # who changed a default, from what to what
+```
+
+Both options at once, a `--expires-at` in the past (or not after the run time `--delay` gives), or
+one that isn't a time, is an error naming the option; a retry of a job that doesn't exist says so.
+
 `--tenant <id>` picks the tenant of any command that reads or changes a tenant's jobs, queues,
 schedules or tokens (default: `default`, so existing scripts keep working). A tenant that doesn't
 exist or is suspended is refused. `serve`, `migrate`, `export`, `import` and `tenants` don't take it.
@@ -756,7 +804,7 @@ Environment variables (see `.env.example`):
 | `CONVEYOR_WEBHOOK_TIMEOUT_MS` | `5000` |
 | `CONVEYOR_WEBHOOK_MAX_ATTEMPTS` | `5`. Attempts per webhook delivery; then it is `failed` (see [Webhook delivery](#webhook-delivery)) |
 | `CONVEYOR_WEBHOOK_RETRY_BASE_MS` / `CONVEYOR_WEBHOOK_RETRY_MAX_MS` | `2000` / `300000`. A failed webhook attempt is retried after the base delay, doubling each time (with jitter), up to the maximum |
-| `CONVEYOR_RETENTION_MS` | 7 days. Completed and cancelled jobs older than this are deleted, unless a job that depends on them is unfinished or their queue sets its own limits; dead jobs are kept unless their queue sets a limit. `0` turns retention off, queues' own limits included (docs/retention.md) |
+| `CONVEYOR_RETENTION_MS` | 7 days. Completed, cancelled and expired jobs older than this are deleted, unless a job that depends on them is unfinished or their queue sets its own limits; dead jobs are kept unless their queue sets a limit. `0` turns retention off, queues' own limits included (docs/retention.md) |
 | `CONVEYOR_RETENTION_BATCH` | `1000`. Jobs one cleanup pass deletes (or archives) at most, in one transaction (docs/retention.md: sizing) |
 | `CONVEYOR_RETENTION_INTERVAL_MS` | `60000`. How often each `serve` and `worker` runs a cleanup pass |
 | `CONVEYOR_EVENT_RETENTION_MS` | 7 days. Events in the event log older than this are deleted once every event consumer has processed them (never before). `0` keeps processed events (the row cap still applies) |
@@ -829,12 +877,13 @@ naming it, and nothing is run again. For SQLite users, the new `schema_migration
 only change to an existing database.
 
 **Upgrading from the last release (schema version 9)** adds tenants (every existing row goes to
-the `default` tenant, and existing tokens keep working as its tokens) and the event log (verdicts
+the `default` tenant, and existing tokens keep working as its tokens), the event log (verdicts
 not yet delivered move into it; existing webhooks are delivered from it), then the worker registry
-and job labels (migrations 13-19: new `workers` table and indexes, `jobs.required_labels`, NULL for
-every existing job, and two tenant quota columns; nothing changes until a worker registers). See
+and job labels (migrations 22-28: new `workers` table and indexes, `jobs.required_labels`, NULL for
+every existing job, and two tenant quota columns; nothing changes until a worker registers) and job
+deadlines (migration 29: existing jobs and queues get none). See
 [docs/upgrading.md](docs/upgrading.md) for the procedure, and for which development databases must
-be recreated because a migration changed before release.
+be recreated because a migration changed before release, and for rolling migration 29 back.
 
 ### Stopping
 

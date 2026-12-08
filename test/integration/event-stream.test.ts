@@ -311,9 +311,40 @@ for (const spec of specs) {
       expect(((await bad.json()) as { error: { code: string } }).error.code).toBe("validation_error");
     });
 
+    it("carries job.expired: a stream filtered by its queue, or by its job id (jobId), gets it; a job without a deadline has no deadline fields", async () => {
+      const { conveyor, base } = await serve();
+      const late = await conveyor.enqueue({ queue: "late", name: "x", expireAfterMs: 60_000 });
+      const other = await conveyor.enqueue({ queue: "other", name: "x", expireAfterMs: 60_000 });
+      const plain = await conveyor.enqueue({ queue: "late", name: "y" });
+      const expired = await store.expireOverdue(Math.max(late.expiresAt!, other.expiresAt!), 10);
+      expect(expired.jobs.map((t) => t.job.id).sort()).toEqual([late.id, other.id].sort());
+      const byQueue = await stream(base, `/v1/events?after=0&queue=late`);
+      const byJob = await stream(base, `/v1/events?after=0&jobId=${late.id}`);
+      const expiries = await stream(base, `/v1/events?after=0&types=job.expired`);
+      await byQueue.until(() => byQueue.events().length === 3);
+      await byJob.until(() => byJob.events().length === 2);
+      await expiries.until(() => expiries.events().length === 2);
+      const seen = (s: Awaited<ReturnType<typeof stream>>) => s.events().map((m) => [m.event, (JSON.parse(m.data!) as { jobId: string }).jobId]);
+      expect(seen(byQueue)).toEqual([
+        ["job.enqueued", late.id],
+        ["job.enqueued", plain.id],
+        ["job.expired", late.id],
+      ]);
+      expect(seen(byJob)).toEqual([
+        ["job.enqueued", late.id],
+        ["job.expired", late.id],
+      ]);
+      expect(seen(expiries).map(([, id]) => id).sort()).toEqual([late.id, other.id].sort());
+      const expiredData = JSON.parse(byJob.events()[1]!.data!) as { queue: string; data: { job: Record<string, unknown>; from: string } };
+      expect(expiredData).toMatchObject({ queue: "late", data: { from: "waiting", job: { id: late.id, state: "expired", expiresAt: late.expiresAt, expireAfterMs: 60_000 } } });
+      const plainJob = (JSON.parse(byQueue.events()[1]!.data!) as { data: { job: Record<string, unknown> } }).data.job;
+      expect(plainJob).not.toHaveProperty("expiresAt");
+      expect(plainJob).not.toHaveProperty("expireAfterMs");
+    });
+
     it("refuses bad parameters with 400", async () => {
       const { base } = await serve();
-      for (const path of ["/v1/events?types=job.exploded", "/v1/events?types=nope*", "/v1/events?queue=bad%20name", "/v1/events?after=-1", "/v1/events?after=x"]) {
+      for (const path of ["/v1/events?types=job.exploded", "/v1/events?types=nope*", "/v1/events?queue=bad%20name", "/v1/events?after=-1", "/v1/events?after=x", `/v1/events?jobId=${Array.from({ length: 101 }, (_, i) => `j${i}`).join(",")}`, `/v1/events?jobId=${"x".repeat(129)}`]) {
         const res = await fetch(base + path);
         expect({ path, status: res.status }).toEqual({ path, status: 400 });
         expect(((await res.json()) as { error: { code: string } }).error.code).toBe("validation_error");

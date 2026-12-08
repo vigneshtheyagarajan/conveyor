@@ -34,10 +34,28 @@ describe("queues", () => {
       defaultMaxAttempts: 3,
       createdAt: T,
       updatedAt: T,
-      counts: { blocked: 0, delayed: 0, waiting: 1, active: 0, completed: 0, dead: 0, cancelled: 0 },
+      counts: { blocked: 0, delayed: 0, waiting: 1, active: 0, completed: 0, dead: 0, cancelled: 0, expired: 0 },
       oldestWaitingAt: T,
     });
     expect((await api.req("GET", "/v1/queues/never-seen")).body).toMatchObject({ name: "never-seen", counts: { waiting: 0 }, oldestWaitingAt: null });
+  });
+
+  it("PUT /v1/queues/:name sets the default deadline (0: none); queued jobs keep theirs, new ones get it", async () => {
+    const res = await api.req("PUT", "/v1/queues/q", { body: { defaultExpireAfterMs: 30_000 } });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ name: "q", defaultExpireAfterMs: 30_000, defaultMaxAttempts: 3 });
+    // GET /v1/queues/:name and GET /v1/queues show it while it is set.
+    expect((await api.req("GET", "/v1/queues/q")).body).toMatchObject({ name: "q", defaultExpireAfterMs: 30_000 });
+    expect((await api.req("GET", "/v1/queues")).body.items).toEqual([expect.objectContaining({ name: "q", defaultExpireAfterMs: 30_000 })]);
+    const queued = await api.conveyor.enqueue({ queue: "q", name: "x" });
+    expect(queued).toMatchObject({ expireAfterMs: 30_000, expiresAt: T + 30_000 });
+    // 0 clears it: the queue then looks as one that never had a default (no field at all).
+    const cleared = await api.req("PUT", "/v1/queues/q", { body: { defaultExpireAfterMs: 0 } });
+    expect(cleared.body).not.toHaveProperty("defaultExpireAfterMs");
+    expect((await api.req("GET", "/v1/queues/q")).body).not.toHaveProperty("defaultExpireAfterMs");
+    expect((await api.req("GET", "/v1/queues")).body.items[0]).not.toHaveProperty("defaultExpireAfterMs");
+    expect(await api.conveyor.getJob(queued.id)).toMatchObject({ expireAfterMs: 30_000, expiresAt: T + 30_000 });
+    expect((await api.conveyor.enqueue({ queue: "q", name: "x" })).expiresAt).toBeNull();
   });
 
   it("PUT /v1/queues/:name updates only the given settings", async () => {
@@ -54,6 +72,9 @@ describe("queues", () => {
     ["a string rate limit", { rateLimitMax: "10" }, "rateLimitMax must be an integer"],
     ["a rate limit without an interval", { rateLimitMax: 10 }, "rateLimitIntervalMs is required when rateLimitMax is set"],
     ["too many default attempts", { defaultMaxAttempts: 101 }, "defaultMaxAttempts must be <= 100"],
+    ["a negative default deadline", { defaultExpireAfterMs: -1 }, "defaultExpireAfterMs must be >= 0"],
+    ["a fractional default deadline", { defaultExpireAfterMs: 1.5 }, "defaultExpireAfterMs must be an integer"],
+    ["a default deadline over 100 years", { defaultExpireAfterMs: 3_155_760_000_001 }, "defaultExpireAfterMs must be an integer from 0 to 3155760000000"],
     ["a non-boolean paused", { paused: "yes" }, "paused must be a boolean"],
     ["a non-object body", [1], "body must be an object"],
   ])("PUT rejects %s with 400", async (_label, body, message) => {

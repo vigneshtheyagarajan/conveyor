@@ -5,8 +5,24 @@ import { JOB_STATES } from "../../core/types.js";
 import { parseBackoff } from "../../util/backoff.js";
 import type { Json } from "../../util/json.js";
 import { asObject, int, str, strArray } from "../../util/validate.js";
-import { tenantOf, type RequestContext, type Router } from "../router.js";
+import { actorOf, tenantOf, type RequestContext, type Router } from "../router.js";
 import { jobView, linkedJobView } from "../serialize.js";
+
+/**
+ * A deadline in a request body: `expireAfterMs` (an integer, 0: none) or `expiresAt` (an ISO-8601
+ * time), as the API writes times. Conveyor checks the rest as for the library: not both, and an
+ * absolute one later than now (and than the run time, for an enqueue).
+ */
+export function deadlineOf(o: Record<string, unknown>): { expireAfterMs?: number; expiresAt?: number } {
+  const expiresAtRaw = str(o, "expiresAt");
+  let expiresAt: number | undefined;
+  if (expiresAtRaw !== undefined) {
+    expiresAt = Date.parse(expiresAtRaw);
+    if (Number.isNaN(expiresAt)) throw new ValidationError("expiresAt must be an ISO-8601 timestamp");
+  }
+  const expireAfterMs = int(o, "expireAfterMs", { min: 0 });
+  return { ...(expireAfterMs !== undefined ? { expireAfterMs } : {}), ...(expiresAt !== undefined ? { expiresAt } : {}) };
+}
 
 export function parseEnqueue(raw: unknown): EnqueueRequest {
   const o = asObject(raw);
@@ -31,6 +47,7 @@ export function parseEnqueue(raw: unknown): EnqueueRequest {
     runAt,
     maxAttempts: int(o, "maxAttempts", { min: 1, max: 100 }),
     timeoutMs: int(o, "timeoutMs", { min: 0 }),
+    ...deadlineOf(o),
     uniqueKey: str(o, "uniqueKey", { max: 256 }),
     group: str(o, "group", { max: MAX_GROUP_LENGTH }),
     backoff,
@@ -155,7 +172,12 @@ export function registerJobRoutes(router: Router): void {
 
   router.post(
     "/v1/jobs/:id/retry",
-    async (ctx) => ({ body: jobView(await tenantOf(ctx).conveyor.retry(ctx.params.id!)) }),
+    async (ctx) => {
+      // Optional: a new deadline, replacing the job's own (expireAfterMs 0: none). An expired job
+      // whose absolute deadline has passed can only be retried with one.
+      const o = ctx.body === undefined ? {} : asObject(ctx.body);
+      return { body: jobView(await tenantOf(ctx).conveyor.retry(ctx.params.id!, deadlineOf(o), actorOf(ctx))) };
+    },
     "jobs:write",
   );
 }

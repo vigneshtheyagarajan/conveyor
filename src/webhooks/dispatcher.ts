@@ -49,6 +49,7 @@ const JOB_EVENTS = [
   "job.cancelled",
   // A job taken back from a stale worker, or handed over at a drain deadline (its data says why).
   "job.released",
+  "job.expired",
 ] as const satisfies readonly EventName[];
 
 const FLOW_EVENTS = ["flow.completed", "flow.failed"] as const satisfies readonly EventName[];
@@ -591,6 +592,11 @@ export function deliveryBody(e: StoredEvent, flows: Map<string, Job[]>): string 
       workerId: job.workerId ?? null,
       // job.released by the worker sweep: why (worker_stale, drain_deadline).
       ...(reason !== undefined ? { reason } : {}),
+      // Its deadline, only for a job that has one; why it ended, for an expired one: the only way a
+      // job expires is its deadline passing before it started.
+      ...(job.expiresAt !== undefined && job.expiresAt !== null ? { expiresAt: iso(job.expiresAt) } : {}),
+      ...(job.expireAfterMs !== undefined && job.expireAfterMs !== null ? { expireAfterMs: job.expireAfterMs } : {}),
+      ...(e.type === "job.expired" ? { reason: "deadline_passed" } : {}),
     },
   });
 }

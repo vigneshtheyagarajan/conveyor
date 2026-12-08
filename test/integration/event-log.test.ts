@@ -164,6 +164,11 @@ for (const spec of [sqliteFileSpec, pgliteSpec()] as StoreSpec[]) {
       expect(await broker.claim(["wq"], "ws")).toBeDefined();
       clock.advance(conveyor.config.workerTimeoutMs + 1);
       expect(await maintenance.sweepWorkers()).toEqual({ stale: 1, left: 0, released: 1 });
+      // A deadline that passed before the job started: the expiry sweep.
+      const late = await conveyor.enqueue({ queue: "late", name: "x", expireAfterMs: 10 });
+      clock.advance(10);
+      expect(await maintenance.expireOverdue()).toBe(1);
+      expect((await conveyor.getJob(late.id)).state).toBe("expired");
 
       await store.sequenceEvents(100_000);
       const log = (await store.listEvents()).map(fromLog);

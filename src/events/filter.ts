@@ -16,6 +16,11 @@ export interface EventFilter {
    * is about one of them: a worker event of it, or a job event whose worker it is (eventWorkerId).
    */
   workers?: string[];
+  /**
+   * Job ids (the event stream's `jobId`; webhooks have none): only events about these jobs (their
+   * event's jobId; a flow verdict's is the job it names). Absent or empty: every job.
+   */
+  jobIds?: string[];
 }
 
 /**
@@ -75,6 +80,7 @@ export function eventMatches(filter: EventFilter, e: StoredEvent, flows: Map<str
     const worker = eventWorkerId(e);
     if (worker === null || !filter.workers.includes(worker)) return false;
   }
+  if (filter.jobIds?.length && (e.jobId === null || !filter.jobIds.includes(e.jobId))) return false;
   if (filter.queues.length === 0) return true;
   if (isFlowEvent(e.type)) {
     const jobs = flows.get(e.flowId!);

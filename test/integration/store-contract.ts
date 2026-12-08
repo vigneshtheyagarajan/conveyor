@@ -37,6 +37,8 @@ export function makeJob(over: Partial<Job> = {}): Job {
     backoff: null,
     timeoutMs: 0,
     runAt: T,
+    expiresAt: null,
+    expireAfterMs: null,
     createdAt: T,
     updatedAt: T,
     startedAt: null,
@@ -1291,10 +1293,11 @@ export function describeStoreContract(spec: StoreSpec): void {
         for (const onFailure of FAILURE_POLICIES) {
           for (const state of JOB_STATES) {
             // A fail edge to a job that has already failed is refused at insert, so those
-            // parents start out running and fail after the edge exists. (The dependent is
-            // active, so settling leaves it alone.)
-            const failsLater = state === "dead" || state === "cancelled";
-            links.push({ parent: makeJob(failsLater ? { state: "active", leaseToken: "p" } : { state }), onFailure, end: failsLater ? state : undefined });
+            // parents start out running (or, to expire, waiting with a deadline) and fail after
+            // the edge exists. (The dependent is active, so settling leaves it alone.)
+            const failsLater = state === "dead" || state === "cancelled" || state === "expired";
+            const start: Partial<Job> = state === "expired" ? { state: "waiting", expiresAt: T + 1 } : failsLater ? { state: "active", leaseToken: "p" } : { state };
+            links.push({ parent: makeJob(start), onFailure, end: failsLater ? state : undefined });
           }
         }
         await insert(...links.map((l) => l.parent));
@@ -1303,12 +1306,13 @@ export function describeStoreContract(spec: StoreSpec): void {
           if (l.end === "dead") await store.markDead(l.parent.id, "p", "boom", T);
           if (l.end === "cancelled") await store.cancelJob(l.parent.id, T);
         }
+        expect((await store.expireOverdue(T + 1, 100)).jobs.map((t) => t.job.id)).toEqual(links.filter((l) => l.end === "expired").map((l) => l.parent.id));
         expect((await get(kid.id)).state).toBe("active");
         const all = await store.listDependencyJobs(kid.id);
         expect(all).toHaveLength(FAILURE_POLICIES.length * JOB_STATES.length);
         const visible = (await store.listDependencyJobs(kid.id, { visibleOnly: true })).map((l) => l.job.id);
         expect(visible).toEqual(all.filter((l) => isVisibleToDependent({ onFailure: l.onFailure, state: l.job.state })).map((l) => l.job.id));
-        expect(visible).toHaveLength(all.length - 2); // ignore + dead, ignore + cancelled
+        expect(visible).toHaveLength(all.length - 3); // ignore + dead, ignore + cancelled, ignore + expired
       });
 
       describe("verdicts", () => {

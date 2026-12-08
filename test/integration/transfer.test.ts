@@ -243,9 +243,9 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
     const header = JSON.parse(lines[0]!);
     const jobs = header.tables.find((tb: { name: string }) => tb.name === "jobs");
     const asExported: string[] = [...jobs.columns];
-    // The jobs columns as both backends have them: the first ones, and the last, added by migrations 11-13.
+    // The jobs columns as both backends have them: the first ones, and the last, added by migrations 11-29.
     expect(asExported.slice(0, 2)).toEqual(["id", "queue"]);
-    expect(asExported.slice(-4)).toEqual(["traceparent", "group_key", "batch_id", "required_labels"]);
+    expect(asExported.slice(-4)).toEqual(["batch_id", "required_labels", "expires_at", "expire_after_ms"]);
     jobs.columns = [...asExported].reverse();
     const reordered = [JSON.stringify(header), ...lines.slice(1)].join("\n");
     const refused = await importPostgres(target, fromString(reordered)).then(

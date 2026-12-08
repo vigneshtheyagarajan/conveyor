@@ -1,5 +1,6 @@
 import { UnrecoverableError } from "./errors.js";
 import type { FailurePolicy, Job, JobState, LinkedJob } from "./types.js";
+import { TERMINAL_STATES } from "./types.js";
 import type { Json } from "../util/json.js";
 
 /**
@@ -14,7 +15,7 @@ export interface DependencyResult {
   key: string | null;
   name: string;
   queue: string;
-  /** `completed`, or (under `continue`) `dead` or `cancelled`. */
+  /** `completed`, or (under `continue`) `dead`, `cancelled` or `expired`. */
   state: JobState;
   onFailure: FailurePolicy;
   /** Its result if it completed, otherwise null. */
@@ -43,12 +44,13 @@ export function dependencyResult(dependent: Pick<Job, "flowId">, link: LinkedJob
 
 /**
  * Whether a dependent sees this dependency in its list: always, except that an `ignore`
- * dependency that failed (ended dead or cancelled) is left out. A `fail` one always completed,
- * or the dependent wouldn't be running; a failed `continue` one is shown with its state and
- * error. `Store.listDependencyJobs(id, { visibleOnly: true })` applies the same rule in SQL.
+ * dependency that failed (ended dead, cancelled or expired) is left out. A `fail` one always
+ * completed, or the dependent wouldn't be running; a failed `continue` one is shown with its state
+ * and error. `Store.listDependencyJobs(id, { visibleOnly: true })` applies the same rule in SQL.
  */
 export function isVisibleToDependent(d: Pick<DependencyResult, "onFailure" | "state">): boolean {
-  return d.onFailure !== "ignore" || (d.state !== "dead" && d.state !== "cancelled");
+  const failed = d.state !== "completed" && TERMINAL_STATES.includes(d.state);
+  return d.onFailure !== "ignore" || !failed;
 }
 
 export function dependencySummary(d: DependencyResult): DependencySummary {

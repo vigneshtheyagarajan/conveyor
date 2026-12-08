@@ -75,7 +75,7 @@ import type {
   QueueCounts,
   QueueRetention,
   QueueSettings,
-  RetainedState,
+  FinishedGroupState,
   ArchivedJob,
   ArchiveReason,
   ReplayFilter,
@@ -142,6 +142,7 @@ import {
   unroutablePage,
   drainDeadline,
   workerRegistration,
+  storableJob,
   decideChild,
   decideFlowVerdict,
   decideRelease,
@@ -188,6 +189,14 @@ import {
   dependencyNotFound,
   errorText,
   FAILED_STATES,
+  EXPIRABLE_STATES,
+  FINISHED_RETAINED_STATES,
+  RETRYABLE_STATES,
+  retryDeadline,
+  retriedExpiresAt,
+  retryAudit,
+  deadlineUsageOf,
+  type RetryDeadline,
   MAX_PAGE,
   retryFailedDependency,
   retryKeyHeld,
@@ -256,6 +265,8 @@ import {
   type InsertOptions,
   type InsertResult,
   type PromoteResult,
+  type ExpireResult,
+  tenantShare,
   type QueuePatch,
   type QueueUpdate,
   type StoredEvent,
@@ -270,7 +281,6 @@ import {
   type TenantDelivery,
   type TenantStore,
   type TransitionResult,
-  tenantShare,
   webhookConsumer,
   Credential,
   type WorkerChange,
@@ -280,7 +290,7 @@ import {
   type WorkerSweep,
   type WorkerSweepParams,
 } from "../store.js";
-import { DEFAULT_TENANT, effectiveQuotas, isTenantId, NO_QUOTAS, QUOTA_NAMES, type NewTenant, type QuotaDefaults, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus, type TenantUsage } from "../../core/tenant.js";
+import { DEFAULT_TENANT, effectiveQuotas, isTenantId, NO_QUOTAS, QUOTA_NAMES, USAGE_COUNT_CAP, type NewTenant, type QuotaDefaults, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus, type TenantUsage } from "../../core/tenant.js";
 import { TenantGate } from "../tenant-gate.js";
 import { checkSchemaName, isOpenTransaction, quoteIdent, sqlState, type Db, type Listener, type Queryable, type Row } from "./db.js";
 import { PG_MIGRATIONS, PG_SCHEMA_MIGRATIONS, withSchema } from "./migrations.js";
@@ -338,6 +348,11 @@ const MAX_VALUES_ROWS = 50;
 const MAX_ROWS_PER_INSERT = 100;
 
 const UNFINISHED_SQL = UNFINISHED_STATES.map((s) => `'${s}'`).join(", ");
+const FAILED_SQL = FAILED_STATES.map((s) => `'${s}'`).join(", ");
+/** The states idx_jobs_expiring covers, written as its WHERE is, so that the planner can use it. */
+const EXPIRABLE_SQL = EXPIRABLE_STATES.map((s) => `'${s}'`).join(", ");
+/** The finished states retention deletes (idx_jobs_finished's WHERE). */
+const RETAINED_SQL = FINISHED_RETAINED_STATES.map((s) => `'${s}'`).join(", ");
 const UNIQUE_INDEX = "idx_jobs_unique_unfinished";
 /**
  * A claim's rate limits: whether queue q has one, and the tokens in its bucket at $2 (now),
@@ -394,6 +409,14 @@ const JOB_COLUMNS = [
   "id", "queue", "name", "payload", "state", "priority", "attempts", "max_attempts", "backoff", "timeout_ms",
   "run_at", "created_at", "updated_at", "started_at", "finished_at", "worker_id", "lease_token",
   "lease_expires_at", "progress", "result", "last_error", "unique_key", "schedule_id", "flow_id", "flow_key",
+  "terminated_by", "tenant_id", "traceparent", "group_key", "batch_id", "required_labels", "expires_at", "expire_after_ms",
+] as const; // prettier-ignore
+
+/** job_archive's job columns: JOB_COLUMNS without the deadline's (an archived job is finished), spelled out so the SQL audit sees tenant_id. */
+const ARCHIVE_JOB_COLUMNS = [
+  "id", "queue", "name", "payload", "state", "priority", "attempts", "max_attempts", "backoff", "timeout_ms",
+  "run_at", "created_at", "updated_at", "started_at", "finished_at", "worker_id", "lease_token",
+  "lease_expires_at", "progress", "result", "last_error", "unique_key", "schedule_id", "flow_id", "flow_key",
   "terminated_by", "tenant_id", "traceparent", "group_key", "batch_id", "required_labels",
 ] as const; // prettier-ignore
 
@@ -430,6 +453,8 @@ function jobValues(job: Unscoped<Job>, tenantId: TenantId): unknown[] {
     job.group ?? "",
     job.batchId ?? null,
     requiredLabelsColumn(job),
+    job.expiresAt ?? null,
+    job.expireAfterMs ?? null,
   ];
 }
 
@@ -846,7 +871,7 @@ export class PostgresStore implements SystemStore {
              NOT EXISTS (SELECT 1 FROM ${this.t.deps} d JOIN ${this.t.jobs} p ON p.id = d.parent_id AND p.tenant_id = d.tenant_id
                           WHERE d.child_id = j.id AND d.tenant_id = j.tenant_id AND p.state IN (${UNFINISHED_SQL}))
              OR EXISTS (SELECT 1 FROM ${this.t.deps} d JOIN ${this.t.jobs} p ON p.id = d.parent_id AND p.tenant_id = d.tenant_id
-                         WHERE d.child_id = j.id AND d.tenant_id = j.tenant_id AND d.on_failure = 'fail' AND p.state IN ('dead', 'cancelled'))
+                         WHERE d.child_id = j.id AND d.tenant_id = j.tenant_id AND d.on_failure = 'fail' AND p.state IN (${FAILED_SQL}))
              OR EXISTS (SELECT 1 FROM ${this.t.deps} d
                          WHERE d.child_id = j.id AND d.tenant_id = j.tenant_id
                            AND NOT EXISTS (SELECT 1 FROM ${this.t.jobs} p WHERE p.id = d.parent_id AND p.tenant_id = d.tenant_id)))
@@ -915,7 +940,34 @@ export class PostgresStore implements SystemStore {
   }
 
   /**
-   * Retention: completed and cancelled jobs finished before `ts`, except those with an unfinished
+   * The expiry sweep across active tenants, in one transaction, a fair share each (see
+   * SystemStore.expireOverdue). The tenants come from the registry's read (listTenants), made
+   * before the transaction (nothing but the transaction's own work is awaited in it); every
+   * statement in it is one tenant's (its view's), and checks again that the tenant is active.
+   */
+  async expireOverdue(now: number, limit: number): Promise<ExpireResult> {
+    const tenants = (await this.listTenants()).filter((t) => t.status === "active").map((t) => t.id);
+    return this.db.transaction(async (tx) => {
+      // (Called as this.view(id).helper(tx): the form the transaction audit follows into the helper.)
+      const due: TenantId[] = [];
+      for (const id of tenants) if (await this.view(id).hasOverdue(tx, now)) due.push(id);
+      const share = tenantShare(limit, due.length);
+      const result: Omit<ExpireResult, "events"> = { jobs: [], dependents: [], flowOutcomes: [] };
+      const wake: string[] = [];
+      for (const id of due) {
+        const r = await this.view(id).expireDue(tx, now, share);
+        result.jobs.push(...r.jobs);
+        result.dependents.push(...r.dependents);
+        result.flowOutcomes.push(...r.flowOutcomes);
+        wake.push(...r.wake);
+      }
+      result.jobs.sort((a, b) => a.job.expiresAt! - b.job.expiresAt! || (a.job.id < b.job.id ? -1 : 1));
+      return { ...result, events: await this.log.recordEvents(tx, { kind: "expire", ...result, at: now }, { wake }) };
+    });
+  }
+
+  /**
+   * Retention: completed, cancelled and expired jobs finished before `ts`, except those with an unfinished
    * dependent. The candidates are locked first, then deleted by a second statement that checks
    * for dependents again: it sees a dependent whose insert committed while this waited for the lock
    * (one statement would check against what it saw when it started, and delete the job anyway).
@@ -925,7 +977,9 @@ export class PostgresStore implements SystemStore {
     // again by the delete (which sees a batch reopened by a retry that committed meanwhile).
     const noUnfinishedDependent = `NOT EXISTS (SELECT 1 FROM ${this.t.deps} d JOIN ${this.t.jobs} c ON c.id = d.child_id AND c.tenant_id = d.tenant_id
                                                 WHERE d.parent_id = j.id AND d.tenant_id = j.tenant_id AND c.state IN (${UNFINISHED_SQL}))
-                                   AND NOT EXISTS (SELECT 1 FROM ${this.t.batches} b WHERE b.id = j.batch_id AND b.tenant_id = j.tenant_id AND b.state IN ('open', 'running'))`;
+                                   AND (j.batch_id IS NULL OR NOT EXISTS (SELECT 1 FROM ${this.t.batches} b WHERE b.id = j.batch_id AND b.tenant_id = j.tenant_id AND b.state IN ('open', 'running')))`;
+    // (j.batch_id IS NULL OR ...: as an anti-join against batches, which is often empty, the planner
+    // expects almost no row to pass and scans every finished job instead of reading the first few by index.)
     const deleted = await this.db.transaction(async (tx) => {
       // Fair between tenants, like promoteDelayed: each active tenant with expired jobs gets its share.
       const ids = (
@@ -933,11 +987,11 @@ export class PostgresStore implements SystemStore {
           `WITH due AS (
              SELECT t.id FROM ${this.t.tenants} t
               WHERE t.status = 'active'
-                AND EXISTS (SELECT 1 FROM ${this.t.jobs} j WHERE j.tenant_id = t.id AND j.state IN ('completed', 'cancelled') AND j.finished_at < $1)),
+                AND EXISTS (SELECT 1 FROM ${this.t.jobs} j WHERE j.tenant_id = t.id AND j.state IN (${RETAINED_SQL}) AND j.finished_at < $1)),
            share AS (SELECT GREATEST(1, CEIL($2::numeric / GREATEST(count(*), 1)))::int AS n FROM due)
            SELECT p.id FROM due CROSS JOIN share CROSS JOIN LATERAL (
              SELECT j.id FROM ${this.t.jobs} j
-              WHERE j.tenant_id = due.id AND j.state IN ('completed', 'cancelled') AND j.finished_at < $1 AND ${noUnfinishedDependent}
+              WHERE j.tenant_id = due.id AND j.state IN (${RETAINED_SQL}) AND j.finished_at < $1 AND ${noUnfinishedDependent}
               ORDER BY j.finished_at, j.id LIMIT share.n FOR UPDATE OF j SKIP LOCKED) p`,
           [ts, limit],
         )
@@ -994,11 +1048,11 @@ export class PostgresStore implements SystemStore {
         await tx.query(
           `WITH RECURSIVE g AS (
              (SELECT j.tenant_id, j.queue, j.state FROM ${this.t.jobs} j
-               WHERE j.state IN ('completed', 'cancelled', 'dead') ORDER BY j.tenant_id, j.queue, j.state LIMIT 1)
+               WHERE j.state IN ('completed', 'cancelled', 'dead', 'expired') ORDER BY j.tenant_id, j.queue, j.state LIMIT 1)
              UNION ALL
              SELECT n.tenant_id, n.queue, n.state FROM g CROSS JOIN LATERAL (
                SELECT j.tenant_id, j.queue, j.state FROM ${this.t.jobs} j
-                WHERE j.state IN ('completed', 'cancelled', 'dead') AND (j.tenant_id, j.queue, j.state) > (g.tenant_id, g.queue, g.state)
+                WHERE j.state IN ('completed', 'cancelled', 'dead', 'expired') AND (j.tenant_id, j.queue, j.state) > (g.tenant_id, g.queue, g.state)
                 ORDER BY j.tenant_id, j.queue, j.state LIMIT 1) n)
            SELECT g.tenant_id, g.queue, g.state, q.completed_max_age_ms, q.cancelled_max_age_ms, q.dead_max_age_ms,
                   q.completed_max_count, q.cancelled_max_count, q.dead_max_count, q.archive
@@ -1009,7 +1063,7 @@ export class PostgresStore implements SystemStore {
       const groups = rows
         .map((r) => {
           const settings = toQueueRetention(r);
-          return { tenant: String(r.tenant_id), queue: String(r.queue), state: r.state as RetainedState, limits: retentionLimits(r.state as RetainedState, settings, defaults), archive: settings.archive };
+          return { tenant: String(r.tenant_id), queue: String(r.queue), state: r.state as FinishedGroupState, limits: retentionLimits(r.state as FinishedGroupState, settings, defaults), archive: settings.archive };
         })
         .filter((g) => g.limits.maxAgeMs > 0 || g.limits.maxCount !== null);
       if (groups.length === 0) {
@@ -1026,7 +1080,7 @@ export class PostgresStore implements SystemStore {
              CROSS JOIN LATERAL (
                SELECT j.finished_at, j.id FROM ${this.t.jobs} j
                 WHERE j.tenant_id = g.tenant_id COLLATE "C" AND j.queue = g.queue COLLATE "C" AND j.state = g.state COLLATE "C"
-                  AND j.state IN ('completed', 'cancelled', 'dead') AND j.finished_at IS NOT NULL
+                  AND j.state IN ('completed', 'cancelled', 'dead', 'expired') AND j.finished_at IS NOT NULL
                 ORDER BY j.finished_at DESC, j.id DESC OFFSET g.n - 1 LIMIT 1) b`,
           [capped.map((g) => g.tenant), capped.map((g) => g.queue), capped.map((g) => g.state), capped.map((g) => g.limits.maxCount), capped.map((g) => g.i)],
         );
@@ -1060,10 +1114,10 @@ export class PostgresStore implements SystemStore {
         // The literal state list lets the planner use the partial idx_jobs_retention; LATERAL ...
         // LIMIT 1 keeps the check for something to delete a probe per group (as an EXISTS, it
         // can be planned as a semi-join over every finished job).
-        const groupJobs = `j.tenant_id = due.tenant_id AND j.queue = due.queue AND j.state = due.state AND j.state IN ('completed', 'cancelled', 'dead')
+        const groupJobs = `j.tenant_id = due.tenant_id AND j.queue = due.queue AND j.state = due.state AND j.state IN ('completed', 'cancelled', 'dead', 'expired')
                            AND (j.finished_at, j.id) < (due.bf, due.bid)`;
         const locked = (
-          await tx.query<{ id: string; tenant_id: string; queue: string; state: RetainedState; finished_at: string | number }>(
+          await tx.query<{ id: string; tenant_id: string; queue: string; state: FinishedGroupState; finished_at: string | number }>(
             `WITH g AS (
                SELECT u.tenant_id COLLATE "C" AS tenant_id, u.queue COLLATE "C" AS queue, u.state COLLATE "C" AS state, u.bf, u.bid COLLATE "C" AS bid
                  FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[], $5::text[]) AS u(tenant_id, queue, state, bf, bid)),
@@ -1099,14 +1153,14 @@ export class PostgresStore implements SystemStore {
         const toArchive: { id: string; reason: ArchiveReason }[] = [];
         for (const r of locked) {
           const g = groupOf.get(`${r.tenant_id}\u0001${r.queue}\u0001${r.state}`)!;
-          if (g.archive) toArchive.push({ id: r.id, reason: archiveReason(now, g.limits, Number(r.finished_at)) });
+          if (g.archive && r.state !== "expired") toArchive.push({ id: r.id, reason: archiveReason(now, g.limits, Number(r.finished_at)) });
           else plain.push(r.id);
         }
         if (locked.length > 0) {
           // One statement, after the lock (so it sees dependents committed meanwhile, as
           // deleteFinishedBefore): the copies, then the delete of what was copied and of the plain
           // ones. A copy whose id is in the archive already is skipped, and its job stays.
-          const res = await tx.query<{ id: string; tenant_id: string; queue: string; state: RetainedState; archived: boolean }>(
+          const res = await tx.query<{ id: string; tenant_id: string; queue: string; state: FinishedGroupState; archived: boolean }>(
             `WITH arch AS (
                INSERT INTO ${this.t.archive} (${ARCHIVED_JOB_COLUMNS}, dependencies, archived_at, archive_reason)
                SELECT ${ARCHIVED_JOB_COLUMNS.split(", ").map((c) => `j.${c}`).join(", ")},
@@ -1525,9 +1579,9 @@ class PgEventLog {
       await tx.query(
         `UPDATE ${this.t.batches} SET jobs_blocked = jobs_blocked + $1, jobs_delayed = jobs_delayed + $2, jobs_waiting = jobs_waiting + $3,
                 jobs_active = jobs_active + $4, jobs_completed = jobs_completed + $5, jobs_dead = jobs_dead + $6,
-                jobs_cancelled = jobs_cancelled + $7, updated_at = GREATEST(updated_at, $8)
-          WHERE tenant_id = $9 AND id = $10 RETURNING *`,
-        [d.blocked, d.delayed, d.waiting, d.active, d.completed, d.dead, d.cancelled, now, tenant, batchId],
+                jobs_cancelled = jobs_cancelled + $7, jobs_expired = jobs_expired + $8, updated_at = GREATEST(updated_at, $9)
+          WHERE tenant_id = $10 AND id = $11 RETURNING *`,
+        [d.blocked, d.delayed, d.waiting, d.active, d.completed, d.dead, d.cancelled, d.expired, now, tenant, batchId],
       )
     ).rows[0];
     // The job's foreign key makes this impossible; a count moved nowhere must not pass silently.
@@ -1587,6 +1641,8 @@ class PgEventLog {
    * keeps a path from attaching history to another tenant's job); a job not found is an error.
    */
   historySql(history: HistoryRow[], params: unknown[], tenant?: TenantId): string {
+    // With a tenant, each row looks its job up by primary key (LATERAL ... LIMIT 1, which the
+    // planner can't turn into a hash join over every job): a batch's cost doesn't grow with the table.
     const param = (v: unknown) => `$${params.push(v)}`;
     const data = (h: HistoryRow) => (h.data === null ? null : JSON.stringify(h.data));
     if (history.length <= MAX_VALUES_ROWS) {
@@ -1594,14 +1650,15 @@ class PgEventLog {
       if (tenant === undefined) return `INSERT INTO ${this.t.events} (job_id, type, data, at) VALUES ${values}`;
       return `INSERT INTO ${this.t.events} (job_id, type, data, at)
         SELECT j.id, h.type::text, h.data::text, h.at::bigint FROM (VALUES ${values}) AS h(job_id, type, data, at)
-          JOIN ${this.t.jobs} j ON j.id = h.job_id AND j.tenant_id = ${param(tenant)}`;
+          CROSS JOIN LATERAL (SELECT j.id FROM ${this.t.jobs} j WHERE j.id = h.job_id AND j.tenant_id = ${param(tenant)} LIMIT 1) j`;
     }
     const from = `unnest(${param(history.map((h) => h.jobId))}::text[], ${param(history.map((h) => h.type))}::text[],
                     ${param(history.map(data))}::text[], ${param(history.map((h) => h.at))}::bigint[])
              WITH ORDINALITY AS h(job_id, type, data, at, n)`;
     if (tenant === undefined) return `INSERT INTO ${this.t.events} (job_id, type, data, at) SELECT job_id, type, data, at FROM ${from} ORDER BY n`;
     return `INSERT INTO ${this.t.events} (job_id, type, data, at)
-      SELECT j.id, h.type, h.data, h.at FROM ${from} JOIN ${this.t.jobs} j ON j.id = h.job_id AND j.tenant_id = ${param(tenant)} ORDER BY h.n`;
+      SELECT j.id, h.type, h.data, h.at FROM ${from}
+        CROSS JOIN LATERAL (SELECT j.id FROM ${this.t.jobs} j WHERE j.id = h.job_id AND j.tenant_id = ${param(tenant)} LIMIT 1) j ORDER BY h.n`;
   }
 
   /** Events after a position, by position: one tenant's, or (undefined) every tenant's. */
@@ -1817,8 +1874,8 @@ class PostgresTenantStore implements TenantStore {
   // ---------------------------------------------------------------------------------------------
   // Jobs
 
-  async insertJob(job: Unscoped<Job>, options: InsertOptions = {}): Promise<RecordedEvent[]> {
-    checkStorable(job);
+  async insertJob(input: Unscoped<Job>, options: InsertOptions = {}): Promise<RecordedEvent[]> {
+    const job = storableJob(input);
     checkUnbatched([job]);
     return this.db.transaction(async (tx) => {
       const quotas = await this.quotaLock(tx, JOB_QUOTAS);
@@ -1839,8 +1896,8 @@ class PostgresTenantStore implements TenantStore {
     return res.rowCount;
   }
 
-  async insertJobs(jobs: Unscoped<Job>[], events: NewJobEvent[], dependencies: DependencyEdge[] = [], options: InsertOptions = {}): Promise<InsertResult> {
-    jobs.forEach(checkStorable);
+  async insertJobs(input: Unscoped<Job>[], events: NewJobEvent[], dependencies: DependencyEdge[] = [], options: InsertOptions = {}): Promise<InsertResult> {
+    const jobs = input.map(storableJob);
     checkUnbatched(jobs);
     return this.db.transaction(async (tx) => {
       const quotas = await this.quotaLock(tx, JOB_QUOTAS);
@@ -1853,7 +1910,7 @@ class PostgresTenantStore implements TenantStore {
 
   async insertFlow(flow: NewFlow, options: InsertOptions = {}): Promise<InsertFlowResult> {
     checkFlow(flow);
-    flow.jobs.forEach(checkStorable);
+    flow = { ...flow, jobs: flow.jobs.map(storableJob) };
     checkUnbatched(flow.jobs);
     return this.db.transaction(async (tx) => {
       const quotas = await this.quotaLock(tx, JOB_QUOTAS);
@@ -2079,7 +2136,7 @@ class PostgresTenantStore implements TenantStore {
       if (!look) return undefined;
       const ids = (
         await tx.query<{ id: string }>(
-          `SELECT id FROM ${this.t.jobs} WHERE tenant_id = $1 AND batch_id = $2 AND state IN ('dead', 'cancelled') ORDER BY id LIMIT $3`,
+          `SELECT id FROM ${this.t.jobs} WHERE tenant_id = $1 AND batch_id = $2 AND state IN ('dead', 'cancelled', 'expired') ORDER BY id LIMIT $3`,
           [this.tenantId, batchId, op.limit + 1],
         )
       ).rows.map((r) => r.id);
@@ -2441,6 +2498,7 @@ class PostgresTenantStore implements TenantStore {
       await this.db.query<{ due: (string | null)[]; limited: string[]; rated: string[] }>(
         `SELECT ARRAY(SELECT (SELECT j.group_key FROM ${this.t.jobs} j
                                WHERE j.tenant_id = $3 AND j.queue = g.queue AND j.state = 'waiting' AND j.run_at <= $2
+                                 AND (j.expires_at IS NULL OR j.expires_at > $2)
                                  AND NOT EXISTS (SELECT 1 FROM ${this.t.workers} x WHERE x.tenant_id = $3 AND x.id = $4 AND x.state <> 'active')
                                  AND (j.required_labels IS NULL OR j.required_labels::jsonb <@ (SELECT w.labels::jsonb FROM ${this.t.workers} w WHERE w.tenant_id = $3 AND w.id = $4))
                                ORDER BY j.group_key DESC LIMIT 1)
@@ -2524,13 +2582,14 @@ class PostgresTenantStore implements TenantStore {
                   `WITH next AS (
                      SELECT id FROM ${this.t.jobs}
                       WHERE tenant_id = $6 AND queue = ANY($1::text[]) AND state = 'waiting' AND run_at <= $2
+                        AND (expires_at IS NULL OR expires_at > $2)
                         AND (required_labels IS NULL OR required_labels::jsonb <@ COALESCE($8::jsonb, (SELECT w.labels::jsonb FROM ${this.t.workers} w WHERE w.tenant_id = $6 AND w.id = $7)))
                       ORDER BY priority DESC, run_at, id
                       LIMIT 1
                       FOR NO KEY UPDATE SKIP LOCKED)
                    UPDATE ${this.t.jobs} j SET state = 'active', attempts = j.attempts + 1, worker_id = $3, lease_token = $4,
                           lease_expires_at = $5, started_at = $2, updated_at = $2, progress = 0
-                     FROM next WHERE j.id = next.id AND j.state = 'waiting' AND j.tenant_id = $6
+                     FROM next WHERE j.id = next.id AND j.state = 'waiting' AND (j.expires_at IS NULL OR j.expires_at > $2) AND j.tenant_id = $6
                    RETURNING j.*`,
                   [open, p.now, p.workerId, p.leaseToken, p.leaseExpiresAt, this.tenantId, p.workerId, labels],
                 )
@@ -2583,7 +2642,7 @@ class PostgresTenantStore implements TenantStore {
       const agingMs = aging.get(queue);
       if (!takesTurns(queue)) {
         // Aging only: its oldest aged job (its best job is among the plain candidates below).
-        const aged = await this.agedHead(tx, queue, "", p.now - agingMs!, p.workerId, labels);
+        const aged = await this.agedHead(tx, queue, "", p.now - agingMs!, p.workerId, labels, p.now);
         if (aged) candidates.push({ ...aged, queue, group: "", inTurn: false, aged: true });
         continue;
       }
@@ -2599,7 +2658,7 @@ class PostgresTenantStore implements TenantStore {
         head = await this.groupHead(tx, queue, p.now, p.workerId, labels);
       }
       if (!head) continue;
-      const aged = agingMs === undefined ? undefined : await this.agedHead(tx, queue, head.group, p.now - agingMs, p.workerId, labels);
+      const aged = agingMs === undefined ? undefined : await this.agedHead(tx, queue, head.group, p.now - agingMs, p.workerId, labels, p.now);
       if (aged) candidates.push({ ...aged, queue, group: head.group, inTurn: true, aged: true, groupTokens });
       else candidates.push({ id: head.id, group: head.group, priority: head.priority, runAt: head.runAt, queue, inTurn: true, groupTokens });
     }
@@ -2609,6 +2668,7 @@ class PostgresTenantStore implements TenantStore {
         await tx.query<{ id: string; queue: string; priority: number; run_at: number }>(
           `SELECT id, queue, priority, run_at FROM ${this.t.jobs}
             WHERE tenant_id = $3 AND queue = ANY($1::text[]) AND state = 'waiting' AND run_at <= $2
+              AND (expires_at IS NULL OR expires_at > $2)
               AND (required_labels IS NULL OR required_labels::jsonb <@ COALESCE($5::jsonb, (SELECT w.labels::jsonb FROM ${this.t.workers} w WHERE w.tenant_id = $3 AND w.id = $4)))
             ORDER BY priority DESC, run_at, id LIMIT 1
             FOR NO KEY UPDATE SKIP LOCKED`,
@@ -2640,7 +2700,7 @@ class PostgresTenantStore implements TenantStore {
    * job of one of the levels: this steps through the group's levels (one probe each) and takes
    * the oldest of their first jobs. No index on ready time is needed (docs/fairness.md).
    */
-  private async agedHead(tx: Queryable, queue: string, group: string, cutoff: number, workerId: string, labels: string | null): Promise<{ id: string; priority: number; runAt: number } | undefined> {
+  private async agedHead(tx: Queryable, queue: string, group: string, cutoff: number, workerId: string, labels: string | null, now: number): Promise<{ id: string; priority: number; runAt: number } | undefined> {
     const row = (
       await tx.query<{ id: string; priority: number; run_at: number }>(
         `WITH RECURSIVE lv(p) AS (
@@ -2653,12 +2713,13 @@ class PostgresTenantStore implements TenantStore {
            FROM lv
            CROSS JOIN LATERAL (SELECT j.id, j.priority, j.run_at FROM ${this.t.jobs} j
                                 WHERE j.tenant_id = $1 AND j.queue = $2 AND j.state = 'waiting' AND j.group_key = $3 AND j.priority = lv.p
+                                  AND (j.expires_at IS NULL OR j.expires_at > $7)
                                   AND (j.required_labels IS NULL OR j.required_labels::jsonb <@ COALESCE($6::jsonb, (SELECT w.labels::jsonb FROM ${this.t.workers} w WHERE w.tenant_id = $1 AND w.id = $5)))
                                 ORDER BY j.run_at, j.id LIMIT 1) h
           WHERE lv.p IS NOT NULL AND h.run_at <= $4
           ORDER BY h.run_at, h.id
           LIMIT 1`,
-        [this.tenantId, queue, group, cutoff, workerId, labels],
+        [this.tenantId, queue, group, cutoff, workerId, labels, now],
       )
     ).rows[0];
     return row ? { id: row.id, priority: Number(row.priority), runAt: Number(row.run_at) } : undefined;
@@ -2685,6 +2746,7 @@ class PostgresTenantStore implements TenantStore {
            FROM g
            CROSS JOIN LATERAL (SELECT j.id, j.group_key, j.priority, j.run_at FROM ${this.t.jobs} j
                                 WHERE j.tenant_id = $1 AND j.queue = $2 AND j.state = 'waiting' AND j.group_key = g.k AND j.run_at <= $3
+                                  AND (j.expires_at IS NULL OR j.expires_at > $3)
                                   AND (j.required_labels IS NULL OR j.required_labels::jsonb <@ COALESCE($5::jsonb, (SELECT w.labels::jsonb FROM ${this.t.workers} w WHERE w.tenant_id = $1 AND w.id = $4)))
                                 ORDER BY j.priority DESC, j.run_at, j.id LIMIT 1) h
            LEFT JOIN ${this.t.groups} t ON t.tenant_id = $1 AND t.queue = $2 AND t.group_key = h.group_key
@@ -2715,6 +2777,7 @@ class PostgresTenantStore implements TenantStore {
            FROM g
            CROSS JOIN LATERAL (SELECT j.id, j.group_key, j.priority, j.run_at FROM ${this.t.jobs} j
                                 WHERE j.tenant_id = $1 AND j.queue = $2 AND j.state = 'waiting' AND j.group_key = g.k AND j.run_at <= $3
+                                  AND (j.expires_at IS NULL OR j.expires_at > $3)
                                   AND (j.required_labels IS NULL OR j.required_labels::jsonb <@ COALESCE($5::jsonb, (SELECT w.labels::jsonb FROM ${this.t.workers} w WHERE w.tenant_id = $1 AND w.id = $4)))
                                 ORDER BY j.priority DESC, j.run_at, j.id LIMIT 1) h
            LEFT JOIN ${this.t.groups} t ON t.tenant_id = $1 AND t.queue = $2 AND t.group_key = h.group_key
@@ -3137,8 +3200,9 @@ class PostgresTenantStore implements TenantStore {
     return this.db.transaction(async (tx) => {
       const row = (
         await tx.query(
+          // A relative deadline counts from when the retry is due ($1).
           `UPDATE ${this.t.jobs} SET state = 'delayed', run_at = $1, last_error = $2, updated_at = $3,
-                  worker_id = NULL, lease_token = NULL, lease_expires_at = NULL
+                  worker_id = NULL, lease_token = NULL, lease_expires_at = NULL, expires_at = CASE WHEN expire_after_ms IS NULL THEN expires_at ELSE $1::bigint + expire_after_ms END
             WHERE id = $4 AND state = 'active' AND lease_token = $5 AND tenant_id = $6 RETURNING *, ${this.queueConcurrencySql}`,
           [runAt, error, now, id, leaseToken, this.tenantId],
         )
@@ -3195,8 +3259,9 @@ class PostgresTenantStore implements TenantStore {
               [p.error, p.now, p.now, p.id, p.leaseToken, p.leaseExpiresAt, this.tenantId],
             )
           : await tx.query(
+              // A relative deadline counts from when the retry is due ($1).
               `UPDATE ${this.t.jobs} SET state = 'delayed', run_at = $1, last_error = $2, updated_at = $3,
-                      worker_id = NULL, lease_token = NULL, lease_expires_at = NULL
+                      worker_id = NULL, lease_token = NULL, lease_expires_at = NULL, expires_at = CASE WHEN expire_after_ms IS NULL THEN expires_at ELSE $1::bigint + expire_after_ms END
                 WHERE ${sameLease} RETURNING *`,
               [p.retryAt, p.error, p.now, p.id, p.leaseToken, p.leaseExpiresAt, this.tenantId],
             )
@@ -3228,7 +3293,7 @@ class PostgresTenantStore implements TenantStore {
     });
   }
 
-  async retryJob(id: string, now: number): Promise<TransitionResult | undefined> {
+  async retryJob(id: string, now: number, given?: RetryDeadline, audit?: AuditInput): Promise<TransitionResult | undefined> {
     // A concurrent insert can take the job's unique key between the holder check and the update;
     // the update then fails on the unique index. Run it again: this time the check sees the
     // holder and refuses with the usual ConflictError.
@@ -3237,7 +3302,7 @@ class PostgresTenantStore implements TenantStore {
         return await this.db.transaction(async (tx) => {
           // The tenant's row before anything else, if it has a job quota (see quotaLock).
           const quotas = await this.quotaLock(tx, ["maxUnfinishedJobs"]);
-          return this.retryInTx(tx, id, now, quotas, FAILED_STATES);
+          return this.retryInTx(tx, id, now, quotas, RETRYABLE_STATES, given, audit);
         });
       } catch (err) {
         if (!isKeyTaken(err) || attempt >= 3) throw err;
@@ -3249,20 +3314,21 @@ class PostgresTenantStore implements TenantStore {
    * retryJob's transition, inside the caller's transaction, after its quotaLock: a job in one of
    * `from` only (else undefined).
    */
-  private async retryInTx(tx: Queryable, id: string, now: number, quotas: TenantQuotas, from: JobState[]): Promise<TransitionResult | undefined> {
-    const changed = await this.retryOne(tx, id, now, from);
+  private async retryInTx(tx: Queryable, id: string, now: number, quotas: TenantQuotas, from: JobState[], given?: RetryDeadline, audit?: AuditInput): Promise<TransitionResult | undefined> {
+    const changed = await this.retryOne(tx, id, now, from, given);
     if (!changed) return undefined;
     // A retried job (and the dependents it revives) is unfinished again: it counts.
     await this.enforce(tx, quotas, ["maxUnfinishedJobs"], now);
+    if (audit) await this.writeAudit(tx, retryAudit(audit, changed.before, changed.job));
     return this.withEvents(tx, changed, { kind: "retry", ...changed, at: now });
   }
 
   /**
    * retryJob's change, in the caller's transaction (retryJob's, or retryBatch's for each job):
-   * undefined if the job isn't in one of `from` (default: dead or cancelled); a ConflictError if
-   * it can't come back.
+   * undefined if the job isn't in one of `from` (default: dead, cancelled or expired); a ConflictError if
+   * it can't come back (or, refused with nothing changed, if an absolute deadline has passed).
    */
-  private async retryOne(tx: Queryable, id: string, now: number, from: JobState[] = FAILED_STATES): Promise<Changed | undefined> {
+  private async retryOne(tx: Queryable, id: string, now: number, from: JobState[] = RETRYABLE_STATES, given?: RetryDeadline): Promise<(Changed & { before: Job }) | undefined> {
     // Parents first, then the job: the lock order of every transaction (a completing
     // dependency updates itself, then locks its dependents). Locking the job first and its
     // dependencies second deadlocked against a dependency completing at the same moment.
@@ -3272,6 +3338,8 @@ class PostgresTenantStore implements TenantStore {
     const parents = await this.parentRows(tx, id, true);
     const before = await this.lockedJob(tx, id);
     if (!before || !from.includes(before.state)) return undefined;
+    // Its deadline when it comes back (refused, changing nothing, if an absolute one has passed).
+    const deadline = retryDeadline(before, given, now);
     // A job never runs without a dependency it was created with.
     const missing = parents.filter((p) => p.state === null).map((p) => p.id);
     if (missing.length > 0) throw new ConflictError(retryMissingDependencies(id, missing));
@@ -3285,13 +3353,15 @@ class PostgresTenantStore implements TenantStore {
     const row = (
       await tx.query(
         `UPDATE ${this.t.jobs} SET state = $1, run_at = $2, updated_at = $2, finished_at = NULL, worker_id = NULL,
-                lease_token = NULL, lease_expires_at = NULL, attempts = 0, terminated_by = NULL
+                lease_token = NULL, lease_expires_at = NULL, attempts = 0, terminated_by = NULL,
+                expire_after_ms = $5, expires_at = $6
           WHERE id = $3 AND tenant_id = $4 RETURNING *`,
-        [state, now, id, this.tenantId],
+        // Relative: a deadline from now if waiting; blocked: none until it is released.
+        [state, now, id, this.tenantId, deadline.expireAfterMs, retriedExpiresAt(deadline, state, now)],
       )
     ).rows[0]!;
     await this.insertEvent(tx, id, "retried", { previousState: before.state, state }, now);
-    return this.transitioned(tx, toJob(row), before.state, await this.reviveDependents(tx, id, now));
+    return { ...(await this.transitioned(tx, toJob(row), before.state, await this.reviveDependents(tx, id, now))), before };
   }
 
   /** Hand the job back untouched: it keeps its place, and the claim's attempt is returned. */
@@ -3303,6 +3373,7 @@ class PostgresTenantStore implements TenantStore {
           `WITH old AS (SELECT id, worker_id FROM ${this.t.jobs} WHERE id = $2 AND state = 'active' AND lease_token = $3 AND tenant_id = $4 FOR UPDATE)
            UPDATE ${this.t.jobs} j SET state = 'waiting', updated_at = $1, worker_id = NULL, lease_token = NULL,
                   lease_expires_at = NULL, attempts = GREATEST(j.attempts - 1, 0),
+                  expires_at = CASE WHEN j.expire_after_ms IS NULL THEN j.expires_at ELSE $1::bigint + j.expire_after_ms END,
                   -- Priority aging: the time it was leased doesn't count as waiting (SqliteStore.releaseLease).
                   run_at = CASE WHEN j.started_at IS NOT NULL
                                  AND (SELECT q.aging_ms FROM ${this.t.queues} q WHERE q.tenant_id = j.tenant_id AND q.name = j.queue) > 0
@@ -3316,6 +3387,90 @@ class PostgresTenantStore implements TenantStore {
       const changed = await this.transitioned(tx, toJob(row), "active", []);
       return this.withEvents(tx, changed, { kind: "release", job: changed.job, workerId: row.released_by, at: now }, [{ jobId: id, type: "released", data: null, at: now }]);
     });
+  }
+
+  async countOverdue(now: number): Promise<Record<string, number>> {
+    const rows = (
+      await this.db.query<{ queue: string; n: number }>(
+        `SELECT queue, count(*) AS n FROM ${this.t.jobs} WHERE tenant_id = $1 AND state IN (${EXPIRABLE_SQL}) AND expires_at <= $2 GROUP BY queue ORDER BY queue`,
+        [this.tenantId, now],
+      )
+    ).rows;
+    return Object.fromEntries(rows.map((r) => [r.queue, Number(r.n)]));
+  }
+
+  async expireOverdue(now: number, limit: number): Promise<ExpireResult> {
+    return this.db.transaction(async (tx) => {
+      const { wake, ...changed } = await this.expireDue(tx, now, limit);
+      return { ...changed, events: await this.recordEvents(tx, { kind: "expire", ...changed, at: now }, { wake }) };
+    });
+  }
+
+  /**
+   * Whether this tenant is active and has a job the expiry sweep would take at `now` (one lookup
+   * in idx_jobs_expiring). For the sweep across tenants, in its transaction.
+   */
+  async hasOverdue(tx: Queryable, now: number): Promise<boolean> {
+    const row = (
+      await tx.query<{ due: boolean }>(
+        `SELECT EXISTS (SELECT 1 FROM ${this.t.jobs} j
+                         WHERE j.tenant_id = $1 AND j.state IN (${EXPIRABLE_SQL}) AND j.expires_at <= $2
+                           AND EXISTS (SELECT 1 FROM ${this.t.tenants} t WHERE t.id = j.tenant_id AND t.status = 'active')) AS due`,
+        [this.tenantId, now],
+      )
+    ).rows[0];
+    return row?.due === true;
+  }
+
+  /**
+   * The expiry's work in this tenant, in the caller's transaction (expireOverdue, or the sweep
+   * across tenants): up to `limit` waiting or delayed jobs whose deadline is at or before `now`,
+   * earliest first, through idx_jobs_expiring (the states are written as in its WHERE, and
+   * `expires_at <= $2` implies its `expires_at IS NOT NULL`, so the planner uses it). They are
+   * picked and locked with SKIP LOCKED: a job another transaction holds (a claim, a cancel, a
+   * promoter) is left to it, and the claim's own deadline check decides. Then they are updated by
+   * id, with the condition checked again. Then the history entries (one statement), the dependents
+   * settled (an expired dependency failed), the verdicts that decides, and the wake-ups of queues
+   * that dependents became waiting in. Nothing, if the tenant is not active (the pick checks it:
+   * the sweep read the registry before it began).
+   */
+  async expireDue(tx: Queryable, now: number, limit: number): Promise<Omit<ExpireResult, "events"> & { wake: string[] }> {
+    // Picked and locked first, then updated by their ids (the primary key): one statement with the
+    // pick in a CTE joined to the update let the planner hash-join it against a scan of every job,
+    // so a sweep's reads grew with the table instead of staying at `limit` (expiry-bounds.test.ts).
+    const picked = (
+      await tx.query<{ id: string; state: JobState }>(
+        `SELECT j.id, j.state FROM ${this.t.jobs} j
+          WHERE j.tenant_id = $1 AND j.state IN (${EXPIRABLE_SQL}) AND j.expires_at <= $2
+            AND EXISTS (SELECT 1 FROM ${this.t.tenants} t WHERE t.id = j.tenant_id AND t.status = 'active')
+          ORDER BY j.expires_at, j.id LIMIT $3
+          FOR UPDATE OF j SKIP LOCKED`,
+        [this.tenantId, now, limit],
+      )
+    ).rows;
+    if (picked.length === 0) return { jobs: [], dependents: [], flowOutcomes: [], wake: [] };
+    const previous = new Map(picked.map((r) => [r.id, r.state]));
+    // The rows are locked: the condition is checked again all the same.
+    const rows = (
+      await tx.query(
+        `UPDATE ${this.t.jobs} SET state = 'expired', finished_at = $2, updated_at = $2
+          WHERE id = ANY($3::text[]) AND tenant_id = $1 AND state IN (${EXPIRABLE_SQL}) AND expires_at <= $2
+          RETURNING *`,
+        [this.tenantId, now, picked.map((r) => r.id)],
+      )
+    ).rows.map((r) => Object.assign(r, { previous_state: previous.get(String(r.id))! }));
+    const jobs: JobTransition[] = rows
+      .map((r) => ({ job: toJob(r), from: r.previous_state, cause: null }))
+      .sort((a, b) => a.job.expiresAt! - b.job.expiresAt! || (a.job.id < b.job.id ? -1 : 1));
+    await this.insertHistory(
+      tx,
+      jobs.map((t) => ({ jobId: t.job.id, type: "expired", data: { previousState: t.from, expiresAt: t.job.expiresAt }, at: now })),
+    );
+    const dependents: JobTransition[] = [];
+    for (const t of jobs) dependents.push(...(await this.settleDependents(tx, t.job.id, now)));
+    const flowOutcomes = await this.recordFlowOutcomes(tx, [...jobs, ...dependents].map((t) => t.job), now);
+    const wake = this.payloads(await this.queuesToWake(tx, dependents.map((t) => t.job)));
+    return { jobs, dependents, flowOutcomes, wake };
   }
 
   private async lockedJob(tx: Queryable, id: string): Promise<Job | undefined> {
@@ -3343,7 +3498,9 @@ class PostgresTenantStore implements TenantStore {
         if (child.uniqueKey !== null && (await this.holderOfKey(tx, child.queue, child.uniqueKey))) continue;
         const row = (
           await tx.query(
-            `UPDATE ${this.t.jobs} SET state = 'blocked', updated_at = $1, finished_at = NULL, terminated_by = NULL, last_error = NULL, attempts = 0
+            // Blocked again: no relative deadline until it is released.
+            `UPDATE ${this.t.jobs} SET state = 'blocked', updated_at = $1, finished_at = NULL, terminated_by = NULL, last_error = NULL, attempts = 0,
+                    expires_at = CASE WHEN expire_after_ms IS NULL THEN expires_at END
               WHERE id = $2 AND state = 'cancelled' AND tenant_id = $3 RETURNING *`,
             [now, child.id, this.tenantId],
           )
@@ -3425,7 +3582,9 @@ class PostgresTenantStore implements TenantStore {
     const blockedSince = locked.updated_at;
     const release = decideRelease(locked.run_at, blockedSince, now);
     const row = (
-      await tx.query(`UPDATE ${this.t.jobs} SET state = $1, run_at = $2, updated_at = $3 WHERE id = $4 AND tenant_id = $5 RETURNING *`, [
+      // Runnable from now (its last dependency settled), or from its run time if later ($2): a
+      // relative deadline counts from then, set in this statement.
+      await tx.query(`UPDATE ${this.t.jobs} SET state = $1, run_at = $2, updated_at = $3, expires_at = CASE WHEN expire_after_ms IS NULL THEN expires_at ELSE $2::bigint + expire_after_ms END WHERE id = $4 AND tenant_id = $5 RETURNING *`, [
         release.state,
         release.runAt,
         now,
@@ -3521,7 +3680,7 @@ class PostgresTenantStore implements TenantStore {
     const r = (
       await tx.query<{ dead_id: string | null; cancelled_id: string | null; not_completed: number }>(
         `SELECT min(CASE WHEN state = 'dead' THEN id END) AS dead_id,
-                min(CASE WHEN state = 'cancelled' THEN id END) AS cancelled_id,
+                min(CASE WHEN state IN ('cancelled', 'expired') THEN id END) AS cancelled_id,
                 count(*) FILTER (WHERE state <> 'completed') AS not_completed
            FROM ${this.t.jobs} WHERE flow_id = $1 AND tenant_id = $2`,
         [flowId, this.tenantId],
@@ -3621,8 +3780,8 @@ class PostgresTenantStore implements TenantStore {
       // No row yet: nothing else inserts one while this holds the queue's lock.
       await tx.query(
         `INSERT INTO ${this.t.queues} (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, tenant_id,
-           group_concurrency, group_rate_limit_max, group_rate_limit_interval_ms, aging_ms)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+           group_concurrency, group_rate_limit_max, group_rate_limit_interval_ms, aging_ms, default_expire_after_ms)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
         [
           name,
           after.paused,
@@ -3637,6 +3796,7 @@ class PostgresTenantStore implements TenantStore {
           after.groupRateLimitMax ?? 0,
           after.groupRateLimitIntervalMs ?? 0,
           after.agingMs ?? 0,
+          after.defaultExpireAfterMs ?? 0,
         ],
       );
     } else {
@@ -3657,10 +3817,10 @@ class PostgresTenantStore implements TenantStore {
     const rows = (
       await this.db.query(
         `SELECT name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at,
-                group_concurrency, group_rate_limit_max, group_rate_limit_interval_ms, aging_ms
+                group_concurrency, group_rate_limit_max, group_rate_limit_interval_ms, aging_ms, default_expire_after_ms
            FROM ${this.t.queues} WHERE tenant_id = $1
          UNION ALL
-         SELECT j.queue, false, 0, 0, 0, 3, min(j.created_at), min(j.created_at), 0, 0, 0, 0
+         SELECT j.queue, false, 0, 0, 0, 3, min(j.created_at), min(j.created_at), 0, 0, 0, 0, 0
            FROM ${this.t.jobs} j
           WHERE j.tenant_id = $1 AND NOT EXISTS (SELECT 1 FROM ${this.t.queues} q WHERE q.tenant_id = j.tenant_id AND q.name = j.queue)
           GROUP BY j.queue
@@ -3819,7 +3979,7 @@ class PostgresTenantStore implements TenantStore {
   async findDeadJobs(queue: string, filter: ReplayFilter, after: RetentionKey | undefined, sample: number): Promise<{ matched: number; jobIds: string[] }> {
     const f = this.deadJobsFilter(filter, 5);
     const from = after ?? { finishedAt: Number.MIN_SAFE_INTEGER, id: "" };
-    const where = `j.tenant_id = $1 AND j.queue = $2 AND j.state = 'dead' AND j.state IN ('completed', 'cancelled', 'dead') AND (j.finished_at, j.id) > ($3, $4)${f.sql}`;
+    const where = `j.tenant_id = $1 AND j.queue = $2 AND j.state = 'dead' AND j.state IN ('completed', 'cancelled', 'dead', 'expired') AND (j.finished_at, j.id) > ($3, $4)${f.sql}`;
     const params = [this.tenantId, queue, from.finishedAt, from.id, ...f.params];
     const matched = Number((await this.db.query<{ n: string }>(`SELECT count(*) AS n FROM ${this.t.jobs} j WHERE ${where}`, params)).rows[0]!.n);
     const ids = (
@@ -3862,7 +4022,7 @@ class PostgresTenantStore implements TenantStore {
     const candidates = (
       await tx.query<{ id: string; finished_at: string | number }>(
         `SELECT j.id, j.finished_at FROM ${this.t.jobs} j
-          WHERE j.tenant_id = $1 AND j.queue = $2 AND j.state = 'dead' AND j.state IN ('completed', 'cancelled', 'dead') AND (j.finished_at, j.id) > ($3, $4)${f.sql}
+          WHERE j.tenant_id = $1 AND j.queue = $2 AND j.state = 'dead' AND j.state IN ('completed', 'cancelled', 'dead', 'expired') AND (j.finished_at, j.id) > ($3, $4)${f.sql}
           ORDER BY j.finished_at, j.id LIMIT $${params.length}`,
         params,
       )
@@ -3913,7 +4073,7 @@ class PostgresTenantStore implements TenantStore {
       await q.query<{ matched: string; kept: string }>(
         `SELECT count(*) FILTER (WHERE NOT ${heldSql(this.t)}) AS matched, count(*) FILTER (WHERE ${heldSql(this.t)}) AS kept
            FROM ${this.t.jobs} j
-          WHERE j.tenant_id = $1 AND j.queue = $2 AND j.state = 'dead' AND j.state IN ('completed', 'cancelled', 'dead') AND (j.finished_at, j.id) > ($3, $4)${f.sql}`,
+          WHERE j.tenant_id = $1 AND j.queue = $2 AND j.state = 'dead' AND j.state IN ('completed', 'cancelled', 'dead', 'expired') AND (j.finished_at, j.id) > ($3, $4)${f.sql}`,
         [this.tenantId, queue, from.finishedAt, from.id, ...f.params],
       )
     ).rows[0]!;
@@ -3944,7 +4104,7 @@ class PostgresTenantStore implements TenantStore {
       const ids = (
         await tx.query<{ id: string }>(
           `SELECT j.id FROM ${this.t.jobs} j
-            WHERE j.tenant_id = $1 AND j.queue = $2 AND j.state = 'dead' AND j.state IN ('completed', 'cancelled', 'dead')${f.sql} AND NOT ${heldSql(this.t)}
+            WHERE j.tenant_id = $1 AND j.queue = $2 AND j.state = 'dead' AND j.state IN ('completed', 'cancelled', 'dead', 'expired')${f.sql} AND NOT ${heldSql(this.t)}
             ORDER BY j.finished_at, j.id LIMIT $${params.length}`,
           params,
         )
@@ -4029,8 +4189,8 @@ class PostgresTenantStore implements TenantStore {
           continue;
         }
         const res = await tx.query(
-          `INSERT INTO ${this.t.archive} (${JOB_COLUMNS.join(", ")}, dependencies, archived_at, archive_reason)
-           VALUES (${placeholders(JOB_COLUMNS.length + 3)}) ON CONFLICT (id) DO NOTHING`,
+          `INSERT INTO ${this.t.archive} (${ARCHIVE_JOB_COLUMNS.join(", ")}, dependencies, archived_at, archive_reason)
+           VALUES (${placeholders(ARCHIVE_JOB_COLUMNS.length + 3)}) ON CONFLICT (id) DO NOTHING`,
           archivedJobValues(a.job, this.tenantId).concat([JSON.stringify(a.dependencies), a.archivedAt, a.reason]),
         );
         if (res.rowCount === 0) skipped.push({ jobId: a.job.id, reason: IMPORT_SKIP.archived });
@@ -4074,19 +4234,19 @@ class PostgresTenantStore implements TenantStore {
     }
     const out: QueueRetentionUsage[] = [];
     for (const q of queues) {
-      const oldest = (state: RetainedState) =>
-        `(SELECT min(j.finished_at) FROM ${this.t.jobs} j WHERE j.tenant_id = $1 AND j.queue = $2 AND j.state = '${state}' AND j.state IN ('completed', 'cancelled', 'dead'))`;
+      const oldest = (state: FinishedGroupState) =>
+        `(SELECT min(j.finished_at) FROM ${this.t.jobs} j WHERE j.tenant_id = $1 AND j.queue = $2 AND j.state = '${state}' AND j.state IN ('completed', 'cancelled', 'dead', 'expired'))`;
       const row = (
-        await this.db.query<{ counts: Record<string, string> | null; archived: string; completed: string | null; cancelled: string | null; dead: string | null }>(
+        await this.db.query<{ counts: Record<string, string> | null; archived: string; completed: string | null; cancelled: string | null; expired: string | null; dead: string | null }>(
           `SELECT (SELECT json_object_agg(state, n) FROM (SELECT state, count(*) AS n FROM ${this.t.jobs} WHERE tenant_id = $1 AND queue = $2 GROUP BY state) c) AS counts,
                   (SELECT count(*) FROM ${this.t.archive} WHERE tenant_id = $1 AND queue = $2) AS archived,
-                  ${oldest("completed")} AS completed, ${oldest("cancelled")} AS cancelled, ${oldest("dead")} AS dead`,
+                  ${oldest("completed")} AS completed, ${oldest("cancelled")} AS cancelled, ${oldest("expired")} AS expired, ${oldest("dead")} AS dead`,
           [this.tenantId, q],
         )
       ).rows[0]!;
       const counts = emptyCounts();
       for (const [state, n] of Object.entries(row.counts ?? {})) counts[state as JobState] = Number(n);
-      const finished = [row.completed, row.cancelled].filter((t) => t !== null).map(Number);
+      const finished = [row.completed, row.cancelled, row.expired].filter((t) => t !== null).map(Number);
       out.push({
         queue: q,
         counts,
@@ -4382,7 +4542,7 @@ class PostgresTenantStore implements TenantStore {
       await this.db.query(
         `SELECT d.on_failure AS edge_on_failure, p.* FROM ${this.t.deps} d JOIN ${this.t.jobs} p ON p.id = d.parent_id AND p.tenant_id = d.tenant_id
           WHERE d.child_id = $1 AND d.tenant_id = $5 AND ($2::text IS NULL OR d.parent_id > $2)
-            AND (NOT $3 OR d.on_failure <> 'ignore' OR p.state NOT IN ('dead', 'cancelled'))
+            AND (NOT $3 OR d.on_failure <> 'ignore' OR p.state NOT IN (${FAILED_SQL}))
           ORDER BY d.parent_id LIMIT $4`,
         [jobId, opts.after ?? null, opts.visibleOnly ?? false, opts.limit ?? null, this.tenantId],
       )
@@ -4474,8 +4634,8 @@ class PostgresTenantStore implements TenantStore {
    * move to the next slot happen under the same lock, so no other fire can land in between.
    */
   async fireSchedule(p: FireScheduleParams): Promise<FireResult> {
-    checkStorable(p.job);
     checkUnbatched([p.job]);
+    p = { ...p, job: storableJob(p.job) };
     return this.db.transaction(async (tx) => {
       const quotas = await this.quotaLock(tx, JOB_QUOTAS);
       const row = (
@@ -4598,7 +4758,7 @@ class PostgresTenantStore implements TenantStore {
         return n(
           (
             await q.query<{ n: number }>(
-              `SELECT COALESCE(max(jobs_blocked + jobs_delayed + jobs_waiting + jobs_active + jobs_completed + jobs_dead + jobs_cancelled), 0)::bigint AS n
+              `SELECT COALESCE(max(jobs_blocked + jobs_delayed + jobs_waiting + jobs_active + jobs_completed + jobs_dead + jobs_cancelled + jobs_expired), 0)::bigint AS n
                  FROM ${this.t.batches} WHERE tenant_id = $1 AND state IN ('open', 'running')`,
               [this.tenantId],
             )
@@ -4633,7 +4793,21 @@ class PostgresTenantStore implements TenantStore {
       openBatches: await this.count(this.db, "maxOpenBatches", now),
       largestOpenBatch: await this.count(this.db, "maxJobsPerBatch", now),
       workers: await this.count(this.db, "maxWorkers", now),
+      ...(await this.deadlineUsage()),
     };
+  }
+
+  /** Expired jobs (idx_jobs_expired) and jobs that can still expire (idx_jobs_expiring), each only when there are some. */
+  private async deadlineUsage(): Promise<Pick<TenantUsage, "expiredJobs" | "jobsWithDeadline" | "deadlineCountsCapped">> {
+    // Each counted up to the cap: a bounded read (see deadlineUsageOf).
+    const r = (
+      await this.db.query<{ expired: number; with_deadline: number }>(
+        `SELECT (SELECT count(*) FROM (SELECT 1 FROM ${this.t.jobs} WHERE tenant_id = $1 AND state = 'expired' LIMIT $2) e) AS expired,
+                (SELECT count(*) FROM (SELECT 1 FROM ${this.t.jobs} WHERE tenant_id = $1 AND state IN (${EXPIRABLE_SQL}) AND expires_at IS NOT NULL LIMIT $2) d) AS with_deadline`,
+        [this.tenantId, USAGE_COUNT_CAP + 1],
+      )
+    ).rows[0]!;
+    return deadlineUsageOf(Number(r.expired), Number(r.with_deadline));
   }
 
   /** The audit entry of a change made in the caller's transaction. */

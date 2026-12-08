@@ -13,9 +13,10 @@ const noEvents: EventLogStats = { rows: 0, unsequenced: 0, oldestUnsequencedAt: 
  * A conveyor whose store answers the scrape's reads. The folded metrics come from `samples` (what
  * the stores keep in metric_samples); the folder is a stub that counts its calls.
  */
-function fakeConveyor(queues: Record<string, Partial<QueueCounts>>, log: EventLogStats = noEvents, eventMaxRows = 1_000_000, samples: MetricSample[] = [], batches: Partial<Record<BatchState, number>> = {}) {
+function fakeConveyor(queues: Record<string, Partial<QueueCounts>>, log: EventLogStats = noEvents, eventMaxRows = 1_000_000, samples: MetricSample[] = [], batches: Partial<Record<BatchState, number>> = {}, overdue: Record<string, number> = {}) {
   const store = {
     countBatches: async () => ({ open: 0, running: 0, completed: 0, failed: 0, cancelled: 0, ...batches }),
+    countOverdue: async () => overdue,
     listQueues: async () => Object.keys(queues).map((name) => ({ name }) as QueueSettings),
     countJobs: async (q: string) => ({ ...emptyCounts(), ...queues[q] }),
     eventLogStats: async () => log,
@@ -172,6 +173,17 @@ describe("conveyorMetrics", () => {
     expect(await scrape([{ ...finish("completed", 0, 1), type: "batch.retried" }])).not.toMatch(/^conveyor_batches_finished_total\{/m);
   });
 
+  it("counts expired jobs per queue (job.expired), and reports overdue jobs per queue at scrape time", async () => {
+    const samples = foldEvents([ev("job.expired", { queue: "late" }), ev("job.expired", { queue: "late" }), ev("job.expired", { queue: "other" })]);
+    const { conveyor, folder } = fakeConveyor({}, noEvents, 1_000_000, samples, {}, { late: 3 });
+    const text = await conveyorMetrics(conveyor, { folder }).render();
+    expect(line(text, 'conveyor_jobs_expired_total{queue="late"}')).toBe('conveyor_jobs_expired_total{queue="late"} 2');
+    expect(line(text, 'conveyor_jobs_expired_total{queue="other"}')).toBe('conveyor_jobs_expired_total{queue="other"} 1');
+    expect(line(text, "conveyor_jobs_overdue{")).toBe('conveyor_jobs_overdue{queue="late"} 3');
+    // Nothing overdue: no series at all.
+    expect(await conveyorMetrics(fakeConveyor({}).conveyor, { folder }).render()).not.toContain("conveyor_jobs_overdue{");
+  });
+
   it("declares each metric once", async () => {
     const text = await scrape([ev("job.enqueued")]);
     const types = text.split("\n").filter((l) => l.startsWith("# TYPE "));
@@ -192,7 +204,8 @@ describe("conveyorMetrics", () => {
     let text = await reg.render();
     expect(line(text, 'conveyor_queue_jobs{queue="q",state="waiting"}')).toBe('conveyor_queue_jobs{queue="q",state="waiting"} 3');
     expect(line(text, 'conveyor_queue_jobs{queue="q",state="dead"}')).toBe('conveyor_queue_jobs{queue="q",state="dead"} 0');
-    expect(text.match(/^conveyor_queue_jobs\{/gm)).toHaveLength(7);
+    expect(line(text, 'conveyor_queue_jobs{queue="q",state="expired"}')).toBe('conveyor_queue_jobs{queue="q",state="expired"} 0');
+    expect(text.match(/^conveyor_queue_jobs\{/gm)).toHaveLength(8);
 
     delete queues.q;
     queues.r = { completed: 2 };
