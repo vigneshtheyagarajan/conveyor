@@ -69,6 +69,21 @@ cancelled, or reaped), or when `stop()` runs out of patience; honour it. Throw
 [Handlers and their signal](docs/architecture.md#handlers-and-their-signal) for what happens to
 a handler that ignores it.
 
+Handlers can write a log that is stored with the job and the attempt, to read when a job fails:
+`ctx.log("message", { fields })` (info), or `ctx.log.debug` / `info` / `warn` / `error`. Fields are
+a small flat object (at most 16; strings, numbers, booleans, null). `log` returns at once: lines
+are written in the background, in batches, and the last ones before the job's result or failure
+is recorded. It never throws and prints nothing (`ctx.logger` is the worker's own output, as before).
+Called after the handler returned or its lease was lost, it does nothing. Lines past the size caps
+(`CONVEYOR_JOB_LOG_MAX_*_BYTES`) are dropped and counted; a long message is cut to the line cap.
+Functions run with `threaded()` get only their payload, and have no log. See
+[docs/job-logs.md](docs/job-logs.md).
+
+A worker can also take its jobs from a Conveyor server over HTTP, with the same handlers and the
+same `ctx.log`: `new Worker(new HttpLeaseSource({ url: "http://127.0.0.1:7420", token }), { queues,
+handlers })`. The token needs the `workers` scope (and `jobs:read` for handlers that read their
+dependencies); log lines go to `POST /v1/jobs/:id/logs` (see [Job logs](#job-logs)).
+
 CPU-heavy synchronous work must run in a worker thread, with
 `threaded("./path/to/module.js", "exportName")`. A handler that blocks the event loop also
 blocks the worker's heartbeats: once its lease expires, the job counts as failed and runs
@@ -287,6 +302,16 @@ curl -s -X PATCH localhost:7420/v1/tenants/acme -H "authorization: Bearer $OPS" 
 
 Tenant ids are 1-63 of `a-z`, `0-9`, `_` and `-`, starting with a letter or digit.
 
+**Job log caps.** A tenant can have its own job log caps, set only by system tokens:
+`PATCH /v1/tenants/:id` with `{"jobLogCaps": {"lineBytes", "attemptBytes", "jobBytes",
+"tenantBytes"}}`, or `conveyor tenants log-caps <id> [--line-bytes n] [--attempt-bytes n]
+[--job-bytes n] [--tenant-bytes n]`. A cap not set (`null`, or `default` on the CLI) is the
+server's `CONVEYOR_JOB_LOG_MAX_*_BYTES` setting, so a tenant can have a smaller or a larger limit
+than another. They are checked like the settings: the line cap is 256 to 1 MiB, the others at least
+1, and each at least the one before it. Each change is audited (`tenant.log_caps`) and recorded as
+a `tenant.log_caps` event (on the tenant's event stream, not sent to webhooks). The statement that
+stores each line reads them (see [docs/job-logs.md](docs/job-logs.md)).
+
 **Quotas.** Each tenant can have limits, set only by system tokens
 (`PATCH /v1/tenants/:id` with `{"quotas": {...}}`) or the CLI (`conveyor tenants quota`). A quota
 not set (or set to `null`) is unlimited, and so is every tenant, `default` included, until one is
@@ -308,7 +333,7 @@ it) and fires again at its next slot. `GET /v1/usage` returns the caller's tenan
 counts against them (`unfinishedJobs`, `schedules`, `webhooks`, `tokens`, `enqueuesLastMinute`),
 and `GET /v1/tenants/:id/usage` the same for any tenant, for system tokens.
 
-**Audit log.** Token create, rotate and revoke; tenant create, suspend, resume and quota changes;
+**Audit log.** Token create, rotate and revoke; tenant create, suspend, resume, quota and job log cap changes;
 webhook create, secret rotation and delete; schedule create, update and delete; queue pause,
 resume and settings changes are recorded with who made them (the token's id, never its secret,
 or `cli`), the tenant, the action, the target's id, the time and the request's `x-request-id`. Each
@@ -362,6 +387,8 @@ anything else is replaced by a generated id.
 | GET | `/v1/jobs/:id` | jobs:read |
 | GET | `/v1/jobs/:id/events` | jobs:read |
 | GET | `/v1/jobs/:id/dependencies` · `/dependents?cursor=&limit=` | jobs:read |
+| GET | `/v1/jobs/:id/logs?attempt=&minLevel=&cursor=&limit=` (see [Job logs](#job-logs)) | jobs:read |
+| GET | `/v1/jobs/:id/logs/summary` | jobs:read |
 | POST | `/v1/flows` | jobs:write |
 | GET | `/v1/flows/:id` | jobs:read |
 | POST | `/v1/flows/:id/cancel` | jobs:write |
@@ -374,6 +401,7 @@ anything else is replaced by a generated id.
 | POST | `/v1/queues/:name/retry-dead` | jobs:write |
 | POST | `/v1/leases` | workers |
 | POST | `/v1/jobs/:id/heartbeat` · `/progress` · `/complete` · `/fail` · `/release` | workers |
+| POST | `/v1/jobs/:id/logs` (a worker's log lines, with its lease; see [Job logs](#job-logs)) | workers |
 | GET/POST | `/v1/schedules` | jobs:read / admin |
 | GET/PATCH/DELETE | `/v1/schedules/:id` | jobs:read / admin |
 | POST | `/v1/schedules/:id/trigger` | jobs:write |
@@ -387,7 +415,7 @@ anything else is replaced by a generated id.
 | POST | `/v1/tokens/:id/rotate` | admin |
 | DELETE | `/v1/tokens/:id` | admin |
 | GET/POST | `/v1/tenants` (`{"id", "name"}`) | system token |
-| GET/PATCH | `/v1/tenants/:id` (`{"status": "suspended" \| "active", "quotas": {...}}`) | system token |
+| GET/PATCH | `/v1/tenants/:id` (`{"status": "suspended" \| "active", "quotas": {...}, "jobLogCaps": {...}}`) | system token |
 | POST | `/v1/tenants/:id/tokens` (`{"name", "scopes", "expiresAt"}`) | system token |
 | GET | `/v1/tenants/:id/usage` | system token |
 | GET | `/v1/usage` | jobs:read |
@@ -437,6 +465,58 @@ resolved) and again at every delivery, on the address the connection is made to,
 later resolves to an internal address (DNS rebinding) is refused. Redirects are not followed (a
 3xx is a failed attempt), and response bodies are not read. For development against local
 receivers, set `CONVEYOR_WEBHOOK_ALLOW_PRIVATE=true`.
+
+### Job logs
+
+What a job's handlers wrote with `ctx.log` (see [Embedding](#embedding)), a page at a time:
+
+```
+GET /v1/jobs/:id/logs?attempt=2&minLevel=warn&limit=100&cursor=...
+{ "items": [{ "seq": 17, "attempt": 2, "level": "error", "message": "gave up", "fields": { "code": "E1" }, "at": "2026-..." }],
+  "nextCursor": "c1....", "complete": false, "jobState": "active", "pruned": null }
+```
+
+Lines come in the order they were stored (`seq`, across attempts). `attempt` keeps one attempt's lines,
+`minLevel` (`debug`, `info`, `warn`, `error`) that level and above. `limit` is 100 by default and
+500 at most, and a page also stops at `CONVEYOR_JOB_LOG_PAGE_MAX_BYTES` (1 MiB) of lines (at least
+one line). `attempt` and `limit` are plain positive numbers (`2`, not `02` or `1e2`) and `minLevel` a
+level exactly; anything else is a 400. `nextCursor` is always given (bound to your tenant, the job and the filters, like every
+cursor), so you can **follow a running job**: ask again with it and you get only newer lines.
+`complete: true` means nothing more can come. The page is the last one, and the job is completed,
+dead or cancelled (or, with `attempt`, that attempt is over). So: lines in the page, ask again at
+once; an empty page and `complete: false`, nothing yet: wait a moment and ask again; `complete:
+true`, stop. (A manual retry of a dead or cancelled job starts a new attempt; its lines come after
+the same cursor.)
+
+`GET /v1/jobs/:id/logs/summary` gives the totals without reading the lines: lines kept per level,
+dropped lines (past a size cap) per attempt, bytes used against each cap (`caps.line`, `attempt`,
+`job`, `tenant`: the tenant's own caps where set, this server's settings otherwise), and the first
+and last line's times. Another tenant's job is not found (404), as everywhere.
+
+Both routes together take at most `CONVEYOR_JOB_LOG_READS_PER_SECOND` (50) requests a second per
+tenant per API process; past it they answer `429` with `"code": "rate_limited"`, `retryAfterMs` and
+a `Retry-After` header.
+
+An HTTP worker writes its job's log with its lease:
+
+```
+POST /v1/jobs/:id/logs
+{ "leaseToken": "...", "lines": [{ "level": "warn", "message": "slow", "fields": { "ms": 812 }, "at": "2026-..." }], "droppedBefore": 0 }
+-> { "attempt": 1, "stored": 1, "dropped": 0 }
+```
+
+The same caps and checks as an in-process worker's `ctx.log` (`at` is optional, the server's time
+if absent; `droppedBefore` is how many lines the worker dropped itself, added to the attempt's
+count). At most 1000 lines a request; a malformed line is a 400 and nothing is stored. A lost lease
+is 409, another tenant's job 404, and more than `CONVEYOR_JOB_LOG_APPENDS_PER_SECOND` (200) requests
+a second per tenant a 429. The lease (`POST /v1/leases`) says which caps apply, in `jobLogCaps`.
+`HttpLeaseSource` (see [Embedding](#embedding)) does all of this for a `Worker`.
+
+Lines removed by retention (`CONVEYOR_JOB_LOG_RETENTION_MS`) read as pruned, not as an empty log.
+Both routes have `pruned`: `null`, or `{ "at", "lines", "bytes", "attempts" }` (when, and what was
+removed). In the summary each attempt has its `prunedAt`, and keeps its counts of what it wrote.
+
+The job's own view (`GET /v1/jobs/:id`) doesn't include its log.
 
 ### Event stream
 
@@ -518,6 +598,19 @@ kept in the event log.
 At most `CONVEYOR_METRICS_MAX_QUEUES` (100) queues get their own `queue` label; the metrics of
 queues seen after that are counted under `queue="other"`.
 
+**Job logs**, per tenant (each tenant's metrics token sees its own), with no label at all, read
+from one row of counters at scrape time (never the lines):
+
+| Metric | Type | What |
+| --- | --- | --- |
+| `conveyor_job_log_lines` / `conveyor_job_log_bytes` | gauge | lines kept (stored and not pruned), and their bytes: what the tenant cap counts |
+| `conveyor_job_log_tenant_cap_bytes` | gauge | the tenant's job log cap (its own, or the server's setting) |
+| `conveyor_job_log_dropped_lines_total` | counter | lines not stored: past a cap, or dropped by a worker's writer |
+| `conveyor_job_log_pruned_lines_total` | counter | lines removed by retention |
+| `conveyor_job_log_capped_jobs_total` | counter | jobs that had a line refused for a cap, each counted once |
+
+The counters cover the tenant's whole life: they don't go down when jobs are deleted.
+
 Gauges are read from the database at scrape time: `conveyor_queue_jobs{queue,state}`,
 `conveyor_webhook_deliveries{status}`, `conveyor_event_log_*` and
 `conveyor_event_consumer_backlog*`. A few describe the serve process itself:
@@ -541,6 +634,8 @@ conveyor enqueue <queue> <name> [--payload json] [--delay ms] [--priority n] [--
                  [--depends-on id,id] [--on-failure fail|ignore|continue] [--traceparent value]
 conveyor flow-submit <file.json | -> | flow <id> | flow-cancel <id>
 conveyor jobs [--queue q] [--state s] | job <id> | cancel <id> | retry <id>
+conveyor logs <id> [--attempt n] [--min-level level] [--limit n] [--json] | logs <id> --follow [...]
+conveyor logs-summary <id> [--json]
 conveyor queues | pause <q> | resume <q> | queue-set <q> [...] | dlq <q> [--retry]
 conveyor schedules | schedule-add <name> --queue q --job j --cron "expr" [--tz zone] | schedule-rm <id>
 conveyor token-create <name> --scopes a,b [--expires-in 30d] | tokens | token-revoke <id>
@@ -548,6 +643,8 @@ conveyor token-rotate <id> [--grace 1h] [--expires-in 30d]
 conveyor tenants [list] | tenants create <id> [--name n] [quota options] | tenants suspend <id> | tenants resume <id>
 conveyor tenants quota <id> [--max-jobs n] [--max-schedules n] [--max-webhooks n] [--max-tokens n]
                  [--max-enqueue-rate n]     (a number, or unlimited) | tenants usage <id>
+conveyor tenants log-caps <id> [--line-bytes n] [--attempt-bytes n] [--job-bytes n] [--tenant-bytes n]
+                 (a number of bytes, or default: the server's setting)
 conveyor audit [--tenant id] [--limit n] [--action name]
 conveyor tokens create <name> --scopes a,b [--tenant id] | tokens create <name> --system
 conveyor tokens [list] [--tenant id | --system] | tokens revoke <id> [--tenant id | --system]
@@ -558,6 +655,18 @@ schedules or tokens (default: `default`, so existing scripts keep working). A te
 exist or is suspended is refused. `serve`, `migrate`, `export`, `import` and `tenants` don't take it.
 
 Run `conveyor --help` for details.
+
+`conveyor logs <id>` prints a job's log, one line per log line:
+`2026-01-05T12:00:00.000Z  WARN   a2 #17  slow query  ms=5012.5 host=db-1`. That is the time, the
+level, the attempt and the line's place in the log (`seq`), the message, then the fields. Control
+characters in a message are shown escaped (`\x1b`), so a job can't take over your terminal.
+`--json` prints one JSON object per line instead (as `GET /v1/jobs/:id/logs` shows a line), for
+scripts. `--follow` keeps printing new lines until no more can come, and then exits 0 on its own.
+That is once the job has finished, or, with `--attempt`, once that attempt is over. Ctrl-C stops
+it (exit 130). It asks every 500 ms while lines come, waiting longer (up to 5 s) while nothing
+does. A note on stderr tells when retention removed lines. `conveyor logs-summary <id>` shows
+lines per level, dropped and pruned lines, bytes against each cap and the first and last line's
+times (`--json`: as `GET /v1/jobs/:id/logs/summary`).
 
 ## Configuration
 
@@ -586,6 +695,10 @@ Environment variables (see `.env.example`):
 | `CONVEYOR_MAX_RESULT_BYTES` | `262144`: the largest result a job may complete with |
 | `CONVEYOR_INSECURE_DISABLE_AUTH` | `false`. Development only: no API authentication. Refused unless `CONVEYOR_HOST` is a loopback address |
 | `CONVEYOR_AUDIT_RETENTION_MS` | `7776000000` (90 days). How long audit log entries are kept; `0` keeps them forever |
+| `CONVEYOR_JOB_LOG_RETENTION_MS` | `0`: a job's log lines are kept as long as the job. Otherwise, the lines of a completed, dead or cancelled job are removed this long after it finished; the job stays, and its log reads as pruned (see [docs/job-logs.md](docs/job-logs.md)) |
+| `CONVEYOR_JOB_LOG_MAX_LINE_BYTES` / `CONVEYOR_JOB_LOG_MAX_ATTEMPT_BYTES` / `CONVEYOR_JOB_LOG_MAX_JOB_BYTES` / `CONVEYOR_JOB_LOG_MAX_TENANT_BYTES` | `8192` / `1048576` / `4194304` / `1073741824`. Size caps of job logs: one line, one attempt, one job, one tenant. A line past a cap is dropped and counted. Each cap must be at least the one before it. Handlers write job logs with `ctx.log` (see [docs/job-logs.md](docs/job-logs.md)) |
+| `CONVEYOR_JOB_LOG_PAGE_MAX_BYTES` | `1048576`. The most bytes of lines one page of a job's log holds (`GET /v1/jobs/:id/logs`, `conveyor logs`), besides its line limit; at least one line. At least `1024` |
+| `CONVEYOR_JOB_LOG_READS_PER_SECOND` / `CONVEYOR_JOB_LOG_APPENDS_PER_SECOND` | `50` / `200`. Requests a second per tenant to one API process: reads of job logs (the page and the summary together), and appends over HTTP (`POST /v1/jobs/:id/logs`). Past them: `429` with `Retry-After`. 1 to 1000000 |
 | `CONVEYOR_CURSOR_SECRET` | unset: a key per server process. Key (32+ characters) that list cursors are signed with; set it when several servers share a database |
 | `CONVEYOR_ALLOWED_HOSTS` | unset: `localhost`, `127.0.0.1`, `::1` and `CONVEYOR_HOST`. Comma-separated host names the API answers to (the `Host` header); `*` for any |
 | `CONVEYOR_WEBHOOK_ALLOW_PRIVATE` | `false`. Development and tests only: deliver webhooks to loopback, private and other internal addresses |

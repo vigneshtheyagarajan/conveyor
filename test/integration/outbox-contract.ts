@@ -44,6 +44,7 @@ async function dump(store: Store): Promise<unknown> {
     ["queues", "name"],
     ["schedules", "id"],
     ["flow_events", "flow_id"],
+    ["tenants", "id"],
     ["events", "id"],
     ["event_sequence", "id"],
   ];
@@ -79,11 +80,13 @@ function shape(events: (RecordedEvent | StoredEvent)[]): unknown[] {
       if (e.type.startsWith("queue.")) return [e.type, e.queue];
       if (e.type.startsWith("flow.")) return [e.type, e.flowId];
       if (e.type === "schedule.fired") return [e.type, e.jobId, data.scheduleId];
+      if (e.type === "tenant.log_caps") return [e.type, (e.data as { tenantId: string }).tenantId];
       return [e.type, e.jobId, data.cause ?? null];
     }
     if (e.type === "queue.paused" || e.type === "queue.resumed") return [e.type, e.queue];
     if (e.type === "flow.completed" || e.type === "flow.failed") return [e.type, e.outcome.flowId];
     if (e.type === "schedule.fired") return [e.type, e.job.id, e.scheduleId];
+    if (e.type === "tenant.log_caps") return [e.type, e.tenantId];
     if (!("from" in e)) throw new Error(`unexpected event ${e.type}`);
     return [e.type, e.job.id, e.cause];
   });
@@ -345,6 +348,12 @@ export function describeOutboxContract(spec: StoreSpec): void {
         await expectRecorded((await store.forTenant(DEFAULT_TENANT).updateQueue("new", { paused: false }, T + 4)).events, []);
       });
 
+      it("setTenantJobLogCaps: tenant.log_caps on a change of the tenant's caps, nothing otherwise", async () => {
+        await expectRecorded((await store.setTenantJobLogCaps(DEFAULT_TENANT, { jobBytes: 5000 }, T))!.events, [["tenant.log_caps", DEFAULT_TENANT]]);
+        await expectRecorded((await store.setTenantJobLogCaps(DEFAULT_TENANT, { jobBytes: 5000 }, T + 1))!.events, []);
+        await expectRecorded((await store.setTenantJobLogCaps(DEFAULT_TENANT, { jobBytes: null }, T + 2))!.events, [["tenant.log_caps", DEFAULT_TENANT]]);
+      });
+
       it("the calls that change neither jobs' states nor queues record nothing", async () => {
         const [j, done] = await insert(running(), makeJob({ state: "completed", finishedAt: T - 10 }));
         expect(await store.forTenant(DEFAULT_TENANT).extendLease(j!.id, "tok", T + 5000, T)).toBe(true);
@@ -532,6 +541,11 @@ export function describeOutboxContract(spec: StoreSpec): void {
             await store.forTenant(DEFAULT_TENANT).insertSchedule(s);
             return () => store.forTenant(DEFAULT_TENANT).fireSchedule({ scheduleId: s.id, slot: T, cron: s.cron, timezone: s.timezone, nextRunAt: T + 60_000, now: T, job: makeJob({ scheduleId: s.id }) });
           },
+        },
+        {
+          name: "setTenantJobLogCaps",
+          fails: "tenant.log_caps",
+          setup: async () => () => store.setTenantJobLogCaps(DEFAULT_TENANT, { attemptBytes: 5000 }, T + 1),
         },
         {
           name: "updateQueue",

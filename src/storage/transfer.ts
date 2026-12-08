@@ -9,7 +9,9 @@
 // flat however big the database is.
 //
 // Tenants travel with everything else: the tenants table (status and quotas), system tokens, API
-// tokens with their tenant, the audit log. The import refuses a file with a row whose tenant isn't
+// tokens with their tenant, the audit log. So do job logs: the lines, each attempt's counters and
+// dropped count, and each tenant's usage, which the import checks against the lines (a file
+// whose counters don't add up is refused: the caps would be wrong from then on). The import refuses a file with a row whose tenant isn't
 // among the file's tenants, and sets the identity sequences (job_events, audit_log) past the
 // highest id imported, so the restored database goes on without reusing an id.
 //
@@ -21,6 +23,7 @@
 // SQLite stores them that way), in primary key order (byte order on both sides: SQLite's BINARY
 // collation, and "C" in PostgreSQL), so equal content gives equal checksums on both backends.
 import { createHash, type Hash } from "node:crypto";
+import { checkJobLogLine, JOB_LOG_LINE_OVERHEAD_BYTES, type JobLogInput } from "../core/job-logs.js";
 import type { DatabaseSync } from "node:sqlite";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
@@ -58,6 +61,13 @@ export const TABLES: TableSpec[] = [
   { name: "jobs", key: ["id"], booleans: [] },
   { name: "job_dependencies", key: ["child_id", "parent_id"], booleans: [] },
   { name: "job_events", key: ["id"], booleans: [], identity: "id" },
+  // Job logs. The lines come before their counters: inserting lines fires the trigger that adds
+  // them to their attempts and tenants, which finds no counter rows yet and so adds nothing; the
+  // counters then arrive with the values they had. (In the other order they would count twice,
+  // and the import would fail its checksums.) checkJobLogs verifies them afterwards.
+  { name: "job_logs", key: ["job_id", "seq"], booleans: [] },
+  { name: "job_log_attempts", key: ["job_id", "attempt"], booleans: [] },
+  { name: "job_log_usage", key: ["tenant_id"], booleans: [] },
   { name: "flow_events", key: ["flow_id"], booleans: [] },
   { name: "webhook_deliveries", key: ["id"], booleans: [] },
   { name: "audit_log", key: ["id"], booleans: [], identity: "id" },
@@ -260,6 +270,105 @@ async function insertBatch(q: Queryable, qualified: string, spec: TableSpec, col
 }
 
 /**
+ * The job logs' counters must be what their lines add up to, as the store keeps them: each line's
+ * size is what its text makes, each line has its attempt, each attempt not pruned counts exactly
+ * its lines (in all and per level) and their bytes, a pruned attempt has no lines left, each
+ * attempt belongs to its job's tenant, each tenant's usage is its unpruned attempts' bytes, and no
+ * line's seq is past what its job's attempts have counted (the next line's seq comes from them).
+ * Otherwise the caps would be checked against wrong numbers from then on. Throws, naming the
+ * first few problems; the import's transaction then rolls everything back.
+ */
+export async function checkJobLogs(q: Queryable, qualified: (table: string) => string): Promise<void> {
+  const [logs, attempts, usage, jobs] = ["job_logs", "job_log_attempts", "job_log_usage", "jobs"].map(qualified);
+  const problems = (
+    await q.query<{ problem: string }>(
+      `SELECT 'line ' || l.job_id || '#' || l.seq || ' has size ' || l.bytes || ', but its text makes ' || ($1::bigint + octet_length(l.message) + COALESCE(octet_length(l.fields), 0)) AS problem
+         FROM ${logs} l WHERE l.bytes <> $1::bigint + octet_length(l.message) + COALESCE(octet_length(l.fields), 0)
+       UNION ALL
+       SELECT 'line ' || l.job_id || '#' || l.seq || ' has no attempt ' || l.attempt
+         FROM ${logs} l WHERE NOT EXISTS (SELECT 1 FROM ${attempts} a WHERE a.job_id = l.job_id AND a.attempt = l.attempt)
+       UNION ALL
+       SELECT 'attempt ' || a.job_id || '/' || a.attempt || ' counts ' || a.lines || ' lines of ' || a.bytes || ' bytes, but has ' || c.n || ' of ' || c.b
+         FROM ${attempts} a CROSS JOIN LATERAL (SELECT count(*) AS n, COALESCE(sum(l.bytes), 0) AS b FROM ${logs} l WHERE l.job_id = a.job_id AND l.attempt = a.attempt) c
+        WHERE a.pruned_at IS NULL AND (a.lines <> c.n OR a.bytes <> c.b)
+       UNION ALL
+       SELECT 'attempt ' || a.job_id || '/' || a.attempt || ' was pruned, but ' || c.n || ' of its lines are left'
+         FROM ${attempts} a CROSS JOIN LATERAL (SELECT count(*) AS n FROM ${logs} l WHERE l.job_id = a.job_id AND l.attempt = a.attempt) c
+        WHERE a.pruned_at IS NOT NULL AND c.n > 0
+       UNION ALL
+       SELECT 'line ' || l.job_id || '#' || l.seq || ' is past the ' || COALESCE(c.n, 0) || ' lines its job''s attempts have counted'
+         FROM ${logs} l LEFT JOIN (SELECT job_id, sum(lines) AS n FROM ${attempts} GROUP BY job_id) c ON c.job_id = l.job_id
+        WHERE l.seq > COALESCE(c.n, 0)
+       UNION ALL
+       SELECT 'attempt ' || a.job_id || '/' || a.attempt || ' counts ' || a.debug_lines || '/' || a.info_lines || '/' || a.warn_lines || '/' || a.error_lines
+              || ' lines per level (debug/info/warn/error), but has ' || c.d || '/' || c.i || '/' || c.w || '/' || c.e
+         FROM ${attempts} a CROSS JOIN LATERAL (
+           SELECT count(*) FILTER (WHERE l.level = 'debug') AS d, count(*) FILTER (WHERE l.level = 'info') AS i,
+                  count(*) FILTER (WHERE l.level = 'warn') AS w, count(*) FILTER (WHERE l.level = 'error') AS e
+             FROM ${logs} l WHERE l.job_id = a.job_id AND l.attempt = a.attempt) c
+        WHERE a.pruned_at IS NULL AND (a.debug_lines, a.info_lines, a.warn_lines, a.error_lines) <> (c.d, c.i, c.w, c.e)
+       UNION ALL
+       SELECT 'attempt ' || a.job_id || '/' || a.attempt || ' has ' || a.dropped || ' dropped lines'
+         FROM ${attempts} a WHERE a.dropped < 0
+       UNION ALL
+       SELECT 'attempt ' || a.job_id || '/' || a.attempt || ' is of tenant ' || a.tenant_id || ', its job of ' || j.tenant_id
+         FROM ${attempts} a JOIN ${jobs} j ON j.id = a.job_id WHERE j.tenant_id <> a.tenant_id
+       UNION ALL
+       SELECT 'attempt ' || a.job_id || '/' || a.attempt || ' has ' || a.capped || ' lines refused by a cap but only ' || a.dropped || ' dropped'
+         FROM ${attempts} a WHERE a.capped > a.dropped
+       UNION ALL
+       SELECT 'tenant ' || u.tenant_id || ' counts ' || u.lines || ' log lines kept, ' || u.dropped_total || ' dropped, ' || u.pruned_total || ' pruned and ' || u.capped_jobs
+              || ' capped jobs, but its attempts have ' || s.kept || ', at least ' || s.dropped || ', ' || s.pruned || ' and ' || s.capped
+         FROM ${usage} u CROSS JOIN LATERAL (
+           SELECT COALESCE(sum(a.lines) FILTER (WHERE a.pruned_at IS NULL), 0) AS kept, COALESCE(sum(a.dropped), 0) AS dropped,
+                  COALESCE(sum(a.lines) FILTER (WHERE a.pruned_at IS NOT NULL), 0) AS pruned, count(DISTINCT a.job_id) FILTER (WHERE a.capped > 0) AS capped
+             FROM ${attempts} a WHERE a.tenant_id = u.tenant_id) s
+        WHERE u.lines <> s.kept OR u.dropped_total < s.dropped OR u.pruned_total < s.pruned OR u.capped_jobs < s.capped
+       UNION ALL
+       SELECT 'tenant ' || COALESCE(u.tenant_id, s.tenant_id) || ' uses ' || COALESCE(u.bytes, 0) || ' bytes of logs, but its attempts have ' || COALESCE(s.bytes, 0)
+         FROM ${usage} u FULL JOIN (SELECT tenant_id, sum(bytes) AS bytes FROM ${attempts} WHERE pruned_at IS NULL GROUP BY tenant_id) s ON s.tenant_id = u.tenant_id
+        WHERE COALESCE(u.bytes, 0) <> COALESCE(s.bytes, 0)
+       LIMIT 5`,
+      [JOB_LOG_LINE_OVERHEAD_BYTES],
+    )
+  ).rows.map((r) => r.problem);
+  if (problems.length > 0) throw new Error(`the export's job logs don't add up (${problems.join("; ")}): the file is inconsistent; nothing was imported`);
+}
+
+/**
+ * A job_logs row of an export, checked as every append checks a line (checkJobLogLine: level,
+ * message, fields, time), so an import can't bring in a line no append would have stored: a
+ * known level, a message without NUL (appends replace it), fields that are null or a JSON object of
+ * at most 16 scalar fields with valid names, and a time in whole ms. Throws, naming the line.
+ */
+function checkImportedLogLine(row: Value[], columns: string[]): void {
+  const col = (name: string) => row[columns.indexOf(name)];
+  const where = `job log line ${String(col("job_id"))}#${String(col("seq"))}`;
+  const refuse = (why: string) => {
+    throw new Error(`the export's ${where} is not a line an append would store (${why}): the file is inconsistent; nothing was imported`);
+  };
+  const message = col("message");
+  if (typeof message === "string" && message.includes("\0")) refuse("its message has a NUL character");
+  const rawFields = col("fields");
+  let fields: unknown = null;
+  if (rawFields !== null) {
+    if (typeof rawFields !== "string") refuse("its fields are not JSON text");
+    try {
+      fields = JSON.parse(rawFields as string);
+    } catch {
+      refuse("its fields are not JSON");
+    }
+    if (fields === null || typeof fields !== "object" || Array.isArray(fields) || Object.keys(fields as object).length === 0) refuse("its fields are not an object with fields (none is null)");
+  }
+  const at = col("at");
+  try {
+    checkJobLogLine({ level: col("level"), message, fields, at } as JobLogInput);
+  } catch (err) {
+    refuse((err as Error).message);
+  }
+}
+
+/**
  * Import an export into `store`'s schema, which must be empty (it is migrated first if it doesn't
  * exist yet). One transaction: the tables are locked against other writers, filled, checked
  * against the export, and committed only if everything matches. With `verifyOnly`, nothing is
@@ -340,6 +449,7 @@ export async function importPostgres(store: PostgresStore, input: Readable, opts
           throw new Error(`the export has a ${spec.name} row of tenant ${JSON.stringify(tenant)}, which is not among its tenants: the file is inconsistent; nothing was imported`);
         }
       }
+      if (spec.name === "job_logs") checkImportedLogLine(line.r, columnsOf.get("job_logs")!);
       fileHashers.get(spec.name)!.add(line.r);
       batch.push(line.r);
       batchBytes += JSON.stringify(line.r).length;
@@ -358,6 +468,7 @@ export async function importPostgres(store: PostgresStore, input: Readable, opts
         );
       }
     }
+    await checkJobLogs(tx, qualified);
     const tables: TableCheck[] = [];
     for (const spec of TABLES) {
       const source = footer.tables[spec.name] ?? { rows: -1, checksum: "(missing from the export)" };

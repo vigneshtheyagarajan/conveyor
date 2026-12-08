@@ -23,6 +23,7 @@ function fromBus(event: EventName, args: unknown[]): Entry {
   if (event === "queue.paused" || event === "queue.resumed") return [event, args[0] as string];
   if (event === "schedule.fired") return [event, args[0] as string, args[1] as string];
   if (event === "flow.completed" || event === "flow.failed") return [event, (args[0] as FlowOutcome).flowId];
+  if (event === "tenant.log_caps") return [event, args[0] as string];
   return [event, (args[0] as Job).id];
 }
 
@@ -30,6 +31,7 @@ function fromLog(e: StoredEvent): Entry {
   if (e.type.startsWith("queue.")) return [e.type, e.queue!];
   if (e.type === "schedule.fired") return [e.type, (e.data as { scheduleId: string }).scheduleId, e.jobId!];
   if (e.type.startsWith("flow.")) return [e.type, e.flowId!];
+  if (e.type === "tenant.log_caps") return [e.type, (e.data as { tenantId: string }).tenantId];
   return [e.type, e.jobId!];
 }
 
@@ -47,7 +49,7 @@ for (const spec of [sqliteFileSpec, pgliteSpec()] as StoreSpec[]) {
       await spec.teardown?.();
     });
 
-    it("through every path: enqueue, flows, claims, completion, failure, retry, dead, cancel, the reaper, release, promotion, schedules, queues, verdicts, the sweep", async () => {
+    it("through every path: enqueue, flows, claims, completion, failure, retry, dead, cancel, the reaper, release, promotion, schedules, queues, verdicts, the sweep, a tenant's job log caps", async () => {
       const clock = new ManualClock(T);
       const conveyor = new Conveyor({ store, clock, config: { leaseMs: 1000, heartbeatMs: 100 } });
       await conveyor.init();
@@ -128,6 +130,9 @@ for (const spec of [sqliteFileSpec, pgliteSpec()] as StoreSpec[]) {
       const stuck: Job = { ...(await conveyor.getJob(a.id)), id: "stuck-job", state: "blocked", queue: "sweep", finishedAt: null, result: null };
       conveyor.publish(await store.forTenant(DEFAULT_TENANT).insertJob(stuck));
       expect(await maintenance.reconcile()).toBe(1);
+
+      // A tenant's own job log caps (its caller publishes what the store recorded, as the API does).
+      conveyor.publish((await store.setTenantJobLogCaps(DEFAULT_TENANT, { jobBytes: 100_000 }, clock.now()))!.events);
 
       await store.sequenceEvents(100_000);
       const log = (await store.listEvents()).map(fromLog);

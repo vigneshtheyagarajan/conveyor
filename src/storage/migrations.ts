@@ -493,6 +493,175 @@ export const MIGRATIONS: string[] = [
   -- Only the old way of delivering verdicts looked for undelivered ones.
   DROP INDEX idx_flow_events_pending;
   `,
+  // 13 - job logs (docs/job-logs.md)
+  //
+  // job_logs: the lines a handler writes while its job runs. A line belongs to its job (a foreign
+  // key, ON DELETE CASCADE: lines go with their job, and only then) and, like job_events, has no
+  // tenant of its own: it is written and read only through its job's row, under the tenant
+  // condition. seq orders a job's lines (1, 2, 3... in the order they were stored, across
+  // attempts); attempt is the log attempt that wrote it. bytes is the line's size as the caps
+  // count it, computed by the statement that stores it. Lines never change (a trigger).
+  //
+  // job_log_attempts: one row per attempt that wrote (an attempt is a lease: lease_key is a hash of
+  // its token, which tells a new attempt from the current one even after a retry restarted the
+  // job's attempt count). It counts the attempt's lines, bytes and dropped lines. It carries its
+  // tenant (never empty, never changed), so that its bytes can be given back to the tenant when it
+  // is deleted with its job, after the job's row is gone.
+  //
+  // job_log_usage: the bytes of each tenant's lines, for the tenant cap. Kept by triggers: a stored
+  // line adds its bytes to its attempt and its tenant; a deleted attempt (with its job) gives its
+  // bytes back. The store's INSERT checks every cap against these counters in the same statement.
+  `
+  CREATE TABLE job_logs (
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL CHECK (seq > 0),
+    attempt INTEGER NOT NULL CHECK (attempt > 0),
+    at INTEGER NOT NULL,
+    level TEXT NOT NULL CHECK (level IN ('debug', 'info', 'warn', 'error')),
+    message TEXT NOT NULL,
+    fields TEXT,
+    bytes INTEGER NOT NULL CHECK (bytes > 0),
+    PRIMARY KEY (job_id, seq)
+  );
+  CREATE INDEX idx_job_logs_attempt ON job_logs (job_id, attempt, seq);
+  CREATE TABLE job_log_attempts (
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    attempt INTEGER NOT NULL CHECK (attempt > 0),
+    job_attempt INTEGER NOT NULL,
+    started_at INTEGER,
+    lease_key TEXT NOT NULL,
+    lines INTEGER NOT NULL DEFAULT 0,
+    bytes INTEGER NOT NULL DEFAULT 0,
+    dropped INTEGER NOT NULL DEFAULT 0,
+    tenant_id TEXT NOT NULL CHECK (tenant_id <> ''),
+    PRIMARY KEY (job_id, attempt)
+  );
+  CREATE TABLE job_log_usage (
+    tenant_id TEXT NOT NULL PRIMARY KEY CHECK (tenant_id <> ''),
+    bytes INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TRIGGER job_logs_append_only BEFORE UPDATE ON job_logs
+    BEGIN SELECT RAISE(ABORT, 'job_logs is append-only'); END;
+  CREATE TRIGGER job_logs_counted AFTER INSERT ON job_logs
+  BEGIN
+    UPDATE job_log_attempts SET lines = lines + 1, bytes = bytes + NEW.bytes WHERE job_id = NEW.job_id AND attempt = NEW.attempt;
+    UPDATE job_log_usage SET bytes = bytes + NEW.bytes
+     WHERE tenant_id = (SELECT tenant_id FROM job_log_attempts WHERE job_id = NEW.job_id AND attempt = NEW.attempt);
+  END;
+  CREATE TRIGGER job_log_attempts_released AFTER DELETE ON job_log_attempts
+  BEGIN
+    UPDATE job_log_usage SET bytes = bytes - OLD.bytes WHERE tenant_id = OLD.tenant_id;
+  END;
+  CREATE TRIGGER job_log_attempts_tenant_immutable BEFORE UPDATE OF tenant_id ON job_log_attempts WHEN NEW.tenant_id IS NOT OLD.tenant_id
+    BEGIN SELECT RAISE(ABORT, 'job_log_attempts.tenant_id can not change'); END;
+  `,
+  // 14 - job log level counts (docs/job-logs.md, "Reading over HTTP")
+  //
+  // Each attempt counts its stored lines per level, kept by the same trigger as its other
+  // counters, so a job's log summary never reads its lines. Existing attempts are counted from
+  // their lines once, here.
+  `
+  ALTER TABLE job_log_attempts ADD COLUMN debug_lines INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE job_log_attempts ADD COLUMN info_lines INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE job_log_attempts ADD COLUMN warn_lines INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE job_log_attempts ADD COLUMN error_lines INTEGER NOT NULL DEFAULT 0;
+  UPDATE job_log_attempts SET
+    debug_lines = (SELECT count(*) FROM job_logs l WHERE l.job_id = job_log_attempts.job_id AND l.attempt = job_log_attempts.attempt AND l.level = 'debug'),
+    info_lines = (SELECT count(*) FROM job_logs l WHERE l.job_id = job_log_attempts.job_id AND l.attempt = job_log_attempts.attempt AND l.level = 'info'),
+    warn_lines = (SELECT count(*) FROM job_logs l WHERE l.job_id = job_log_attempts.job_id AND l.attempt = job_log_attempts.attempt AND l.level = 'warn'),
+    error_lines = (SELECT count(*) FROM job_logs l WHERE l.job_id = job_log_attempts.job_id AND l.attempt = job_log_attempts.attempt AND l.level = 'error');
+  DROP TRIGGER job_logs_counted;
+  CREATE TRIGGER job_logs_counted AFTER INSERT ON job_logs
+  BEGIN
+    UPDATE job_log_attempts SET lines = lines + 1, bytes = bytes + NEW.bytes,
+           debug_lines = debug_lines + (NEW.level = 'debug'), info_lines = info_lines + (NEW.level = 'info'),
+           warn_lines = warn_lines + (NEW.level = 'warn'), error_lines = error_lines + (NEW.level = 'error')
+     WHERE job_id = NEW.job_id AND attempt = NEW.attempt;
+    UPDATE job_log_usage SET bytes = bytes + NEW.bytes
+     WHERE tenant_id = (SELECT tenant_id FROM job_log_attempts WHERE job_id = NEW.job_id AND attempt = NEW.attempt);
+  END;
+  `,
+  // 15 - job log retention (docs/job-logs.md, "Retention")
+  //
+  // The lines of a finished job can be removed before the job is (pruned). The attempt rows stay,
+  // with their counters as written (lines, bytes, per level, dropped) and the time they were
+  // pruned (pruned_at), so a pruned log reads as pruned, not as empty, and attempt and line
+  // numbers go on after a retry. Setting pruned_at gives the attempt's bytes back to its tenant
+  // (a trigger); deleting a pruned attempt (with its job) gives nothing back twice.
+  // pruned_through_*: how far through its finished jobs (by finish time, then id) the tenant's
+  // pruning has looked, so a pass never scans what an earlier one already did.
+  // idx_jobs_ended: a tenant's finished jobs (completed, dead or cancelled) by finish time.
+  `
+  ALTER TABLE job_log_attempts ADD COLUMN pruned_at INTEGER;
+  ALTER TABLE job_log_usage ADD COLUMN pruned_through_at INTEGER;
+  ALTER TABLE job_log_usage ADD COLUMN pruned_through_id TEXT;
+  CREATE INDEX idx_jobs_ended ON jobs (tenant_id, finished_at, id) WHERE state IN ('completed', 'dead', 'cancelled');
+  DROP TRIGGER job_log_attempts_released;
+  CREATE TRIGGER job_log_attempts_released AFTER DELETE ON job_log_attempts WHEN OLD.pruned_at IS NULL
+  BEGIN
+    UPDATE job_log_usage SET bytes = bytes - OLD.bytes WHERE tenant_id = OLD.tenant_id;
+  END;
+  CREATE TRIGGER job_log_attempts_pruned AFTER UPDATE OF pruned_at ON job_log_attempts
+    WHEN OLD.pruned_at IS NULL AND NEW.pruned_at IS NOT NULL
+  BEGIN
+    UPDATE job_log_usage SET bytes = bytes - OLD.bytes WHERE tenant_id = OLD.tenant_id;
+  END;
+  `,
+  // 16 - per-tenant job log caps, and job log metrics (docs/job-logs.md, "Per-tenant caps",
+  // "Metrics")
+  //
+  // tenants.job_log_max_*: a tenant's own caps (NULL: the server's setting), read by the append's
+  // INSERT itself. job_log_attempts.capped: lines the store refused for a cap (dropped also counts
+  // those its writer dropped). job_log_usage: the tenant's counters for /metrics, one row to read
+  // at a scrape: lines kept (with bytes, as before), and, over its whole life (they never go
+  // down, not even when jobs are deleted), lines dropped, lines pruned, and jobs that hit a cap.
+  // All kept by the triggers: a stored line, a pruned or deleted attempt, a dropped count.
+  // Existing counts are filled in once from the attempts; jobs that hit a cap before this are not
+  // known (capped was not kept), and are counted from here on.
+  `
+  ALTER TABLE tenants ADD COLUMN job_log_max_line_bytes INTEGER CHECK (job_log_max_line_bytes > 0);
+  ALTER TABLE tenants ADD COLUMN job_log_max_attempt_bytes INTEGER CHECK (job_log_max_attempt_bytes > 0);
+  ALTER TABLE tenants ADD COLUMN job_log_max_job_bytes INTEGER CHECK (job_log_max_job_bytes > 0);
+  ALTER TABLE tenants ADD COLUMN job_log_max_tenant_bytes INTEGER CHECK (job_log_max_tenant_bytes > 0);
+  ALTER TABLE job_log_attempts ADD COLUMN capped INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE job_log_usage ADD COLUMN lines INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE job_log_usage ADD COLUMN dropped_total INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE job_log_usage ADD COLUMN pruned_total INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE job_log_usage ADD COLUMN capped_jobs INTEGER NOT NULL DEFAULT 0;
+  UPDATE job_log_usage SET
+    lines = (SELECT COALESCE(sum(a.lines), 0) FROM job_log_attempts a WHERE a.tenant_id = job_log_usage.tenant_id AND a.pruned_at IS NULL),
+    dropped_total = (SELECT COALESCE(sum(a.dropped), 0) FROM job_log_attempts a WHERE a.tenant_id = job_log_usage.tenant_id),
+    pruned_total = (SELECT COALESCE(sum(a.lines), 0) FROM job_log_attempts a WHERE a.tenant_id = job_log_usage.tenant_id AND a.pruned_at IS NOT NULL);
+  DROP TRIGGER job_logs_counted;
+  CREATE TRIGGER job_logs_counted AFTER INSERT ON job_logs
+  BEGIN
+    UPDATE job_log_attempts SET lines = lines + 1, bytes = bytes + NEW.bytes,
+           debug_lines = debug_lines + (NEW.level = 'debug'), info_lines = info_lines + (NEW.level = 'info'),
+           warn_lines = warn_lines + (NEW.level = 'warn'), error_lines = error_lines + (NEW.level = 'error')
+     WHERE job_id = NEW.job_id AND attempt = NEW.attempt;
+    UPDATE job_log_usage SET bytes = bytes + NEW.bytes, lines = lines + 1
+     WHERE tenant_id = (SELECT tenant_id FROM job_log_attempts WHERE job_id = NEW.job_id AND attempt = NEW.attempt);
+  END;
+  DROP TRIGGER job_log_attempts_released;
+  CREATE TRIGGER job_log_attempts_released AFTER DELETE ON job_log_attempts WHEN OLD.pruned_at IS NULL
+  BEGIN
+    UPDATE job_log_usage SET bytes = bytes - OLD.bytes, lines = lines - OLD.lines WHERE tenant_id = OLD.tenant_id;
+  END;
+  DROP TRIGGER job_log_attempts_pruned;
+  CREATE TRIGGER job_log_attempts_pruned AFTER UPDATE OF pruned_at ON job_log_attempts
+    WHEN OLD.pruned_at IS NULL AND NEW.pruned_at IS NOT NULL
+  BEGIN
+    UPDATE job_log_usage SET bytes = bytes - OLD.bytes, lines = lines - OLD.lines, pruned_total = pruned_total + OLD.lines WHERE tenant_id = OLD.tenant_id;
+  END;
+  CREATE TRIGGER job_log_attempts_dropped AFTER UPDATE OF dropped, capped ON job_log_attempts
+    WHEN NEW.dropped <> OLD.dropped OR NEW.capped <> OLD.capped
+  BEGIN
+    UPDATE job_log_usage SET dropped_total = dropped_total + (NEW.dropped - OLD.dropped),
+           capped_jobs = capped_jobs + (OLD.capped = 0 AND NEW.capped > 0
+             AND NOT EXISTS (SELECT 1 FROM job_log_attempts o WHERE o.job_id = NEW.job_id AND o.attempt <> NEW.attempt AND o.capped > 0))
+     WHERE tenant_id = NEW.tenant_id;
+  END;
+  `,
 ];
 
 const NAMES = [
@@ -508,6 +677,10 @@ const NAMES = [
   "token expiry and rotation, webhook secret rotation",
   "tenants",
   "event log",
+  "job logs",
+  "job log level counts",
+  "job log retention",
+  "per-tenant job log caps and job log metrics",
 ];
 
 /** MIGRATIONS as the runner takes them, read at call time (tests append to MIGRATIONS). */

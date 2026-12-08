@@ -8,6 +8,7 @@ import type { TenantWebhooks } from "../webhooks/dispatcher.js";
 import type { AuditActor } from "../core/types.js";
 import type { Principal, RouteScope } from "./auth.js";
 import type { CursorCodec } from "./cursor.js";
+import type { TenantRequestLimits } from "./request-limits.js";
 
 /**
  * What a request works with in its tenant (the token's). Every tenant route uses these and
@@ -20,6 +21,8 @@ export interface TenantServices {
   scheduler: Scheduler;
   webhooks: TenantWebhooks;
   cursors: CursorCodec;
+  /** The tenant's request rates in this process (job log reads and appends). */
+  limits: TenantRequestLimits;
 }
 
 export interface RequestContext {

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_CONFIG, loadConfig, redactUrl, validateConfig } from "../../src/core/config.js";
 import { Conveyor } from "../../src/core/conveyor.js";
 import { SqliteStore } from "../../src/storage/sqlite-store.js";
+import { jobLogCaps } from "../../src/core/job-logs.js";
 
 describe("loadConfig", () => {
   it("uses the defaults when nothing is set", () => {
@@ -51,6 +52,14 @@ describe("loadConfig", () => {
       httpMaxConnections: 1000,
       cursorSecret: null,
       auditRetentionMs: 90 * 24 * 60 * 60 * 1000,
+      jobLogMaxLineBytes: 8192,
+      jobLogMaxAttemptBytes: 1_048_576,
+      jobLogMaxJobBytes: 4_194_304,
+      jobLogMaxTenantBytes: 1_073_741_824,
+      jobLogRetentionMs: 0,
+      jobLogPageMaxBytes: 1_048_576,
+      jobLogReadsPerSecond: 50,
+      jobLogAppendsPerSecond: 200,
     });
   });
 
@@ -96,6 +105,14 @@ describe("loadConfig", () => {
       CONVEYOR_HTTP_MAX_CONNECTIONS: "50",
       CONVEYOR_CURSOR_SECRET: "0123456789abcdef0123456789abcdef",
       CONVEYOR_AUDIT_RETENTION_MS: "0",
+      CONVEYOR_JOB_LOG_MAX_LINE_BYTES: "1024",
+      CONVEYOR_JOB_LOG_MAX_ATTEMPT_BYTES: "65536",
+      CONVEYOR_JOB_LOG_MAX_JOB_BYTES: "131072",
+      CONVEYOR_JOB_LOG_MAX_TENANT_BYTES: "10485760",
+      CONVEYOR_JOB_LOG_RETENTION_MS: "86400000",
+      CONVEYOR_JOB_LOG_PAGE_MAX_BYTES: "65536",
+      CONVEYOR_JOB_LOG_READS_PER_SECOND: "5",
+      CONVEYOR_JOB_LOG_APPENDS_PER_SECOND: "20",
     });
     expect(config).toEqual({
       dbPath: "/data/q.db",
@@ -139,6 +156,61 @@ describe("loadConfig", () => {
       httpMaxConnections: 50,
       cursorSecret: "0123456789abcdef0123456789abcdef",
       auditRetentionMs: 0,
+      jobLogMaxLineBytes: 1024,
+      jobLogMaxAttemptBytes: 65_536,
+      jobLogMaxJobBytes: 131_072,
+      jobLogMaxTenantBytes: 10_485_760,
+      jobLogRetentionMs: 86_400_000,
+      jobLogPageMaxBytes: 65_536,
+      jobLogReadsPerSecond: 5,
+      jobLogAppendsPerSecond: 20,
+    });
+  });
+
+  it("CONVEYOR_JOB_LOG_RETENTION_MS: 0 (keep lines as long as the job) or a positive number of ms", () => {
+    expect(loadConfig({ CONVEYOR_JOB_LOG_RETENTION_MS: "0" }).jobLogRetentionMs).toBe(0);
+    expect(() => loadConfig({ CONVEYOR_JOB_LOG_RETENTION_MS: "-1" })).toThrow("CONVEYOR_JOB_LOG_RETENTION_MS must be a non-negative integer, got -1");
+    expect(() => loadConfig({ CONVEYOR_JOB_LOG_RETENTION_MS: "1d" })).toThrow("CONVEYOR_JOB_LOG_RETENTION_MS must be a non-negative integer, got 1d");
+  });
+
+  it("job log read and write bounds: a page's bytes (at least 1024) and per-tenant rates (1 to 1000000 a second); none can be turned off", () => {
+    expect(() => loadConfig({ CONVEYOR_JOB_LOG_PAGE_MAX_BYTES: "1023" })).toThrow("CONVEYOR_JOB_LOG_PAGE_MAX_BYTES must be an integer of at least 1024, got 1023");
+    expect(() => loadConfig({ CONVEYOR_JOB_LOG_PAGE_MAX_BYTES: "1MiB" })).toThrow("CONVEYOR_JOB_LOG_PAGE_MAX_BYTES must be an integer of at least 1024, got 1MiB");
+    expect(() => loadConfig({ CONVEYOR_JOB_LOG_READS_PER_SECOND: "0" })).toThrow("CONVEYOR_JOB_LOG_READS_PER_SECOND must be an integer from 1 to 1000000, got 0");
+    expect(() => loadConfig({ CONVEYOR_JOB_LOG_APPENDS_PER_SECOND: "1000001" })).toThrow("CONVEYOR_JOB_LOG_APPENDS_PER_SECOND must be an integer from 1 to 1000000, got 1000001");
+    expect(() => validateConfig({ ...DEFAULT_CONFIG, jobLogPageMaxBytes: 0 })).toThrow("jobLogPageMaxBytes must be an integer of at least 1024, got 0");
+    expect(loadConfig({ CONVEYOR_JOB_LOG_PAGE_MAX_BYTES: "1024" }).jobLogPageMaxBytes).toBe(1024);
+  });
+
+  describe("job log caps", () => {
+    it("refuses a cap outside its range, naming the variable", () => {
+      expect(() => loadConfig({ CONVEYOR_JOB_LOG_MAX_LINE_BYTES: "255" })).toThrow("CONVEYOR_JOB_LOG_MAX_LINE_BYTES must be an integer from 256 to 1048576, got 255");
+      expect(() => loadConfig({ CONVEYOR_JOB_LOG_MAX_LINE_BYTES: "1048577" })).toThrow("CONVEYOR_JOB_LOG_MAX_LINE_BYTES must be an integer from 256 to 1048576, got 1048577");
+      // None of them can be turned off: logs stay bounded.
+      for (const name of ["CONVEYOR_JOB_LOG_MAX_ATTEMPT_BYTES", "CONVEYOR_JOB_LOG_MAX_JOB_BYTES", "CONVEYOR_JOB_LOG_MAX_TENANT_BYTES"]) {
+        expect(() => loadConfig({ [name]: "0" }), name).toThrow(`${name} must be a positive integer, got 0`);
+        expect(() => loadConfig({ [name]: "1.5" }), name).toThrow(`${name} must be a positive integer, got 1.5`);
+      }
+      expect(() => validateConfig({ ...DEFAULT_CONFIG, jobLogMaxJobBytes: 1.5 })).toThrow("jobLogMaxJobBytes must be a positive integer, got 1.5");
+      // Below the line cap (at least 256) is refused by the order of the caps.
+      expect(() => loadConfig({ CONVEYOR_JOB_LOG_MAX_ATTEMPT_BYTES: "100" })).toThrow("jobLogMaxLineBytes (8192) must not be larger than jobLogMaxAttemptBytes (100)");
+    });
+
+    it("refuses a cap smaller than the one before it: line, attempt, job, tenant", () => {
+      expect(() => loadConfig({ CONVEYOR_JOB_LOG_MAX_LINE_BYTES: "4096", CONVEYOR_JOB_LOG_MAX_ATTEMPT_BYTES: "4095" })).toThrow(
+        "jobLogMaxLineBytes (4096) must not be larger than jobLogMaxAttemptBytes (4095)",
+      );
+      expect(() => loadConfig({ CONVEYOR_JOB_LOG_MAX_ATTEMPT_BYTES: "8388608" })).toThrow("jobLogMaxAttemptBytes (8388608) must not be larger than jobLogMaxJobBytes (4194304)");
+      expect(() => loadConfig({ CONVEYOR_JOB_LOG_MAX_JOB_BYTES: "2147483648" })).toThrow("jobLogMaxJobBytes (2147483648) must not be larger than jobLogMaxTenantBytes (1073741824)");
+      // Equal is fine.
+      expect(loadConfig({ CONVEYOR_JOB_LOG_MAX_LINE_BYTES: "4096", CONVEYOR_JOB_LOG_MAX_ATTEMPT_BYTES: "4096", CONVEYOR_JOB_LOG_MAX_JOB_BYTES: "4096", CONVEYOR_JOB_LOG_MAX_TENANT_BYTES: "4096" })).toMatchObject({
+        jobLogMaxLineBytes: 4096,
+        jobLogMaxTenantBytes: 4096,
+      });
+    });
+
+    it("gives the caps as the stores take them", () => {
+      expect(jobLogCaps(DEFAULT_CONFIG)).toEqual({ maxLineBytes: 8192, maxAttemptBytes: 1_048_576, maxJobBytes: 4_194_304, maxTenantBytes: 1_073_741_824 });
     });
   });
 

@@ -13,7 +13,7 @@ import { Broker } from "../../src/broker/broker.js";
 import { main } from "../../src/cli/index.js";
 import { Conveyor } from "../../src/core/conveyor.js";
 import { ForbiddenError } from "../../src/core/errors.js";
-import { DEFAULT_TENANT, NO_QUOTAS } from "../../src/core/tenant.js";
+import { DEFAULT_TENANT, NO_JOB_LOG_CAPS, NO_QUOTAS } from "../../src/core/tenant.js";
 import { Scheduler } from "../../src/scheduler/scheduler.js";
 import { MIGRATIONS } from "../../src/storage/migrations.js";
 import { PG_MIGRATIONS } from "../../src/storage/postgres/migrations.js";
@@ -205,7 +205,7 @@ describe.each(backends)("upgrading from schema version 9 (the last release) on $
       expect((await cli(["migrate", ...b.cli.args], b.cli.env)).code).toBe(0);
     } else {
       const status = await old.migrationStatus();
-      expect({ version: status.version, pending: status.pending.map((m) => m.version) }).toEqual({ version: 9, pending: [10, 11, 12] });
+      expect({ version: status.version, pending: status.pending.map((m) => m.version) }).toEqual({ version: 9, pending: [10, 11, 12, 13, 14, 15, 16] });
       expect(await old.migrate()).toBe(SCHEMA_VERSION);
     }
     if (b.name !== "PGlite") await old.close();
@@ -220,13 +220,17 @@ describe.each(backends)("upgrading from schema version 9 (the last release) on $
     vi.unstubAllEnvs();
   });
 
-  it("migrate --status and --dry-run show the three new steps before anything is changed", () => {
+  it("migrate --status and --dry-run show the seven new steps before anything is changed", () => {
     if (!b.cli) return; // PGlite has no CLI; its pending steps are checked in beforeAll
-    expect(statusOut).toContain("schema version 9, this release: 12");
-    expect(statusOut).toMatch(/pending:\n\s+10 {2}token expiry and rotation, webhook secret rotation\s+[0-9a-f]{64}\n\s+11 {2}tenants\s+[0-9a-f]{64}\n\s+12 {2}event log\s+[0-9a-f]{64}/);
+    expect(statusOut).toContain("schema version 9, this release: 16");
+    expect(statusOut).toMatch(/pending:\n\s+10 {2}token expiry and rotation, webhook secret rotation\s+[0-9a-f]{64}\n\s+11 {2}tenants\s+[0-9a-f]{64}\n\s+12 {2}event log\s+[0-9a-f]{64}\n\s+13 {2}job logs\s+[0-9a-f]{64}\n\s+14 {2}job log level counts\s+[0-9a-f]{64}\n\s+15 {2}job log retention\s+[0-9a-f]{64}\n\s+16 {2}per-tenant job log caps and job log metrics\s+[0-9a-f]{64}/);
     expect(dryRunOut).toMatch(/-- migration 10 \(token expiry and rotation, webhook secret rotation\), sha256 [0-9a-f]{64}/);
     expect(dryRunOut).toMatch(/-- migration 11 \(tenants\), sha256 [0-9a-f]{64}/);
     expect(dryRunOut).toMatch(/-- migration 12 \(event log\), sha256 [0-9a-f]{64}/);
+    expect(dryRunOut).toMatch(/-- migration 13 \(job logs\), sha256 [0-9a-f]{64}/);
+    expect(dryRunOut).toMatch(/-- migration 14 \(job log level counts\), sha256 [0-9a-f]{64}/);
+    expect(dryRunOut).toMatch(/-- migration 15 \(job log retention\), sha256 [0-9a-f]{64}/);
+    expect(dryRunOut).toMatch(/-- migration 16 \(per-tenant job log caps and job log metrics\), sha256 [0-9a-f]{64}/);
     for (const step of ["CREATE TABLE", "tenants", "system_tokens", "audit_log", "tenant_id", "max_unfinished_jobs"]) expect(dryRunOut).toContain(step);
   });
 
@@ -237,7 +241,7 @@ describe.each(backends)("upgrading from schema version 9 (the last release) on $
       const rows = await raw(upgraded, `SELECT tenant_id, count(*) AS n FROM {${table}} GROUP BY tenant_id`);
       expect(rows.map((r) => [r.tenant_id, Number(r.n)]), table).toEqual([["default", before[table]!.length]]);
     }
-    expect(await upgraded.listTenants()).toEqual([{ id: "default", name: "Default", status: "active", createdAt: expect.any(Number), updatedAt: expect.any(Number), quotas: NO_QUOTAS }]);
+    expect(await upgraded.listTenants()).toEqual([{ id: "default", name: "Default", status: "active", createdAt: expect.any(Number), updatedAt: expect.any(Number), quotas: NO_QUOTAS, jobLogCaps: NO_JOB_LOG_CAPS }]);
     expect(await upgraded.listSystemTokens()).toEqual([]);
     expect((await upgraded.listAudit({})).items).toEqual([]);
   });

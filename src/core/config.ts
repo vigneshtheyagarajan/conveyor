@@ -110,6 +110,32 @@ export interface ConveyorConfig {
   cursorSecret: string | null;
   /** How long audit log entries are kept (ms); 0 keeps them forever. Default 90 days. */
   auditRetentionMs: number;
+  // Job logs (docs/job-logs.md): the size caps, in bytes as a line is counted (its message and
+  // fields plus a fixed per-line overhead). A line that would pass any of them is dropped and
+  // counted on its attempt. Each cap must be at least the one before it.
+  /** Job logs: the largest line. */
+  jobLogMaxLineBytes: number;
+  /** Job logs: all the lines of one attempt of a job. */
+  jobLogMaxAttemptBytes: number;
+  /** Job logs: all the lines of one job, every attempt included. */
+  jobLogMaxJobBytes: number;
+  /** Job logs: all the lines of one tenant's jobs. */
+  jobLogMaxTenantBytes: number;
+  /**
+   * Job logs: how long the lines of a finished job (completed, dead or cancelled) are kept after it
+   * finished; older ones are pruned, the job and its log's counters stay (docs/job-logs.md). 0
+   * (the default): as long as the job.
+   */
+  jobLogRetentionMs: number;
+  /**
+   * Job logs: the most bytes (as lines are counted) one page of a job's log may hold, besides its
+   * line limit; a page always has at least one line, whatever its size. Default 1 MiB.
+   */
+  jobLogPageMaxBytes: number;
+  /** Job logs: reads (GET .../logs and .../logs/summary) a tenant may make of one API process, per second. */
+  jobLogReadsPerSecond: number;
+  /** Job logs: appends (POST .../logs, HTTP workers) a tenant may make to one API process, per second. */
+  jobLogAppendsPerSecond: number;
 }
 
 export const DEFAULT_CONFIG: ConveyorConfig = {
@@ -154,6 +180,14 @@ export const DEFAULT_CONFIG: ConveyorConfig = {
   httpMaxConnections: 1000,
   cursorSecret: null,
   auditRetentionMs: 90 * 24 * 60 * 60 * 1000,
+  jobLogMaxLineBytes: 8 * 1024,
+  jobLogMaxAttemptBytes: 1024 * 1024,
+  jobLogMaxJobBytes: 4 * 1024 * 1024,
+  jobLogMaxTenantBytes: 1024 * 1024 * 1024,
+  jobLogRetentionMs: 0,
+  jobLogPageMaxBytes: 1024 * 1024,
+  jobLogReadsPerSecond: 50,
+  jobLogAppendsPerSecond: 200,
 };
 
 const LEVELS: LogLevel[] = ["debug", "info", "warn", "error", "silent"];
@@ -194,6 +228,19 @@ const NUMBER_SETTINGS: { key: NumericKey; env: string; min: number; max: number 
   { key: "httpRequestTimeoutMs", env: "CONVEYOR_HTTP_REQUEST_TIMEOUT_MS", min: 1, max: MAX_TIMER_MS },
   { key: "httpKeepAliveTimeoutMs", env: "CONVEYOR_HTTP_KEEP_ALIVE_TIMEOUT_MS", min: 1, max: MAX_TIMER_MS },
   { key: "httpMaxConnections", env: "CONVEYOR_HTTP_MAX_CONNECTIONS", min: 1, max: 1_000_000 },
+  // Job logs. A line must have room for its overhead (JOB_LOG_LINE_OVERHEAD_BYTES) and some text,
+  // and a log line is not a place for megabytes. None can be turned off: logs stay bounded. The
+  // others are at least the line cap (validateConfig checks the order), so at least 256 too.
+  { key: "jobLogMaxLineBytes", env: "CONVEYOR_JOB_LOG_MAX_LINE_BYTES", min: 256, max: 1024 * 1024 },
+  { key: "jobLogMaxAttemptBytes", env: "CONVEYOR_JOB_LOG_MAX_ATTEMPT_BYTES", min: 1, max: Number.MAX_SAFE_INTEGER },
+  { key: "jobLogMaxJobBytes", env: "CONVEYOR_JOB_LOG_MAX_JOB_BYTES", min: 1, max: Number.MAX_SAFE_INTEGER },
+  { key: "jobLogMaxTenantBytes", env: "CONVEYOR_JOB_LOG_MAX_TENANT_BYTES", min: 1, max: Number.MAX_SAFE_INTEGER },
+  // 0: lines are kept as long as their job.
+  { key: "jobLogRetentionMs", env: "CONVEYOR_JOB_LOG_RETENTION_MS", min: 0, max: Number.MAX_SAFE_INTEGER },
+  // Bounds on reading and (over HTTP) writing logs; none can be turned off either.
+  { key: "jobLogPageMaxBytes", env: "CONVEYOR_JOB_LOG_PAGE_MAX_BYTES", min: 1024, max: Number.MAX_SAFE_INTEGER },
+  { key: "jobLogReadsPerSecond", env: "CONVEYOR_JOB_LOG_READS_PER_SECOND", min: 1, max: 1_000_000 },
+  { key: "jobLogAppendsPerSecond", env: "CONVEYOR_JOB_LOG_APPENDS_PER_SECOND", min: 1, max: 1_000_000 },
 ];
 
 /** The boolean settings and their environment variables. */
@@ -223,6 +270,7 @@ type NumericKey = { [K in keyof ConveyorConfig]: ConveyorConfig[K] extends numbe
 /** What a setting accepts, for error messages. */
 function accepted(min: number, max: number): string {
   if (max !== Number.MAX_SAFE_INTEGER) return `an integer from ${min} to ${max}`;
+  if (min > 1) return `an integer of at least ${min}`;
   return min === 0 ? "a non-negative integer" : "a positive integer";
 }
 
@@ -262,6 +310,13 @@ export function validateConfig(config: ConveyorConfig): void {
   }
   if (config.httpHeadersTimeoutMs > config.httpRequestTimeoutMs) {
     throw new Error(`httpHeadersTimeoutMs (${config.httpHeadersTimeoutMs}) must not be longer than httpRequestTimeoutMs (${config.httpRequestTimeoutMs})`);
+  }
+  // Each job log cap holds the one before it: a line that fits its own cap can fit an empty
+  // attempt, an attempt an empty job, a job an empty tenant.
+  const logCaps = ["jobLogMaxLineBytes", "jobLogMaxAttemptBytes", "jobLogMaxJobBytes", "jobLogMaxTenantBytes"] as const;
+  for (let i = 1; i < logCaps.length; i++) {
+    const [smaller, larger] = [logCaps[i - 1]!, logCaps[i]!];
+    if (config[smaller] > config[larger]) throw new Error(`${smaller} (${config[smaller]}) must not be larger than ${larger} (${config[larger]})`);
   }
   if (!Array.isArray(config.allowedHosts) || config.allowedHosts.some((h) => typeof h !== "string" || h.trim() === "")) {
     throw new Error("allowedHosts must be a list of host names");

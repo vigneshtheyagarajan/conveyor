@@ -405,6 +405,222 @@ UPDATE {{schema}}.flow_events SET dispatched_at = at WHERE dispatched_at IS NULL
 DROP INDEX {{schema}}.idx_flow_events_pending;
 `,
   },
+  {
+    // Job logs (SQLite migration 13, docs/job-logs.md): the same tables, keys and triggers. The
+    // counters are kept by a statement-level trigger here, which adds a whole multi-row INSERT's
+    // lines to their attempts and tenants in one UPDATE each (a row-level one would update the
+    // same counter rows once per line). Giving an attempt's bytes back when it is deleted is per
+    // row: its job's ON DELETE CASCADE deletes it one parent row at a time anyway.
+    version: 13,
+    name: "job logs",
+    sql: `
+CREATE TABLE {{schema}}.job_logs (
+  job_id text COLLATE "C" NOT NULL REFERENCES {{schema}}.jobs(id) ON DELETE CASCADE,
+  seq bigint NOT NULL CHECK (seq > 0),
+  attempt bigint NOT NULL CHECK (attempt > 0),
+  at bigint NOT NULL,
+  level text COLLATE "C" NOT NULL CHECK (level IN ('debug', 'info', 'warn', 'error')),
+  message text NOT NULL,
+  fields text,
+  bytes bigint NOT NULL CHECK (bytes > 0),
+  PRIMARY KEY (job_id, seq)
+);
+CREATE INDEX idx_job_logs_attempt ON {{schema}}.job_logs (job_id, attempt, seq);
+CREATE TABLE {{schema}}.job_log_attempts (
+  job_id text COLLATE "C" NOT NULL REFERENCES {{schema}}.jobs(id) ON DELETE CASCADE,
+  attempt bigint NOT NULL CHECK (attempt > 0),
+  job_attempt bigint NOT NULL,
+  started_at bigint,
+  lease_key text COLLATE "C" NOT NULL,
+  lines bigint NOT NULL DEFAULT 0,
+  bytes bigint NOT NULL DEFAULT 0,
+  dropped bigint NOT NULL DEFAULT 0,
+  tenant_id text COLLATE "C" NOT NULL CONSTRAINT job_log_attempts_tenant_id_not_empty CHECK (tenant_id <> ''),
+  PRIMARY KEY (job_id, attempt)
+);
+CREATE TABLE {{schema}}.job_log_usage (
+  tenant_id text COLLATE "C" NOT NULL PRIMARY KEY CONSTRAINT job_log_usage_tenant_id_not_empty CHECK (tenant_id <> ''),
+  bytes bigint NOT NULL DEFAULT 0
+);
+CREATE FUNCTION {{schema}}.job_logs_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'job_logs is append-only' USING ERRCODE = 'check_violation';
+END
+$$;
+CREATE TRIGGER job_logs_append_only BEFORE UPDATE ON {{schema}}.job_logs
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.job_logs_append_only();
+CREATE FUNCTION {{schema}}.job_logs_counted() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  WITH added AS (
+    SELECT job_id, attempt, count(*) AS lines, sum(bytes) AS bytes FROM new_lines GROUP BY job_id, attempt
+  ), counted AS (
+    UPDATE {{schema}}.job_log_attempts a SET lines = a.lines + added.lines, bytes = a.bytes + added.bytes
+      FROM added WHERE a.job_id = added.job_id AND a.attempt = added.attempt
+    RETURNING a.tenant_id, added.bytes
+  )
+  UPDATE {{schema}}.job_log_usage u SET bytes = u.bytes + t.bytes
+    FROM (SELECT tenant_id, sum(bytes) AS bytes FROM counted GROUP BY tenant_id) t
+   WHERE u.tenant_id = t.tenant_id;
+  RETURN NULL;
+END
+$$;
+CREATE TRIGGER job_logs_counted AFTER INSERT ON {{schema}}.job_logs
+  REFERENCING NEW TABLE AS new_lines FOR EACH STATEMENT EXECUTE FUNCTION {{schema}}.job_logs_counted();
+CREATE FUNCTION {{schema}}.job_log_attempts_released() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE {{schema}}.job_log_usage SET bytes = bytes - OLD.bytes WHERE tenant_id = OLD.tenant_id;
+  RETURN OLD;
+END
+$$;
+CREATE TRIGGER job_log_attempts_released AFTER DELETE ON {{schema}}.job_log_attempts
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.job_log_attempts_released();
+CREATE TRIGGER job_log_attempts_tenant_immutable BEFORE UPDATE OF tenant_id ON {{schema}}.job_log_attempts
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.tenant_id_immutable();
+`,
+  },
+  {
+    // Job log level counts (SQLite migration 14): the counting trigger's function counts each
+    // level too (the trigger itself stays).
+    version: 14,
+    name: "job log level counts",
+    sql: `
+ALTER TABLE {{schema}}.job_log_attempts
+  ADD COLUMN debug_lines bigint NOT NULL DEFAULT 0,
+  ADD COLUMN info_lines bigint NOT NULL DEFAULT 0,
+  ADD COLUMN warn_lines bigint NOT NULL DEFAULT 0,
+  ADD COLUMN error_lines bigint NOT NULL DEFAULT 0;
+UPDATE {{schema}}.job_log_attempts a SET debug_lines = c.debug, info_lines = c.info, warn_lines = c.warn, error_lines = c.error
+  FROM (SELECT job_id, attempt,
+               count(*) FILTER (WHERE level = 'debug') AS debug, count(*) FILTER (WHERE level = 'info') AS info,
+               count(*) FILTER (WHERE level = 'warn') AS warn, count(*) FILTER (WHERE level = 'error') AS error
+          FROM {{schema}}.job_logs GROUP BY job_id, attempt) c
+ WHERE a.job_id = c.job_id AND a.attempt = c.attempt;
+CREATE OR REPLACE FUNCTION {{schema}}.job_logs_counted() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  WITH added AS (
+    SELECT job_id, attempt, count(*) AS lines, sum(bytes) AS bytes,
+           count(*) FILTER (WHERE level = 'debug') AS debug, count(*) FILTER (WHERE level = 'info') AS info,
+           count(*) FILTER (WHERE level = 'warn') AS warn, count(*) FILTER (WHERE level = 'error') AS error
+      FROM new_lines GROUP BY job_id, attempt
+  ), counted AS (
+    UPDATE {{schema}}.job_log_attempts a SET lines = a.lines + added.lines, bytes = a.bytes + added.bytes,
+           debug_lines = a.debug_lines + added.debug, info_lines = a.info_lines + added.info,
+           warn_lines = a.warn_lines + added.warn, error_lines = a.error_lines + added.error
+      FROM added WHERE a.job_id = added.job_id AND a.attempt = added.attempt
+    RETURNING a.tenant_id, added.bytes
+  )
+  UPDATE {{schema}}.job_log_usage u SET bytes = u.bytes + t.bytes
+    FROM (SELECT tenant_id, sum(bytes) AS bytes FROM counted GROUP BY tenant_id) t
+   WHERE u.tenant_id = t.tenant_id;
+  RETURN NULL;
+END
+$$;
+`,
+  },
+  {
+    // Job log retention (SQLite migration 15). Building idx_jobs_ended holds a lock that blocks
+    // writes to jobs while it runs.
+    version: 15,
+    name: "job log retention",
+    sql: `
+ALTER TABLE {{schema}}.job_log_attempts ADD COLUMN pruned_at bigint;
+ALTER TABLE {{schema}}.job_log_usage
+  ADD COLUMN pruned_through_at bigint,
+  ADD COLUMN pruned_through_id text COLLATE "C";
+CREATE INDEX idx_jobs_ended ON {{schema}}.jobs (tenant_id, finished_at, id) WHERE state IN ('completed', 'dead', 'cancelled');
+CREATE OR REPLACE FUNCTION {{schema}}.job_log_attempts_released() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.pruned_at IS NULL THEN
+    UPDATE {{schema}}.job_log_usage SET bytes = bytes - OLD.bytes WHERE tenant_id = OLD.tenant_id;
+  END IF;
+  RETURN OLD;
+END
+$$;
+CREATE FUNCTION {{schema}}.job_log_attempts_pruned() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.pruned_at IS NULL AND NEW.pruned_at IS NOT NULL THEN
+    UPDATE {{schema}}.job_log_usage SET bytes = bytes - OLD.bytes WHERE tenant_id = OLD.tenant_id;
+  END IF;
+  RETURN NULL;
+END
+$$;
+CREATE TRIGGER job_log_attempts_pruned AFTER UPDATE OF pruned_at ON {{schema}}.job_log_attempts
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.job_log_attempts_pruned();
+`,
+  },
+  {
+    // Per-tenant job log caps, and job log metrics (SQLite migration 16).
+    version: 16,
+    name: "per-tenant job log caps and job log metrics",
+    sql: `
+ALTER TABLE {{schema}}.tenants
+  ADD COLUMN job_log_max_line_bytes bigint CHECK (job_log_max_line_bytes > 0),
+  ADD COLUMN job_log_max_attempt_bytes bigint CHECK (job_log_max_attempt_bytes > 0),
+  ADD COLUMN job_log_max_job_bytes bigint CHECK (job_log_max_job_bytes > 0),
+  ADD COLUMN job_log_max_tenant_bytes bigint CHECK (job_log_max_tenant_bytes > 0);
+ALTER TABLE {{schema}}.job_log_attempts ADD COLUMN capped bigint NOT NULL DEFAULT 0;
+ALTER TABLE {{schema}}.job_log_usage
+  ADD COLUMN lines bigint NOT NULL DEFAULT 0,
+  ADD COLUMN dropped_total bigint NOT NULL DEFAULT 0,
+  ADD COLUMN pruned_total bigint NOT NULL DEFAULT 0,
+  ADD COLUMN capped_jobs bigint NOT NULL DEFAULT 0;
+UPDATE {{schema}}.job_log_usage u SET
+  lines = (SELECT COALESCE(sum(a.lines), 0) FROM {{schema}}.job_log_attempts a WHERE a.tenant_id = u.tenant_id AND a.pruned_at IS NULL),
+  dropped_total = (SELECT COALESCE(sum(a.dropped), 0) FROM {{schema}}.job_log_attempts a WHERE a.tenant_id = u.tenant_id),
+  pruned_total = (SELECT COALESCE(sum(a.lines), 0) FROM {{schema}}.job_log_attempts a WHERE a.tenant_id = u.tenant_id AND a.pruned_at IS NOT NULL);
+CREATE OR REPLACE FUNCTION {{schema}}.job_logs_counted() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  WITH added AS (
+    SELECT job_id, attempt, count(*) AS lines, sum(bytes) AS bytes,
+           count(*) FILTER (WHERE level = 'debug') AS debug, count(*) FILTER (WHERE level = 'info') AS info,
+           count(*) FILTER (WHERE level = 'warn') AS warn, count(*) FILTER (WHERE level = 'error') AS error
+      FROM new_lines GROUP BY job_id, attempt
+  ), counted AS (
+    UPDATE {{schema}}.job_log_attempts a SET lines = a.lines + added.lines, bytes = a.bytes + added.bytes,
+           debug_lines = a.debug_lines + added.debug, info_lines = a.info_lines + added.info,
+           warn_lines = a.warn_lines + added.warn, error_lines = a.error_lines + added.error
+      FROM added WHERE a.job_id = added.job_id AND a.attempt = added.attempt
+    RETURNING a.tenant_id, added.lines, added.bytes
+  )
+  UPDATE {{schema}}.job_log_usage u SET bytes = u.bytes + t.bytes, lines = u.lines + t.lines
+    FROM (SELECT tenant_id, sum(lines) AS lines, sum(bytes) AS bytes FROM counted GROUP BY tenant_id) t
+   WHERE u.tenant_id = t.tenant_id;
+  RETURN NULL;
+END
+$$;
+CREATE OR REPLACE FUNCTION {{schema}}.job_log_attempts_released() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.pruned_at IS NULL THEN
+    UPDATE {{schema}}.job_log_usage SET bytes = bytes - OLD.bytes, lines = lines - OLD.lines WHERE tenant_id = OLD.tenant_id;
+  END IF;
+  RETURN OLD;
+END
+$$;
+CREATE OR REPLACE FUNCTION {{schema}}.job_log_attempts_pruned() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.pruned_at IS NULL AND NEW.pruned_at IS NOT NULL THEN
+    UPDATE {{schema}}.job_log_usage SET bytes = bytes - OLD.bytes, lines = lines - OLD.lines, pruned_total = pruned_total + OLD.lines
+     WHERE tenant_id = OLD.tenant_id;
+  END IF;
+  RETURN NULL;
+END
+$$;
+CREATE FUNCTION {{schema}}.job_log_attempts_dropped() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.dropped <> OLD.dropped OR NEW.capped <> OLD.capped THEN
+    UPDATE {{schema}}.job_log_usage SET dropped_total = dropped_total + (NEW.dropped - OLD.dropped),
+           capped_jobs = capped_jobs + CASE WHEN OLD.capped = 0 AND NEW.capped > 0
+             AND NOT EXISTS (SELECT 1 FROM {{schema}}.job_log_attempts o WHERE o.job_id = NEW.job_id AND o.attempt <> NEW.attempt AND o.capped > 0)
+             THEN 1 ELSE 0 END
+     WHERE tenant_id = NEW.tenant_id;
+  END IF;
+  RETURN NULL;
+END
+$$;
+CREATE TRIGGER job_log_attempts_dropped AFTER UPDATE OF dropped, capped ON {{schema}}.job_log_attempts
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.job_log_attempts_dropped();
+`,
+  },
 ]);
 
 /** Where the runner records applied migrations (the same columns as SQLite's). */

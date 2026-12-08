@@ -61,6 +61,25 @@ export class UnavailableError extends ConveyorError {
   }
 }
 
+/**
+ * Too many requests of one kind from one tenant to this process (the job log read and append
+ * limits): nothing was done. The API answers 429 with `Retry-After` (whole seconds) and
+ * `retryAfterMs` in the body.
+ */
+export class RateLimitedError extends ConveyorError {
+  constructor(
+    readonly limit: string,
+    readonly perSecond: number,
+    readonly retryAfterMs: number,
+  ) {
+    super("rate_limited", `too many requests: ${limit} is ${perSecond} a second per tenant; try again in ${retryAfterMs} ms`);
+  }
+
+  override details(): Record<string, unknown> {
+    return { limit: this.limit, perSecond: this.perSecond, retryAfterMs: this.retryAfterMs };
+  }
+}
+
 /** Thrown by job handlers to fail a job without retrying it. */
 export class UnrecoverableError extends Error {
   constructor(message: string) {

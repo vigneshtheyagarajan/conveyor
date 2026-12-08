@@ -30,6 +30,8 @@ import { jobId } from "../util/ids.js";
 import { DEFAULT_BACKOFF } from "../util/backoff.js";
 import { checkJsonSize, NAME_PATTERN } from "../util/validate.js";
 import { normalizeTraceparent } from "../util/traceparent.js";
+import { effectiveJobLogCaps, jobLogCaps, prunedOf, type JobLogAttempt, type JobLogCaps, type JobLogPage, type JobLogPruned, type JobLogQuery, type JobLogSummary } from "./job-logs.js";
+import { TERMINAL_STATES } from "./types.js";
 
 export interface ConveyorOptions {
   /** The store (its SystemStore); this Conveyor works in `tenant`'s view of it. */
@@ -445,6 +447,52 @@ export class Conveyor {
     return { retried, skipped };
   }
 
+  /**
+   * A page of a job's log (see TenantStore.listJobLogs), and whether it is `complete`: this page is
+   * the last, and no line can be added to what it covers (the whole log, or one attempt's). The
+   * job is finished (completed, dead or cancelled), or the attempt asked for is over: a later one
+   * has started, or the job isn't running. A manual retry of a dead or cancelled job starts a new
+   * attempt, whose lines come after (docs/job-logs.md, "Following a log").
+   *
+   * The order of the reads is what makes `complete` true: lines are written only while the job
+   * is active and holds the lease, and every line of a run commits before the run's end does.
+   * So a job read as finished has all its lines committed, and the lines are read after it. With
+   * an attempt, the attempts are read first: an attempt seen then, of a job not running when read
+   * after, is over.
+   *
+   * `pruned`: what retention removed of the lines asked for (the job's, or the attempt's), or
+   * null. A pruned log reads as pruned: an empty page with `pruned` set, not an empty log.
+   */
+  async jobLogs(id: string, query: JobLogQuery = {}): Promise<{ job: Job; page: JobLogPage; complete: boolean; pruned: JobLogPruned | null }> {
+    const attempts = await this.store.listJobLogAttempts(id);
+    const job = await this.getJob(id);
+    // The page's byte budget is the server's setting unless the caller gave a smaller one.
+    const maxBytes = Math.min(query.maxBytes ?? this.config.jobLogPageMaxBytes, this.config.jobLogPageMaxBytes);
+    const page = await this.store.listJobLogs(id, { ...query, maxBytes });
+    // Deleted in between: as missing as it is now.
+    if (!page || !attempts) throw new NotFoundError(`job ${id} not found`);
+    const scope = query.attempt === undefined ? attempts : attempts.filter((a) => a.attempt === query.attempt);
+    return { job, page, complete: page.nextCursor === null && logOver(job, query.attempt, attempts), pruned: prunedOf(scope) };
+  }
+
+  /**
+   * The caps this tenant's log lines are held to: its own where it set them, the server's
+   * settings otherwise (what the store's append decides with). One read of the tenant's row.
+   */
+  async jobLogCaps(): Promise<JobLogCaps> {
+    const server = jobLogCaps(this.config);
+    const tenant = await this.system.getTenant(this.tenant);
+    return tenant ? effectiveJobLogCaps(server, tenant.jobLogCaps) : server;
+  }
+
+  /** A job's log at a glance (TenantStore.jobLogSummary), with the job. */
+  async jobLogSummary(id: string): Promise<{ job: Job; summary: JobLogSummary }> {
+    const job = await this.getJob(id);
+    const summary = await this.store.jobLogSummary(id);
+    if (!summary) throw new NotFoundError(`job ${id} not found`);
+    return { job, summary };
+  }
+
   async jobEvents(id: string) {
     await this.getJob(id);
     return this.store.listJobEvents(id);
@@ -576,4 +624,16 @@ function parseDependencies(raw: DependencyInput[] | undefined): { jobId: string;
     seen.add(dep.jobId);
     return { jobId: dep.jobId, onFailure };
   });
+}
+
+/**
+ * Whether no line can be added to a job's log (attempt undefined) or to one attempt's: the job is
+ * finished, or the attempt is over (a later one exists, or it is the latest and the job isn't
+ * running). `attempts` were read before `job` (see Conveyor.jobLogs).
+ */
+function logOver(job: Job, attempt: number | undefined, attempts: JobLogAttempt[]): boolean {
+  if (TERMINAL_STATES.includes(job.state)) return true;
+  if (attempt === undefined) return false;
+  const latest = attempts.reduce((n, a) => Math.max(n, a.attempt), 0);
+  return attempt < latest || (attempt === latest && job.state !== "active");
 }

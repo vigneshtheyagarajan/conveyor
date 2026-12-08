@@ -72,6 +72,8 @@ describe("events", () => {
     await b.cancelFlow(doomed.id); // flow.failed
     const schedule = await new Scheduler(b).create({ name: "s", queue: "q", jobName: "x", cron: "* * * * *" });
     await new Scheduler(b).trigger(schedule.id); // schedule.fired
+    const caps = await store.setTenantJobLogCaps(B, { lineBytes: 512 }, clock.now());
+    base.publish(caps!.events); // tenant.log_caps
 
     expect([...seen.keys()].sort()).toEqual([...ALL_EVENTS].sort());
     for (const [event, calls] of seen) for (const args of calls) expect(eventTenant(event, args as never), event).toBe(B);

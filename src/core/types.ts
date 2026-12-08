@@ -346,6 +346,7 @@ export const AUDIT_ACTIONS = [
   "tenant.suspend",
   "tenant.resume",
   "tenant.quota",
+  "tenant.log_caps",
   "webhook.create",
   "webhook.rotate_secret",
   "webhook.delete",

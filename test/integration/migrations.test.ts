@@ -316,7 +316,7 @@ describe("migrations", () => {
   });
 
   it("has one entry per schema version, ending at the version every backend shares", () => {
-    expect(LATEST).toBe(12);
+    expect(LATEST).toBe(16);
     expect(LATEST).toBe(SCHEMA_VERSION);
     for (const m of MIGRATIONS) expect(m.trim().length).toBeGreaterThan(0);
   });
@@ -590,8 +590,8 @@ describe("migrations", () => {
 
     // A database an older release left at version 9 (the last release without schema_migrations;
     // MIGRATIONS 1-9 are byte-identical to that release's) gets schema_migrations, tenants, the
-    // audit log (migrations 10, 11) and the event log (12): its jobs keep every value they had
-    // (gaining an empty traceparent), and the events log starts empty.
+    // audit log (migrations 10, 11), the event log (12) and job logs (13): its jobs keep every value
+    // they had (gaining an empty traceparent), and the events log starts empty.
     it("upgrades a version-9 database: the event log and metric samples are added, the pending-verdicts index goes, the jobs keep their values", async () => {
       const file = tmp.file();
       const old = createAtVersion(file, 9);
@@ -612,6 +612,20 @@ describe("migrations", () => {
         "table schema_migrations",
         "trigger events_high_water",
         "trigger events_tenant_immutable",
+        // Migration 13: job logs.
+        "index idx_job_logs_attempt",
+        "table job_log_attempts",
+        "table job_log_usage",
+        "table job_logs",
+        "trigger job_log_attempts_released",
+        "trigger job_log_attempts_tenant_immutable",
+        "trigger job_logs_append_only",
+        "trigger job_logs_counted",
+        // Migration 15: job log retention.
+        "index idx_jobs_ended",
+        "trigger job_log_attempts_pruned",
+        // Migration 16: per-tenant caps and metrics.
+        "trigger job_log_attempts_dropped",
       ]) {
         expect(added).toContain(name);
       }
@@ -626,6 +640,29 @@ describe("migrations", () => {
         expect(rowsAfter[i]).toMatchObject({ ...r, traceparent: null });
       }
       expect(store.db.prepare("SELECT COUNT(*) AS n FROM events").get()).toEqual({ n: 0 });
+    });
+
+    // Migration 14 counts the lines each attempt already has, per level, once; from then on the
+    // trigger counts them as they are stored.
+    it("upgrades a version-13 database with job logs: each attempt's lines are counted per level", async () => {
+      const file = tmp.file();
+      const old = createAtVersion(file, 13);
+      old.exec(`INSERT INTO jobs (id, queue, name, state, run_at, created_at, updated_at, tenant_id) VALUES ('j1', 'q', 'x', 'active', 0, 0, 0, 'default');
+        INSERT INTO job_log_usage (tenant_id, bytes) VALUES ('default', 0);
+        INSERT INTO job_log_attempts (job_id, attempt, job_attempt, lease_key, tenant_id) VALUES ('j1', 1, 1, 'k1', 'default'), ('j1', 2, 2, 'k2', 'default');
+        INSERT INTO job_logs (job_id, seq, attempt, at, level, message, bytes) VALUES
+          ('j1', 1, 1, 0, 'info', 'a', 65), ('j1', 2, 1, 0, 'error', 'b', 65), ('j1', 3, 1, 0, 'info', 'c', 65), ('j1', 4, 2, 0, 'debug', 'd', 65);`);
+      old.close();
+      store = new SqliteStore(file);
+      expect(await store.migrate()).toBe(LATEST);
+      const view = store.forTenant(DEFAULT_TENANT);
+      expect((await view.listJobLogAttempts("j1"))!.map((a) => [a.attempt, a.lines, a.levels])).toEqual([
+        [1, 3, { debug: 0, info: 2, warn: 0, error: 1 }],
+        [2, 1, { debug: 1, info: 0, warn: 0, error: 0 }],
+      ]);
+      // The new trigger counts levels from here on.
+      store.db.exec("INSERT INTO job_logs (job_id, seq, attempt, at, level, message, bytes) VALUES ('j1', 5, 2, 0, 'warn', 'e', 65)");
+      expect((await view.listJobLogAttempts("j1"))![1]).toMatchObject({ lines: 2, bytes: 130, levels: { debug: 1, info: 0, warn: 1, error: 0 } });
     });
 
     it("refuses a database whose applied migration was edited since, changing nothing", async () => {

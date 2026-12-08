@@ -79,9 +79,9 @@ Secrets start with `cvy_`. Scopes:
 
 | Scope | Allows |
 | --- | --- |
-| `jobs:read` | reading jobs, flows, queues, schedules, usage |
+| `jobs:read` | reading jobs (and their logs), flows, queues, schedules, usage |
 | `jobs:write` | enqueueing, cancelling and retrying jobs and flows, triggering schedules |
-| `workers` | the lease protocol (`/v1/leases`, heartbeat, progress, complete, fail, release) |
+| `workers` | the lease protocol (`/v1/leases`, heartbeat, progress, complete, fail, release, and a job's log lines: `POST /v1/jobs/:id/logs`) |
 | `metrics` | `GET /metrics` |
 | `admin` | all of the above, plus queue settings, schedules, webhooks, tokens and the tenant's audit log |
 
@@ -162,7 +162,7 @@ log; any other value is replaced by a generated id.
 
 ## Cursors
 
-List cursors (`nextCursor` of `/v1/jobs`, `/dependencies`, `/dependents` and `/v1/audit`) are
+List cursors (`nextCursor` of `/v1/jobs`, `/dependencies`, `/dependents`, `/logs` and `/v1/audit`) are
 opaque and signed with HMAC-SHA256. They are bound to the caller (a tenant, or the system), the
 list and its filters. A cursor from another tenant, another list, other filters, an edited cursor
 or a raw id gets `400`. The key is `CONVEYOR_CURSOR_SECRET` (at least 32 characters). Without it,
@@ -188,7 +188,7 @@ tokens.
 
 ## Audit log
 
-Recorded: token create, rotate and revoke; tenant create, suspend, resume and quota changes;
+Recorded: token create, rotate and revoke; tenant create, suspend, resume, quota and job log cap changes;
 webhook create, secret rotation and delete; schedule create, update and delete; queue pause,
 resume and settings changes. Each entry has the actor (a tenant's token id or a system token's
 id, `cli`, or `library` for code calling the library directly), the tenant, the action, the

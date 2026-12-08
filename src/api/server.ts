@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { Broker } from "../broker/broker.js";
 import { isLoopbackHost, normalizeHostName } from "../core/config.js";
 import type { Conveyor } from "../core/conveyor.js";
-import { ConveyorError, ForbiddenError } from "../core/errors.js";
+import { ConveyorError, ForbiddenError, RateLimitedError } from "../core/errors.js";
 import type { TenantId } from "../core/tenant.js";
 import type { Logger } from "../core/logger.js";
 import { conveyorMetrics } from "../metrics/conveyor-metrics.js";
@@ -13,6 +13,7 @@ import { Scheduler } from "../scheduler/scheduler.js";
 import type { WebhookDispatcher } from "../webhooks/dispatcher.js";
 import { Authenticator, isUsable } from "./auth.js";
 import { CursorCodec } from "./cursor.js";
+import { tenantRequestLimits } from "./request-limits.js";
 import { EventStreams } from "./event-stream.js";
 import { registerScheduleRoutes, registerTokenRoutes, registerWebhookRoutes } from "./handlers/admin.js";
 import { registerTenantRoutes } from "./handlers/tenants.js";
@@ -34,6 +35,8 @@ const STATUS_BY_CODE: Record<string, number> = {
   queue_paused: 423,
   // A tenant's quota (the body names it, with its limit).
   quota_exceeded: 429,
+  // A per-tenant request rate of this process (job log reads and appends), with Retry-After.
+  rate_limited: 429,
   unavailable: 503,
 };
 
@@ -107,7 +110,7 @@ export class ApiServer {
     registerScheduleRoutes(this.router);
     registerWebhookRoutes(this.router);
     registerTokenRoutes(this.router);
-    registerTenantRoutes(this.router, conveyor.system, conveyor.clock, this.cursors);
+    registerTenantRoutes(this.router, conveyor.system, conveyor.clock, this.cursors, (events) => conveyor.publish(events));
     this.streams = opts.streams ?? new EventStreams(conveyor);
     // The tenant's event log as Server-Sent Events (src/api/event-stream.ts).
     this.router.get("/v1/events", (ctx) => this.streams.handle(ctx), "jobs:read");
@@ -131,6 +134,7 @@ export class ApiServer {
         scheduler: own ? scheduler : new Scheduler(c),
         webhooks: webhooks.forTenant(c),
         cursors: this.cursors,
+        limits: tenantRequestLimits(conveyor.config, conveyor.clock),
       };
       this.tenants.set(id, t);
     }
@@ -202,6 +206,7 @@ export class ApiServer {
     } catch (err) {
       if (err instanceof ConveyorError) {
         status = STATUS_BY_CODE[err.code] ?? 400;
+        if (err instanceof RateLimitedError) res.setHeader("retry-after", String(Math.max(1, Math.ceil(err.retryAfterMs / 1000))));
         this.send(res, status, { error: { code: err.code, message: err.message, ...err.details() } }, requestId);
       } else if (err instanceof BodyError) {
         status = err.status;

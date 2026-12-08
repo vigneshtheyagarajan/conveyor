@@ -615,6 +615,32 @@ describe("tenants and --tenant", () => {
     expect(await cli("tenants", "quota", "nobody", "--max-jobs", "1")).toMatchObject({ code: 1, stderr: "error: tenant nobody not found\n" });
   });
 
+  it("tenants log-caps shows and sets a tenant's own job log caps (default: back to the server's), audited, checked, recorded as tenant.log_caps", async () => {
+    await cli("tenants", "create", "acme", "--job-bytes", "100000");
+    expect(await cli("tenants", "log-caps", "acme")).toMatchObject({
+      code: 0,
+      stdout: "tenant acme job log caps (bytes): line 8192 (server's setting), attempt 1048576 (server's setting), job 100000, tenant 1073741824 (server's setting)\n",
+    });
+    expect((await cli("tenants", "log-caps", "acme", "--attempt-bytes", "50000", "--tenant-bytes", "9000000")).stdout).toBe(
+      "tenant acme job log caps (bytes): line 8192 (server's setting), attempt 50000, job 100000, tenant 9000000\n",
+    );
+    const json = JSON.parse((await cli("tenants", "log-caps", "acme", "--job-bytes", "default", "--json")).stdout);
+    expect(json).toEqual({
+      tenant: "acme",
+      jobLogCaps: { lineBytes: null, attemptBytes: 50_000, jobBytes: null, tenantBytes: 9_000_000 },
+      server: { lineBytes: 8192, attemptBytes: 1_048_576, jobBytes: 4_194_304, tenantBytes: 1_073_741_824 },
+    });
+    // Refused, changing nothing.
+    expect(await cli("tenants", "log-caps", "acme", "--line-bytes", "100")).toMatchObject({ code: 1, stderr: expect.stringContaining("jobLogCaps.lineBytes must be a whole number from 256 to 1048576") });
+    expect(await cli("tenants", "log-caps", "acme", "--job-bytes", "40000")).toMatchObject({ code: 1, stderr: expect.stringContaining("jobLogCaps.attemptBytes (50000) must not be larger than jobLogCaps.jobBytes (40000)") });
+    expect(await cli("tenants", "log-caps", "acme", "--attempt-bytes", "x")).toMatchObject({ code: 1, stderr: expect.stringContaining('--attempt-bytes must be an integer, got "x"') });
+    expect(await cli("tenants", "log-caps", "nobody", "--job-bytes", "1000")).toMatchObject({ code: 1, stderr: "error: tenant nobody not found\n" });
+    const entries = await withStore(async (_s, root) => (await root.listAudit({ tenantId: tenantId("acme"), action: "tenant.log_caps" })).items);
+    expect(entries).toHaveLength(2);
+    const events = await withStore(async (_s, root) => (await root.forTenant(tenantId("acme")).listEvents()).filter((e) => e.type === "tenant.log_caps"));
+    expect(events.map((e) => (e.data as { caps: { jobBytes: number | null } }).caps.jobBytes)).toEqual([100_000, null]);
+  });
+
   it("changes made from the CLI are audited as the CLI", async () => {
     await cli("tenants", "create", "acme");
     await cli("tenants", "quota", "acme", "--max-jobs", "5");

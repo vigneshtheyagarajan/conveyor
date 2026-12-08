@@ -45,7 +45,8 @@ and there is no sequencer.
 Every change to a job, a queue or a flow records its events in the `events` table: `job.enqueued`,
 `job.claimed`, `job.completed`, `job.failed`, `job.retrying`, `job.dead`, `job.cancelled`,
 `job.reaped`, `job.unblocked`, `job.released`, `job.promoted`, `queue.paused`, `queue.resumed`,
-`schedule.fired`, `flow.completed`, `flow.failed` (not `job.progress`, which stays in-process).
+`schedule.fired`, `flow.completed`, `flow.failed` (not `job.progress`, which stays in-process), and
+`tenant.log_caps` when a tenant's own job log caps change (not sent to webhooks).
 A simple job makes three (enqueued, claimed, completed); each retry adds a few. An event row is
 the job's state as JSON (no payload; the result on `job.completed`), typically under a kilobyte.
 
@@ -178,6 +179,14 @@ At most `CONVEYOR_METRICS_MAX_QUEUES` (100) queues get their own `queue` label; 
 queues first seen after that are counted under `queue="other"`. On PostgreSQL the limit can be
 passed by a few labels when new queues appear at the same moment.
 
+**Job logs** (per tenant, no labels: six series for each tenant's scrape, whatever it runs; read
+from the tenant's one counters row, never the lines): `conveyor_job_log_lines`,
+`conveyor_job_log_bytes`, `conveyor_job_log_tenant_cap_bytes` (gauges),
+`conveyor_job_log_dropped_lines_total`, `conveyor_job_log_pruned_lines_total`,
+`conveyor_job_log_capped_jobs_total` (counters, over the tenant's whole life). Alert on
+`conveyor_job_log_bytes / conveyor_job_log_tenant_cap_bytes > 0.9` (the tenant is about to drop
+lines), and on a rising `rate(conveyor_job_log_dropped_lines_total[5m])`.
+
 **Gauges** are read from the database at scrape time, so they are also the same in every serve:
 `conveyor_queue_jobs{queue,state}`, `conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`,
 `conveyor_event_consumer_backlog*`.
@@ -233,7 +242,8 @@ variable.
 | `CONVEYOR_REAPER_INTERVAL_MS` | `5000` | serve, worker | how often expired leases are reaped |
 | `CONVEYOR_SCHEDULER_INTERVAL_MS` | `1000` | serve | cron schedule check |
 | `CONVEYOR_RETENTION_MS` | 7 days | serve, worker | finished jobs kept this long (dead jobs always kept); `0`: keep all |
-| `CONVEYOR_MAX_PAYLOAD_BYTES` | `262144` | all | largest job payload |
+| `CONVEYOR_MAX_PAYLOAD_BYTES` | `262144` | all | largest job payload; serve's request bodies are held to four times this |
+| `CONVEYOR_MAX_RESULT_BYTES` | `262144` | serve, worker | largest result a job may complete with |
 | `CONVEYOR_EVENT_RETENTION_MS` | 7 days | serve, worker | processed events kept this long; `0`: keep (the row cap still applies) |
 | `CONVEYOR_EVENT_MAX_ROWS` | `1000000` | serve, worker | row cap on processed events; `0`: none |
 | `CONVEYOR_EVENT_POLL_MS` | `250` | serve, worker | sequencer (PostgreSQL), webhook passes and event stream tail polling |
@@ -245,3 +255,15 @@ variable.
 | `CONVEYOR_STREAM_MAX_BUFFER_BYTES` | `1048576` | serve | unsent bytes before a slow stream is closed |
 | `CONVEYOR_STREAM_HEARTBEAT_MS` | `15000` | serve | event stream heartbeat |
 | `CONVEYOR_METRICS_MAX_QUEUES` | `100` | serve | queues with their own metrics label; the rest are `other` |
+| `CONVEYOR_AUDIT_RETENTION_MS` | 90 days | serve, worker | audit log entries kept this long; `0`: forever |
+| `CONVEYOR_HTTP_HEADERS_TIMEOUT_MS` / `_REQUEST_TIMEOUT_MS` | `10000` / `30000` | serve | time to receive a request's headers, and the whole request |
+| `CONVEYOR_HTTP_KEEP_ALIVE_TIMEOUT_MS` | `5000` | serve | idle keep-alive connection |
+| `CONVEYOR_HTTP_MAX_CONNECTIONS` | `1000` | serve | connections beyond this are closed as they arrive |
+| `CONVEYOR_INSECURE_DISABLE_AUTH` | `false` | serve | development only: no API tokens; refused unless `CONVEYOR_HOST` is loopback |
+| `CONVEYOR_WEBHOOK_ALLOW_PRIVATE` / `_REQUIRE_HTTPS` | `false` / `false` | serve | deliver webhooks to internal addresses (development only); refuse webhook URLs that aren't `https` |
+| `CONVEYOR_JOB_LOG_RETENTION_MS` | `0` | serve, worker | lines of finished jobs kept this long after they finished, then pruned (the jobs stay); `0`: as long as the job ([job-logs.md](job-logs.md)) |
+| `CONVEYOR_JOB_LOG_MAX_LINE_BYTES` | `8192` | serve, worker | largest job log line (256 to 1 MiB); a handler's longer message is cut to fit ([job-logs.md](job-logs.md)) |
+| `CONVEYOR_JOB_LOG_MAX_ATTEMPT_BYTES` / `_JOB_BYTES` / `_TENANT_BYTES` | 1 MiB / 4 MiB / 1 GiB | serve, worker | job log lines of one attempt, one job, one tenant; past a cap, lines are dropped and counted. Each cap at least the one before it. A tenant's own caps, where set, take their place. serve applies them to HTTP workers' lines |
+| `CONVEYOR_JOB_LOG_PAGE_MAX_BYTES` | `1048576` | serve, CLI | bytes of lines in one page of a job's log (at least one line); at least `1024` |
+| `CONVEYOR_JOB_LOG_READS_PER_SECOND` | `50` | serve | job log reads (page and summary) a tenant may make of one serve process a second; past it `429` with `Retry-After` |
+| `CONVEYOR_JOB_LOG_APPENDS_PER_SECOND` | `200` | serve | job log appends (`POST /v1/jobs/:id/logs`) a tenant may make to one serve process a second; past it `429`, and an HTTP worker tries again after `Retry-After` |

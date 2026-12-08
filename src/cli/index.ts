@@ -16,12 +16,14 @@ import { exportSqlite, ImportMismatch, importPostgres, type ImportReport } from 
 import { SqliteStore } from "../storage/sqlite-store.js";
 import { createSystemToken, createToken, revokeToken, rotateToken } from "../api/auth.js";
 import { NotFoundError, ValidationError } from "../core/errors.js";
-import { DEFAULT_TENANT, tenantId, type TenantId, type TenantQuotas } from "../core/tenant.js";
+import { DEFAULT_TENANT, tenantId, type TenantId, type TenantJobLogCaps, type TenantQuotas } from "../core/tenant.js";
 import { AUDIT_ACTIONS, type AuditAction, type AuditActor, type AuditInput } from "../core/types.js";
 import { HandlerRegistry } from "../worker/handlers.js";
 import { Worker } from "../worker/worker.js";
 import { EventSequencer } from "../events/sequencer.js";
 import { cliJson, print, table } from "./output.js";
+import { followLogs, printLogs, printSummary, type LogsOutput } from "./logs.js";
+import { parseJobLogFilters, type JobLogFilterText } from "../core/job-logs.js";
 
 const HELP = `conveyor - background job queue
 
@@ -40,6 +42,16 @@ Jobs
   job <id>                              show a job and its history
   cancel <id>
   retry <id>
+
+Job logs (what handlers wrote with ctx.log)
+  logs <id> [--attempt n] [--min-level debug|info|warn|error] [--limit n] [--json]
+                                        print a job's log lines (all, or the first --limit);
+                                        --json: one JSON object per line
+  logs <id> --follow [--attempt n] [--min-level level] [--json]
+                                        print them, then new ones as they come, until no more
+                                        can (the job finished, or --attempt is over); Ctrl-C stops
+  logs-summary <id> [--json]            lines per level, dropped and pruned lines, bytes against
+                                        each cap, first and last line's times
 
 Flows
   flow-submit <file.json>               submit a flow ({"jobs": [...]}); - reads stdin
@@ -73,6 +85,10 @@ Tenants (every job, queue, schedule, webhook and token belongs to one; existing 
   tenants quota <id> [--max-jobs n] [--max-schedules n] [--max-webhooks n] [--max-tokens n]
                      [--max-enqueue-rate n]    limits (a number, or unlimited); unset: unlimited
   tenants usage <id>                          counts against the quotas
+  tenants log-caps <id> [--line-bytes n] [--attempt-bytes n] [--job-bytes n] [--tenant-bytes n]
+                                        the tenant's own job log caps (a number of bytes, or
+                                        default: the server's CONVEYOR_JOB_LOG_MAX_* setting);
+                                        without options: show them
 
 Audit log
   audit [--tenant id] [--limit n] [--action name]
@@ -161,7 +177,14 @@ async function run(argv: string[]): Promise<number> {
       "max-webhooks": { type: "string" },
       "max-tokens": { type: "string" },
       "max-enqueue-rate": { type: "string" },
+      "line-bytes": { type: "string" },
+      "attempt-bytes": { type: "string" },
+      "job-bytes": { type: "string" },
+      "tenant-bytes": { type: "string" },
       action: { type: "string" },
+      attempt: { type: "string" },
+      "min-level": { type: "string" },
+      follow: { type: "boolean", default: false },
     },
   });
 
@@ -301,6 +324,37 @@ async function run(argv: string[]): Promise<number> {
           print(cliJson(job), false);
           print(table(events as never, ["at", "type", "data"]), false);
         }
+        return 0;
+      }
+
+      case "logs": {
+        const id = need(args[0], "job id");
+        // The HTTP route's parser: both take and refuse the same filters (plain positive numbers, exact levels).
+        const filters = logFilters({ attempt: values.attempt, minLevel: values["min-level"], limit: values.limit });
+        const opts = { attempt: filters.attempt, minLevel: filters.minLevel, json };
+        const io: LogsOutput = { out: (text) => process.stdout.write(text + "\n"), err: (text) => process.stderr.write(text + "\n") };
+        if (!values.follow) {
+          await printLogs(conveyor, id, { ...opts, limit: filters.limit }, io);
+          return 0;
+        }
+        if (values.limit !== undefined) throw new UsageError("--limit doesn't apply to --follow: it prints every line until the log is complete");
+        // Ctrl-C (or SIGTERM) stops following: the wait in progress ends, the store is closed.
+        const stop = new AbortController();
+        const onSignal = () => stop.abort();
+        process.once("SIGINT", onSignal);
+        process.once("SIGTERM", onSignal);
+        try {
+          const how = await followLogs(conveyor, id, opts, io, { signal: stop.signal });
+          // Stopped by a signal: 130, as a shell reports a process ended by Ctrl-C.
+          return how === "complete" ? 0 : 130;
+        } finally {
+          process.off("SIGINT", onSignal);
+          process.off("SIGTERM", onSignal);
+        }
+      }
+
+      case "logs-summary": {
+        await printSummary(conveyor, need(args[0], "job id"), json, { out: (text) => process.stdout.write(text + "\n"), err: (text) => process.stderr.write(text + "\n") });
         return 0;
       }
 
@@ -509,7 +563,10 @@ async function run(argv: string[]): Promise<number> {
         }
         const entry = (action: AuditInput["action"]): AuditInput => ({ actor: CLI_ACTOR, action, targetId: id, at: now });
         if (sub === "create") {
-          await store.insertTenant({ id, name: values.name ?? id, status: "active", createdAt: now, updatedAt: now, quotas: quotaOptions(values) }, entry("tenant.create"));
+          await store.insertTenant(
+            { id, name: values.name ?? id, status: "active", createdAt: now, updatedAt: now, quotas: quotaOptions(values), jobLogCaps: logCapOptions(values) },
+            entry("tenant.create"),
+          );
           print(json ? await store.getTenant(id) : `created tenant ${id}`, json);
           return 0;
         }
@@ -536,6 +593,25 @@ async function run(argv: string[]): Promise<number> {
           );
           return 0;
         }
+        if (sub === "log-caps") {
+          const caps = logCapOptions(values);
+          const current = await store.getTenant(id);
+          if (!current) throw new NotFoundError(`tenant ${id} not found`);
+          // The event goes to the log (other processes see it there); nothing listens in this one.
+          const updated = Object.keys(caps).length === 0 ? current : (await store.setTenantJobLogCaps(id, caps, now, entry("tenant.log_caps")))!.tenant;
+          const server = { lineBytes: config.jobLogMaxLineBytes, attemptBytes: config.jobLogMaxAttemptBytes, jobBytes: config.jobLogMaxJobBytes, tenantBytes: config.jobLogMaxTenantBytes };
+          const show = (name: keyof typeof server) => {
+            const own = updated.jobLogCaps[name];
+            return own === null ? `${server[name]} (server's setting)` : `${own}`;
+          };
+          print(
+            json
+              ? { tenant: id, jobLogCaps: updated.jobLogCaps, server }
+              : `tenant ${id} job log caps (bytes): line ${show("lineBytes")}, attempt ${show("attemptBytes")}, job ${show("jobBytes")}, tenant ${show("tenantBytes")}`,
+            json,
+          );
+          return 0;
+        }
         if (sub === "usage") {
           const tenant = await store.getTenant(id);
           if (!tenant) throw new NotFoundError(`tenant ${id} not found`);
@@ -543,7 +619,7 @@ async function run(argv: string[]): Promise<number> {
           print(json ? { tenant: id, quotas: tenant.quotas, usage } : table(usageRows(tenant.quotas, usage), ["quota", "used", "limit"]), json);
           return 0;
         }
-        throw new UsageError(`unknown tenants command ${sub}: use list, create, suspend, resume, quota or usage`);
+        throw new UsageError(`unknown tenants command ${sub}: use list, create, suspend, resume, quota, log-caps or usage`);
       }
 
       case "token-rotate": {
@@ -584,6 +660,23 @@ class UsageError extends Error {}
 
 /** Changes made from the CLI: an operator with database access, no token. */
 const CLI_ACTOR: AuditActor = { kind: "cli", tokenId: null, requestId: null };
+
+/** The job log cap options given (a number of bytes, or "default": the server's setting). */
+function logCapOptions(values: Record<string, unknown>): Partial<TenantJobLogCaps> {
+  const flags: [string, keyof TenantJobLogCaps][] = [
+    ["line-bytes", "lineBytes"],
+    ["attempt-bytes", "attemptBytes"],
+    ["job-bytes", "jobBytes"],
+    ["tenant-bytes", "tenantBytes"],
+  ];
+  const out: Partial<TenantJobLogCaps> = {};
+  for (const [flag, key] of flags) {
+    const raw = values[flag] as string | undefined;
+    if (raw === undefined) continue;
+    out[key] = raw.trim().toLowerCase() === "default" ? null : int(raw, `--${flag}`, { min: 1 })!;
+  }
+  return out;
+}
 
 /** The quota options given (a number, or "unlimited" for none). */
 function quotaOptions(values: Record<string, unknown>): Partial<TenantQuotas> {
@@ -783,6 +876,17 @@ function duration(value: string | undefined, flag: string): number | undefined {
 }
 
 /** Parse an integer option strictly: "abc", "", "1.5" and "1e3" are errors, not NaN or 0. */
+/** The logs command's filters, parsed as the HTTP route parses them; an error names the flag. */
+function logFilters(text: JobLogFilterText): ReturnType<typeof parseJobLogFilters> {
+  try {
+    return parseJobLogFilters(text);
+  } catch (err) {
+    if (!(err instanceof ValidationError)) throw err;
+    const flags: Record<string, string> = { attempt: "--attempt", minLevel: "--min-level", limit: "--limit" };
+    throw new UsageError(err.message.replace(/^(attempt|minLevel|limit)\b/, (k) => flags[k]!));
+  }
+}
+
 function int(value: string | undefined, flag: string, opts: { min?: number; max?: number } = {}): number | undefined {
   if (value === undefined) return undefined;
   if (!/^-?\d+$/.test(value.trim())) throw new UsageError(`${flag} must be an integer, got "${value}"`);

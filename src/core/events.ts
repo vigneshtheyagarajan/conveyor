@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { FlowOutcome, Job, JobState } from "./types.js";
-import type { TenantId } from "./tenant.js";
+import type { TenantId, TenantJobLogCaps } from "./tenant.js";
 
 export interface ConveyorEvents {
   "job.enqueued": [job: Job];
@@ -31,6 +31,8 @@ export interface ConveyorEvents {
    */
   "flow.completed": [outcome: FlowOutcome];
   "flow.failed": [outcome: FlowOutcome];
+  /** A tenant's own job log caps changed (null: the server's setting). Not delivered to webhooks. */
+  "tenant.log_caps": [tenantId: TenantId, caps: TenantJobLogCaps, before: TenantJobLogCaps];
 }
 
 export type EventName = keyof ConveyorEvents;
@@ -43,6 +45,7 @@ export function eventTenant<E extends EventName>(event: E, args: ConveyorEvents[
   const a = args as unknown[];
   if (event === "queue.paused" || event === "queue.resumed") return a[1] as TenantId;
   if (event === "schedule.fired") return a[2] as TenantId;
+  if (event === "tenant.log_caps") return a[0] as TenantId;
   return (a[0] as { tenantId: TenantId }).tenantId;
 }
 
@@ -129,7 +132,8 @@ export type DomainEvent =
   | (JobEventBase & { type: "job.unblocked"; blockedMs: number })
   | { type: "queue.paused" | "queue.resumed"; queue: string; tenantId: TenantId; at: number }
   | { type: "schedule.fired"; scheduleId: string; job: Job; at: number }
-  | { type: "flow.completed" | "flow.failed"; outcome: FlowOutcome; at: number };
+  | { type: "flow.completed" | "flow.failed"; outcome: FlowOutcome; at: number }
+  | { type: "tenant.log_caps"; tenantId: TenantId; caps: TenantJobLogCaps; before: TenantJobLogCaps; at: number };
 
 /** Job events (DomainEvent) with what each one adds to the job: see eventRow for their data. */
 export type JobDomainEvent = Extract<DomainEvent, { job: Job; from: unknown }>;
@@ -186,6 +190,8 @@ export function busArgs(event: DomainEvent): unknown[] {
     case "flow.completed":
     case "flow.failed":
       return [event.outcome];
+    case "tenant.log_caps":
+      return [event.tenantId, event.caps, event.before];
     default:
       return [event.job];
   }
@@ -213,6 +219,7 @@ export const ALL_EVENTS: EventName[] = [
   "schedule.fired",
   "flow.completed",
   "flow.failed",
+  "tenant.log_caps",
 ];
 
 /** The tenant a domain event is about: its job's, its verdict's, or (queue events) its own. */
@@ -220,6 +227,7 @@ export function domainEventTenant(event: DomainEvent): TenantId {
   switch (event.type) {
     case "queue.paused":
     case "queue.resumed":
+    case "tenant.log_caps":
       return event.tenantId;
     case "flow.completed":
     case "flow.failed":
