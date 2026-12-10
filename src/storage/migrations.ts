@@ -493,6 +493,12 @@ export const MIGRATIONS: string[] = [
   -- Only the old way of delivering verdicts looked for undelivered ones.
   DROP INDEX idx_flow_events_pending;
   `,
+  // 13 - queue hours: when a queue hands out jobs (weekly ranges in a time zone, and blackouts),
+  // as JSON text written by queueHoursText (src/core/hours.ts); NULL, as for every existing queue,
+  // is none: always open. Adding a nullable column doesn't rewrite the table.
+  `
+  ALTER TABLE queues ADD COLUMN hours TEXT;
+  `,
 ];
 
 const NAMES = [
@@ -508,6 +514,7 @@ const NAMES = [
   "token expiry and rotation, webhook secret rotation",
   "tenants",
   "event log",
+  "queue hours",
 ];
 
 /** MIGRATIONS as the runner takes them, read at call time (tests append to MIGRATIONS). */

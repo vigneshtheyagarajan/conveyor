@@ -2,6 +2,7 @@ import type { Conveyor } from "../core/conveyor.js";
 import type { WebhookDispatcher } from "../webhooks/dispatcher.js";
 import type { EventStreams } from "../api/event-stream.js";
 import { JOB_STATES } from "../core/types.js";
+import { hoursAt } from "../core/hours.js";
 import { MetricsRegistry } from "./registry.js";
 import { renderSamples, type MetricSample } from "./fold.js";
 import { MetricsFolder } from "./folder.js";
@@ -33,6 +34,10 @@ export function conveyorMetrics(
   const streamsOpen = reg.gauge("conveyor_event_streams", "Event streams (GET /v1/events) open in this process");
   const streamBytes = reg.counter("conveyor_event_stream_bytes_total", "Bytes this process wrote to event streams");
   const streamsSlow = reg.counter("conveyor_event_streams_closed_slow_total", "Event streams this process closed because their client didn't keep up");
+  const hoursOpen = reg.gauge(
+    "conveyor_queue_hours_open",
+    "Whether a queue's hours have it open now (1) or closed (0), worked out from the clock at scrape time; only queues with hours (pausing is separate)",
+  );
   const backlogAge = reg.gauge("conveyor_event_consumer_backlog_seconds", "Age of an event consumer's oldest unprocessed event (0 if none), by consumer");
 
   let folded: MetricSample[] = [];
@@ -81,9 +86,14 @@ export function conveyorMetrics(
 
   reg.collect(async () => {
     depth.reset();
+    hoursOpen.reset();
+    const now = conveyor.clock.now();
     for (const q of await conveyor.store.listQueues()) {
       const counts = await conveyor.store.countJobs(q.name);
       for (const state of JOB_STATES) depth.set({ queue: q.name, state }, counts[state]);
+      // (`?? null`: a Store written before hours returns settings without them: no hours.)
+      const hours = q.hours ?? null;
+      if (hours !== null) hoursOpen.set({ queue: q.name }, hoursAt(hours, now).open ? 1 : 0);
     }
   });
   return reg;

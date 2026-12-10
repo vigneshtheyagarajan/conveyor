@@ -46,6 +46,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { ConflictError, NotFoundError, ValidationError } from "../../core/errors.js";
 import { domainEventTenant, type RecordedEvent } from "../../core/events.js";
 import { capQueues, type MetricSample } from "../../metrics/fold.js";
+import { queueHoursText } from "../../core/hours.js";
 import type {
   ApiToken,
   Dependency,
@@ -85,6 +86,7 @@ import {
   eventRow,
   eventsFor,
   mergeQueueSettings,
+  openByStoredHours,
   patchedKeys,
   QUEUE_COLUMNS,
   toConsumer,
@@ -1562,26 +1564,36 @@ class PostgresTenantStore implements TenantStore {
   async claimNext(p: ClaimParams): Promise<ClaimResult | undefined> {
     checkClaim(p);
     // Sorted: every claim takes the queue locks in the same order, so claims can't deadlock.
-    const queues = [...new Set(p.queues)].filter((q) => !p.exclude?.includes(q)).sort();
+    let queues = [...new Set(p.queues)].filter((q) => !p.exclude?.includes(q)).sort();
     if (queues.length === 0) return undefined;
-    // A look without a transaction first, so that idle workers polling empty queues don't open
-    // transactions. Only a hint: everything is decided again below, under the locks.
+    // A look without a transaction first, so that idle workers polling empty queues, or queues
+    // closed by their hours, don't open transactions. Only a hint: everything is decided again
+    // below, under the locks. `timed` is the stored hours of the requested queues that have hours
+    // and aren't paused (paused comes first), by name; NULL when none has: a queue without hours
+    // costs no statement and no time zone work.
     const hint = (
-      await this.db.query<{ due: boolean; limited: string[] }>(
+      await this.db.query<{ due: boolean; limited: string[]; timed: string | null }>(
         `SELECT EXISTS (SELECT 1 FROM ${this.t.jobs} WHERE tenant_id = $3 AND queue = ANY($1::text[]) AND state = 'waiting' AND run_at <= $2) AS due,
-                ARRAY(SELECT name FROM ${this.t.queues} WHERE tenant_id = $3 AND name = ANY($1::text[]) AND concurrency > 0) AS limited`,
+                ARRAY(SELECT name FROM ${this.t.queues} WHERE tenant_id = $3 AND name = ANY($1::text[]) AND concurrency > 0) AS limited,
+                (SELECT json_object_agg(name, hours)::text FROM ${this.t.queues} WHERE tenant_id = $3 AND name = ANY($1::text[]) AND hours IS NOT NULL AND NOT paused) AS timed`,
         [queues, p.now, this.tenantId],
       )
     ).rows[0]!;
+    if (hint.timed !== null) {
+      const timed = JSON.parse(hint.timed) as Record<string, string>;
+      queues = queues.filter((q) => timed[q] === undefined || openByStoredHours(timed[q], p.now));
+      if (queues.length === 0) return undefined;
+    }
     if (!hint.due) return undefined;
     const exclusive = new Set(hint.limited);
     for (;;) {
       const outcome = await this.db.transaction(async (tx): Promise<{ again: string[] } | { claimed: ClaimResult | undefined }> => {
         for (const queue of queues) await this.lockQueue(tx, queue, exclusive.has(queue));
-        // Read under the locks (a new statement, so it sees every claim that committed before).
+        // Read under the locks (a new statement, so it sees every claim that committed before,
+        // and every change of settings: updateQueue takes these locks exclusively).
         const settings = (
-          await tx.query<{ name: string; paused: boolean; concurrency: number; active: number }>(
-            `SELECT q.name, q.paused, q.concurrency,
+          await tx.query<{ name: string; paused: boolean; concurrency: number; hours: string | null; active: number }>(
+            `SELECT q.name, q.paused, q.concurrency, q.hours,
                     (SELECT count(*) FROM ${this.t.jobs} j WHERE j.tenant_id = q.tenant_id AND j.queue = q.name AND j.state = 'active') AS active
                FROM ${this.t.queues} q WHERE q.tenant_id = $2 AND q.name = ANY($1::text[])`,
             [queues, this.tenantId],
@@ -1590,7 +1602,13 @@ class PostgresTenantStore implements TenantStore {
         // A limit set since the hint: its count is only safe under the exclusive lock. Start again.
         const unprotected = settings.filter((s) => s.concurrency > 0 && !exclusive.has(s.name)).map((s) => s.name);
         if (unprotected.length > 0) return { again: unprotected };
-        const closed = new Set(settings.filter((s) => s.paused || (s.concurrency > 0 && s.active >= s.concurrency)).map((s) => s.name));
+        // Paused first, then closed by its hours at the claim's time (the SQLite store's decision,
+        // openByStoredHours), then at its concurrency limit.
+        const closed = new Set(
+          settings
+            .filter((s) => s.paused || (s.hours !== null && !openByStoredHours(s.hours, p.now)) || (s.concurrency > 0 && s.active >= s.concurrency))
+            .map((s) => s.name),
+        );
         const open = queues.filter((q) => !closed.has(q));
         if (open.length === 0) return { claimed: undefined };
         const row = (
@@ -2117,13 +2135,25 @@ class PostgresTenantStore implements TenantStore {
       if (!before) {
         // No row yet: nothing else inserts one while this holds the queue's lock.
         await tx.query(
-          `INSERT INTO ${this.t.queues} (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, tenant_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-          [name, after.paused, after.concurrency, after.rateLimitMax, after.rateLimitIntervalMs, after.defaultMaxAttempts, after.createdAt, after.updatedAt, this.tenantId],
+          `INSERT INTO ${this.t.queues} (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, tenant_id, hours)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [
+            name,
+            after.paused,
+            after.concurrency,
+            after.rateLimitMax,
+            after.rateLimitIntervalMs,
+            after.defaultMaxAttempts,
+            after.createdAt,
+            after.updatedAt,
+            this.tenantId,
+            queueHoursText(after.hours),
+          ],
         );
       } else {
         const keys = patchedKeys(patch);
-        const values: unknown[] = keys.map((k) => after[k]);
+        // Hours as the same text SQLite stores (queueHoursText), so both backends hold equal rows.
+        const values: unknown[] = keys.map((k) => (k === "hours" ? queueHoursText(after.hours) : after[k]));
         const sets = [...keys.map((k, i) => `${QUEUE_COLUMNS[k]} = $${i + 1}`), `updated_at = $${keys.length + 1}`];
         await tx.query(`UPDATE ${this.t.queues} SET ${sets.join(", ")} WHERE name = $${keys.length + 2} AND tenant_id = $${keys.length + 3}`, [...values, now, name, this.tenantId]);
       }
@@ -2138,10 +2168,10 @@ class PostgresTenantStore implements TenantStore {
     // Including queues that only exist through their jobs, with the default settings.
     const rows = (
       await this.db.query(
-        `SELECT name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at
+        `SELECT name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, hours
            FROM ${this.t.queues} WHERE tenant_id = $1
          UNION ALL
-         SELECT j.queue, false, 0, 0, 0, 3, min(j.created_at), min(j.created_at)
+         SELECT j.queue, false, 0, 0, 0, 3, min(j.created_at), min(j.created_at), NULL
            FROM ${this.t.jobs} j
           WHERE j.tenant_id = $1 AND NOT EXISTS (SELECT 1 FROM ${this.t.queues} q WHERE q.tenant_id = j.tenant_id AND q.name = j.queue)
           GROUP BY j.queue

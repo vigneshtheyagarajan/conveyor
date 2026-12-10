@@ -24,6 +24,14 @@ export interface ConveyorEvents {
   "job.progress": [job: Job, progress: number];
   "queue.paused": [queue: string, tenantId: TenantId];
   "queue.resumed": [queue: string, tenantId: TenantId];
+  /**
+   * A change of a queue's hours opened it (queue.opened) or closed it (queue.closed) at the moment
+   * of the change. `reason` is what keeps it closed (hours: outside its weekly ranges; blackout):
+   * for queue.closed what closes it now, for queue.opened what had closed it. Recorded by the change
+   * itself (updateQueue, in its transaction), not when the clock crosses a boundary.
+   */
+  "queue.opened": [queue: string, tenantId: TenantId, reason: QueueHoursReason];
+  "queue.closed": [queue: string, tenantId: TenantId, reason: QueueHoursReason];
   "schedule.fired": [scheduleId: string, jobId: string, tenantId: TenantId];
   /**
    * A flow's verdict was recorded, in this process. Webhooks for these are delivered from the
@@ -35,13 +43,16 @@ export interface ConveyorEvents {
 
 export type EventName = keyof ConveyorEvents;
 
+/** Why a queue's hours keep it closed: outside its weekly ranges, or in a blackout. */
+export type QueueHoursReason = "hours" | "blackout";
+
 /**
  * The tenant an event is about. Every event carries it: job events in their job, flow events in
  * their verdict, queue and schedule events as their last argument.
  */
 export function eventTenant<E extends EventName>(event: E, args: ConveyorEvents[E]): TenantId {
   const a = args as unknown[];
-  if (event === "queue.paused" || event === "queue.resumed") return a[1] as TenantId;
+  if (event === "queue.paused" || event === "queue.resumed" || event === "queue.opened" || event === "queue.closed") return a[1] as TenantId;
   if (event === "schedule.fired") return a[2] as TenantId;
   return (a[0] as { tenantId: TenantId }).tenantId;
 }
@@ -128,6 +139,7 @@ export type DomainEvent =
   | (JobEventBase & { type: "job.retrying"; error: string; delayMs: number })
   | (JobEventBase & { type: "job.unblocked"; blockedMs: number })
   | { type: "queue.paused" | "queue.resumed"; queue: string; tenantId: TenantId; at: number }
+  | { type: "queue.opened" | "queue.closed"; queue: string; tenantId: TenantId; reason: QueueHoursReason; at: number }
   | { type: "schedule.fired"; scheduleId: string; job: Job; at: number }
   | { type: "flow.completed" | "flow.failed"; outcome: FlowOutcome; at: number };
 
@@ -181,6 +193,9 @@ export function busArgs(event: DomainEvent): unknown[] {
     case "queue.paused":
     case "queue.resumed":
       return [event.queue, event.tenantId];
+    case "queue.opened":
+    case "queue.closed":
+      return [event.queue, event.tenantId, event.reason];
     case "schedule.fired":
       return [event.scheduleId, event.job.id, event.job.tenantId];
     case "flow.completed":
@@ -210,6 +225,8 @@ export const ALL_EVENTS: EventName[] = [
   "job.progress",
   "queue.paused",
   "queue.resumed",
+  "queue.opened",
+  "queue.closed",
   "schedule.fired",
   "flow.completed",
   "flow.failed",
@@ -220,6 +237,8 @@ export function domainEventTenant(event: DomainEvent): TenantId {
   switch (event.type) {
     case "queue.paused":
     case "queue.resumed":
+    case "queue.opened":
+    case "queue.closed":
       return event.tenantId;
     case "flow.completed":
     case "flow.failed":

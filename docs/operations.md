@@ -45,7 +45,9 @@ and there is no sequencer.
 Every change to a job, a queue or a flow records its events in the `events` table: `job.enqueued`,
 `job.claimed`, `job.completed`, `job.failed`, `job.retrying`, `job.dead`, `job.cancelled`,
 `job.reaped`, `job.unblocked`, `job.released`, `job.promoted`, `queue.paused`, `queue.resumed`,
-`schedule.fired`, `flow.completed`, `flow.failed` (not `job.progress`, which stays in-process).
+`queue.opened`, `queue.closed`, `schedule.fired`, `flow.completed`, `flow.failed` (not
+`job.progress`, which stays in-process). `queue.opened`/`queue.closed` are recorded when a change
+of a queue's hours opens or closes it, not when the clock does (see queue-hours.md).
 A simple job makes three (enqueued, claimed, completed); each retry adds a few. An event row is
 the job's state as JSON (no payload; the result on `job.completed`), typically under a kilobyte.
 
@@ -179,8 +181,8 @@ queues first seen after that are counted under `queue="other"`. On PostgreSQL th
 passed by a few labels when new queues appear at the same moment.
 
 **Gauges** are read from the database at scrape time, so they are also the same in every serve:
-`conveyor_queue_jobs{queue,state}`, `conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`,
-`conveyor_event_consumer_backlog*`.
+`conveyor_queue_jobs{queue,state}`, `conveyor_queue_hours_open{queue}`,
+`conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`, `conveyor_event_consumer_backlog*`.
 
 **Per-process metrics** describe the serve being scraped (these you can sum):
 `conveyor_webhook_attempts_total{outcome}`, `conveyor_event_streams`,

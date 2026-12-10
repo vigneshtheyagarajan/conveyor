@@ -27,6 +27,7 @@ import { safeParse, type Json } from "../util/json.js";
 import { storedErrorText, withoutNul } from "../util/text.js";
 import { QUOTA_NAMES, type QuotaName, type Tenant, type TenantId, type TenantQuotas, type TenantStatus } from "../core/tenant.js";
 import { MAX_CLAIM_QUEUES } from "../util/validate.js";
+import { hoursAt, isOpen, parseQueueHours, storedQueueHours, StoredHoursError } from "../core/hours.js";
 import type { ClaimParams, Credential, EventConsumer, JobTransition, NewFlow, QueuePatch, SchedulePatch, StoredEvent } from "./store.js";
 
 /** Largest page listJobs and listDependentJobs return. */
@@ -262,9 +263,23 @@ export function eventsFor(t: Transition): DomainEvent[] {
         { type: "schedule.fired", scheduleId: t.scheduleId, job: t.job, at: t.at },
       ];
     case "queue-update": {
+      const out: DomainEvent[] = [];
       const was = t.before?.paused ?? false;
-      if (t.patch.paused === undefined || t.after.paused === was) return [];
-      return [{ type: t.after.paused ? "queue.paused" : "queue.resumed", queue: t.after.name, tenantId: t.tenantId, at: t.at }];
+      if (t.patch.paused !== undefined && t.after.paused !== was) {
+        out.push({ type: t.after.paused ? "queue.paused" : "queue.resumed", queue: t.after.name, tenantId: t.tenantId, at: t.at });
+      }
+      // The change of hours opened or closed the queue at its own time (hours only: the pause has
+      // its own events). What the clock does later isn't recorded here.
+      if (t.patch.hours !== undefined) {
+        const before = hoursAt(t.before?.hours ?? null, t.at);
+        const after = hoursAt(t.after.hours, t.at);
+        if (before.open !== after.open) {
+          const closedBy = after.open ? before : after;
+          const reason = closedBy.open ? "hours" : closedBy.reason;
+          out.push({ type: after.open ? "queue.opened" : "queue.closed", queue: t.after.name, tenantId: t.tenantId, reason, at: t.at });
+        }
+      }
+      return out;
     }
   }
 }
@@ -320,6 +335,9 @@ export function eventRow(e: DomainEvent): EventRow {
     case "queue.paused":
     case "queue.resumed":
       return { type: e.type, jobId: null, queue: e.queue, flowId: null, orderKey: `queue:${e.queue}`, data: JSON.stringify({ queue: e.queue }), traceparent: null, at: e.at };
+    case "queue.opened":
+    case "queue.closed":
+      return { type: e.type, jobId: null, queue: e.queue, flowId: null, orderKey: `queue:${e.queue}`, data: JSON.stringify({ queue: e.queue, reason: e.reason }), traceparent: null, at: e.at };
     case "schedule.fired":
       return {
         type: e.type,
@@ -405,9 +423,9 @@ export class EventOutsideTransactionError extends Error {
 // ---------------------------------------------------------------------------------------------
 // Queue settings
 
-/** A queue's settings when none are stored: no limits, not paused. */
+/** A queue's settings when none are stored: no limits, not paused, no hours. */
 export function defaultQueue(name: string, now: number): QueueSettings {
-  return { name, paused: false, concurrency: 0, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, createdAt: now, updatedAt: now };
+  return { name, paused: false, concurrency: 0, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, hours: null, createdAt: now, updatedAt: now };
 }
 
 /** The settings columns, by field, that updateQueue can write. */
@@ -417,6 +435,8 @@ export const QUEUE_COLUMNS: Record<keyof QueuePatch, string> = {
   rateLimitMax: "rate_limit_max",
   rateLimitIntervalMs: "rate_limit_interval_ms",
   defaultMaxAttempts: "default_max_attempts",
+  // JSON text (queueHoursText), or NULL for none.
+  hours: "hours",
 };
 
 /**
@@ -428,8 +448,12 @@ export function mergeQueueSettings(current: QueueSettings, patch: QueuePatch, no
   for (const key of Object.keys(patch)) {
     if (!(key in QUEUE_COLUMNS)) throw new ValidationError(`unknown queue setting ${key}`);
   }
-  const defined = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
+  const { hours, ...rest } = patch;
+  const defined = Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined));
   const next: QueueSettings = { ...current, ...defined, updatedAt: now };
+  // Checked only when given: hours already stored (with a blackout that has since ended, say)
+  // never stand in the way of changing another setting. Hours that close nothing are none (null).
+  if (hours !== undefined) next.hours = hours === null ? null : parseQueueHours(hours, now);
   // Whole numbers only: a fractional concurrency or rate limit has no meaning, and every
   // backend stores these in integer columns. 0 means "no limit" for the first three.
   for (const key of ["concurrency", "rateLimitMax", "rateLimitIntervalMs"] as const) {
@@ -443,6 +467,23 @@ export function mergeQueueSettings(current: QueueSettings, patch: QueuePatch, no
   }
   if (typeof next.paused !== "boolean") throw new ValidationError("paused must be true or false");
   return next;
+}
+
+/**
+ * Whether a queue whose stored hours are `text` is open at `now` (the claim's time): the decision
+ * every store's claim makes, after the pause and before the concurrency limit. Hours that don't
+ * read back close the queue (fail closed): a broken row must never open a queue its owner meant to
+ * keep shut. The broker reads the same row first and logs the fault (Broker.claim).
+ */
+export function openByStoredHours(text: string, now: number): boolean {
+  let hours;
+  try {
+    hours = storedQueueHours(text);
+  } catch (err) {
+    if (err instanceof StoredHoursError) return false;
+    throw err;
+  }
+  return isOpen(hours, now);
 }
 
 /** The patched fields that are set (undefined means "leave it"). */
@@ -556,6 +597,8 @@ export function toQueue(r: Row): QueueSettings {
     rateLimitMax: n(r.rate_limit_max),
     rateLimitIntervalMs: n(r.rate_limit_interval_ms),
     defaultMaxAttempts: n(r.default_max_attempts),
+    // Absent from rows of statements that don't select it: none.
+    hours: r.hours === null || r.hours === undefined ? null : storedQueueHours(s(r.hours)),
     createdAt: n(r.created_at),
     updatedAt: n(r.updated_at),
   };

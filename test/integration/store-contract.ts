@@ -65,6 +65,7 @@ export function makeQueue(over: Partial<QueueSettings> = {}): QueueSettings {
     rateLimitMax: 0,
     rateLimitIntervalMs: 0,
     defaultMaxAttempts: 3,
+    hours: null,
     createdAt: T,
     updatedAt: T,
     ...over,
@@ -1545,6 +1546,7 @@ export function describeStoreContract(spec: StoreSpec): void {
           rateLimitMax: 0,
           rateLimitIntervalMs: 0,
           defaultMaxAttempts: 3,
+          hours: null,
           createdAt: T + 2,
           updatedAt: T + 2,
         });

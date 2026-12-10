@@ -25,7 +25,15 @@ export interface WorkerOptions {
    */
   shutdownTimeoutMs?: number;
   id?: string;
+  /** Source of the random delay added to a sleep until a queue opens (tests pass a fixed one). Default Math.random. */
+  random?: () => number;
 }
+
+/**
+ * At most this much random delay is added to a sleep until a queue opens, so that every loop of
+ * every worker doesn't claim in the same millisecond at the opening (docs/queue-hours.md).
+ */
+export const OPENING_JITTER_MS = 250;
 
 export type WorkerState = "idle" | "running" | "stopping" | "stopped";
 
@@ -75,7 +83,8 @@ export class Worker {
   private idleLoops = new Set<() => void>();
   private logger: Logger;
   private unsubscribe: (() => void)[] = [];
-  private readonly opts: Required<Omit<WorkerOptions, "id">>;
+  private readonly opts: Required<Omit<WorkerOptions, "id" | "random">>;
+  private readonly random: () => number;
   private processedCount = 0;
   private failedCount = 0;
 
@@ -96,6 +105,7 @@ export class Worker {
       heartbeatMs: options.heartbeatMs ?? cfg.heartbeatMs,
       shutdownTimeoutMs: options.shutdownTimeoutMs ?? 30_000,
     };
+    this.random = options.random ?? Math.random;
     this.id = options.id ?? `${hostname()}:${process.pid}:${randomBytes(3).toString("hex")}`;
     this.tenantId = broker.conveyor.tenant;
     this.logger = broker.conveyor.logger.child({ component: "worker", workerId: this.id, tenant: this.tenantId });
@@ -202,9 +212,11 @@ export class Worker {
     let idleMs = this.opts.pollMs;
     while (this.state === "running") {
       let lease: Lease | undefined;
+      // Set by the claim's onClosed (a callback, so declared wide: not narrowed to null).
+      let closedUntil = null as number | null;
       const storeWakes = this.storeWakes;
       try {
-        lease = await this.broker.claim(this.opts.queues, this.id);
+        lease = await this.broker.claim(this.opts.queues, this.id, { onClosed: (opensAt) => (closedUntil = opensAt) });
       } catch (err) {
         this.logger.error("claim failed", { err, loop: index });
       }
@@ -212,6 +224,13 @@ export class Worker {
         // Woken by the store while claiming: the claim may have looked before that work was
         // committed. Look again now rather than sleep through it.
         if (this.storeWakes !== storeWakes) continue;
+        // Every queue is closed by its hours: sleep until the first opens (no sooner: nothing
+        // can be claimed before), at most maxPollMs, plus a little random delay. Wake-ups still
+        // cut it short. The backoff is left as it was, for when the queues are open but empty.
+        if (closedUntil !== null) {
+          await this.idle(this.untilOpening(closedUntil));
+          continue;
+        }
         await this.idle(idleMs);
         idleMs = Math.min(idleMs * 2, this.opts.maxPollMs);
         continue;
@@ -226,6 +245,12 @@ export class Worker {
       idleMs = this.opts.pollMs;
       await this.execute(lease);
     }
+  }
+
+  /** How long to sleep when every queue is closed until `opensAt` (by the broker's clock, the claim's). */
+  private untilOpening(opensAt: number): number {
+    const wait = Math.min(this.opts.maxPollMs, Math.max(0, opensAt - this.broker.conveyor.clock.now()));
+    return wait + Math.floor(this.random() * OPENING_JITTER_MS);
   }
 
   private idle(ms: number): Promise<void> {

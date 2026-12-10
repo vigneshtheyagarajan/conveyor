@@ -16,6 +16,7 @@ import { exportSqlite, ImportMismatch, importPostgres, type ImportReport } from 
 import { SqliteStore } from "../storage/sqlite-store.js";
 import { createSystemToken, createToken, revokeToken, rotateToken } from "../api/auth.js";
 import { NotFoundError, ValidationError } from "../core/errors.js";
+import { parseInstant } from "../core/hours.js";
 import { DEFAULT_TENANT, tenantId, type TenantId, type TenantQuotas } from "../core/tenant.js";
 import { AUDIT_ACTIONS, type AuditAction, type AuditActor, type AuditInput } from "../core/types.js";
 import { HandlerRegistry } from "../worker/handlers.js";
@@ -58,6 +59,16 @@ Queues
   pause <queue> | resume <queue>
   queue-set <queue> [--concurrency n] [--rate-max n] [--rate-interval ms] [--max-attempts n]
   dlq <queue> [--retry]                 list (or retry) dead jobs
+  queue-hours <queue>                   show a queue's hours and whether it is open now
+  queue-hours-set <queue> <file.json|-> set a queue's hours from JSON ({"timezone", "weekly",
+                                        "blackouts"}); - reads stdin. Or from flags:
+  queue-hours-set <queue> --tz zone [--weekly days@HH:MM-HH:MM]... [--blackout start/end[/label]]...
+                                        days: mon,tue or mon-fri; times: to at or before from
+                                        ends the next day; start/end: ISO 8601 with Z or an
+                                        offset. Either way the hours are replaced as a whole
+  queue-hours-clear <queue>             remove a queue's hours (open whenever it isn't paused)
+  queue-hours-preview <queue> [--from time] [--count n]
+                                        the next n (default 5, at most 20) openings and closings
 
 Schedules
   schedules
@@ -162,6 +173,10 @@ async function run(argv: string[]): Promise<number> {
       "max-tokens": { type: "string" },
       "max-enqueue-rate": { type: "string" },
       action: { type: "string" },
+      weekly: { type: "string", multiple: true },
+      blackout: { type: "string", multiple: true },
+      from: { type: "string" },
+      count: { type: "string" },
     },
   });
 
@@ -374,6 +389,45 @@ async function run(argv: string[]): Promise<number> {
         return 0;
       }
 
+      case "queue-hours":
+        print(await conveyor.queueHours(need(args[0], "queue")), true);
+        return 0;
+
+      case "queue-hours-set": {
+        const queue = need(args[0], "queue");
+        const file = args[1];
+        const flagged = values.tz !== undefined || values.weekly !== undefined || values.blackout !== undefined;
+        if (file !== undefined && flagged) throw new UsageError("queue-hours-set takes a JSON file or --tz/--weekly/--blackout, not both");
+        if (file === undefined && !flagged) throw new UsageError("queue-hours-set needs a JSON file (or -) or --tz with --weekly and/or --blackout");
+        let hours: unknown;
+        if (file !== undefined) {
+          try {
+            hours = JSON.parse(file === "-" ? readFileSync(0, "utf8") : readFileSync(file, "utf8"));
+          } catch (err) {
+            throw new UsageError(`could not read hours from ${file}: ${(err as Error).message}`);
+          }
+        } else {
+          hours = {
+            ...(values.tz !== undefined ? { timezone: values.tz } : {}),
+            ...(values.weekly !== undefined ? { weekly: values.weekly.map(weeklyFlag) } : {}),
+            ...(values.blackout !== undefined ? { blackouts: values.blackout.map(blackoutFlag) } : {}),
+          };
+        }
+        await conveyor.updateQueue(queue, { hours: hours as never }, CLI_ACTOR);
+        print(await conveyor.queueHours(queue), true);
+        return 0;
+      }
+
+      case "queue-hours-clear":
+        print(await conveyor.clearQueueHours(need(args[0], "queue"), CLI_ACTOR), true);
+        return 0;
+
+      case "queue-hours-preview": {
+        const from = values.from === undefined ? undefined : /^\d+$/.test(values.from) ? Number(values.from) : parseInstant(values.from, "--from");
+        print(await conveyor.previewQueueHours(need(args[0], "queue"), { from, count: num("count") }), true);
+        return 0;
+      }
+
       case "dlq": {
         const queue = need(args[0], "queue");
         if (values.retry) {
@@ -581,6 +635,37 @@ async function run(argv: string[]): Promise<number> {
 }
 
 class UsageError extends Error {}
+
+const FLAG_DAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+
+/**
+ * --weekly days@from-to: days as a list (mon,wed,fri), a range (mon-fri; fri-mon wraps round the
+ * weekend) or both (mon-wed,fri), then the times. The range is checked by parseQueueHours.
+ */
+function weeklyFlag(flag: string): { days: string[]; from: string; to: string } {
+  const m = /^([a-z,-]+)@(\d{2}:\d{2})-(\d{2}:\d{2})$/i.exec(flag);
+  if (!m) throw new UsageError(`--weekly ${flag}: expected days@HH:MM-HH:MM, such as mon-fri@09:00-17:30`);
+  const days: string[] = [];
+  for (const part of m[1]!.toLowerCase().split(",")) {
+    const [a, b] = part.split("-");
+    const start = FLAG_DAYS.indexOf(a!);
+    const end = b === undefined ? start : FLAG_DAYS.indexOf(b);
+    if (start < 0 || end < 0 || part.split("-").length > 2) throw new UsageError(`--weekly ${flag}: ${part} is not a day or a range of days (sun, mon, ... sat)`);
+    for (let d = start; ; d = (d + 1) % 7) {
+      days.push(FLAG_DAYS[d]!);
+      if (d === end) break;
+    }
+  }
+  return { days, from: m[2]!, to: m[3]! };
+}
+
+/** --blackout start/end[/label]: the instants as blackouts take them (checked by parseQueueHours). */
+function blackoutFlag(flag: string): { start: string | number; end: string | number; label?: string } {
+  const [start, end, ...label] = flag.split("/");
+  if (!start || !end) throw new UsageError(`--blackout ${flag}: expected start/end[/label], such as 2026-12-24T00:00Z/2026-12-27T00:00Z/Christmas`);
+  const instant = (v: string) => (/^\d+$/.test(v) ? Number(v) : v);
+  return { start: instant(start), end: instant(end), ...(label.length > 0 ? { label: label.join("/") } : {}) };
+}
 
 /** Changes made from the CLI: an operator with database access, no token. */
 const CLI_ACTOR: AuditActor = { kind: "cli", tokenId: null, requestId: null };

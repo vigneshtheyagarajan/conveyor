@@ -23,6 +23,7 @@ import { JOB_STATES, type Unscoped } from "../core/types.js";
 import type { RecordedEvent } from "../core/events.js";
 import type { MetricSample } from "../metrics/fold.js";
 import type { NewTenant, Tenant, TenantId, TenantQuotas, TenantStatus, TenantUsage } from "../core/tenant.js";
+import type { QueueHoursInput } from "../core/hours.js";
 import type { MigrationStatus } from "./migrate.js";
 import type { Json } from "../util/json.js";
 
@@ -182,8 +183,13 @@ export interface FireResult extends Recorded {
   outcome: FireOutcome;
 }
 
-/** The queue settings updateQueue can change. Only the given ones are written. */
-export type QueuePatch = Partial<Pick<QueueSettings, "concurrency" | "rateLimitMax" | "rateLimitIntervalMs" | "defaultMaxAttempts" | "paused">>;
+/**
+ * The queue settings updateQueue can change. Only the given ones are written. `hours` replaces
+ * the queue's hours as a whole (checked and normalized by parseQueueHours); null removes them.
+ */
+export type QueuePatch = Partial<Pick<QueueSettings, "concurrency" | "rateLimitMax" | "rateLimitIntervalMs" | "defaultMaxAttempts" | "paused">> & {
+  hours?: QueueHoursInput | null;
+};
 
 /** A queue's settings before and after updateQueue (before: undefined if it had none stored). */
 export interface QueueUpdate extends Recorded {
@@ -212,7 +218,7 @@ export interface StoredEvent {
  * (tables, columns, constraints) in every backend, so a migration that changes it is added to each
  * backend's list in the same change, and this number goes up by one. `migrate()` returns it.
  */
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 /** A reader of the event log that keeps its place in the log (its cursor) in the database. */
 export interface EventConsumer {
@@ -380,7 +386,8 @@ export interface TenantStore {
   oldestWaiting(queue: string): Promise<number | null>;
   /**
    * Lease the next job for a worker, atomically: picks the best waiting, due job in `queues`
-   * (highest priority, then earliest run_at, then id), skipping paused queues and queues at
+   * (highest priority, then earliest run_at, then id), skipping paused queues, queues closed by
+   * their hours at `now` (after the pause), and queues at
    * their concurrency limit, activates it, counts the attempt and records a "claimed" event.
    * Safe against concurrent claims from any number of connections and processes: a job is
    * leased to one worker at a time and a queue never exceeds its concurrency limit.

@@ -48,6 +48,8 @@ describe("events", () => {
     const broker = new Broker(b, { random: () => 0.5 });
     await b.pause("q");
     await b.resume("q");
+    await b.updateQueue("q", { hours: { blackouts: [{ start: clock.now() - 60_000, end: clock.now() + 3_600_000 }] } }); // queue.closed
+    await b.updateQueue("q", { hours: null }); // queue.opened
     const first = await b.enqueue({ queue: "q", name: "x", maxAttempts: 2 });
     const dependent = await b.enqueue({ queue: "q", name: "x", dependsOn: [first.id] });
     let lease = (await broker.claim(["q"], "w"))!;

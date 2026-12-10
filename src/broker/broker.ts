@@ -1,7 +1,8 @@
 import { wholeDelay, type Conveyor } from "../core/conveyor.js";
 import { LeaseLostError, NotFoundError, UnrecoverableError, ValidationError } from "../core/errors.js";
 import { MAX_TIMER_MS } from "../util/limits.js";
-import type { Job } from "../core/types.js";
+import type { Job, QueueSettings } from "../core/types.js";
+import { hoursAt, StoredHoursError } from "../core/hours.js";
 import type { ClaimResult } from "../storage/store.js";
 import { LocalRateLimiter, type RateLimiter } from "../ratelimit/limiter.js";
 import { backoffDelay, DEFAULT_BACKOFF } from "../util/backoff.js";
@@ -14,6 +15,16 @@ export interface Lease {
   job: Job;
   token: string;
   expiresAt: number;
+}
+
+export interface ClaimOptions {
+  /**
+   * Called when nothing was handed out because every queue asked for was closed by its hours at
+   * the claim's time, with the earliest time one of them opens (hoursAt's opensAt). Not called
+   * when a queue was open (even if empty), paused, out of rate-limit tokens or had hours that
+   * don't read back, nor when no opening is known: then there is no opening to wait for.
+   */
+  onClosed?(opensAt: number): void;
 }
 
 export interface FailOptions {
@@ -63,8 +74,16 @@ export class Broker {
    * Rate limits are per process (see LocalRateLimiter). A token is reserved in every rate-limited
    * queue before the claim and queues without one are left out, so a queue that is out of tokens
    * doesn't block the others. Tokens of queues that did not supply the job are given back.
+   *
+   * Queue hours are checked here from the settings this claim reads anyway, at the claim's `now`
+   * (this process's clock), after the pause: a paused queue is left to the store, as before, and
+   * its hours aren't looked at. A closed queue is left out before its rate-limit token would be
+   * taken, so it uses none, and when every queue is closed `opts.onClosed` hears when the first
+   * opens (a worker sleeps until then). This is a first look; the store decides again under its
+   * lock (SqliteStore checks hours in the claim's transaction). A queue without hours costs a
+   * null check.
    */
-  async claim(queues: string[], workerId: string): Promise<Lease | undefined> {
+  async claim(queues: string[], workerId: string, opts: ClaimOptions = {}): Promise<Lease | undefined> {
     checkWorkerId(workerId);
     const names = claimQueues(queues);
     const now = this.clock.now();
@@ -72,15 +91,40 @@ export class Broker {
     const expiresAt = now + this.leaseMs;
     const reserved: string[] = [];
     const exclude: string[] = [];
+    let closed = 0;
+    let closedUntil: number | null = null;
     let claimed: ClaimResult | undefined;
     try {
       for (const name of names) {
+        let settings: QueueSettings;
+        try {
+          settings = await this.conveyor.queueSettings(name);
+        } catch (err) {
+          // Hours that don't read back close their queue (the store fails closed too); the other
+          // queues are still served.
+          if (!(err instanceof StoredHoursError)) throw err;
+          this.conveyor.logger.error("queue hours can't be read; the queue is closed until they are set again", { queue: name, err });
+          exclude.push(name);
+          continue;
+        }
+        if (!settings.paused && settings.hours !== null) {
+          const state = hoursAt(settings.hours, now);
+          if (!state.open) {
+            exclude.push(name);
+            closed++;
+            if (state.opensAt !== null) closedUntil = Math.min(closedUntil ?? Infinity, state.opensAt);
+            continue;
+          }
+        }
         // Take the token as soon as the settings are read, so parallel claims in this process
         // can't both count on the last one.
-        if (await this.rateLimiter.acquire(this.conveyor.tenant, await this.conveyor.queueSettings(name))) reserved.push(name);
+        if (await this.rateLimiter.acquire(this.conveyor.tenant, settings)) reserved.push(name);
         else exclude.push(name);
       }
-      if (exclude.length === names.length) return undefined;
+      if (exclude.length === names.length) {
+        if (closed === names.length && closedUntil !== null) opts.onClosed?.(closedUntil);
+        return undefined;
+      }
       claimed = await this.store.claimNext({ queues: names, workerId, leaseToken: token, leaseExpiresAt: expiresAt, now, exclude });
     } finally {
       for (const name of reserved) if (name !== claimed?.job.queue) await this.rateLimiter.release(this.conveyor.tenant, name);

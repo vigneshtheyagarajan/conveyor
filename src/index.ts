@@ -6,6 +6,8 @@ export { EventBus, type ConveyorEvents, type EventName, type DomainEvent, type R
 export { EventSequencer, type EventSequencerOptions } from "./events/sequencer.js";
 export { createLogger, silentLogger, type Logger, type LogLevel } from "./core/logger.js";
 export * from "./core/types.js";
+// Queue hours (docs/queue-hours.md): the types of QueueSettings.hours.
+export type { Blackout, HoursState, QueueHours, QueueHoursInput, Weekday, WeeklyRange } from "./core/hours.js";
 export { Broker, type Lease, type FailOptions } from "./broker/broker.js";
 export { Maintenance, type EventLogCheck } from "./broker/maintenance.js";
 export type {

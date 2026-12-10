@@ -10,7 +10,7 @@ TypeScript and backed by SQLite.
 - **Recurring jobs**: cron expressions with IANA timezones and an overlap policy.
 - **Unique jobs**: `uniqueKey` stops the same job being queued twice.
 - **Job dependencies and flows**: a job can wait for other jobs, and a whole graph of jobs can be submitted at once; failures and cancellations propagate by policy.
-- **Queue controls**: pause and resume, global concurrency limits, token-bucket rate limits (per process, see below).
+- **Queue controls**: pause and resume, global concurrency limits, token-bucket rate limits (per process, see below), and queue hours: weekly active hours in an IANA time zone plus one-off blackouts ([docs/queue-hours.md](docs/queue-hours.md)).
 - **Webhooks**: job lifecycle events, signed with HMAC-SHA256, with delivery history.
 - **HTTP API** with scoped API tokens, including a worker protocol so workers can be written in any language.
 - **Prometheus metrics**, structured JSON logs, and a `conveyor` command-line tool.
@@ -81,7 +81,7 @@ Jobs can depend on other jobs; see [Dependencies and flows](#dependencies-and-fl
 
 | Term | Meaning |
 | --- | --- |
-| Queue | A named stream of jobs. Created on first use; settings via `PUT /v1/queues/:name` (whole numbers: `concurrency`, `rateLimitMax` and `rateLimitIntervalMs` are 0 or more, `defaultMaxAttempts` 1 or more). A queue's `concurrency` limit holds across all processes sharing the database. Its rate limit (`rateLimitMax` per `rateLimitIntervalMs`) is enforced **per process**: each `serve` and `worker` process has its own token bucket, so N processes can together claim up to N times the configured rate. |
+| Queue | A named stream of jobs. Created on first use; settings via `PUT /v1/queues/:name` (whole numbers: `concurrency`, `rateLimitMax` and `rateLimitIntervalMs` are 0 or more, `defaultMaxAttempts` 1 or more; `hours`, a document of weekly ranges and blackouts, or `null`: see [docs/queue-hours.md](docs/queue-hours.md)). A queue's `concurrency` limit holds across all processes sharing the database. Its rate limit (`rateLimitMax` per `rateLimitIntervalMs`) is enforced **per process**: each `serve` and `worker` process has its own token bucket, so N processes can together claim up to N times the configured rate. |
 | Job | `{queue, name, payload}` plus options. `name` selects the handler. |
 | Lease | Time-limited claim on a job by one worker, extended by heartbeats. |
 | Dependency | A job that must finish before another can run. The waiting job is `blocked`. |
@@ -372,6 +372,8 @@ anything else is replaced by a generated id.
 | PUT | `/v1/queues/:name` | admin |
 | POST | `/v1/queues/:name/pause` · `/resume` | admin |
 | POST | `/v1/queues/:name/retry-dead` | jobs:write |
+| GET | `/v1/queues/:name/hours` · `/hours/preview?from=&count=` | jobs:read |
+| DELETE | `/v1/queues/:name/hours` | admin |
 | POST | `/v1/leases` | workers |
 | POST | `/v1/jobs/:id/heartbeat` · `/progress` · `/complete` · `/fail` · `/release` | workers |
 | GET/POST | `/v1/schedules` | jobs:read / admin |
@@ -519,6 +521,7 @@ At most `CONVEYOR_METRICS_MAX_QUEUES` (100) queues get their own `queue` label; 
 queues seen after that are counted under `queue="other"`.
 
 Gauges are read from the database at scrape time: `conveyor_queue_jobs{queue,state}`,
+`conveyor_queue_hours_open{queue}` (1 open, 0 closed by its hours; only queues with hours),
 `conveyor_webhook_deliveries{status}`, `conveyor_event_log_*` and
 `conveyor_event_consumer_backlog*`. A few describe the serve process itself:
 `conveyor_webhook_attempts_total{outcome}` (attempts it made), `conveyor_event_streams`,
@@ -542,6 +545,8 @@ conveyor enqueue <queue> <name> [--payload json] [--delay ms] [--priority n] [--
 conveyor flow-submit <file.json | -> | flow <id> | flow-cancel <id>
 conveyor jobs [--queue q] [--state s] | job <id> | cancel <id> | retry <id>
 conveyor queues | pause <q> | resume <q> | queue-set <q> [...] | dlq <q> [--retry]
+conveyor queue-hours <q> | queue-hours-set <q> <file.json | -> | queue-hours-set <q> --tz zone [--weekly ...] [--blackout ...]
+conveyor queue-hours-clear <q> | queue-hours-preview <q> [--from time] [--count n]
 conveyor schedules | schedule-add <name> --queue q --job j --cron "expr" [--tz zone] | schedule-rm <id>
 conveyor token-create <name> --scopes a,b [--expires-in 30d] | tokens | token-revoke <id>
 conveyor token-rotate <id> [--grace 1h] [--expires-in 30d]

@@ -20,7 +20,7 @@ const T = Date.UTC(2026, 0, 5, 12, 0, 0);
 type Entry = [string, ...string[]];
 
 function fromBus(event: EventName, args: unknown[]): Entry {
-  if (event === "queue.paused" || event === "queue.resumed") return [event, args[0] as string];
+  if (event === "queue.paused" || event === "queue.resumed" || event === "queue.opened" || event === "queue.closed") return [event, args[0] as string];
   if (event === "schedule.fired") return [event, args[0] as string, args[1] as string];
   if (event === "flow.completed" || event === "flow.failed") return [event, (args[0] as FlowOutcome).flowId];
   return [event, (args[0] as Job).id];
@@ -66,6 +66,9 @@ for (const spec of [sqliteFileSpec, pgliteSpec()] as StoreSpec[]) {
       await conveyor.pause("paused");
       await conveyor.updateQueue("paused", { concurrency: 2 });
       await conveyor.resume("paused");
+      // A change of hours that closes the queue now, and one that opens it again.
+      await conveyor.updateQueue("timed", { hours: { blackouts: [{ start: conveyor.clock.now() - 60_000, end: conveyor.clock.now() + 3_600_000 }] } });
+      await conveyor.updateQueue("timed", { hours: null });
 
       // Enqueue, a dependent, completion releasing it; progress stays off the log.
       const a = await conveyor.enqueue({ queue: "q", name: "a" });

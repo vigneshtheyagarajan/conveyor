@@ -76,6 +76,22 @@ export const TABLES: TableSpec[] = [
   { name: "metric_samples", key: ["tenant_id", "name", "queue", "labels", "le"], booleans: [] },
 ];
 
+/**
+ * Exports of an earlier schema version that this release still imports, with the columns added
+ * since: each was added by a migration that did nothing else, nullable and without a default, so
+ * the export holds everything the target needs and the import leaves those columns NULL. (Exports of
+ * any other version are refused: migrate the SQLite database and export it again.)
+ */
+export const IMPORTABLE_OLDER_EXPORTS: Record<number, { table: string; column: string }[]> = {
+  // Migration 13: queue hours. A queue exported without them has none.
+  12: [{ table: "queues", column: "hours" }],
+};
+
+/** The columns the target has and an export of `schemaVersion` doesn't, for `table`. */
+function addedSince(schemaVersion: number, table: string): string[] {
+  return (IMPORTABLE_OLDER_EXPORTS[schemaVersion] ?? []).filter((c) => c.table === table).map((c) => c.column);
+}
+
 export interface ExportHeader {
   format: typeof EXPORT_FORMAT;
   formatVersion: number;
@@ -208,7 +224,7 @@ function checkHeader(value: unknown): ExportHeader {
   const h = value as ExportHeader;
   if (!h || h.format !== EXPORT_FORMAT) throw new Error("not a Conveyor export (its first line is not an export header)");
   if (h.formatVersion !== EXPORT_FORMAT_VERSION) throw new Error(`export format version ${h.formatVersion} is not supported (this release reads ${EXPORT_FORMAT_VERSION})`);
-  if (h.schemaVersion !== SCHEMA_VERSION) {
+  if (h.schemaVersion !== SCHEMA_VERSION && !(h.schemaVersion in IMPORTABLE_OLDER_EXPORTS)) {
     throw new Error(
       `the export is of schema version ${h.schemaVersion}, and this release imports version ${SCHEMA_VERSION}: ` +
         (h.schemaVersion < SCHEMA_VERSION ? "migrate the SQLite database first (conveyor migrate --db ...) and export it again" : "use the release that made the export"),
@@ -217,13 +233,16 @@ function checkHeader(value: unknown): ExportHeader {
   return h;
 }
 
-/** The target's columns of each table, which must be the export's, in the same order. */
+/**
+ * The target's columns of each table, which must be the export's, in the same order, followed by
+ * the columns added since the export's schema version (IMPORTABLE_OLDER_EXPORTS: added at the end).
+ */
 async function checkColumns(q: Queryable, schema: string, header: ExportHeader): Promise<void> {
   for (const { name, columns } of header.tables) {
     const target = (
       await q.query<{ column_name: string }>("SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position", [schema, name])
     ).rows.map((r) => r.column_name);
-    if (JSON.stringify(target) !== JSON.stringify(columns)) {
+    if (JSON.stringify(target) !== JSON.stringify([...columns, ...addedSince(header.schemaVersion, name)])) {
       throw new Error(`table ${name} has columns ${target.join(", ")} in the target but ${columns.join(", ")} in the export`);
     }
   }
@@ -275,8 +294,11 @@ export async function importPostgres(store: PostgresStore, input: Readable, opts
   }
   const status = await store.migrationStatus();
   if (status.error) throw new Error(status.error);
-  if (status.version !== header.schemaVersion) {
+  if (header.schemaVersion === SCHEMA_VERSION && status.version !== header.schemaVersion) {
     throw new Error(`the target schema is at version ${status.version} and the export at ${header.schemaVersion}: they must be the same`);
+  }
+  if (header.schemaVersion !== SCHEMA_VERSION && status.version !== SCHEMA_VERSION) {
+    throw new Error(`the target schema is at version ${status.version}; an export of version ${header.schemaVersion} is imported into version ${SCHEMA_VERSION}`);
   }
   const columnsOf = new Map(header.tables.map((t) => [t.name, t.columns]));
   const qualified = (name: string) => `${quoteIdent(store.schema)}.${quoteIdent(name)}`;

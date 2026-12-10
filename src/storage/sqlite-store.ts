@@ -27,6 +27,7 @@ import type {
   AuditInput,
 } from "../core/types.js";
 import { UNFINISHED_STATES } from "../core/types.js";
+import { queueHoursText } from "../core/hours.js";
 import type { Json } from "../util/json.js";
 import { isDone, migrationStatus, runMigrations, type Migration, type MigrationState, type MigrationStatus } from "./migrate.js";
 import { SQLITE_SCHEMA_MIGRATIONS, sqliteMigrations } from "./migrations.js";
@@ -44,6 +45,7 @@ import {
   eventRow,
   eventsFor,
   mergeQueueSettings,
+  openByStoredHours,
   patchedKeys,
   QUEUE_COLUMNS,
   toConsumer,
@@ -1357,7 +1359,7 @@ class SqliteTenantStore implements TenantStore {
 
   /** The id of the job claimNext would lease right now, if any. */
   private pickClaimable(p: ClaimParams): string | undefined {
-    const queues = [...new Set(p.queues)].filter((q) => !p.exclude?.includes(q) && this.hasRoom(q));
+    const queues = [...new Set(p.queues)].filter((q) => !p.exclude?.includes(q) && this.hasRoom(q, p.now));
     if (queues.length === 0) return undefined;
     const placeholders = queues.map(() => "?").join(", ");
     const row = this.get(
@@ -1372,11 +1374,16 @@ class SqliteTenantStore implements TenantStore {
     return row ? String(row.id) : undefined;
   }
 
-  /** Whether a queue may start another job: not paused, and below its concurrency limit (0 = none). */
-  private hasRoom(queue: string): boolean {
-    const q = this.get("SELECT paused, concurrency FROM queues WHERE tenant_id = ? AND name = ?", this.tenantId, queue);
+  /**
+   * Whether a queue may start another job at `now` (the claiming worker's clock): not paused; then
+   * open by its hours (hoursAt), if it has any; then below its concurrency limit (0 = none). The
+   * same one statement whether the queue has hours or not: a queue without them costs a null check.
+   */
+  private hasRoom(queue: string, now: number): boolean {
+    const q = this.get("SELECT paused, concurrency, hours FROM queues WHERE tenant_id = ? AND name = ?", this.tenantId, queue);
     if (!q) return true; // never configured: defaults, no limits
     if (Number(q.paused) === 1) return false;
+    if (q.hours !== null && !openByStoredHours(String(q.hours), now)) return false;
     const limit = Number(q.concurrency);
     return limit <= 0 || this.activeIn(queue) < limit;
   }
@@ -1821,8 +1828,8 @@ class SqliteTenantStore implements TenantStore {
       const keys = patchedKeys(patch);
       if (!before) {
         this.run(
-          `INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, tenant_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, tenant_id, hours)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           name,
           after.paused ? 1 : 0,
           after.concurrency,
@@ -1832,10 +1839,11 @@ class SqliteTenantStore implements TenantStore {
           after.createdAt,
           after.updatedAt,
           this.tenantId,
+          queueHoursText(after.hours),
         );
       } else {
         const sets = [...keys.map((k) => `${QUEUE_COLUMNS[k]} = ?`), "updated_at = ?"];
-        const values = keys.map((k) => (k === "paused" ? (after.paused ? 1 : 0) : after[k]));
+        const values = keys.map((k) => (k === "paused" ? (after.paused ? 1 : 0) : k === "hours" ? queueHoursText(after.hours) : after[k]));
         this.run(`UPDATE queues SET ${sets.join(", ")} WHERE name = ? AND tenant_id = ?`, ...values, now, name, this.tenantId);
       }
       if (audit) this.writeAudit(audit);
@@ -1847,10 +1855,10 @@ class SqliteTenantStore implements TenantStore {
     // include queues that only exist implicitly via jobs
     const rows = this.all(
       `SELECT q.name, q.paused, q.concurrency, q.rate_limit_max, q.rate_limit_interval_ms, q.default_max_attempts,
-              q.created_at, q.updated_at
+              q.created_at, q.updated_at, q.hours
          FROM queues q WHERE q.tenant_id = ?
        UNION ALL
-       SELECT j.queue AS name, 0, 0, 0, 0, 3, MIN(j.created_at), MIN(j.created_at)
+       SELECT j.queue AS name, 0, 0, 0, 0, 3, MIN(j.created_at), MIN(j.created_at), NULL
          FROM jobs j
         WHERE j.tenant_id = ? AND NOT EXISTS (SELECT 1 FROM queues q WHERE q.tenant_id = j.tenant_id AND q.name = j.queue)
         GROUP BY j.queue

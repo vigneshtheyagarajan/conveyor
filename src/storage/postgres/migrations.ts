@@ -405,6 +405,15 @@ UPDATE {{schema}}.flow_events SET dispatched_at = at WHERE dispatched_at IS NULL
 DROP INDEX {{schema}}.idx_flow_events_pending;
 `,
   },
+  {
+    // SQLite migration 13: queue hours (see there). A nullable column without a default: only the
+    // catalog changes, no row is rewritten and the lock is held only for that.
+    version: 13,
+    name: "queue hours",
+    sql: `
+ALTER TABLE {{schema}}.queues ADD COLUMN hours text;
+`,
+  },
 ]);
 
 /** Where the runner records applied migrations (the same columns as SQLite's). */

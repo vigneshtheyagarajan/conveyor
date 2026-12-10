@@ -209,6 +209,8 @@ async function expectSeededData(store: SqliteStore, version: number) {
       rateLimitMax: 10,
       rateLimitIntervalMs: 1000,
       defaultMaxAttempts: 6,
+      // Migration 13: queues from before have no hours.
+      hours: null,
       createdAt: T - 9000,
       updatedAt: T - 8000,
     });
@@ -316,7 +318,7 @@ describe("migrations", () => {
   });
 
   it("has one entry per schema version, ending at the version every backend shares", () => {
-    expect(LATEST).toBe(12);
+    expect(LATEST).toBe(13);
     expect(LATEST).toBe(SCHEMA_VERSION);
     for (const m of MIGRATIONS) expect(m.trim().length).toBeGreaterThan(0);
   });
