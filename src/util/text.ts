@@ -37,3 +37,24 @@ export function truncateUtf8(text: string, maxBytes: number, marker = TRUNCATED)
 export function storedErrorText(text: string): string {
   return truncateUtf8(withoutNul(text), MAX_ERROR_BYTES);
 }
+
+/** The most characters of a refused value an error message shows. */
+export const MAX_SHOWN_CHARS = 64;
+
+/**
+ * A refused value as an error message shows it: as it is (numbers, short strings, true, null),
+ * objects and arrays as JSON, and anything longer than MAX_SHOWN_CHARS cut there, with its length,
+ * so a hostile value can't make the answer as long as the request.
+ */
+export function shown(value: unknown): string {
+  let text: string;
+  if (value === null || typeof value !== "object") text = String(value);
+  else {
+    try {
+      text = JSON.stringify(value) ?? String(value);
+    } catch {
+      text = Object.prototype.toString.call(value);
+    }
+  }
+  return text.length > MAX_SHOWN_CHARS ? `${text.slice(0, MAX_SHOWN_CHARS)}... (${text.length} characters)` : text;
+}

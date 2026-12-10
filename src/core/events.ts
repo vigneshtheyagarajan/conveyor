@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import type { GroupLimit, BatchEventName, BatchFinish, BatchRetried, FlowOutcome, Job, JobState, WorkerEventType, WorkerRecord } from "./types.js";
+import type { GroupLimit, BatchEventName, BatchFinish, BatchRetried, BreakerClosed, BreakerOpened, FlowOutcome, Job, JobState, WorkerEventType, WorkerRecord } from "./types.js";
 import type { TenantId, TenantJobLogCaps } from "./tenant.js";
 
 export interface ConveyorEvents {
@@ -33,6 +33,10 @@ export interface ConveyorEvents {
   "job.tags_changed": [job: Job, added: string[], removed: string[]];
   "queue.paused": [queue: string, tenantId: TenantId];
   "queue.resumed": [queue: string, tenantId: TenantId];
+  /** A queue's circuit breaker opened (see BreakerOpened for why, and with what numbers). */
+  "queue.breaker_opened": [queue: string, tenantId: TenantId, opened: BreakerOpened];
+  /** A queue's circuit breaker closed: its jobs are handed out again. */
+  "queue.breaker_closed": [queue: string, tenantId: TenantId, closed: BreakerClosed];
   "schedule.fired": [scheduleId: string, jobId: string, tenantId: TenantId];
   /**
    * A flow's verdict was recorded, in this process. Webhooks for these are delivered from the
@@ -81,7 +85,7 @@ export type WorkerReleaseReason = "worker_stale" | "drain_deadline";
  */
 export function eventTenant<E extends EventName>(event: E, args: ConveyorEvents[E]): TenantId {
   const a = args as unknown[];
-  if (event === "queue.paused" || event === "queue.resumed") return a[1] as TenantId;
+  if (event.startsWith("queue.")) return a[1] as TenantId;
   if (event === "schedule.fired") return a[2] as TenantId;
   if (event === "tenant.log_caps") return a[0] as TenantId;
   return (a[0] as { tenantId: TenantId }).tenantId;
@@ -172,6 +176,8 @@ export type DomainEvent =
   | (JobEventBase & { type: "job.unblocked"; blockedMs: number })
   | (JobEventBase & { type: "job.tags_changed"; added: string[]; removed: string[] })
   | { type: "queue.paused" | "queue.resumed"; queue: string; tenantId: TenantId; at: number }
+  | ({ type: "queue.breaker_opened"; queue: string; tenantId: TenantId } & BreakerOpened)
+  | ({ type: "queue.breaker_closed"; queue: string; tenantId: TenantId } & BreakerClosed)
   | { type: "schedule.fired"; scheduleId: string; job: Job; at: number }
   | { type: "flow.completed" | "flow.failed"; outcome: FlowOutcome; at: number }
   | { type: BatchEventName; batch: BatchFinish; at: number }
@@ -233,6 +239,12 @@ export function busArgs(event: DomainEvent): unknown[] {
     case "queue.paused":
     case "queue.resumed":
       return [event.queue, event.tenantId];
+    // Named field by field: a published event is a RecordedEvent, whose log fields (id, position,
+    // uid, ...) are not the listener's.
+    case "queue.breaker_opened":
+      return [event.queue, event.tenantId, { reason: event.reason, failureRate: event.failureRate, calls: event.calls, failures: event.failures, openUntil: event.openUntil, at: event.at }];
+    case "queue.breaker_closed":
+      return [event.queue, event.tenantId, { reason: event.reason, at: event.at }];
     case "schedule.fired":
       return [event.scheduleId, event.job.id, event.job.tenantId];
     case "flow.completed":
@@ -285,6 +297,8 @@ export const ALL_EVENTS: EventName[] = [
   "job.tags_changed",
   "queue.paused",
   "queue.resumed",
+  "queue.breaker_opened",
+  "queue.breaker_closed",
   "schedule.fired",
   "flow.completed",
   "flow.failed",
@@ -308,6 +322,8 @@ export function domainEventTenant(event: DomainEvent): TenantId {
     case "queue.paused":
     case "queue.resumed":
     case "tenant.log_caps":
+    case "queue.breaker_opened":
+    case "queue.breaker_closed":
       return event.tenantId;
     case "flow.completed":
     case "flow.failed":

@@ -163,8 +163,8 @@ describe("webhook registration", () => {
   it.each<[string, Record<string, unknown>, string]>([
     ["a URL over 2048 characters", { url: `https://example.test/${"a".repeat(2040)}` }, "url must be at most 2048 characters"],
     ["a repeated event", { events: ["job.completed", "job.completed"] }, "events must not repeat an event"],
-    // 21 events (9 of jobs and flows, 4 of batches, job.released, 5 of workers, 2 of groups) and "*".
-    ["more events than exist", { events: [...Array(22).fill("job.completed"), "*"] }, "events can list at most 22 events"],
+    // 23 events (9 of jobs and flows, 4 of batches, job.released, 5 of workers, 2 of groups, 2 of breakers) and "*".
+    ["more events than exist", { events: [...Array(24).fill("job.completed"), "*"] }, "events can list at most 24 events"],
     ["more than 100 queues", { queues: queues(101) }, "queues can list at most 100 queues"],
     ["an invalid queue name", { queues: ["ok", "not ok"] }, 'invalid queue name "not ok"'],
     ["a repeated queue", { queues: ["a", "a"] }, "queues must not repeat a queue"],

@@ -625,6 +625,43 @@ registered in the tenant with all of them, checked in the statement that picks t
 above the store uses this yet (enqueue options, `Worker`, HTTP API and CLI come next). Breaking for `TenantStore` implementations (new methods). The migration
 rebuilds SQLite's claim index (see docs/upgrading.md). `conveyor export` doesn't copy the
 registry: registrations are runtime state, and workers register again.
+Circuit breakers (schema version 41, both backends; docs/circuit-breaker.md). A queue can have a
+circuit breaker: when its jobs' failure rate over a window is too high, the queue hands out nothing
+for a cool-down (its jobs wait and keep their attempts; jobs already running are not affected), then
+at most `probes` jobs at once; their successes close it, and a failure opens it again for twice the
+cool-down (up to `maxCooldownMs`). Settings, with their defaults: failureRate 0.5, minCalls 20,
+windowMs 60 s, cooldownMs 30 s, maxCooldownMs 10 min, probes 3 (ranges in `BREAKER_LIMITS`).
+Completions count as successes; retries and deaths as failures, timeouts included, except
+unrecoverable ones; lease expiries, releases, cancels and retries don't count. An operator can
+force a breaker open (until reset), reset it, and turn it off.
+
+- New setting `CONVEYOR_BREAKER_MAX_QUEUES` (`breakerMaxQueues`, default 1000): the queues with a
+  breaker each tenant may have; one more is refused with 409 (`ConflictError`), also under
+  concurrent connections. Invalid breaker settings are refused with 400 (the CLI: exit 1), changing
+  nothing; messages show at most 64 characters of a refused value.
+- API: `GET`, `PUT` and `DELETE /v1/queues/:name/breaker`, and `POST
+  /v1/queues/:name/breaker/force-open` and `/reset`. Every queue route's answer has a `breaker`
+  field (null without one). `GET /v1/queues/:name/breaker` answers 400 for a name that isn't a
+  queue name.
+- CLI: `breaker`, `breaker-set`, `breaker-open`, `breaker-reset` and `breaker-off`; `queues --json`
+  and `queue-set` show the breaker.
+- Events: `queue.breaker_opened` (reason `threshold`, `probe_failed` or `forced`; failureRate,
+  calls, failures, openUntil) and `queue.breaker_closed` (reason `probes_succeeded`, `reset` or
+  `turned_off`), recorded with the change. They are delivered to webhooks, so a webhook subscribed
+  to `*` now receives them too. Idle workers wake when a breaker closes.
+- Metrics: `conveyor_breaker_state{queue}` (0 closed, 1 half-open, 2 open, 3 forced open; only
+  queues with a breaker), `conveyor_breaker_opened_total{queue,reason}` and
+  `conveyor_breaker_probes_total{queue,outcome}`.
+- Storage: the settings are new columns of `queues` (`QueueSettings.breaker`, null for every existing
+  queue), and the state is a row of the new `queue_breakers` table (`TenantStore.getBreaker`),
+  changed in the transaction of the outcome or change that moves it. Export carries the settings,
+  not the state: every breaker starts closed after an import.
+- `Conveyor` gains `breaker`, `setBreaker`, `removeBreaker`, `forceOpenBreaker` and
+  `resetBreaker`.
+- Breaking for `Store` implementations: `getBreaker`; `completeJob`, `scheduleRetry` and `markDead`
+  take options (`unrecoverable`, `metricsMaxQueues`); `updateQueue` takes `breakerMaxQueues`.
+  Breaking also for code that builds `QueueSettings` (the new `breaker` field) or `ConveyorConfig`
+  objects (the new `breakerMaxQueues`).
 
 Tenants (schema version 11, both backends): every job, dependency edge, queue setting, schedule,
 webhook, flow verdict and API token belongs to a tenant; existing rows are the `default` tenant's.

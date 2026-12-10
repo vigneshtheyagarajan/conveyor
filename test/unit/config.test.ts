@@ -74,6 +74,7 @@ describe("loadConfig", () => {
       jobLogPageMaxBytes: 1_048_576,
       jobLogReadsPerSecond: 50,
       jobLogAppendsPerSecond: 200,
+      breakerMaxQueues: 1000,
     });
   });
 
@@ -141,6 +142,7 @@ describe("loadConfig", () => {
       CONVEYOR_JOB_LOG_PAGE_MAX_BYTES: "65536",
       CONVEYOR_JOB_LOG_READS_PER_SECOND: "5",
       CONVEYOR_JOB_LOG_APPENDS_PER_SECOND: "20",
+      CONVEYOR_BREAKER_MAX_QUEUES: "250",
     });
     expect(config).toEqual({
       dbPath: "/data/q.db",
@@ -206,6 +208,7 @@ describe("loadConfig", () => {
       jobLogPageMaxBytes: 65_536,
       jobLogReadsPerSecond: 5,
       jobLogAppendsPerSecond: 20,
+      breakerMaxQueues: 250,
     });
   });
 

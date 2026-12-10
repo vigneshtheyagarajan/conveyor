@@ -32,7 +32,7 @@ import { makeDelivery, makeJob, makeQueue, makeSchedule, makeToken, makeWebhook,
 
 export const A = tenantId("acme");
 export const B = tenantId("bravo");
-const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "events", "event_consumers", "metric_samples", "batches", "workers", "group_limits", "job_log_attempts", "job_log_usage"];
+const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "events", "event_consumers", "metric_samples", "batches", "workers", "group_limits", "job_log_attempts", "job_log_usage", "queue_breakers"];
 
 type MethodName = Exclude<keyof TenantStore, "tenantId">;
 
@@ -64,6 +64,10 @@ async function seed(store: Store, tenant: TenantId, p: "a" | "b"): Promise<void>
   const job = (over: Parameters<typeof makeJob>[0]) => makeJob({ tenantId: tenant, ...over });
   await v.updateQueue("emails", { concurrency: 5 }, T);
   await v.updateQueue("audited", { paused: true }, T, audit("queue.pause", "audited"));
+  // Circuit breakers: on a queue both tenants' jobs run in (an outcome counted in the wrong tenant
+  // would change the other's row), and on one only this tenant has, forced open.
+  await v.updateQueue("work", { breaker: { minCalls: 1 } }, T);
+  await v.updateQueue(`only-${p}`, { breaker: {}, breakerControl: "force_open" }, T);
   // The same tags in both tenants: a tag filter must find only the tenant's own.
   const parent = job({ id: `${p}-parent`, queue: "emails", uniqueKey: "k", priority: p === "a" ? 100 : 0, runAt: T + older, createdAt: T + older, tags: ["customer:1", "campaign:spring"] });
   await v.insertJobs([parent], [{ jobId: parent.id, type: "enqueued", data: null, at: T }]);
@@ -88,6 +92,10 @@ async function seed(store: Store, tenant: TenantId, p: "a" | "b"): Promise<void>
   // A finished job with a log, for retention to find.
   await v.appendJobLogs(`${p}-v1`, `${p}-vlease`, [{ level: "info", message: `${p} finished`, at: T }], LOG_CAPS);
   await v.completeJob(`${p}-v1`, `${p}-vlease`, null, T); // records the flow's verdict
+  // A breaker tripped by a failure: its state and its queue.breaker_opened event are this tenant's.
+  await v.updateQueue("trip", { breaker: { minCalls: 1 } }, T);
+  await v.insertJob(job({ id: `${p}-tripper`, queue: "trip", state: "active", leaseToken: `${p}-tlease`, leaseExpiresAt: T + 1000, attempts: 1, workerId: "w", startedAt: T }));
+  await v.scheduleRetry(`${p}-tripper`, `${p}-tlease`, "down", T + 1000, T);
   await v.insertSchedule(makeSchedule({ tenantId: tenant, id: `${p}-schedule`, name: "nightly", nextRunAt: T - 1 }));
   await v.insertSchedule(makeSchedule({ tenantId: tenant, id: `${p}-schedule2`, name: `only-${p}` }));
   await v.insertWebhook(makeWebhook({ tenantId: tenant, id: `${p}-hook` }));
@@ -269,6 +277,7 @@ const CASES: Record<MethodName, (b: TenantStore) => Promise<unknown>> = {
   countGroupActive: (b) => b.countGroupActive("emails", "only-a"),
   // A's job, by id: B's view places it among B's own jobs only (where it isn't).
   waitingAhead: (b) => b.waitingAhead({ id: "a-only", queue: "emails" }, T + 5, 100),
+  getBreaker: (b) => b.getBreaker("only-a"),
   // schedules
   insertSchedule: (b) => b.insertSchedule(makeSchedule({ tenantId: B, id: "b-s3", name: "only-a" })),
   updateSchedule: (b) => b.updateSchedule("a-schedule", { enabled: false, updatedAt: T + 5 }, audit("schedule.update", "a-schedule")),

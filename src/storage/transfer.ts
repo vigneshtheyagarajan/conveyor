@@ -69,7 +69,12 @@ interface TableSpec {
   exportSql?: string;
 }
 
-/** Every table, in the order rows are written and inserted (so foreign keys are satisfied). */
+/**
+ * Every table, in the order rows are written and inserted (so foreign keys are satisfied), but
+ * one: queue_breakers, the circuit breakers' state. Their settings travel with the queues (columns
+ * of queues); their state doesn't, so every breaker starts closed in the imported database (a
+ * breaker with no state row is closed).
+ */
 export const TABLES: TableSpec[] = [
   { name: "tenants", key: ["id"], booleans: [], seeded: { column: "id", values: ["default"] } },
   { name: "queues", key: ["tenant_id", "name"], booleans: ["paused"] },

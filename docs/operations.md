@@ -44,7 +44,7 @@ and there is no sequencer.
 
 Every change to a job, a queue, a flow or a concurrency group's limit records its events in the `events` table: `job.enqueued`,
 `job.claimed`, `job.completed`, `job.failed`, `job.retrying`, `job.dead`, `job.cancelled`,
-`job.expired`, `job.reaped`, `job.unblocked`, `job.released`, `job.promoted`, `job.tags_changed`, `queue.paused`, `queue.resumed`,
+`job.expired`, `job.reaped`, `job.unblocked`, `job.released`, `job.promoted`, `job.tags_changed`, `queue.paused`, `queue.resumed`, `queue.breaker_opened`, `queue.breaker_closed`,
 `schedule.fired`, `flow.completed`, `flow.failed`, a batch's `batch.completed`,
 `batch.failed` or `batch.cancelled` each time it finishes, `batch.retried`, and a group's
 `group.limit_set` and `group.limit_removed` (not
@@ -188,6 +188,8 @@ They are in the database, so they survive restarts and don't reset when a serve 
 | `conveyor_bulk_jobs_changed_total`, `conveyor_bulk_dependents_changed_total`: jobs bulk actions changed, and dependents changed with them | counter | `action` |
 | `conveyor_bulk_jobs_skipped_total`: jobs bulk actions matched and left alone | counter | `action`, `reason` |
 | `conveyor_bulk_apply_seconds`: a bulk call's apply step, lock waits included | histogram | `action` |
+| `conveyor_breaker_opened_total`: a queue's circuit breaker opened | counter | `queue`, `reason` (`threshold`, `probe_failed`, `forced`) |
+| `conveyor_breaker_probes_total`: outcomes of its probes (jobs claimed while half-open) | counter | `queue`, `outcome` (`succeeded`, `failed`) |
 
 Histograms have fixed buckets, so `histogram_quantile(0.95, rate(conveyor_job_wait_seconds_bucket[5m]))`
 works (wrapped in `max without (instance)` if several serves are scraped). Each scrape folds what
@@ -213,7 +215,9 @@ from the tenant's one counters row, never the lines): `conveyor_job_log_lines`,
 lines), and on a rising `rate(conveyor_job_log_dropped_lines_total[5m])`.
 
 **Gauges** are read from the database at scrape time, so they are also the same in every serve:
-`conveyor_queue_jobs{queue,state}`, `conveyor_jobs_overdue{queue}`, `conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`,
+`conveyor_queue_jobs{queue,state}`, `conveyor_breaker_state{queue}` (only queues with a circuit
+breaker: 0 closed, 1 half-open, 2 open, 3 forced open, as the API and the CLI show it),
+`conveyor_jobs_overdue{queue}`, `conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`,
 `conveyor_event_consumer_backlog*`, `conveyor_workers{state}` (stale and left counted up to 10000
 each) and `conveyor_unroutable_jobs` (among the 1000 newest waiting jobs that require labels, read
 through their index). Old worker rows don't slow these down: what they read goes through partial
@@ -241,6 +245,7 @@ whatever the backlog; it never scans the queues (measured in docs/concurrency-gr
 A group is full when `conveyor_group_jobs{state="active"} >= ignoring(state) conveyor_group_limit`;
 alert when that holds for long while its `conveyor_group_jobs{state="waiting"}` grows. `key` is the job's key
 as given, visible to whoever can scrape the tenant's metrics: don't put secrets in keys.
+Alert on a breaker holding a queue with `conveyor_breaker_state >= 2`.
 
 **Per-process metrics** describe the serve being scraped (these you can sum):
 `conveyor_webhook_attempts_total{outcome}`, `conveyor_event_streams`,

@@ -18,6 +18,8 @@ import { exportSqlite, ImportMismatch, importPostgres, type ImportReport } from 
 import { SqliteStore } from "../storage/sqlite-store.js";
 import type { Store } from "../storage/store.js";
 import { createSystemToken, createToken, revokeToken, rotateToken } from "../api/auth.js";
+import { breakerBody, withBreaker } from "../api/serialize.js";
+import { shown } from "../util/text.js";
 import { NotFoundError, ValidationError } from "../core/errors.js";
 import { DEFAULT_TENANT, DEFAULTED_QUOTAS, effectiveQuotas, tenantId, type DefaultedQuota, type QuotaDefaults, type TenantId, type TenantJobLogCaps, type TenantQuotas, type TenantUsage } from "../core/tenant.js";
 import { AUDIT_ACTIONS, BULK_ACTIONS, TAG_MATCHES, type AuditAction, type AuditActor, type AuditInput, type BulkAction, type BulkFilter, type TagMatch } from "../core/types.js";
@@ -140,6 +142,13 @@ Queues
   queues-export [--out file]            the tenant's fairness settings (rate limits, per-group
                                         limits, aging) as JSON: configuration, no runtime state
   queues-import <file|->                apply such a file to the tenant's queues, all or nothing
+  breaker <queue>                       show a queue's circuit breaker: settings and state
+  breaker-set <queue> [--failure-rate r] [--min-calls n] [--window ms] [--cooldown ms]
+              [--max-cooldown ms] [--probes n]
+                                        turn it on, or change these settings (the others are kept)
+  breaker-open <queue>                  force it open (nothing is handed out) until it is reset
+  breaker-reset <queue>                 close it, with an empty window
+  breaker-off <queue>                   turn it off
   (conveyor <command> --help: more on queue-set, groups, queues-export and queues-import;
    docs/fairness.md: the operator's guide)
   dlq <queue> [--retry]                 list (or retry) dead jobs
@@ -447,6 +456,12 @@ async function run(argv: string[], options: MainOptions = {}): Promise<number> {
       "expire-after": { type: "string" },
       "expires-at": { type: "string" },
       "default-expire-after": { type: "string" },
+      "failure-rate": { type: "string" },
+      "min-calls": { type: "string" },
+      window: { type: "string" },
+      cooldown: { type: "string" },
+      "max-cooldown": { type: "string" },
+      probes: { type: "string" },
       retry: { type: "boolean", default: false },
       status: { type: "boolean", default: false },
       out: { type: "string" },
@@ -899,7 +914,9 @@ async function run(argv: string[], options: MainOptions = {}): Promise<number> {
       case "queues": {
         const queues = await conveyor.listQueues();
         const rows = queues.map((q) => ({ name: q.name, paused: q.paused, ...q.counts, concurrency: q.concurrency }));
-        print(json ? queues : table(rows, ["name", "paused", "blocked", "waiting", "delayed", "active", "completed", "dead", "concurrency"]), json);
+        const items = [];
+        if (json) for (const q of queues) items.push(await withBreaker(conveyor, q));
+        print(json ? items : table(rows, ["name", "paused", "blocked", "waiting", "delayed", "active", "completed", "dead", "concurrency"]), json);
         return 0;
       }
 
@@ -938,7 +955,7 @@ async function run(argv: string[], options: MainOptions = {}): Promise<number> {
         const after = await inFlagTerms(conveyor.updateQueue(queue, patch, CLI_ACTOR));
         // What changed, for a person (stderr); the settings themselves on stdout, as always.
         if (!json) process.stderr.write(`${settingsChange(queue, before, after, Object.keys(patch) as (keyof QueueSettings)[])}\n`);
-        print(after, json);
+        print(await withBreaker(conveyor, after), json);
         return 0;
       }
 
@@ -978,6 +995,47 @@ async function run(argv: string[], options: MainOptions = {}): Promise<number> {
         print(json ? result : importSummary(result), json);
         return 0;
       }
+
+      // A queue's circuit breaker (docs/circuit-breaker.md).
+      case "breaker": {
+        const queue = need(args[0], "queue");
+        const view = await conveyor.breaker(queue);
+        print(view ? breakerBody(queue, view) : json ? null : `queue ${queue} has no circuit breaker`, json);
+        return 0;
+      }
+
+      case "breaker-set": {
+        const queue = need(args[0], "queue");
+        const settings = Object.fromEntries(
+          Object.entries({
+            failureRate: fraction(values["failure-rate"], "--failure-rate"),
+            minCalls: num("min-calls"),
+            windowMs: num("window"),
+            cooldownMs: num("cooldown"),
+            maxCooldownMs: num("max-cooldown"),
+            probes: num("probes"),
+          }).filter(([, v]) => v !== undefined),
+        );
+        print(breakerBody(queue, await conveyor.setBreaker(queue, settings, CLI_ACTOR)), json);
+        return 0;
+      }
+
+      case "breaker-open": {
+        const queue = need(args[0], "queue");
+        print(breakerBody(queue, await conveyor.forceOpenBreaker(queue, CLI_ACTOR)), json);
+        return 0;
+      }
+
+      case "breaker-reset": {
+        const queue = need(args[0], "queue");
+        print(breakerBody(queue, await conveyor.resetBreaker(queue, CLI_ACTOR)), json);
+        return 0;
+      }
+
+      case "breaker-off":
+        await conveyor.removeBreaker(need(args[0], "queue"), CLI_ACTOR);
+        print("breaker off", json);
+        return 0;
 
       case "dlq": {
         const queue = need(args[0], "queue");
@@ -1839,11 +1897,18 @@ function logFilters(text: JobLogFilterText): ReturnType<typeof parseJobLogFilter
 
 function int(value: string | undefined, flag: string, opts: { min?: number; max?: number } = {}): number | undefined {
   if (value === undefined) return undefined;
-  if (!/^-?\d+$/.test(value.trim())) throw new UsageError(`${flag} must be an integer, got "${value}"`);
+  if (!/^-?\d+$/.test(value.trim())) throw new UsageError(`${flag} must be an integer, got "${shown(value)}"`);
   const n = Number(value);
   if (opts.min !== undefined && n < opts.min) throw new UsageError(`${flag} must be >= ${opts.min}, got ${n}`);
   if (opts.max !== undefined && n > opts.max) throw new UsageError(`${flag} must be <= ${opts.max}, got ${n}`);
   return n;
+}
+
+/** A fraction flag (--failure-rate): a plain decimal number; its range is checked with the other settings. */
+function fraction(value: string | undefined, flag: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (!/^(\d+(\.\d+)?|\.\d+)$/.test(value.trim())) throw new UsageError(`${flag} must be a number, got "${shown(value)}"`);
+  return Number(value);
 }
 
 function waitForSignal(): Promise<void> {

@@ -8,6 +8,7 @@ import { SCHEMA_VERSION } from "../../src/storage/store.js";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { Broker } from "../../src/broker/broker.js";
 import { Conveyor } from "../../src/core/conveyor.js";
+import { DEFAULT_BREAKER } from "../../src/core/breaker.js";
 import type { Job } from "../../src/core/types.js";
 import type { Db } from "../../src/storage/postgres/db.js";
 import { connectPg } from "../../src/storage/postgres/pg-db.js";
@@ -344,6 +345,32 @@ describe.each(targets)("export from SQLite, import into PostgreSQL ($name)", ({ 
     expect(fired).toHaveLength(1);
     expect(await scheduler.tick()).toEqual([]);
     expect((await target.forTenant(DEFAULT_TENANT).getSchedule(made.schedule.id))!.nextRunAt).toBeGreaterThan(made.schedule.nextRunAt);
+  });
+
+  it("carries each queue's circuit breaker settings, and starts every breaker closed", async () => {
+    const src = new SqliteStore(source, { readOnly: true });
+    try {
+      expect(await src.forTenant(DEFAULT_TENANT).getBreaker("emails")).toMatchObject({ state: "forced_open" });
+    } finally {
+      await src.close();
+    }
+    const target = await open();
+    const report = await importPostgres(target, fromString(exported));
+    expect(report.ok).toBe(true);
+    expect(report.tables.map((tb) => tb.table)).not.toContain("queue_breakers");
+    const store = target.forTenant(DEFAULT_TENANT);
+    expect((await store.getQueue("emails"))?.breaker).toEqual({ ...DEFAULT_BREAKER, failureRate: 0.25, minCalls: 2, probes: 1 });
+    expect(await store.getBreaker("emails")).toBeUndefined();
+    // Closed: it counts every job from the start, and trips as configured.
+    const conveyor = new Conveyor({ store: target, clock: new ManualClock(T + 60_000) });
+    await conveyor.resume("emails");
+    const broker = new Broker(conveyor, { random: () => 0.5 });
+    for (let i = 0; i < 2; i++) {
+      await conveyor.enqueue({ queue: "emails", name: "send" });
+      const lease = (await broker.claim(["emails"], "w"))!;
+      await broker.fail(lease.job.id, lease.token, new Error("smtp down"));
+    }
+    expect(await store.getBreaker("emails")).toMatchObject({ state: "open", since: T + 60_000 });
   });
 
   it("imports only into an empty target", async () => {

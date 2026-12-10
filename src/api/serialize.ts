@@ -1,9 +1,28 @@
-import type { ApiToken, AuditEntry, Batch, Flow, GroupLimit, GroupStatus, Job, LinkedJob, QueueSettings, Schedule, Webhook, WebhookDelivery, WorkerRecord } from "../core/types.js";
+import type { ApiToken, AuditEntry, Batch, BreakerView, Flow, GroupLimit, GroupStatus, Job, LinkedJob, QueueSettings, Schedule, Webhook, WebhookDelivery, WorkerRecord } from "../core/types.js";
 import type { Tenant } from "../core/tenant.js";
 import type { WaitExplanation } from "../core/explain.js";
 import { prunedOf, type JobLogAttempt, type JobLogCaps, type JobLogLine, type JobLogPruned, type JobLogSummary } from "../core/job-logs.js";
+import type { Conveyor } from "../core/conveyor.js";
 
 const iso = (ms: number | null) => (ms == null ? null : new Date(ms).toISOString());
+
+/**
+ * A queue's settings (and stats) as the API and the CLI show them, with its circuit breaker (null
+ * if it has none): its settings and its state as it is now (Conveyor.breaker).
+ */
+export function queueWithBreaker<T extends QueueSettings>(q: T, breaker: BreakerView | null): Omit<ReturnType<typeof queueView<T>>, "breaker"> & { breaker: BreakerView | null } {
+  return { ...queueView(q), breaker };
+}
+
+/** A queue's settings (or stats) with its breaker as it is now (read only for a queue that has one). */
+export async function withBreaker<T extends QueueSettings>(conveyor: Pick<Conveyor, "breaker">, q: T) {
+  return queueWithBreaker(q, q.breaker ? await conveyor.breaker(q.name, q.breaker) : null);
+}
+
+/** A queue's circuit breaker as the API and the CLI show it (GET /v1/queues/:name/breaker). */
+export function breakerBody(queue: string, view: BreakerView) {
+  return { queue, ...view };
+}
 
 export function jobView(j: Job) {
   return {

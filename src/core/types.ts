@@ -476,6 +476,8 @@ export interface QueueSettings {
    * has. Copied onto each job when it is enqueued, so changing it leaves queued jobs as they are.
    */
   defaultExpireAfterMs?: number;
+  /** The queue's circuit breaker (see docs/circuit-breaker.md); null: none. */
+  breaker: BreakerSettings | null;
   createdAt: number;
   updatedAt: number;
   /**
@@ -695,6 +697,122 @@ export interface GroupGauges {
   /** True if the tenant has more limits than were returned. */
   truncated: boolean;
 }
+
+/**
+ * A queue's circuit breaker. It opens when, over the last `windowMs`, at least `minCalls` outcomes
+ * were counted and at least `failureRate` of them were failures; stays open `cooldownMs`; then lets
+ * up to `probes` jobs run, and closes once `probes` of them have succeeded. A failed probe opens it
+ * again for twice the previous cool-down, at most `maxCooldownMs`. Limits: BREAKER_LIMITS
+ * (src/core/breaker.ts).
+ */
+export interface BreakerSettings {
+  /** Greater than 0, at most 1. */
+  failureRate: number;
+  minCalls: number;
+  windowMs: number;
+  cooldownMs: number;
+  /** The longest a cool-down grows to by doubling; at least `cooldownMs`. */
+  maxCooldownMs: number;
+  probes: number;
+}
+
+/**
+ * What is stored of a breaker (the queue_breakers row). Half-open is not stored: it is `open` once
+ * `openUntil` has passed (see breakerStatus in src/storage/shared.ts).
+ *
+ * - `closed`: outcomes are counted in the window.
+ * - `open`: until `openUntil`; then half-open, and the outcomes of jobs claimed from `openUntil`
+ *   on are the probes'.
+ * - `forced_open`: opened by an operator; stays open, counting nothing, until reset.
+ */
+export type StoredBreakerState = "closed" | "open" | "forced_open";
+
+/** The state as seen at a given time: `half_open` is an `open` breaker past its `openUntil`. */
+export type BreakerStatus = "closed" | "open" | "half_open" | "forced_open";
+
+export interface BreakerState {
+  queue: string;
+  state: StoredBreakerState;
+  /**
+   * When the current period began: only outcomes of jobs claimed at or after it count (for a
+   * half-open breaker, from `openUntil`).
+   */
+  since: number;
+  /** `open`: when the cool-down ends. Null otherwise. */
+  openUntil: number | null;
+  /** `open`: the length of this cool-down (doubled from the last one after a failed probe). Null otherwise. */
+  cooldownMs: number | null;
+  /** The sliding window (closed): the current bucket's start and counts, and the previous bucket's counts. */
+  windowStart: number;
+  calls: number;
+  failures: number;
+  prevCalls: number;
+  prevFailures: number;
+  /** Half-open: probes that succeeded so far. */
+  probeSuccesses: number;
+  updatedAt: number;
+}
+
+/**
+ * Why a breaker opened: its failure rate over the window (`threshold`), a failed probe while
+ * half-open (`probe_failed`), or an operator (`forced`).
+ */
+export type BreakerOpenReason = "threshold" | "probe_failed" | "forced";
+/**
+ * Why a breaker closed: its probes succeeded (`probes_succeeded`), an operator reset it (`reset`),
+ * or turned it off while it was open (`turned_off`: its queue's jobs are handed out again).
+ */
+export type BreakerCloseReason = "probes_succeeded" | "reset" | "turned_off";
+
+/** What queue.breaker_opened carries (besides the queue and its tenant). */
+export interface BreakerOpened {
+  reason: BreakerOpenReason;
+  /**
+   * The outcomes that decided it: `threshold`, the sliding window's estimate (the previous bucket
+   * weighted, so they can be fractional; rounded to 2 decimals); `probe_failed`, the probes of the
+   * half-open period (the failed one and those that succeeded before it); `forced`, the window of a
+   * closed breaker at that moment (0 if it wasn't closed). `failureRate` is failures / calls
+   * (null with no calls).
+   */
+  failureRate: number | null;
+  calls: number;
+  failures: number;
+  /** When the cool-down ends; null when forced open (held until reset). */
+  openUntil: number | null;
+  at: number;
+}
+
+/** What queue.breaker_closed carries (besides the queue and its tenant). */
+export interface BreakerClosed {
+  reason: BreakerCloseReason;
+  at: number;
+}
+
+/** A change of a breaker's state that records an event (see BreakerOpened and BreakerClosed). */
+export type BreakerChange = ({ kind: "opened" } & Omit<BreakerOpened, "at">) | ({ kind: "closed" } & Omit<BreakerClosed, "at">);
+
+/**
+ * A breaker as seen at a time (Conveyor.breaker, the API's queue view): its settings and its state,
+ * half-open worked out from the clock.
+ */
+export interface BreakerView {
+  settings: BreakerSettings;
+  state: BreakerStatus;
+  /** When the current period began; null when no state is stored yet (closed since an import). */
+  since: number | null;
+  /** Open or half-open: when the cool-down ends (ended). Null otherwise. */
+  openUntil: number | null;
+  /** Open or half-open: the length of this cool-down. Null otherwise. */
+  cooldownMs: number | null;
+  /** Closed: the sliding window's estimate now (calls and failures rounded to 2 decimals). Zero otherwise. */
+  window: { calls: number; failures: number; failureRate: number | null };
+  /** Half-open: probes that succeeded so far. */
+  probeSuccesses: number;
+}
+
+/** What an operator can do to a breaker through the queue's settings (QueuePatch.breakerControl). */
+export type BreakerControl = "force_open" | "reset";
+export const BREAKER_CONTROLS: BreakerControl[] = ["force_open", "reset"];
 
 export type QueueCounts = Record<JobState, number>;
 

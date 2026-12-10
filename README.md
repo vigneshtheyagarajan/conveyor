@@ -115,6 +115,7 @@ Jobs can depend on other jobs; see [Dependencies and flows](#dependencies-and-fl
 | Lease | Time-limited claim on a job by one worker, extended by heartbeats. |
 | Dependency | A job that must finish before another can run. The waiting job is `blocked`. |
 | Registered worker | A worker that told the server about itself (`POST /v1/workers`, or `conveyor worker --name/--label`): active, draining, stale (missed heartbeats: its jobs were taken back) or left. Only an active one claims; only one with all of a job's `requiredLabels` claims that job. Unregistered workers claim jobs that require no labels. See [Workers and label routing](docs/architecture.md#workers-and-label-routing). |
+| Circuit breaker | Optional, per queue: when its jobs' failure rate over a window is too high, the queue stops handing out jobs for a cool-down (they wait, keeping their attempts), then lets a few probe jobs through, and closes once they succeed. Set with `PUT /v1/queues/:name/breaker` or `conveyor breaker-set`. See [docs/circuit-breaker.md](docs/circuit-breaker.md). |
 | Reaper | Ends leases that expired (crashed or stalled worker). This counts as a failed attempt: the job is retried after its backoff, or goes to dead once it has no attempts left. Safe to run in any number of processes. |
 | Schedule | A cron expression that enqueues a job each time it fires. |
 | Concurrency group | A queue's jobs with the same `concurrencyKey`, per tenant. Its limit (`PUT /v1/queues/:name/group-limit?key=...`) caps how many of them run at once; a claim passes over a full group's jobs to the next one. See [docs/concurrency-groups.md](docs/concurrency-groups.md). |
@@ -536,6 +537,9 @@ anything else is replaced by a generated id.
 | PUT | `/v1/queues/:name/group-limit?key=` (`{"limit": n}`, n at least 1) | admin |
 | DELETE | `/v1/queues/:name/group-limit?key=` | admin |
 | GET | `/v1/queues/:name/held?limit=&countCap=` (the queue's full groups and the waiting jobs each holds back) | jobs:read |
+| GET | `/v1/queues/:name/breaker` | jobs:read |
+| PUT / DELETE | `/v1/queues/:name/breaker` | admin |
+| POST | `/v1/queues/:name/breaker/force-open` · `/reset` | admin |
 | POST | `/v1/leases` | workers |
 | POST | `/v1/jobs/:id/heartbeat` · `/progress` · `/complete` · `/fail` · `/release` | workers |
 | POST | `/v1/workers` (`{"id", "queues", "labels", "name", "version", "host", "concurrency"}`: register) | workers |
@@ -631,12 +635,42 @@ body, `{"expireAfterMs": n}` or `{"expiresAt": "<time>"}`, replacing the job's d
 
 `examples/http-worker.mjs` is a complete worker that uses only the HTTP protocol.
 
+### Circuit breakers
+
+A queue's circuit breaker ([docs/circuit-breaker.md](docs/circuit-breaker.md)) is its own resource
+under the queue. Every change is audited as `queue.update`.
+
+- `PUT /v1/queues/:name/breaker` turns it on or changes some of its settings. The body is any of
+  `failureRate` (over 0, at most 1), `minCalls`, `windowMs`, `cooldownMs`, `maxCooldownMs`
+  (at least `cooldownMs`) and `probes`; those not given are kept, or take their defaults for a
+  new breaker (0.5, 20, 60000, 30000, 600000, 3). An unknown or out-of-range setting, a body that
+  isn't a JSON object, or a name that isn't a queue name gets 400 and changes nothing; the message
+  shows at most 64 characters of a refused value.
+- A tenant may have at most `CONVEYOR_BREAKER_MAX_QUEUES` (1000) queues with a breaker: one more
+  gets 409 (`conflict`), and turning one off frees its slot.
+- `GET /v1/queues/:name/breaker` shows it, and so do the queue routes, in their `breaker` field
+  (`null` for a queue without one).
+- `POST /v1/queues/:name/breaker/force-open` holds it open until `POST …/reset` closes it.
+- `DELETE /v1/queues/:name/breaker` turns it off (a queue without one is left as it is: 204).
+- `GET`, `force-open` and `reset` get 404 for a queue without a breaker.
+
+The breaker shows `{"queue", "settings", "state", "since", "openUntil", "cooldownMs", "window":
+{"calls", "failures", "failureRate"}, "probeSuccesses"}`, with times in milliseconds since the
+epoch. `state` is `closed`, `open`, `half_open` (worked out from the clock once the cool-down has
+passed) or `forced_open`.
+
+It records `queue.breaker_opened` (`reason`: `threshold`, `probe_failed` or `forced`, with
+`failureRate`, `calls`, `failures` and `openUntil`) and `queue.breaker_closed` (`reason`:
+`probes_succeeded`, `reset`, or `turned_off`: turned off while open or forced open) with the
+change, in the same transaction. They go to the event stream, to webhooks and to the in-process
+event bus.
+
 ### Webhook signatures
 
 Webhooks can subscribe to `job.enqueued`, `job.completed`, `job.failed`,
 `job.retrying`, `job.dead`, `job.cancelled`, `job.expired`, `flow.completed`, `flow.failed`,
 `batch.completed`, `batch.failed`, `batch.cancelled`, `batch.retried`, `group.limit_set` and `group.limit_removed` (a concurrency group's limit set or changed, or removed; see
-[docs/concurrency-groups.md](docs/concurrency-groups.md)), or `*` for all of them. A job event's
+[docs/concurrency-groups.md](docs/concurrency-groups.md)), `queue.breaker_opened` and `queue.breaker_closed` (a queue's circuit breaker opening or closing, [docs/circuit-breaker.md](docs/circuit-breaker.md)), or `*` for all of them. A job event's
 `data` has `batchId` when the job is in a batch (and only then), and `expiresAt` (and
 `expireAfterMs`) if it has a deadline; `job.expired` adds `"reason": "deadline_passed"`. A batch event's `data` is the
 batch's `id`, `name`, `outcome`, final `counts` and `total`, the `callbackJobId` it enqueued (or
@@ -830,6 +864,8 @@ Each scrape first folds what is new, so they are up to date when scraped.
 | `conveyor_bulk_jobs_changed_total`, `conveyor_bulk_dependents_changed_total` | counter | jobs bulk actions changed, and the dependents changed with them, by `action` |
 | `conveyor_bulk_jobs_skipped_total` | counter | jobs bulk actions matched and left alone, by `action` and `reason` (`changed`, `unique_key`, `dependency`, `dependents`, `rate_window`) |
 | `conveyor_bulk_apply_seconds` | histogram | how long a bulk call's apply step took, lock waits included, by `action` |
+| `conveyor_breaker_opened_total` | counter | times a queue's circuit breaker opened, by `queue` and `reason` (`threshold`, `probe_failed`, `forced`) |
+| `conveyor_breaker_probes_total` | counter | circuit breaker probes (jobs claimed while half-open), by `queue` and `outcome` (`succeeded`, `failed`) |
 
 The histograms have fixed buckets (`_bucket{le=...}`, `_sum`, `_count`), so they aggregate and
 `histogram_quantile()` works on them: 5 ms to an hour for wait and duration, 0.1 s to a day for
@@ -857,6 +893,8 @@ from one row of counters at scrape time (never the lines):
 The counters cover the tenant's whole life: they don't go down when jobs are deleted.
 
 Gauges are read from the database at scrape time: `conveyor_queue_jobs{queue,state}`,
+`conveyor_breaker_state{queue}` (each queue with a circuit breaker: 0 closed, 1 half-open, 2 open,
+3 forced open; as the API shows it),
 `conveyor_jobs_overdue{queue}` (waiting and delayed jobs past their deadline that the expiry sweep
 hasn't marked yet; read through the deadline index, so it costs only those jobs),
 `conveyor_jobs_expired_total{queue}`, `conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`,
@@ -926,6 +964,8 @@ conveyor group-limit-set <q> <key> <limit> | group-limit <q> <key> | group-limit
 conveyor group-limits [--queue q] [--limit n] [--cursor c] | held <q> [--limit n] [--count-cap n]
 conveyor queues-export [--out file] | queues-import <file|->   (a tenant's fairness settings)
 conveyor schedules | schedule-add <name> --queue q --job j --cron "expr" [--tz zone] [--concurrency-key key] [--tags a,b] | schedule-rm <id>
+conveyor breaker <q> | breaker-set <q> [--failure-rate r] [--min-calls n] [--window ms] [--cooldown ms]
+                 [--max-cooldown ms] [--probes n] | breaker-open <q> | breaker-reset <q> | breaker-off <q>
 conveyor token-create <name> --scopes a,b [--expires-in 30d] | tokens | token-revoke <id>
 conveyor token-rotate <id> [--grace 1h] [--expires-in 30d]
 conveyor tenants [list] | tenants create <id> [--name n] [quota options] | tenants suspend <id> | tenants resume <id>
@@ -1030,6 +1070,7 @@ Environment variables (see `.env.example`):
 | `CONVEYOR_BULK_MAX_CALLS_PER_MINUTE` | `60`. Bulk action calls (previews and batches) per tenant per minute, in each process; more get `429` with `Retry-After`. `0`: no limit |
 | `CONVEYOR_METRICS_MAX_QUEUES` | `100`. Queues that get their own `queue` label in the folded metrics; later ones are counted as `queue="other"` (see [Metrics and tracing](#metrics-and-tracing)) |
 | `CONVEYOR_METRICS_MAX_GROUPS` | `50` (at most 1000). Concurrency groups with a limit that get `conveyor_group_*` series, per tenant, full groups first; `0`: no group metrics |
+| `CONVEYOR_BREAKER_MAX_QUEUES` | `1000`. Queues with a circuit breaker each tenant may have (1 to 1000000); one more is refused with 409 (see [Circuit breakers](#circuit-breakers)) |
 | `CONVEYOR_MAX_PAYLOAD_BYTES` | `262144` |
 | `CONVEYOR_MAX_RESULT_BYTES` | `262144`: the largest result a job may complete with |
 | `CONVEYOR_BATCH_MAX_JOBS` | `10000`: the most jobs one call may create in a batch (`createBatch` with its jobs, or one `addToBatch`); at most 100000 |

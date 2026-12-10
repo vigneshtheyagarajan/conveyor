@@ -8,10 +8,12 @@
 // - Transitions change the job with one UPDATE whose WHERE repeats the precondition (state, lease
 //   token); PostgreSQL re-checks it against the latest row if another transaction changed it.
 //   Transitions that read a job before deciding (cancel, retry) read it FOR UPDATE.
-// - Claims take a per-queue advisory lock: exclusive for a queue with a concurrency limit (the
-//   count of active jobs and the claim must not interleave), shared otherwise. Changing a queue's
-//   settings takes it exclusively, so once a pause has returned no claim that read the queue as
-//   running can still commit. The job itself is picked with FOR NO KEY UPDATE SKIP LOCKED.
+// - Claims take a per-queue advisory lock: exclusive for a queue with a concurrency limit, or with
+//   a half-open circuit breaker (the count of active jobs and the claim must not interleave),
+//   shared otherwise. Changing a queue's settings takes it exclusively, so once a pause has
+//   returned no claim that read the queue as running can still commit. (A breaker opening takes no
+//   advisory lock: a claim that read it closed just before can still take one job.) The job
+//   itself is picked with FOR NO KEY UPDATE SKIP LOCKED.
 // - Job logs (appendJobLogs): the job's row FOR NO KEY UPDATE with the lease in the WHERE, so
 //   appends to one job take turns and a lease that ended (completed, failed, reaped, cancelled,
 //   deleted) can't write any more; then the tenant's usage row (job_log_usage), so two appends of
@@ -34,7 +36,11 @@
 // - Schedules: the schedule row is locked FOR UPDATE with the slot in the WHERE clause: a second
 //   scheduler waits, then finds the slot moved on.
 // - Queue settings (updateQueue): the queue's advisory lock exclusively, then its row FOR UPDATE;
-//   only the patched columns are written.
+//   only the patched columns are written. A change to the circuit breaker then locks its state row.
+// - Circuit breakers: a transition that counts an outcome locks the breaker's state row FOR UPDATE
+//   after every job row it changed, then reads the settings in a new statement (so a change of
+//   them it waited for is seen), decides (decideBreaker) and writes, all in its own transaction.
+//   The state row is the last lock either takes; claims never lock it.
 // - Batches: a transition moves its jobs' batches' counts in recordEvents, as the transaction's
 //   last writes before its events: one relative UPDATE per batch, in (tenant, batch id) order,
 //   which takes the batch row's lock until commit. Transactions moving one batch queue on that
@@ -68,7 +74,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { ConflictError, NotFoundError, QuotaExceededError, ValidationError } from "../../core/errors.js";
 import { domainEventTenant, type DomainEvent, type RecordedEvent } from "../../core/events.js";
-import { capQueues, labelledSamples, METRICS, type MetricSample } from "../../metrics/fold.js";
+import { capQueues, DEFAULT_MAX_QUEUE_LABELS, labelledSamples, METRICS, probeSample, type MetricSample } from "../../metrics/fold.js";
+import { DEFAULT_BREAKER_MAX_QUEUES } from "../../core/breaker.js";
 import type {
   ApiToken,
   Batch,
@@ -91,6 +98,9 @@ import type {
   QueueCounts,
   QueueRetention,
   QueueSettings,
+  BreakerChange,
+  BreakerState,
+  StoredBreakerState,
   FinishedGroupState,
   ArchivedJob,
   ArchiveReason,
@@ -216,6 +226,18 @@ import {
   jobRowValues,
   patchedKeys,
   QUEUE_COLUMNS,
+  BREAKER_COLUMNS,
+  BREAKER_STATE_COLUMNS,
+  breakerAfterUpdate,
+  breakerLimitReached,
+  breakerColumnValues,
+  breakerStateValues,
+  claimLimit,
+  closedBreaker,
+  breakerDecision,
+  toBreakerSettings,
+  toBreakerState,
+  type BreakerOutcome,
   toConsumer,
   toStoredEvent,
   checkSynchronous,
@@ -321,6 +343,9 @@ import {
   type InsertFlowResult,
   type InsertOptions,
   type InsertResult,
+  type MarkDeadOptions,
+  type TransitionOptions,
+  type UpdateQueueOptions,
   type PromoteResult,
   type ExpireResult,
   tenantShare,
@@ -573,6 +598,9 @@ const wakeInfo = (row: Row): WakeInfo => ({ concurrency: Number(row.queue_concur
 const placeholders = (n: number, from = 1) => Array.from({ length: n }, (_, i) => `$${i + from}`).join(", ");
 
 
+/** What a claim reads of a breaker's state (see claimLimit). */
+type BreakerGateRow = { state: StoredBreakerState; openUntil: number | null };
+
 /** Qualified table names. */
 type Tables = Record<
   | "jobs"
@@ -594,6 +622,7 @@ type Tables = Record<
   | "sequence"
   | "consumers"
   | "metrics"
+  | "breakers"
   | "buckets"
   | "groups"
   | "batches"
@@ -673,6 +702,7 @@ export class PostgresStore implements SystemStore {
       sequence: `${q}.event_sequence`,
       consumers: `${q}.event_consumers`,
       metrics: `${q}.metric_samples`,
+      breakers: `${q}.queue_breakers`,
       buckets: `${q}.rate_limit_buckets`,
       groups: `${q}.job_groups`,
       batches: `${q}.batches`,
@@ -2027,6 +2057,14 @@ class PostgresTenantStore implements TenantStore {
   }
 
   /**
+   * In a RETURNING clause on jobs: whether the job's queue has a circuit breaker, so that a
+   * transition on a queue without one (the usual case) takes no further step for it.
+   */
+  private get queueBreakerSql(): string {
+    return `(SELECT q.breaker_failure_rate IS NOT NULL FROM ${this.t.queues} q WHERE q.tenant_id = ${this.t.jobs}.tenant_id AND q.name = ${this.t.jobs}.queue) AS queue_breaker`;
+  }
+
+  /**
    * In a RETURNING clause on jobs: the job's queue's concurrency limit (0 if none), and whether its
    * concurrency group has a limit, for queuesToWake (wakeInfo reads them).
    */
@@ -2048,6 +2086,8 @@ class PostgresTenantStore implements TenantStore {
    */
   private async withEvents(tx: Queryable, changed: Changed, t: Transition, history: HistoryRow[] = [], known?: WakeInfo): Promise<TransitionResult> {
     const wake = await this.queuesToWake(tx, [changed.job, ...changed.dependents.map((d) => d.job)], changed.from === "active" ? changed.job : undefined, known);
+    // A breaker this transition closed: its queue's jobs can be claimed again.
+    if ("breaker" in t && t.breaker?.kind === "closed") wake.push(changed.job.queue);
     return { ...changed, events: await this.recordEvents(tx, t, { history, wake: this.payloads(wake), checkTenant: this.tenantId }) };
   }
 
@@ -2696,10 +2736,10 @@ class PostgresTenantStore implements TenantStore {
   async claimNext(p: ClaimParams): Promise<ClaimResult | undefined> {
     checkClaim(p);
     // Sorted: every claim takes the queue locks in the same order, so claims can't deadlock.
-    const queues = [...new Set(p.queues)].filter((q) => !p.exclude?.includes(q)).sort();
+    let queues = [...new Set(p.queues)].filter((q) => !p.exclude?.includes(q)).sort();
     if (queues.length === 0) return undefined;
     // A look without a transaction first, so that idle workers polling empty queues (or queues
-    // holding only jobs whose labels they lack) don't open transactions. Only a hint: everything
+    // holding only jobs whose labels they lack, or that a circuit breaker holds) don't open transactions. Only a hint: everything
     // is decided again below, under the locks. The label condition is the pick's (see there).
     // `due`: for each queue (in the order of `queues`), the largest group among its due waiting
     // jobs: NULL if it has none, '' if they have no group, so one backward step of the claim
@@ -2708,9 +2748,11 @@ class PostgresTenantStore implements TenantStore {
     // them in turns, under its exclusive lock, so that each claim sees the turn the one before
     // it recorded. `limited`: the queues with a concurrency or rate limit, of their own or per
     // group, or with priority aging, locked exclusively too (their counts, buckets or oldest jobs
-    // are read, then acted on). `rated`: those with a rate limit.
+    // are read, then acted on). `rated`: those with a rate limit. `guarded`: those with a circuit
+    // breaker: only a claim naming one of them looks further (guardedLook); for the others this is
+    // the same look as without breakers, with no statement added.
     const hint = (
-      await this.db.query<{ due: (string | null)[]; limited: string[]; rated: string[] }>(
+      await this.db.query<{ due: (string | null)[]; limited: string[]; rated: string[]; guarded: string[] }>(
         `SELECT ARRAY(SELECT (SELECT j.group_key FROM ${this.t.jobs} j
                                WHERE j.tenant_id = $3 AND j.queue = g.queue AND j.state = 'waiting' AND j.run_at <= $2
                                  AND (j.expires_at IS NULL OR j.expires_at > $2)
@@ -2722,11 +2764,21 @@ class PostgresTenantStore implements TenantStore {
                         AND (q.concurrency > 0 OR (${RATE_LIMITED}) OR q.group_concurrency > 0 OR q.group_rate_limit_max > 0 OR q.aging_ms > 0)
                       UNION
                       SELECT gl.queue FROM ${this.t.groupLimits} gl WHERE gl.tenant_id = $3 AND gl.queue = ANY($1::text[])) AS limited,
-                ARRAY(SELECT q.name FROM ${this.t.queues} q WHERE q.tenant_id = $3 AND q.name = ANY($1::text[]) AND ${RATE_LIMITED}) AS rated`,
+                ARRAY(SELECT q.name FROM ${this.t.queues} q WHERE q.tenant_id = $3 AND q.name = ANY($1::text[]) AND ${RATE_LIMITED}) AS rated,
+                ARRAY(SELECT q.name FROM ${this.t.queues} q WHERE q.tenant_id = $3 AND q.name = ANY($1::text[]) AND q.breaker_probes IS NOT NULL) AS guarded`,
         [queues, p.now, this.tenantId, p.workerId],
       )
     ).rows[0]!;
     if (hint.due.every((top) => top === null)) return undefined;
+    const dueOf = new Map(queues.map((q, i) => [q, hint.due[i] ?? null]));
+    const grouped = new Set(queues.filter((_, i) => (hint.due[i] ?? "") !== ""));
+    const exclusive = new Set([...hint.limited, ...grouped]);
+    if (hint.guarded.length > 0) {
+      const look = await this.guardedLook(hint.guarded, queues, p.now);
+      if (!look) return undefined;
+      queues = look.queues;
+      for (const q of look.exclusive) exclusive.add(q);
+    }
     // Polls of a queue out of tokens don't open transactions either (only claims naming a
     // rate-limited queue pay for this look). Every due job is in a queue out of tokens: a
     // throttled claim, counted in memory (claimStats), as is what a claim runs into below.
@@ -2735,8 +2787,6 @@ class PostgresTenantStore implements TenantStore {
       return undefined;
     }
     let seen = newClaimSeen();
-    const grouped = new Set(queues.filter((_, i) => (hint.due[i] ?? "") !== ""));
-    const exclusive = new Set([...hint.limited, ...grouped]);
     for (;;) {
       seen = newClaimSeen(); // only the attempt that ends the claim counts
       const outcome = await this.db.transaction(async (tx): Promise<{ again: string[] } | { claimed: ClaimResult | undefined }> => {
@@ -2757,8 +2807,8 @@ class PostgresTenantStore implements TenantStore {
         const labels = me && validJson(me.labels) ? me.labels : null;
         // Read under the locks (a new statement, so it sees every claim that committed before).
         const settings = (
-          await tx.query<{ name: string; paused: boolean; keyed: boolean; concurrency: number; rated: boolean; active: number; group_concurrency: number; group_rate_limit_max: number; group_rate_limit_interval_ms: number; aging_ms: number }>(
-            `SELECT q.name, q.paused, q.concurrency, (${RATE_LIMITED}) AS rated, q.group_concurrency, q.group_rate_limit_max, q.group_rate_limit_interval_ms, q.aging_ms,
+          await tx.query<{ name: string; paused: boolean; keyed: boolean; concurrency: number; breaker_probes: number | null; rated: boolean; active: number; group_concurrency: number; group_rate_limit_max: number; group_rate_limit_interval_ms: number; aging_ms: number }>(
+            `SELECT q.name, q.paused, q.concurrency, q.breaker_probes, (${RATE_LIMITED}) AS rated, q.group_concurrency, q.group_rate_limit_max, q.group_rate_limit_interval_ms, q.aging_ms,
                     (SELECT count(*) FROM ${this.t.jobs} j WHERE j.tenant_id = q.tenant_id AND j.queue = q.name AND j.state = 'active') AS active,
                     false AS keyed
                FROM ${this.t.queues} q WHERE q.tenant_id = $2 AND q.name = ANY($1::text[])`,
@@ -2776,18 +2826,37 @@ class PostgresTenantStore implements TenantStore {
           if (groupLimits) limits.set(s.name, groupLimits);
           if (Number(s.aging_ms) > 0) aging.set(s.name, Number(s.aging_ms));
         }
-        // A limit set since the hint: its count or bucket is only safe under the exclusive lock. Start again.
-        const unprotected = settings.filter((s) => (s.concurrency > 0 || s.rated || limits.has(s.name) || aging.has(s.name)) && !exclusive.has(s.name)).map((s) => s.name);
+        // The states of the circuit breakers among them, if any (breaker_probes is NULL without one),
+        // and each queue's limit as claimLimit decides it: null: held (paused, or its breaker open);
+        // a half-open breaker's is its probes (or its concurrency limit, if lower).
+        const withBreaker = settings.filter((s) => s.breaker_probes !== null).map((s) => s.name);
+        const states = withBreaker.length === 0 ? new Map<string, BreakerGateRow>() : await this.breakerGates(tx, withBreaker);
+        const gates = new Map(
+          settings.map((s) => {
+            const b = states.get(s.name);
+            const gate = { paused: s.paused, concurrency: Number(s.concurrency), breakerProbes: s.breaker_probes === null ? null : Number(s.breaker_probes) };
+            return [s.name, claimLimit({ ...gate, breakerState: b?.state ?? null, breakerOpenUntil: b?.openUntil ?? null }, p.now)] as const;
+          }),
+        );
+        // A limit set since the hint (or a breaker that is half-open): its count or bucket is only safe under the exclusive lock. Start again.
+        const unprotected = settings.filter((s) => (s.concurrency > 0 || (gates.get(s.name) ?? 0) > 0 || s.rated || limits.has(s.name) || aging.has(s.name)) && !exclusive.has(s.name)).map((s) => s.name);
         for (const q of keyedQueues) if (!exclusive.has(q) && !unprotected.includes(q)) unprotected.push(q);
         if (unprotected.length > 0) return { again: unprotected };
-        const closed = new Set(settings.filter((s) => s.paused || (s.concurrency > 0 && s.active >= s.concurrency)).map((s) => s.name));
+        const closed = new Set(
+          settings
+            .filter((s) => {
+              const limit = gates.get(s.name);
+              return limit === null || (limit !== undefined && limit > 0 && s.active >= limit);
+            })
+            .map((s) => s.name),
+        );
         // The buckets of the rate-limited queues still open, read under their exclusive locks.
         const rated = settings.filter((s) => s.rated && !closed.has(s.name)).map((s) => s.name);
         const tokens = rated.length > 0 ? await this.bucketTokens(tx, rated, p.now) : new Map<string, number>();
         for (const [queue, n] of tokens) {
           if (n >= 1) continue;
           closed.add(queue);
-          if (hint.due[queues.indexOf(queue)] !== null) seen.throttled = true; // it had jobs due
+          if (dueOf.get(queue) !== null) seen.throttled = true; // it had jobs due
         }
         const open = queues.filter((q) => !closed.has(q));
         if (open.length === 0) return { claimed: undefined };
@@ -3082,6 +3151,62 @@ class PostgresTenantStore implements TenantStore {
                    AND g.max_active <= (SELECT count(*) FROM ${this.t.jobs} a
                                          WHERE a.tenant_id = ${tenant} AND a.queue = ${c}.queue AND a.concurrency_key = ${c}.concurrency_key
                                            AND a.concurrency_key IS NOT NULL AND a.state = 'active')))`;
+  }
+
+  /**
+   * The look of a claim on queues with a circuit breaker (`guarded`, among `queues`): their
+   * breakers' states, decided as under the locks (claimLimit). Undefined if no queue can give a
+   * job: every queue is held (paused, or its breaker open or forced open), or no job is due in the
+   * others. Otherwise the queues to claim from (without the held ones) and those whose lock the
+   * claim takes exclusively (a half-open breaker, or a concurrency limit, among `guarded`).
+   */
+  private async guardedLook(guarded: string[], queues: string[], now: number): Promise<{ queues: string[]; exclusive: string[] } | undefined> {
+    const rows = (
+      await this.db.query<{ name: string; paused: boolean; concurrency: number; breaker_probes: number | null; state: StoredBreakerState | null; open_until: number | null }>(
+        `SELECT q.name, q.paused, q.concurrency, q.breaker_probes, b.state, b.open_until
+           FROM ${this.t.queues} q LEFT JOIN ${this.t.breakers} b ON b.tenant_id = q.tenant_id AND b.queue = q.name
+          WHERE q.tenant_id = $1 AND q.name = ANY($2::text[])`,
+        [this.tenantId, guarded],
+      )
+    ).rows;
+    const held = new Set<string>();
+    const exclusive: string[] = [];
+    for (const r of rows) {
+      const limit = claimLimit(
+        {
+          paused: r.paused,
+          concurrency: Number(r.concurrency),
+          breakerProbes: r.breaker_probes === null ? null : Number(r.breaker_probes),
+          breakerState: r.state,
+          breakerOpenUntil: r.open_until === null ? null : Number(r.open_until),
+        },
+        now,
+      );
+      if (limit === null) held.add(r.name);
+      else if (limit > 0) exclusive.push(r.name);
+    }
+    if (held.size === 0) return { queues, exclusive };
+    const rest = queues.filter((q) => !held.has(q));
+    if (rest.length === 0) return undefined;
+    // The first look's due may have been the held queues' jobs.
+    const due = (
+      await this.db.query<{ due: boolean }>(
+        `SELECT EXISTS (SELECT 1 FROM ${this.t.jobs} WHERE tenant_id = $3 AND queue = ANY($1::text[]) AND state = 'waiting' AND run_at <= $2) AS due`,
+        [rest, now, this.tenantId],
+      )
+    ).rows[0]!.due;
+    return due ? { queues: rest, exclusive } : undefined;
+  }
+
+  /** The stored states of these queues' breakers (a queue with none stored is left out: closed). */
+  private async breakerGates(tx: Queryable, queues: string[]): Promise<Map<string, BreakerGateRow>> {
+    const rows = (
+      await tx.query<{ queue: string; state: StoredBreakerState; open_until: number | null }>(
+        `SELECT queue, state, open_until FROM ${this.t.breakers} WHERE tenant_id = $1 AND queue = ANY($2::text[])`,
+        [this.tenantId, queues],
+      )
+    ).rows;
+    return new Map(rows.map((r) => [r.queue, { state: r.state, openUntil: r.open_until === null ? null : Number(r.open_until) }]));
   }
 
   /**
@@ -3422,23 +3547,24 @@ class PostgresTenantStore implements TenantStore {
     return res.rowCount > 0;
   }
 
-  async completeJob(id: string, leaseToken: string, result: Json | null, now: number): Promise<TransitionResult | undefined> {
+  async completeJob(id: string, leaseToken: string, result: Json | null, now: number, opts: TransitionOptions = {}): Promise<TransitionResult | undefined> {
     return this.db.transaction(async (tx) => {
       const row = (
         await tx.query(
           `UPDATE ${this.t.jobs} SET state = 'completed', result = $1, finished_at = $2, updated_at = $2, progress = 1,
                   lease_token = NULL, lease_expires_at = NULL, last_error = NULL
-            WHERE id = $3 AND state = 'active' AND lease_token = $4 AND tenant_id = $5 RETURNING *, ${this.queueConcurrencySql}`,
+            WHERE id = $3 AND state = 'active' AND lease_token = $4 AND tenant_id = $5 RETURNING *, ${this.queueConcurrencySql}, ${this.queueBreakerSql}`,
           [result === null || result === undefined ? null : JSON.stringify(result), now, id, leaseToken, this.tenantId],
         )
       ).rows[0];
       if (!row) return undefined;
       const changed = await this.transitioned(tx, toJob(row), "active", await this.settleDependents(tx, id, now), now);
-      return this.withEvents(tx, changed, { kind: "complete", ...changed, at: now }, [{ jobId: id, type: "completed", data: null, at: now }], wakeInfo(row));
+      const breaker = row.queue_breaker ? await this.countForBreaker(tx, changed.job, "success", now, opts) : undefined;
+      return this.withEvents(tx, changed, { kind: "complete", ...changed, at: now, breaker }, [{ jobId: id, type: "completed", data: null, at: now }], wakeInfo(row));
     });
   }
 
-  async scheduleRetry(id: string, leaseToken: string, rawError: string, runAt: number, now: number): Promise<TransitionResult | undefined> {
+  async scheduleRetry(id: string, leaseToken: string, rawError: string, runAt: number, now: number, opts: TransitionOptions = {}): Promise<TransitionResult | undefined> {
     const error = errorText(rawError);
     return this.db.transaction(async (tx) => {
       const row = (
@@ -3446,40 +3572,42 @@ class PostgresTenantStore implements TenantStore {
           // A relative deadline counts from when the retry is due ($1).
           `UPDATE ${this.t.jobs} SET state = 'delayed', run_at = $1, last_error = $2, updated_at = $3,
                   worker_id = NULL, lease_token = NULL, lease_expires_at = NULL, expires_at = CASE WHEN expire_after_ms IS NULL THEN expires_at ELSE $1::bigint + expire_after_ms END
-            WHERE id = $4 AND state = 'active' AND lease_token = $5 AND tenant_id = $6 RETURNING *, ${this.queueConcurrencySql}`,
+            WHERE id = $4 AND state = 'active' AND lease_token = $5 AND tenant_id = $6 RETURNING *, ${this.queueConcurrencySql}, ${this.queueBreakerSql}`,
           [runAt, error, now, id, leaseToken, this.tenantId],
         )
       ).rows[0];
       if (!row) return undefined;
       const changed = await this.transitioned(tx, toJob(row), "active", []);
+      const breaker = row.queue_breaker ? await this.countForBreaker(tx, changed.job, "failure", now, opts) : undefined;
       return this.withEvents(
         tx,
         changed,
-        { kind: "retry-scheduled", job: changed.job, error, delayMs: runAt - now, at: now },
+        { kind: "retry-scheduled", job: changed.job, error, delayMs: runAt - now, at: now, breaker },
         [{ jobId: id, type: "retry_scheduled", data: { error, delayMs: runAt - now }, at: now }],
         wakeInfo(row),
       );
     });
   }
 
-  async markDead(id: string, leaseToken: string, rawError: string, now: number): Promise<TransitionResult | undefined> {
+  async markDead(id: string, leaseToken: string, rawError: string, now: number, opts: MarkDeadOptions = {}): Promise<TransitionResult | undefined> {
     const error = errorText(rawError);
     return this.db.transaction(async (tx) => {
       const row = (
         await tx.query(
           `UPDATE ${this.t.jobs} SET state = 'dead', last_error = $1, finished_at = $2, updated_at = $2,
                   lease_token = NULL, lease_expires_at = NULL
-            WHERE id = $3 AND state = 'active' AND lease_token = $4 AND tenant_id = $5 RETURNING *, ${this.queueConcurrencySql}`,
+            WHERE id = $3 AND state = 'active' AND lease_token = $4 AND tenant_id = $5 RETURNING *, ${this.queueConcurrencySql}, ${this.queueBreakerSql}`,
           [error, now, id, leaseToken, this.tenantId],
         )
       ).rows[0];
       if (!row) return undefined;
       const job = toJob(row);
       const changed = await this.transitioned(tx, job, "active", await this.settleDependents(tx, id, now), now);
+      const breaker = row.queue_breaker && !opts.unrecoverable ? await this.countForBreaker(tx, changed.job, "failure", now, opts) : undefined;
       return this.withEvents(
         tx,
         changed,
-        { kind: "dead", ...changed, error, at: now },
+        { kind: "dead", ...changed, error, at: now, breaker },
         [{ jobId: id, type: "dead", data: { error, attempts: job.attempts }, at: now }],
         wakeInfo(row),
       );
@@ -4513,10 +4641,12 @@ class PostgresTenantStore implements TenantStore {
    * take turns, and the update waits for claims in flight on it, so once a pause has returned no
    * claim that saw the queue running can still commit. Then the row is read FOR UPDATE (in a new
    * statement, so it sees the update before), merged and checked, and only the patched columns
-   * are written. queue.paused / queue.resumed are decided from that locked row (KB-28).
+   * are written. queue.paused / queue.resumed are decided from that locked row (KB-28). A patch of
+   * the breaker (or an operator's action on it) then locks the breaker's state row and changes it
+   * (breakerAfterUpdate): after the queue's row, the order every transaction takes them in.
    */
-  async updateQueue(name: string, patch: QueuePatch, now: number, audit?: AuditInput): Promise<QueueUpdate> {
-    return this.db.transaction((tx) => this.applyQueueUpdate(tx, name, patch, now, audit));
+  async updateQueue(name: string, patch: QueuePatch, now: number, audit?: AuditInput, opts: UpdateQueueOptions = {}): Promise<QueueUpdate> {
+    return this.db.transaction((tx) => this.applyQueueUpdate(tx, name, patch, now, audit, opts));
   }
 
   /**
@@ -4533,17 +4663,23 @@ class PostgresTenantStore implements TenantStore {
   }
 
   /** updateQueue's work, inside the caller's transaction. */
-  private async applyQueueUpdate(tx: Queryable, name: string, patch: QueuePatch, now: number, audit?: AuditInput): Promise<QueueUpdate> {
+  private async applyQueueUpdate(tx: Queryable, name: string, patch: QueuePatch, now: number, audit?: AuditInput, opts: UpdateQueueOptions = {}): Promise<QueueUpdate> {
+    // A patch that may turn a breaker on is held to the tenant's limit (breakerMaxQueues): the
+    // tenant's row locked first (the first lock, as for quotas), so that two at once take turns
+    // and the second one's count sees the first's breaker.
+    const mayTurnOn = patch.breaker !== undefined && patch.breaker !== null;
+    if (mayTurnOn) await tx.query(`SELECT id FROM ${this.t.tenants} WHERE id = $1 FOR UPDATE`, [this.tenantId]);
     await this.lockQueue(tx, name, true);
     const row = (await tx.query(`SELECT * FROM ${this.t.queues} WHERE tenant_id = $1 AND name = $2 FOR UPDATE`, [this.tenantId, name])).rows[0];
     const before = row ? toQueue(row) : undefined;
     const after = mergeQueueSettings(before ?? defaultQueue(name, now), patch, now);
+    const breakerColumns = Object.values(BREAKER_COLUMNS);
     if (!before) {
       // No row yet: nothing else inserts one while this holds the queue's lock.
       await tx.query(
         `INSERT INTO ${this.t.queues} (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, tenant_id,
-           group_concurrency, group_rate_limit_max, group_rate_limit_interval_ms, aging_ms, default_expire_after_ms)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+           group_concurrency, group_rate_limit_max, group_rate_limit_interval_ms, aging_ms, default_expire_after_ms, ${breakerColumns.join(", ")})
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, ${breakerColumns.map((_, i) => `$${15 + i}`).join(", ")})`,
         [
           name,
           after.paused,
@@ -4559,19 +4695,35 @@ class PostgresTenantStore implements TenantStore {
           after.groupRateLimitIntervalMs ?? 0,
           after.agingMs ?? 0,
           after.defaultExpireAfterMs ?? 0,
+          ...breakerColumnValues(after.breaker),
         ],
       );
     } else {
       const keys = patchedKeys(patch);
+      const columns = [...keys.map((k) => QUEUE_COLUMNS[k]), ...(patch.breaker !== undefined ? breakerColumns : [])];
       // A per-group limit or aging that was cleared is absent from `after`: 0 in its column.
-      const values: unknown[] = keys.map((k) => after[k] ?? 0);
-      const sets = [...keys.map((k, i) => `${QUEUE_COLUMNS[k]} = $${i + 1}`), `updated_at = $${keys.length + 1}`];
-      await tx.query(`UPDATE ${this.t.queues} SET ${sets.join(", ")} WHERE name = $${keys.length + 2} AND tenant_id = $${keys.length + 3}`, [...values, now, name, this.tenantId]);
+      const values: unknown[] = [...keys.map((k) => after[k] ?? 0), ...(patch.breaker !== undefined ? breakerColumnValues(after.breaker) : [])];
+      const sets = [...columns.map((c, i) => `${c} = $${i + 1}`), `updated_at = $${columns.length + 1}`];
+      await tx.query(`UPDATE ${this.t.queues} SET ${sets.join(", ")} WHERE name = $${columns.length + 2} AND tenant_id = $${columns.length + 3}`, [...values, now, name, this.tenantId]);
+    }
+    let breaker: BreakerChange | undefined;
+    if (patch.breaker !== undefined || patch.breakerControl !== undefined) {
+      const change = breakerAfterUpdate(before, after, patch, await this.lockedBreaker(tx, name), now);
+      if (change.kind === "delete") await tx.query(`DELETE FROM ${this.t.breakers} WHERE tenant_id = $1 AND queue = $2`, [this.tenantId, name]);
+      if (change.kind === "write") await this.writeBreaker(tx, change.state);
+      if (change.kind !== "keep") breaker = change.change ?? undefined;
+    }
+    // Turned on: within the tenant's limit, this one counted.
+    if (mayTurnOn && !before?.breaker && after.breaker) {
+      const max = opts.breakerMaxQueues ?? DEFAULT_BREAKER_MAX_QUEUES;
+      const n = Number((await tx.query<{ n: number }>(`SELECT count(*) AS n FROM ${this.t.queues} WHERE tenant_id = $1 AND breaker_failure_rate IS NOT NULL`, [this.tenantId])).rows[0]!.n);
+      if (n > max) throw new ConflictError(breakerLimitReached(name, max));
     }
     if (audit) await this.writeAudit(tx, audit.action === "queue.update" ? { ...audit, changes: queueChanges(before, after, patch) } : audit);
-    // Resumed, or given a higher limit: its waiting jobs may be claimable now.
+    // Resumed, given a higher limit, or its breaker reset or turned off: its waiting jobs may be
+    // claimable now.
     if (!after.paused) await this.wake(tx, [name]);
-    return { before, after, events: await this.recordEvents(tx, { kind: "queue-update", tenantId: this.tenantId, before, after, patch, at: now }) };
+    return { before, after, events: await this.recordEvents(tx, { kind: "queue-update", tenantId: this.tenantId, before, after, patch, at: now, breaker }) };
   }
 
   async listQueues(): Promise<QueueSettings[]> {
@@ -4579,10 +4731,11 @@ class PostgresTenantStore implements TenantStore {
     const rows = (
       await this.db.query(
         `SELECT name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at,
-                group_concurrency, group_rate_limit_max, group_rate_limit_interval_ms, aging_ms, default_expire_after_ms
+                group_concurrency, group_rate_limit_max, group_rate_limit_interval_ms, aging_ms, default_expire_after_ms,
+                breaker_failure_rate, breaker_min_calls, breaker_window_ms, breaker_cooldown_ms, breaker_max_cooldown_ms, breaker_probes
            FROM ${this.t.queues} WHERE tenant_id = $1
          UNION ALL
-         SELECT j.queue, false, 0, 0, 0, 3, min(j.created_at), min(j.created_at), 0, 0, 0, 0, 0
+         SELECT j.queue, false, 0, 0, 0, 3, min(j.created_at), min(j.created_at), 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL
            FROM ${this.t.jobs} j
           WHERE j.tenant_id = $1 AND NOT EXISTS (SELECT 1 FROM ${this.t.queues} q WHERE q.tenant_id = j.tenant_id AND q.name = j.queue)
           GROUP BY j.queue
@@ -5168,6 +5321,63 @@ class PostgresTenantStore implements TenantStore {
       if (audit) await this.writeAudit(tx, { ...audit, details: groupLimitDetail(concurrencyKey, removed, undefined) });
       return { removed, events: await this.recordEvents(tx, { kind: "group-limit-delete", removed, at: now }, { wake: this.payloads([queue]) }) };
     });
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Circuit breakers
+
+  async getBreaker(queue: string): Promise<BreakerState | undefined> {
+    const row = (await this.db.query(`SELECT * FROM ${this.t.breakers} WHERE tenant_id = $1 AND queue = $2`, [this.tenantId, queue])).rows[0];
+    return row ? toBreakerState(row) : undefined;
+  }
+
+  /** The breaker's state row, locked until the transaction ends; undefined if there is none. */
+  private async lockedBreaker(tx: Queryable, queue: string): Promise<BreakerState | undefined> {
+    const row = (await tx.query(`SELECT * FROM ${this.t.breakers} WHERE tenant_id = $1 AND queue = $2 FOR UPDATE`, [this.tenantId, queue])).rows[0];
+    return row ? toBreakerState(row) : undefined;
+  }
+
+  /** Insert or replace a breaker's state row. */
+  private async writeBreaker(tx: Queryable, state: BreakerState): Promise<void> {
+    await tx.query(
+      `INSERT INTO ${this.t.breakers} (tenant_id, ${BREAKER_STATE_COLUMNS.join(", ")}) VALUES ($1, ${BREAKER_STATE_COLUMNS.map((_, i) => `$${i + 2}`).join(", ")})
+       ON CONFLICT (tenant_id, queue) DO UPDATE SET ${BREAKER_STATE_COLUMNS.filter((c) => c !== "queue").map((c) => `${c} = EXCLUDED.${c}`).join(", ")}`,
+      [this.tenantId, ...breakerStateValues(state)],
+    );
+  }
+
+  /**
+   * Count a finished attempt for its queue's circuit breaker (decideBreaker), in the transition's
+   * transaction, after its job rows: the state row is locked first, so outcomes in other
+   * transactions wait for this one and then see its write (no count is lost, and one trip or close
+   * is decided once); then the settings are read in a new statement, so a change of them (the
+   * breaker turned off, its row deleted) that committed while this waited is seen. A breaker with
+   * no state row (imported) is closed, counting every job: the row is inserted (unless another
+   * transaction just did) and then locked like any other. A probe's outcome is added to
+   * conveyor_breaker_probes_total in the same transaction.
+   */
+  private async countForBreaker(tx: Queryable, job: Job, outcome: BreakerOutcome, now: number, opts: TransitionOptions): Promise<BreakerChange | undefined> {
+    let state = await this.lockedBreaker(tx, job.queue);
+    const q = (await tx.query(`SELECT ${Object.values(BREAKER_COLUMNS).join(", ")} FROM ${this.t.queues} WHERE tenant_id = $1 AND name = $2`, [this.tenantId, job.queue])).rows[0];
+    const settings = q ? toBreakerSettings(q) : null;
+    if (!settings) return undefined;
+    if (!state) {
+      const fresh = closedBreaker(job.queue, now, 0);
+      await tx.query(
+        `INSERT INTO ${this.t.breakers} (tenant_id, ${BREAKER_STATE_COLUMNS.join(", ")}) VALUES ($1, ${BREAKER_STATE_COLUMNS.map((_, i) => `$${i + 2}`).join(", ")})
+         ON CONFLICT (tenant_id, queue) DO NOTHING`,
+        [this.tenantId, ...breakerStateValues(fresh)],
+      );
+      state = await this.lockedBreaker(tx, job.queue);
+      if (!state) return undefined;
+    }
+    const next = breakerDecision(settings, state, outcome, job.startedAt, now);
+    if (!next) return undefined;
+    await this.writeBreaker(tx, next.state);
+    // A probe's outcome: conveyor_breaker_probes_total, in this transaction (after the state row:
+    // the last lock, a metric_samples row no other kind of transaction writes).
+    if (next.probe) await this.log.addMetricSamples(tx, { samples: [probeSample(this.tenantId, job.queue, next.probe)], maxQueues: opts.metricsMaxQueues ?? DEFAULT_MAX_QUEUE_LABELS });
+    return next.change ?? undefined;
   }
 
   // ---------------------------------------------------------------------------------------------

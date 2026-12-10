@@ -90,6 +90,8 @@ export function brokerSource(broker: Broker): LeaseSource {
         events.on("job.enqueued", (job) => wakeFor(job.queue)),
         events.on("job.unblocked", (job) => wakeFor(job.queue)),
         events.on("queue.resumed", (queue) => wakeFor(queue)),
+        // The circuit breaker closed on a queue (its probes succeeded, or it was reset).
+        events.on("queue.breaker_closed", (queue) => wakeFor(queue)),
         events.on("job.completed", (job) => slotFreed(job)),
         events.on("job.retrying", (job) => slotFreed(job)),
         events.on("job.dead", (job) => slotFreed(job)),

@@ -6,6 +6,7 @@ export { EventBus, type ConveyorEvents, type EventName, type DomainEvent, type R
 export { EventSequencer, type EventSequencerOptions } from "./events/sequencer.js";
 export { createLogger, silentLogger, type Logger, type LogLevel } from "./core/logger.js";
 export * from "./core/types.js";
+export { BREAKER_LIMITS, DEFAULT_BREAKER } from "./core/breaker.js";
 export { Broker, type Lease, type FailOptions } from "./broker/broker.js";
 export { Maintenance, type EventLogCheck } from "./broker/maintenance.js";
 export type {
@@ -23,6 +24,7 @@ export type {
   FlowCancellation,
   JobTransition,
   NewBatch,
+  MarkDeadOptions,
   NewFlow,
   PruneResult,
   QueueRetentionPatch,

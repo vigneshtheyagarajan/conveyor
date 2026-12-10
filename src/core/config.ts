@@ -1,5 +1,7 @@
 import { checkSchemaName } from "../storage/postgres/db.js";
 import { MAX_TIMER_MS } from "../util/limits.js";
+import { DEFAULT_MAX_QUEUE_LABELS } from "../metrics/fold.js";
+import { BREAKER_MAX_QUEUES_RANGE, DEFAULT_BREAKER_MAX_QUEUES } from "./breaker.js";
 import type { LogLevel } from "./logger.js";
 import type { QuotaDefaults } from "./tenant.js";
 
@@ -202,6 +204,11 @@ export interface ConveyorConfig {
   jobLogReadsPerSecond: number;
   /** Job logs: appends (POST .../logs, HTTP workers) a tenant may make to one API process, per second. */
   jobLogAppendsPerSecond: number;
+  /**
+   * The most queues with a circuit breaker each tenant may have (CONVEYOR_BREAKER_MAX_QUEUES); one
+   * more is refused (409). Default DEFAULT_BREAKER_MAX_QUEUES (1000); an integer from 1 to 1,000,000.
+   */
+  breakerMaxQueues: number;
 }
 
 export const DEFAULT_CONFIG: ConveyorConfig = {
@@ -233,7 +240,7 @@ export const DEFAULT_CONFIG: ConveyorConfig = {
   streamMaxPerTenant: 50,
   streamMaxBufferBytes: 1024 * 1024,
   streamHeartbeatMs: 15_000,
-  metricsMaxQueues: 100,
+  metricsMaxQueues: DEFAULT_MAX_QUEUE_LABELS,
   metricsMaxGroups: 50,
   bulkMaxCallsPerMinute: 60,
   maxPayloadBytes: 256 * 1024,
@@ -268,6 +275,7 @@ export const DEFAULT_CONFIG: ConveyorConfig = {
   jobLogPageMaxBytes: 1024 * 1024,
   jobLogReadsPerSecond: 50,
   jobLogAppendsPerSecond: 200,
+  breakerMaxQueues: DEFAULT_BREAKER_MAX_QUEUES,
 };
 
 const LEVELS: LogLevel[] = ["debug", "info", "warn", "error", "silent"];
@@ -340,6 +348,7 @@ const NUMBER_SETTINGS: { key: NumericKey; env: string; min: number; max: number 
   { key: "jobLogPageMaxBytes", env: "CONVEYOR_JOB_LOG_PAGE_MAX_BYTES", min: 1024, max: Number.MAX_SAFE_INTEGER },
   { key: "jobLogReadsPerSecond", env: "CONVEYOR_JOB_LOG_READS_PER_SECOND", min: 1, max: 1_000_000 },
   { key: "jobLogAppendsPerSecond", env: "CONVEYOR_JOB_LOG_APPENDS_PER_SECOND", min: 1, max: 1_000_000 },
+  { key: "breakerMaxQueues", env: "CONVEYOR_BREAKER_MAX_QUEUES", min: BREAKER_MAX_QUEUES_RANGE.min, max: BREAKER_MAX_QUEUES_RANGE.max },
 ];
 
 /** The boolean settings and their environment variables. */
@@ -351,7 +360,7 @@ const BOOLEAN_SETTINGS: { key: BooleanKey; env: string }[] = [
   { key: "webhookRequireHttps", env: "CONVEYOR_WEBHOOK_REQUIRE_HTTPS" },
 ];
 
-type BooleanKey = { [K in keyof ConveyorConfig]: ConveyorConfig[K] extends boolean ? K : never }[keyof ConveyorConfig];
+type BooleanKey = { [K in keyof ConveyorConfig]-?: ConveyorConfig[K] extends boolean ? K : never }[keyof ConveyorConfig];
 
 /** Whether `host` (an address or name to listen on) is loopback only: localhost, 127.0.0.0/8 or ::1. */
 export function isLoopbackHost(host: string): boolean {
@@ -364,7 +373,7 @@ export function normalizeHostName(host: string): string {
   return host.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
 }
 
-type NumericKey = { [K in keyof ConveyorConfig]: ConveyorConfig[K] extends number ? K : never }[keyof ConveyorConfig];
+type NumericKey = { [K in keyof ConveyorConfig]-?: ConveyorConfig[K] extends number ? K : never }[keyof ConveyorConfig];
 
 /** What a setting accepts, for error messages. */
 function accepted(min: number, max: number): string {
@@ -373,7 +382,7 @@ function accepted(min: number, max: number): string {
   return min === 0 ? "a non-negative integer" : "a positive integer";
 }
 
-function numEnv(env: NodeJS.ProcessEnv, setting: (typeof NUMBER_SETTINGS)[number]): number | undefined {
+function numEnv(env: NodeJS.ProcessEnv, setting: { env: string; min: number; max: number }): number | undefined {
   const raw = env[setting.env];
   if (raw === undefined || raw === "") return undefined;
   // Digits only: "1.5", "1e3", "-1", "0x10" and " " are all refused, not read as numbers.

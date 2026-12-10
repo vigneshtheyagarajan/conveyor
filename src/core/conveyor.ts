@@ -38,8 +38,9 @@ import type {
   RetentionUsage,
   QueueStats,
 } from "./types.js";
-import { BATCH_STATES, BULK_ACTIONS, DEFAULT_BULK_BATCH, DEFAULT_PREVIEW_SAMPLE, FAILURE_POLICIES, LIBRARY_ACTOR, PREVIEW_COUNT_CAP, UNFINISHED_STATES, WORKER_STATES, type AuditAction, type AuditActor, type AuditInput, type BulkAction, type BulkFilter, type BulkSkips, type NewWorker, type WorkerRecord } from "./types.js";
+import { BATCH_STATES, BULK_ACTIONS, DEFAULT_BULK_BATCH, DEFAULT_PREVIEW_SAMPLE, FAILURE_POLICIES, LIBRARY_ACTOR, PREVIEW_COUNT_CAP, UNFINISHED_STATES, WORKER_STATES, type AuditAction, type AuditActor, type AuditInput, type BreakerControl, type BreakerSettings, type BreakerView, type BulkAction, type BulkFilter, type BulkSkips, type NewWorker, type WorkerRecord } from "./types.js";
 import { explainWait, type WaitExplanation } from "./explain.js";
+import { breakerView } from "../storage/shared.js";
 import { assertUpToDate } from "../storage/migrate.js";
 import { MAX_HELD_COUNT, MAX_PAGE as MAX_HELD_GROUPS } from "../storage/shared.js";
 import { auditedFilter, checkArchivedJob, keyCursor, keyCursorOf, MAX_PURGE, type RetentionKey } from "../storage/shared.js";
@@ -882,6 +883,7 @@ export class Conveyor {
       rateLimitMax: 0,
       rateLimitIntervalMs: 0,
       defaultMaxAttempts: 3,
+      breaker: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -993,7 +995,9 @@ export class Conveyor {
    * patched, checked and written in one transaction, so a change made at the same moment by
    * another request or process is kept; only the given settings are written. queue.paused and
    * queue.resumed are published when `paused` was given and changed. The change is audited in the
-   * same transaction (a pause or a resume on its own as such; anything else as an update).
+   * same transaction (a pause or a resume on its own as such; anything else as an update). A patch
+   * that turns a circuit breaker on is refused (ConflictError) when the tenant already has
+   * config.breakerMaxQueues queues with one (default 1000).
    */
   async updateQueue(
     name: string,
@@ -1008,7 +1012,13 @@ export class Conveyor {
     const only = keys.length === 1 ? keys[0] : undefined;
     const action = only === "paused" ? (patch.paused ? "queue.pause" : "queue.resume") : "queue.update";
     const now = this.clock.now();
-    const { after, events } = await this.store.updateQueue(name, patch, now, { actor, action, targetId: name, at: now });
+    const { after, events } = await this.store.updateQueue(
+      name,
+      patch,
+      now,
+      { actor, action, targetId: name, at: now },
+      { breakerMaxQueues: this.config.breakerMaxQueues },
+    );
     this.publish(events);
     return after;
   }
@@ -1273,6 +1283,51 @@ export class Conveyor {
 
   pause(name: string, actor?: AuditActor) {
     return this.updateQueue(name, { paused: true }, actor);
+  }
+
+  /**
+   * A queue's circuit breaker as it is now: its settings and its state, half-open worked out from
+   * the clock (docs/circuit-breaker.md). Null if the queue has no breaker. `settings`: the queue's
+   * breaker settings if the caller already read them (saves reading them again).
+   */
+  async breaker(name: string, settings?: BreakerSettings | null): Promise<BreakerView | null> {
+    if (!NAME_PATTERN.test(name)) throw new ValidationError("invalid queue name");
+    const s = settings === undefined ? (await this.queueSettings(name)).breaker : settings;
+    if (!s) return null;
+    return breakerView(s, await this.store.getBreaker(name), this.clock.now());
+  }
+
+  /** Turn a queue's breaker on, or change its settings (the others are kept; defaults for a new one). Returns it as it is now. */
+  async setBreaker(name: string, settings: Partial<BreakerSettings>, actor?: AuditActor): Promise<BreakerView> {
+    const after = await this.updateQueue(name, { breaker: settings }, actor);
+    return (await this.breaker(name, after.breaker))!;
+  }
+
+  /**
+   * Turn a queue's breaker off (its state is deleted; its jobs are handed out as if it never had
+   * one). Nothing happens (nothing is written or audited) for a queue without one.
+   */
+  async removeBreaker(name: string, actor?: AuditActor): Promise<void> {
+    if (!NAME_PATTERN.test(name)) throw new ValidationError("invalid queue name");
+    if (!(await this.queueSettings(name)).breaker) return;
+    await this.updateQueue(name, { breaker: null }, actor);
+  }
+
+  /** Hold a queue's breaker open until it is reset (queue.breaker_opened, reason `forced`). NotFoundError without a breaker. */
+  forceOpenBreaker(name: string, actor?: AuditActor): Promise<BreakerView> {
+    return this.controlBreaker(name, "force_open", actor);
+  }
+
+  /** Close a queue's breaker, with an empty window and the cool-down at its start (queue.breaker_closed, reason `reset`, if it was open). NotFoundError without a breaker. */
+  resetBreaker(name: string, actor?: AuditActor): Promise<BreakerView> {
+    return this.controlBreaker(name, "reset", actor);
+  }
+
+  private async controlBreaker(name: string, control: BreakerControl, actor?: AuditActor): Promise<BreakerView> {
+    if (!NAME_PATTERN.test(name)) throw new ValidationError("invalid queue name");
+    if (!(await this.queueSettings(name)).breaker) throw new NotFoundError(`queue ${name} has no circuit breaker`);
+    const after = await this.updateQueue(name, { breakerControl: control }, actor);
+    return (await this.breaker(name, after.breaker))!;
   }
 
   resume(name: string, actor?: AuditActor) {

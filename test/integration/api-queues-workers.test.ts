@@ -32,6 +32,7 @@ describe("queues", () => {
       rateLimitMax: 0,
       rateLimitIntervalMs: 0,
       defaultMaxAttempts: 3,
+      breaker: null,
       createdAt: T,
       updatedAt: T,
       counts: { blocked: 0, delayed: 0, waiting: 1, active: 0, completed: 0, dead: 0, cancelled: 0, expired: 0 },

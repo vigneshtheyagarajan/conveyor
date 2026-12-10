@@ -83,6 +83,18 @@ export const METRICS = {
     type: "histogram",
     buckets: [0.1, 1, 10, 60, 300, 900, 3600, 14400, 86400],
   },
+  breakerOpened: {
+    name: "conveyor_breaker_opened_total",
+    help: "Times a queue's circuit breaker opened, by queue and reason (threshold, probe_failed, forced)",
+    type: "counter",
+  },
+  // Not folded from events (a probe that succeeds without closing the breaker records none): the
+  // stores add it in the transaction that counts the probe's outcome (see probeSample).
+  breakerProbes: {
+    name: "conveyor_breaker_probes_total",
+    help: "Outcomes of circuit breaker probes (jobs claimed while half-open), by queue and outcome (succeeded, failed)",
+    type: "counter",
+  },
   webhookLatency: {
     name: "conveyor_webhook_delivery_seconds",
     help: "Webhook delivery latency: from an event to its successful delivery, by the event's queue (none for flow verdicts)",
@@ -145,6 +157,9 @@ export interface MetricSample {
   value: number;
 }
 
+/** The default of metricsMaxQueues: distinct queue labels a tenant's folded metrics keep. */
+export const DEFAULT_MAX_QUEUE_LABELS = 100;
+
 /** The queue label past the cap. */
 export const OTHER_QUEUE = "other";
 
@@ -192,6 +207,10 @@ interface JobData {
 
 /** The release reasons that become a label value: a fixed set, whatever the data holds. */
 const RELEASE_REASONS = new Set(["worker_stale", "drain_deadline"]);
+/** A probe's outcome, as the stores add it to conveyor_breaker_probes_total. */
+export function probeSample(tenantId: TenantId, queue: string, outcome: "success" | "failure"): MetricSample {
+  return counter(METRICS.breakerProbes, tenantId, queue, `outcome="${outcome === "success" ? "succeeded" : "failed"}"`);
+}
 
 /** What one event changes. */
 export function foldEvent(e: StoredEvent): MetricSample[] {
@@ -201,6 +220,10 @@ export function foldEvent(e: StoredEvent): MetricSample[] {
     const f = e.data as unknown as { outcome: string; createdAt?: number; at: number };
     const outcome = ["completed", "failed", "cancelled"].includes(f.outcome) ? f.outcome : "other";
     return [counter(METRICS.batches, e.tenantId, "", `outcome="${outcome}"`), ...(typeof f.createdAt === "number" ? observe(METRICS.batchDuration, e.tenantId, "", (f.at - f.createdAt) / 1000) : [])];
+  }
+  if (e.type === "queue.breaker_opened") {
+    const { queue, reason } = e.data as { queue: string; reason: string };
+    return [counter(METRICS.breakerOpened, e.tenantId, queue, `reason="${reason}"`)];
   }
   if (!e.type.startsWith("job.")) return [];
   const { job, blockedMs, aged, reason } = e.data as unknown as JobData;

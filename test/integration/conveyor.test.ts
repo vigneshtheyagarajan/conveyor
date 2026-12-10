@@ -198,6 +198,7 @@ describe("queue settings and stats", () => {
       rateLimitMax: 0,
       rateLimitIntervalMs: 0,
       defaultMaxAttempts: 3,
+      breaker: null,
       createdAt: clock.now(),
       updatedAt: clock.now(),
     });

@@ -107,9 +107,10 @@ backend (`outbox-contract.ts`).
 | delayed job due (promoter) | `job.promoted` (new), one per job |
 | deadline passed (expiry sweep) | `job.expired`, one per job, earliest deadline first; then their dependents; then verdicts |
 | reconcile sweep | the jobs it settled, then verdicts |
-| queue settings | `queue.paused` / `queue.resumed`, only when `paused` was given and changed (decided from the locked row) |
+| queue settings | `queue.paused` / `queue.resumed`, only when `paused` was given and changed (decided from the locked row); then `queue.breaker_opened` (reason `forced`) or `queue.breaker_closed` (reason `reset`) for an operator's action that opened or closed the circuit breaker |
 | group limit set or changed | `group.limit_set` (the limit now, and the one before: null if none) |
 | group limit removed | `group.limit_removed` (the limit it had); nothing if the group had none |
+| an outcome that opens or closes a circuit breaker | after the job's own events: `queue.breaker_opened` (reason `threshold` or `probe_failed`) or `queue.breaker_closed` (reason `probes_succeeded`) |
 
 A dependent's event carries the job that caused it (`cause`). `job.progress` is **not** recorded:
 progress changes too often to write each one, so it stays an in-process event of the process that
@@ -1288,7 +1289,7 @@ finishes.
 
 ### Not enforced across processes
 
-- **Wake-ups from other processes need PostgreSQL.** `job.enqueued`, `queue.resumed`, and what
+- **Wake-ups from other processes need PostgreSQL.** `job.enqueued`, `queue.resumed`, `queue.breaker_closed`, and what
   frees a held job of a concurrency group (a job with a key leaving `active`, a limit raised or
   removed), are in-process events. With SQLite, a worker notices work that appears through another process (for
   example `conveyor enqueue`, or the API of a separate `serve`) only by polling, within `pollMs` to

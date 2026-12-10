@@ -20,7 +20,7 @@ const T = Date.UTC(2026, 0, 5, 12, 0, 0);
 type Entry = [string, ...string[]];
 
 function fromBus(event: EventName, args: unknown[]): Entry {
-  if (event === "queue.paused" || event === "queue.resumed") return [event, args[0] as string];
+  if (event.startsWith("queue.")) return [event, args[0] as string];
   if (event === "schedule.fired") return [event, args[0] as string, args[1] as string];
   if (event === "flow.completed" || event === "flow.failed") return [event, (args[0] as FlowOutcome).flowId];
   if (event === "batch.completed" || event === "batch.failed" || event === "batch.cancelled" || event === "batch.retried") return [event, (args[0] as BatchFinish | BatchRetried).batchId];
@@ -64,7 +64,7 @@ for (const spec of [sqliteFileSpec, pgliteSpec()] as StoreSpec[]) {
       await spec.teardown?.();
     });
 
-    it("through every path: enqueue, flows, claims, completion, failure, retry, dead, cancel, the reaper, release, promotion, schedules, queues, verdicts, tags, the sweep, the worker registry, a tenant's job log caps", async () => {
+    it("through every path: enqueue, flows, claims, completion, failure, retry, dead, cancel, the reaper, release, promotion, schedules, queues, circuit breakers, verdicts, tags, the sweep, the worker registry, a tenant's job log caps", async () => {
       const clock = new ManualClock(T);
       const conveyor = new Conveyor({ store, clock, config: { leaseMs: 1000, heartbeatMs: 100 } });
       await conveyor.init();
@@ -173,6 +173,18 @@ for (const spec of [sqliteFileSpec, pgliteSpec()] as StoreSpec[]) {
       await conveyor.addTags(a.id, ["customer:42", "vip"]);
       await conveyor.addTags(a.id, ["vip"]);
       await conveyor.removeTags(a.id, ["vip", "not-there"]);
+      // A circuit breaker: opened by a failure (threshold), closed by its probe, then forced open
+      // and reset by an operator.
+      await conveyor.setBreaker("guarded", { minCalls: 1, cooldownMs: 1000, probes: 1 });
+      const g = await conveyor.enqueue({ queue: "guarded", name: "g", maxAttempts: 3 });
+      lease = await claim("guarded");
+      await broker.fail(g.id, lease.token, "down", { retryInMs: 0 });
+      clock.advance(1000);
+      await maintenance.promote();
+      lease = await claim("guarded");
+      await broker.complete(g.id, lease.token);
+      await conveyor.forceOpenBreaker("guarded");
+      await conveyor.resetBreaker("guarded");
 
       // The sweep: a blocked job with nothing to wait for, stored behind Conveyor's back (its
       // caller publishes what the store recorded, as Conveyor does).

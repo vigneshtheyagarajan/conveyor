@@ -209,6 +209,35 @@ function seed(db: DatabaseSync, version: number) {
   }
   if (version >= 34) db.prepare("UPDATE schedules SET tags = ? WHERE id = 'sched-1'").run('["nightly","report"]');
   if (version >= 35) db.prepare("UPDATE webhooks SET tags = ?, tag_match = 'any' WHERE id = 'hook-1'").run('["customer:42","vip"]');
+  if (version >= 41) {
+    insertRow(db, "queues", {
+      tenant_id: "default",
+      name: "guarded",
+      created_at: T - 7000,
+      updated_at: T - 7000,
+      breaker_failure_rate: 0.25,
+      breaker_min_calls: 10,
+      breaker_window_ms: 30_000,
+      breaker_cooldown_ms: 5_000,
+      breaker_max_cooldown_ms: 60_000,
+      breaker_probes: 2,
+    });
+    insertRow(db, "queue_breakers", {
+      tenant_id: "default",
+      queue: "guarded",
+      state: "open",
+      since: T - 100,
+      open_until: T + 4_900,
+      cooldown_ms: 5_000,
+      window_start: T - 100,
+      calls: 0,
+      failures: 0,
+      prev_calls: 0,
+      prev_failures: 0,
+      probe_successes: 0,
+      updated_at: T - 100,
+    });
+  }
 }
 
 /** Check that everything seed(version) wrote reads back correctly through the Store. */
@@ -225,9 +254,16 @@ async function expectSeededData(store: SqliteStore, version: number) {
       rateLimitMax: 10,
       rateLimitIntervalMs: 1000,
       defaultMaxAttempts: 6,
+      // Migration 41: every queue that existed has no circuit breaker.
+      breaker: null,
       createdAt: T - 9000,
       updatedAt: T - 8000,
     });
+    expect(await store.forTenant(DEFAULT_TENANT).getBreaker("emails")).toBeUndefined();
+  }
+  if (version >= 41) {
+    expect((await store.forTenant(DEFAULT_TENANT).getQueue("guarded"))?.breaker).toEqual({ failureRate: 0.25, minCalls: 10, windowMs: 30_000, cooldownMs: 5_000, maxCooldownMs: 60_000, probes: 2 });
+    expect(await store.forTenant(DEFAULT_TENANT).getBreaker("guarded")).toMatchObject({ state: "open", openUntil: T + 4_900, cooldownMs: 5_000 });
   }
   if (version >= 3) {
     // The migrated job still holds its unique key: enqueueing the key again gives it back.
@@ -353,7 +389,7 @@ describe("migrations", () => {
   });
 
   it("has one entry per schema version, ending at the version every backend shares", () => {
-    expect(LATEST).toBe(40);
+    expect(LATEST).toBe(41);
     expect(LATEST).toBe(SCHEMA_VERSION);
     for (const m of MIGRATIONS) expect(m.trim().length).toBeGreaterThan(0);
   });
@@ -817,6 +853,7 @@ describe("migrations", () => {
         "table job_log_attempts", // migration 37
         "table job_log_usage",
         "table job_logs",
+        "table queue_breakers", // migration 41
         "table schema_migrations",
         "trigger group_limits_tenant_immutable",
         "trigger group_limits_tenant_required",
@@ -826,12 +863,13 @@ describe("migrations", () => {
         "trigger job_log_attempts_tenant_immutable",
         "trigger job_logs_append_only",
         "trigger job_logs_counted",
+        "trigger queue_breakers_tenant_immutable", // migration 41
       ]);
       expect(before.filter((b) => !after.some((o) => o.name === b.name))).toEqual([]);
       const rowsAfter = store.db.prepare("SELECT * FROM jobs ORDER BY id").all() as Record<string, unknown>[];
       expect(rowsAfter).toEqual(rowsBefore.map((r) => ({ ...r, expires_at: null, expire_after_ms: null, concurrency_key: null, tags: "[]" })));
       expect(queuesBefore.length).toBeGreaterThan(0);
-      expect(store.db.prepare("SELECT * FROM queues ORDER BY tenant_id, name").all()).toEqual(queuesBefore.map((q) => ({ ...q, default_expire_after_ms: 0 })));
+      expect(store.db.prepare("SELECT * FROM queues ORDER BY tenant_id, name").all()).toEqual(queuesBefore.map((q) => ({ ...q, default_expire_after_ms: 0, breaker_failure_rate: null, breaker_min_calls: null, breaker_window_ms: null, breaker_cooldown_ms: null, breaker_max_cooldown_ms: null, breaker_probes: null })));
       expect(store.db.prepare("SELECT COUNT(*) AS n FROM jobs INDEXED BY idx_jobs_expiring WHERE state IN ('waiting', 'delayed') AND expires_at IS NOT NULL").get()).toEqual({ n: 0 });
       // The upgraded database takes deadlines like a new one.
       const conveyor = new Conveyor({ store, clock: new ManualClock(T) });
@@ -867,6 +905,8 @@ describe("migrations", () => {
         "table job_log_usage",
         "table job_logs",
         "table jobs", // with its new columns
+        "table queue_breakers", // migration 41
+        "table queues", // with its breaker settings (41)
         "table schedules", // with its new columns
         "table schema_migrations", // the runner's own (the version-29 file was written without it)
         "table tenants", // with the job log caps (40)
@@ -879,8 +919,9 @@ describe("migrations", () => {
         "trigger job_log_attempts_tenant_immutable",
         "trigger job_logs_append_only",
         "trigger job_logs_counted",
+        "trigger queue_breakers_tenant_immutable", // migration 41
       ]);
-      expect(notIn(before as Record<string, unknown>[], after as Record<string, unknown>[])).toEqual(["table job_archive", "table jobs", "table schedules", "table tenants", "table webhooks"]);
+      expect(notIn(before as Record<string, unknown>[], after as Record<string, unknown>[])).toEqual(["table job_archive", "table jobs", "table queues", "table schedules", "table tenants", "table webhooks"]);
       expect(userVersion(store.db)).toBe(LATEST);
       expect(store.db.prepare("SELECT * FROM jobs ORDER BY id").all()).toEqual(rowsBefore.map((r) => ({ ...r, concurrency_key: null, tags: "[]" })));
       expect(store.db.prepare("SELECT * FROM schedules ORDER BY id").all()).toEqual(schedulesBefore.map((r) => ({ ...r, concurrency_key: null, tags: "[]" })));

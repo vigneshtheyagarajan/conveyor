@@ -613,3 +613,20 @@ name in place of `{{schema}}`, as for the other rollback scripts) take a databas
 back to 36, in one transaction. Stop every Conveyor process first and back up the data. They LOSE every
 job log line and the tenants' own job log caps; the jobs are untouched, and `tenant.log_caps` events
 stay in the event log as history.
+
+## Migration 41 (circuit breakers)
+
+Queue circuit breakers ([circuit-breaker.md](circuit-breaker.md)) add one migration after the job log
+migrations, on both SQLite and PostgreSQL.
+
+| Version | Name | What it does | On a large `jobs` table |
+|---|---|---|---|
+| 41 | circuit breakers | adds six nullable breaker setting columns to `queues` (all NULL: no queue has a breaker) and the table `queue_breakers` (empty: a breaker with no row is closed) with its tenant trigger | nothing: it does not touch `jobs` |
+
+### Rolling back
+
+`scripts/rollback/41-to-40.sqlite.sql` and `scripts/rollback/41-to-40.postgres.sql` (with the schema's
+name in place of `{{schema}}`, as for the other rollback scripts) take a database from version 41
+back to 40, in one transaction. Stop every Conveyor process first and back up the data. They LOSE every
+queue's breaker, its settings and its state; the jobs are untouched, and `queue.breaker_opened` and
+`queue.breaker_closed` events stay in the event log as history.

@@ -621,7 +621,7 @@ for (const spec of specs) {
       it("is an event a webhook can subscribe to by name; a job without a deadline has no deadline fields in its bodies", async () => {
         await expect(hook({ events: ["job.expired", "job.dead"] })).resolves.toMatchObject({ events: ["job.expired", "job.dead"] });
         await expect(hook({ events: ["job.claimed"] })).rejects.toThrow(
-          new ValidationError("event job.claimed is not delivered to webhooks; use one of job.enqueued, job.completed, job.failed, job.retrying, job.dead, job.cancelled, job.released, job.expired, flow.completed, flow.failed, batch.completed, batch.failed, batch.cancelled, batch.retried, worker.registered, worker.draining, worker.resumed, worker.stale, worker.left, group.limit_set, group.limit_removed or *"),
+          new ValidationError("event job.claimed is not delivered to webhooks; use one of job.enqueued, job.completed, job.failed, job.retrying, job.dead, job.cancelled, job.released, job.expired, flow.completed, flow.failed, batch.completed, batch.failed, batch.cancelled, batch.retried, worker.registered, worker.draining, worker.resumed, worker.stale, worker.left, group.limit_set, group.limit_removed, queue.breaker_opened, queue.breaker_closed or *"),
         );
         await hook({ events: ["job.enqueued"] });
         await conveyor.enqueue({ queue: "q", name: "plain" });
