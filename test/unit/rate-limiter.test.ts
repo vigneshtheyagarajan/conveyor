@@ -8,7 +8,7 @@ import { DEFAULT_TENANT } from "../../src/core/tenant.js";
 const T = DEFAULT_TENANT;
 
 function queue(name: string, rateLimitMax: number, rateLimitIntervalMs: number): QueueSettings {
-  return { name, paused: false, concurrency: 0, rateLimitMax, rateLimitIntervalMs, defaultMaxAttempts: 3, breaker: null, createdAt: 0, updatedAt: 0 };
+  return { name, paused: false, concurrency: 0, rateLimitMax, rateLimitIntervalMs, defaultMaxAttempts: 3, hours: null, breaker: null, createdAt: 0, updatedAt: 0 };
 }
 
 async function drain(limiter: LocalRateLimiter, q: QueueSettings, max = 100) {

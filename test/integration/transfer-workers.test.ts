@@ -222,11 +222,11 @@ describe.each(targets)("export and import with workers and labels ($name)", ({ s
   it("refuses an export of another schema version and a damaged file, importing nothing", async () => {
     const lines = exported.split("\n");
     const header = JSON.parse(lines[0]!);
-    const older = [JSON.stringify({ ...header, schemaVersion: SCHEMA_VERSION - 1 }), ...lines.slice(1)].join("\n");
+    const older = [JSON.stringify({ ...header, schemaVersion: SCHEMA_VERSION - 2 }), ...lines.slice(1)].join("\n");
     // Refused before the target is even migrated: its schema isn't there.
     const target = await open();
     await expect(importPostgres(target, Readable.from([older]))).rejects.toThrow(
-      `the export is of schema version ${SCHEMA_VERSION - 1}, and this release imports version ${SCHEMA_VERSION}: migrate the SQLite database first (conveyor migrate --db ...) and export it again`,
+      `the export is of schema version ${SCHEMA_VERSION - 2}, and this release imports version ${SCHEMA_VERSION}: migrate the SQLite database first (conveyor migrate --db ...) and export it again`,
     );
     expect((await target.migrationStatus()).version).toBe(0);
     await target.migrate();

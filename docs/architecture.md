@@ -25,6 +25,7 @@
 | `src/core/conveyor.ts` | Producer API: enqueue, cancel, retry, queue settings and stats; the worker registry (register, heartbeat, list, drain, resume, unroutable jobs) |
 | `src/core/events.ts` | Typed in-process event bus, and the events the event log records (`DomainEvent`) |
 | `src/core/flow.ts` | Flow validation and ordering (`planFlow`), flow status |
+| `src/core/hours.ts` | Queue hours: weekly ranges in a time zone and blackouts, checked (`parseQueueHours`), and whether a queue is open at a moment and when that changes (`hoursAt`); see [queue-hours.md](queue-hours.md) |
 | `src/core/dependencies.ts` | What a running job sees of its dependencies (`dependencyResult`, `isVisibleToDependent`, `DependencyError`) |
 | `src/storage/` | `Store` interface, SQLite implementation, migrations, and the logic every backend shares (`shared.ts`: the child check, flow verdicts, flow-order validation, error texts, row mapping) |
 | `src/broker/broker.ts` | Lease protocol used by every kind of worker |
@@ -107,7 +108,7 @@ backend (`outbox-contract.ts`).
 | delayed job due (promoter) | `job.promoted` (new), one per job |
 | deadline passed (expiry sweep) | `job.expired`, one per job, earliest deadline first; then their dependents; then verdicts |
 | reconcile sweep | the jobs it settled, then verdicts |
-| queue settings | `queue.paused` / `queue.resumed`, only when `paused` was given and changed (decided from the locked row); then `queue.breaker_opened` (reason `forced`) or `queue.breaker_closed` (reason `reset`) for an operator's action that opened or closed the circuit breaker |
+| queue settings | `queue.paused` / `queue.resumed`, only when `paused` was given and changed (decided from the locked row); then `queue.opened` / `queue.closed` when `hours` was given and the change opens or closes the queue at that moment (with its `reason`, `hours` or `blackout`; see [queue-hours.md](queue-hours.md)); then `queue.breaker_opened` (reason `forced`) or `queue.breaker_closed` (reason `reset`) for an operator's action that opened or closed the circuit breaker |
 | group limit set or changed | `group.limit_set` (the limit now, and the one before: null if none) |
 | group limit removed | `group.limit_removed` (the limit it had); nothing if the group had none |
 | an outcome that opens or closes a circuit breaker | after the job's own events: `queue.breaker_opened` (reason `threshold` or `probe_failed`) or `queue.breaker_closed` (reason `probes_succeeded`) |
@@ -213,7 +214,8 @@ read from the database at scrape time.
 `Store.claimNext()` picks and leases a job in one step. In `SqliteStore` it runs
 in a `BEGIN IMMEDIATE` transaction, which holds SQLite's write lock, so claims
 from every connection and process sharing the file take turns. Inside the
-transaction it skips paused queues and queues at their `concurrency` limit,
+transaction it skips paused queues, queues closed by their hours at the claim's
+time (see [queue-hours.md](queue-hours.md)), and queues at their `concurrency` limit,
 takes the best waiting, due job (priority, then `run_at`, then id), marks it
 active and records the `claimed` event. A job is therefore leased to one worker
 at a time, and a queue's concurrency limit holds across processes.
@@ -820,7 +822,7 @@ see room, so the cap can be passed by a few labels; it is a bound on growth, not
 Every other label takes its values from a fixed list (event types; bulk actions, their outcomes
 and skip reasons): never a tag, a filter or an id.
 
-Gauges (queue depth, deliveries, the event log, concurrency groups with a limit) are read from
+Gauges (queue depth, queue hours, deliveries, the event log, concurrency groups with a limit) are read from
 the database at scrape time; the group gauges are bounded by `CONVEYOR_METRICS_MAX_GROUPS` and a
 per-group waiting cap (concurrency-groups.md, "Metrics"). A few
 metrics are the serve process's own: webhook attempts it made and its event streams.
@@ -951,14 +953,15 @@ in `schema_migrations` with the SHA-256 of their SQL. A SQLite database migrated
 release, which has only `user_version`, gets its history recorded (without applied times) the first
 time a release with the runner opens it.
 
-Both backends are at the same `SCHEMA_VERSION` (40). SQLite has its full history (migrations
-1-40); PostgreSQL starts at a baseline that creates the version-9 schema in one step, and from then
+Both backends are at the same `SCHEMA_VERSION` (42). SQLite has its full history (migrations
+1-42); PostgreSQL starts at a baseline that creates the version-9 schema in one step, and from then
 on every migration is added to both (10: token expiry and rotation; 11: tenants; 12: the event log;
 13-29: fair claiming, retention, batches, the worker registry, job deadlines, see [upgrading.md](upgrading.md);
 30-31: concurrency groups, see [concurrency-groups.md](concurrency-groups.md);
 32: job tags; 33: their indexes; 34: schedule tags; 35: webhook tag filters; 36: archive tags; see
 [tags.md](tags.md); 37: job logs, 38: their per-level counts, 39: their retention and 40: per-tenant
-caps and metrics, see [job-logs.md](job-logs.md); `schema-parity.test.ts` compares the two schemas).
+caps and metrics, see [job-logs.md](job-logs.md); 41: circuit breakers, see
+[circuit-breaker.md](circuit-breaker.md); 42: queue hours, see [queue-hours.md](queue-hours.md); `schema-parity.test.ts` compares the two schemas).
 
 ### Tenants
 
@@ -1050,7 +1053,7 @@ log lines): it claims only that tenant's jobs, and wakes only for that tenant's 
 through the events; across processes through the `<tenant>:<queue>` payload). Rate-limit buckets,
 group turns and per-group buckets are keyed by tenant, queue (and group), so two tenants' queues
 and groups of the same name share nothing. Every event names its tenant (jobs, flows, schedules and webhooks carry
-`tenantId`; `queue.paused`/`queue.resumed` and `schedule.fired` have it as an argument;
+`tenantId`; `queue.paused`/`queue.resumed`, `queue.opened`/`queue.closed` and `schedule.fired` have it as an argument;
 `eventTenant(event, args)` reads it), and `events.forTenant(id)` is a view that delivers only that
 tenant's events (the in-process listeners and the metrics' gauges use it; the webhook dispatcher
 and the metrics counters read the event log instead, see "Tenancy of the event log"), and a

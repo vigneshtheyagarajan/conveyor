@@ -82,8 +82,8 @@ describe("deadlines in views", () => {
   });
 
   it("queueView shows defaultExpireAfterMs only when the queue has one (not 0)", () => {
-    const q = { name: "q", paused: false, concurrency: 0, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, defaultExpireAfterMs: 0, breaker: null, createdAt: T, updatedAt: T };
-    expect(queueView(q)).toEqual({ name: "q", paused: false, concurrency: 0, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, breaker: null, createdAt: T, updatedAt: T });
+    const q = { name: "q", paused: false, concurrency: 0, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, defaultExpireAfterMs: 0, hours: null, breaker: null, createdAt: T, updatedAt: T };
+    expect(queueView(q)).toEqual({ name: "q", paused: false, concurrency: 0, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, hours: null, breaker: null, createdAt: T, updatedAt: T });
     expect(queueView({ ...q, defaultExpireAfterMs: 60_000 })).toEqual({ ...q, defaultExpireAfterMs: 60_000 });
     // Stats keep their counts.
     expect(queueView({ ...q, counts: { waiting: 1 } })).toMatchObject({ counts: { waiting: 1 } });

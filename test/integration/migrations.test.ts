@@ -256,6 +256,8 @@ async function expectSeededData(store: SqliteStore, version: number) {
       defaultMaxAttempts: 6,
       // Migration 41: every queue that existed has no circuit breaker.
       breaker: null,
+      // Migration 42: queues from before have no hours.
+      hours: null,
       createdAt: T - 9000,
       updatedAt: T - 8000,
     });
@@ -389,7 +391,7 @@ describe("migrations", () => {
   });
 
   it("has one entry per schema version, ending at the version every backend shares", () => {
-    expect(LATEST).toBe(41);
+    expect(LATEST).toBe(42);
     expect(LATEST).toBe(SCHEMA_VERSION);
     for (const m of MIGRATIONS) expect(m.trim().length).toBeGreaterThan(0);
   });
@@ -869,7 +871,7 @@ describe("migrations", () => {
       const rowsAfter = store.db.prepare("SELECT * FROM jobs ORDER BY id").all() as Record<string, unknown>[];
       expect(rowsAfter).toEqual(rowsBefore.map((r) => ({ ...r, expires_at: null, expire_after_ms: null, concurrency_key: null, tags: "[]" })));
       expect(queuesBefore.length).toBeGreaterThan(0);
-      expect(store.db.prepare("SELECT * FROM queues ORDER BY tenant_id, name").all()).toEqual(queuesBefore.map((q) => ({ ...q, default_expire_after_ms: 0, breaker_failure_rate: null, breaker_min_calls: null, breaker_window_ms: null, breaker_cooldown_ms: null, breaker_max_cooldown_ms: null, breaker_probes: null })));
+      expect(store.db.prepare("SELECT * FROM queues ORDER BY tenant_id, name").all()).toEqual(queuesBefore.map((q) => ({ ...q, default_expire_after_ms: 0, breaker_failure_rate: null, breaker_min_calls: null, breaker_window_ms: null, breaker_cooldown_ms: null, breaker_max_cooldown_ms: null, breaker_probes: null, hours: null })));
       expect(store.db.prepare("SELECT COUNT(*) AS n FROM jobs INDEXED BY idx_jobs_expiring WHERE state IN ('waiting', 'delayed') AND expires_at IS NOT NULL").get()).toEqual({ n: 0 });
       // The upgraded database takes deadlines like a new one.
       const conveyor = new Conveyor({ store, clock: new ManualClock(T) });

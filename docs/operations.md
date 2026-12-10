@@ -44,12 +44,14 @@ and there is no sequencer.
 
 Every change to a job, a queue, a flow or a concurrency group's limit records its events in the `events` table: `job.enqueued`,
 `job.claimed`, `job.completed`, `job.failed`, `job.retrying`, `job.dead`, `job.cancelled`,
-`job.expired`, `job.reaped`, `job.unblocked`, `job.released`, `job.promoted`, `job.tags_changed`, `queue.paused`, `queue.resumed`, `queue.breaker_opened`, `queue.breaker_closed`,
+`job.expired`, `job.reaped`, `job.unblocked`, `job.released`, `job.promoted`, `job.tags_changed`, `queue.paused`, `queue.resumed`, `queue.opened`, `queue.closed`, `queue.breaker_opened`, `queue.breaker_closed`,
 `schedule.fired`, `flow.completed`, `flow.failed`, a batch's `batch.completed`,
 `batch.failed` or `batch.cancelled` each time it finishes, `batch.retried`, and a group's
 `group.limit_set` and `group.limit_removed` (not
 `job.progress`, which stays in-process), and `tenant.log_caps` when a tenant's own job log caps change
 (not sent to webhooks).
+(`queue.opened` / `queue.closed` are recorded when a change of a queue's hours opens or closes it, not
+when the clock does: see queue-hours.md.)
 A simple job makes three (enqueued, claimed, completed); each retry adds a few. An event row is
 the job's state as JSON (no payload; the result on `job.completed`; its tags, if it has any),
 typically under a kilobyte.
@@ -215,7 +217,8 @@ from the tenant's one counters row, never the lines): `conveyor_job_log_lines`,
 lines), and on a rising `rate(conveyor_job_log_dropped_lines_total[5m])`.
 
 **Gauges** are read from the database at scrape time, so they are also the same in every serve:
-`conveyor_queue_jobs{queue,state}`, `conveyor_breaker_state{queue}` (only queues with a circuit
+`conveyor_queue_jobs{queue,state}`, `conveyor_queue_hours_open{queue}` (1 open, 0 closed by its hours;
+only queues with hours), `conveyor_breaker_state{queue}` (only queues with a circuit
 breaker: 0 closed, 1 half-open, 2 open, 3 forced open, as the API and the CLI show it),
 `conveyor_jobs_overdue{queue}`, `conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`,
 `conveyor_event_consumer_backlog*`, `conveyor_workers{state}` (stale and left counted up to 10000

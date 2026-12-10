@@ -744,7 +744,7 @@ describe.each(targets)("export and import of batches ($name)", ({ setup }) => {
     const cases: [string, string, RegExp | string][] = [
       ["counts that don't match", (await refix(tamper((r) => (r[waiting] = Number(r[waiting]) + 1)))).text, new RegExp(`^the counts of batch ${src.running} \\(tenant default, running\\) don't match its jobs in the export: the file is inconsistent; nothing was imported$`)],
       ["a damaged batch line", [...lines.slice(0, batchLine), '{"t":"batches","r":[', ...lines.slice(batchLine + 1)].join("\n"), `line ${batchLine + 1} of the export is not JSON: the file is damaged`],
-      ["another schema version", [JSON.stringify({ ...header, schemaVersion: header.schemaVersion - 1 }), ...lines.slice(1)].join("\n"), /^the export is of schema version \d+/],
+      ["another schema version", [JSON.stringify({ ...header, schemaVersion: header.schemaVersion - 2 }), ...lines.slice(1)].join("\n"), /^the export is of schema version \d+/],
     ];
     for (const [what, text, error] of cases) {
       const target = await t.open();

@@ -1,4 +1,4 @@
-// The rollback scripts of the worker registry, retention and fairness migrations (scripts/rollback/41-to-40, 40-to-36, 36-to-31, 31-to-29, 29-to-28, 28-to-21, 21-to-20, 20-to-17 and 17-to-12.*.sql, docs/upgrading.md
+// The rollback scripts of the worker registry, retention and fairness migrations (scripts/rollback/42-to-41, 41-to-40, 40-to-36, 36-to-31, 31-to-29, 29-to-28, 28-to-21, 21-to-20, 20-to-17 and 17-to-12.*.sql, docs/upgrading.md
 // "Rolling back"): a database at the latest version, with fairness, worker and label data in every new table and column, rolled
 // back has exactly the schema of a fresh version 12 database, keeps its jobs and queues, and migrates
 // forward to 17 again. On SQLite, PGlite and (with CONVEYOR_TEST_DATABASE_URL) a real server.
@@ -23,6 +23,7 @@ import { TEST_DATABASE_URL } from "../store-specs.js";
 import { T } from "./store-contract.js";
 
 const SQLITE_SCRIPT =
+  readFileSync(new URL("../../scripts/rollback/42-to-41.sqlite.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/41-to-40.sqlite.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/40-to-36.sqlite.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/36-to-31.sqlite.sql", import.meta.url), "utf8") +
@@ -33,6 +34,7 @@ const SQLITE_SCRIPT =
   readFileSync(new URL("../../scripts/rollback/20-to-17.sqlite.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/17-to-12.sqlite.sql", import.meta.url), "utf8");
 const PG_SCRIPT =
+  readFileSync(new URL("../../scripts/rollback/42-to-41.postgres.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/41-to-40.postgres.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/40-to-36.postgres.sql", import.meta.url), "utf8") +
   readFileSync(new URL("../../scripts/rollback/36-to-31.postgres.sql", import.meta.url), "utf8") +

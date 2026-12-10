@@ -78,6 +78,7 @@ migrations, on both SQLite and PostgreSQL:
 | 10 | token expiry and rotation, webhook secret rotation | adds `api_tokens.expires_at` and `replaced_by`, and `webhooks.previous_secret` and `previous_secret_expires_at` (all empty for existing rows) |
 | 11 | tenants | adds the `tenants` table with one row, `default`; gives `jobs`, `job_dependencies`, `queues`, `schedules`, `webhooks`, `flow_events` and `api_tokens` a `tenant_id`, set to `default` on every existing row; adds `system_tokens` and `audit_log` (both empty) and `audit_retention`; adds guards (triggers) against changing a row's tenant, an empty tenant, a dependency edge across tenants, and updating or deleting audit entries other than by retention; rebuilds the job indexes with the tenant first; adds the quota and usage indexes |
 | 12 | the event log | adds `events` (every change of a job, flow, queue or schedule, with its tenant: never empty, never changed), `event_sequence`, `event_consumers` (keyed by tenant and name) and `metric_samples` (per tenant); adds `jobs.traceparent` and the webhook delivery columns that make deliveries leased and fenced; and copies the flow verdicts no dispatcher had delivered into the log (as events of their flow's tenant), marks them dispatched and drops the index that found them. An existing webhook gets its consumer from the first dispatcher that runs, starting at the oldest event |
+| 13 | queue hours | adds `queues.hours` (NULL, no hours, for every existing queue). Changes only the catalog: no row is rewritten |
 
 `test/integration/upgrade.test.ts` runs this upgrade on SQLite, PGlite and a PostgreSQL server,
 from a database the old release wrote.
@@ -630,3 +631,23 @@ name in place of `{{schema}}`, as for the other rollback scripts) take a databas
 back to 40, in one transaction. Stop every Conveyor process first and back up the data. They LOSE every
 queue's breaker, its settings and its state; the jobs are untouched, and `queue.breaker_opened` and
 `queue.breaker_closed` events stay in the event log as history.
+
+## Migration 42 (queue hours)
+
+Queue hours ([queue-hours.md](queue-hours.md)) add one migration after the circuit breaker migration,
+on both SQLite and PostgreSQL.
+
+| Version | Name | What it does | On a large `jobs` table |
+|---|---|---|---|
+| 42 | queue hours | adds the nullable column `queues.hours` (all NULL: no queue has hours, so every queue hands out jobs at any time, as before) | nothing: it does not touch `jobs`, and on PostgreSQL only the catalog changes |
+
+An export made at schema version 41 (before hours) still imports: its queues get no hours. Exports of
+any other older version are refused, as before.
+
+### Rolling back
+
+`scripts/rollback/42-to-41.sqlite.sql` and `scripts/rollback/42-to-41.postgres.sql` (with the schema's
+name in place of `{{schema}}`, as for the other rollback scripts) take a database from version 42
+back to 41, in one transaction. Stop every Conveyor process first and back up the data. They LOSE every
+queue's hours; the jobs are untouched, and `queue.opened` and `queue.closed` events stay in the event
+log as history.

@@ -44,6 +44,7 @@ import type {
 } from "../core/types.js";
 import { BATCH_STATES, FINISHED_BATCH_STATES, MAX_TAG_CHANGES_PER_JOB, SYSTEM_ACTOR, UNFINISHED_STATES, WORKER_STATES, type BulkAction, type BulkFilter, type BulkSkipReason, type WorkerStatus } from "../core/types.js";
 import { checkRegistryWorkerId } from "../util/validate.js";
+import { queueHoursText } from "../core/hours.js";
 import type { Json } from "../util/json.js";
 import { jobId } from "../util/ids.js";
 import { isDone, migrationStatus, runMigrations, type Migration, type MigrationState, type MigrationStatus } from "./migrate.js";
@@ -125,6 +126,7 @@ import {
   eventsFor,
   mergeQueueRetention,
   mergeQueueSettings,
+  openByStoredHours,
   patchedKeys,
   QUEUE_COLUMNS,
   BREAKER_COLUMNS,
@@ -2550,14 +2552,15 @@ class SqliteTenantStore implements TenantStore {
   }
 
   /**
-   * Whether a queue may start another job at `now` (claimLimit): not paused, its circuit breaker
+   * Whether a queue may start another job at `now` (claimLimit): not paused, open by its hours,
+   * its circuit breaker
    * not open, below its concurrency limit (0 = none) or, half-open, below its probes, and, with a
    * rate limit, holding at least one token. A rate-limited queue's tokens are put in `tokens`. Only
    * a queue with a breaker (breaker_probes is NULL for one without) also reads its breaker's state.
    */
   private hasRoom(queue: string, now: number, tokens: Map<string, number>, limits: Map<string, GroupLimits>, aging: Map<string, number>, throttled: string[]): boolean {
     const q = this.get(
-      `SELECT q.paused, q.concurrency, q.breaker_probes, ${BUCKET_TOKENS} AS tokens,
+      `SELECT q.paused, q.concurrency, q.hours, q.breaker_probes, ${BUCKET_TOKENS} AS tokens,
               q.group_concurrency, q.group_rate_limit_max, q.group_rate_limit_interval_ms, q.aging_ms
          FROM queues q LEFT JOIN rate_limit_buckets b ON b.tenant_id = q.tenant_id AND b.queue = q.name
         WHERE q.tenant_id = ? AND q.name = ?`,
@@ -2573,6 +2576,8 @@ class SqliteTenantStore implements TenantStore {
       now,
     );
     if (limit === null) return false;
+    // Open by its hours at the claim's `now`, after the pause; hours that don't read back close it.
+    if (q.hours !== null && q.hours !== undefined && !openByStoredHours(String(q.hours), now)) return false;
     const groupLimits = groupLimitsOf({ groupConcurrency: Number(q.group_concurrency), groupRateLimitMax: Number(q.group_rate_limit_max), groupRateLimitIntervalMs: Number(q.group_rate_limit_interval_ms) });
     if (groupLimits) limits.set(queue, groupLimits);
     if (Number(q.aging_ms) > 0) aging.set(queue, Number(q.aging_ms));
@@ -3880,8 +3885,8 @@ class SqliteTenantStore implements TenantStore {
     if (!before) {
       this.run(
         `INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, tenant_id,
-           group_concurrency, group_rate_limit_max, group_rate_limit_interval_ms, aging_ms, default_expire_after_ms, ${breakerColumns.join(", ")})
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${breakerColumns.map(() => "?").join(", ")})`,
+           group_concurrency, group_rate_limit_max, group_rate_limit_interval_ms, aging_ms, default_expire_after_ms, hours, ${breakerColumns.join(", ")})
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${breakerColumns.map(() => "?").join(", ")})`,
         name,
         after.paused ? 1 : 0,
         after.concurrency,
@@ -3896,13 +3901,14 @@ class SqliteTenantStore implements TenantStore {
         after.groupRateLimitIntervalMs ?? 0,
         after.agingMs ?? 0,
         after.defaultExpireAfterMs ?? 0,
+        queueHoursText(after.hours),
         ...breakerColumnValues(after.breaker),
       );
     } else {
       const withBreaker = patch.breaker !== undefined;
       const sets = [...keys.map((k) => `${QUEUE_COLUMNS[k]} = ?`), ...(withBreaker ? breakerColumns.map((c) => `${c} = ?`) : []), "updated_at = ?"];
       // A per-group limit or aging that was cleared is absent from `after`: 0 in its column.
-      const values = [...keys.map((k) => (k === "paused" ? (after.paused ? 1 : 0) : (after[k] ?? 0))), ...(withBreaker ? breakerColumnValues(after.breaker) : [])];
+      const values = [...keys.map((k) => (k === "paused" ? (after.paused ? 1 : 0) : k === "hours" ? queueHoursText(after.hours) : (after[k] ?? 0))), ...(withBreaker ? breakerColumnValues(after.breaker) : [])];
       this.run(`UPDATE queues SET ${sets.join(", ")} WHERE name = ? AND tenant_id = ?`, ...values, now, name, this.tenantId);
     }
     let breaker: BreakerChange | undefined;
@@ -3927,10 +3933,10 @@ class SqliteTenantStore implements TenantStore {
     const rows = this.all(
       `SELECT q.name, q.paused, q.concurrency, q.rate_limit_max, q.rate_limit_interval_ms, q.default_max_attempts,
               q.created_at, q.updated_at, q.group_concurrency, q.group_rate_limit_max, q.group_rate_limit_interval_ms, q.aging_ms, q.default_expire_after_ms,
-              q.breaker_failure_rate, q.breaker_min_calls, q.breaker_window_ms, q.breaker_cooldown_ms, q.breaker_max_cooldown_ms, q.breaker_probes
+              q.breaker_failure_rate, q.breaker_min_calls, q.breaker_window_ms, q.breaker_cooldown_ms, q.breaker_max_cooldown_ms, q.breaker_probes, q.hours
          FROM queues q WHERE q.tenant_id = ?
        UNION ALL
-       SELECT j.queue AS name, 0, 0, 0, 0, 3, MIN(j.created_at), MIN(j.created_at), 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL
+       SELECT j.queue AS name, 0, 0, 0, 0, 3, MIN(j.created_at), MIN(j.created_at), 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL
          FROM jobs j
         WHERE j.tenant_id = ? AND NOT EXISTS (SELECT 1 FROM queues q WHERE q.tenant_id = j.tenant_id AND q.name = j.queue)
         GROUP BY j.queue

@@ -83,6 +83,9 @@ for (const spec of [sqliteFileSpec, pgliteSpec()] as StoreSpec[]) {
       await conveyor.pause("paused");
       await conveyor.updateQueue("paused", { concurrency: 2 });
       await conveyor.resume("paused");
+      // A change of hours that closes the queue now, and one that opens it again.
+      await conveyor.updateQueue("timed", { hours: { blackouts: [{ start: conveyor.clock.now() - 60_000, end: conveyor.clock.now() + 3_600_000 }] } });
+      await conveyor.updateQueue("timed", { hours: null });
 
       // Enqueue, a dependent, completion releasing it; progress stays off the log.
       const a = await conveyor.enqueue({ queue: "q", name: "a" });

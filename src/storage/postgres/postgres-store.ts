@@ -75,6 +75,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { ConflictError, NotFoundError, QuotaExceededError, ValidationError } from "../../core/errors.js";
 import { domainEventTenant, type DomainEvent, type RecordedEvent } from "../../core/events.js";
 import { capQueues, DEFAULT_MAX_QUEUE_LABELS, labelledSamples, METRICS, probeSample, type MetricSample } from "../../metrics/fold.js";
+import { queueHoursText } from "../../core/hours.js";
 import { DEFAULT_BREAKER_MAX_QUEUES } from "../../core/breaker.js";
 import type {
   ApiToken,
@@ -224,6 +225,7 @@ import {
   purgeCountChanged,
   IMPORT_SKIP,
   jobRowValues,
+  openByStoredHours,
   patchedKeys,
   QUEUE_COLUMNS,
   BREAKER_COLUMNS,
@@ -2752,7 +2754,7 @@ class PostgresTenantStore implements TenantStore {
     // breaker: only a claim naming one of them looks further (guardedLook); for the others this is
     // the same look as without breakers, with no statement added.
     const hint = (
-      await this.db.query<{ due: (string | null)[]; limited: string[]; rated: string[]; guarded: string[] }>(
+      await this.db.query<{ due: (string | null)[]; limited: string[]; rated: string[]; guarded: string[]; timed: string | null }>(
         `SELECT ARRAY(SELECT (SELECT j.group_key FROM ${this.t.jobs} j
                                WHERE j.tenant_id = $3 AND j.queue = g.queue AND j.state = 'waiting' AND j.run_at <= $2
                                  AND (j.expires_at IS NULL OR j.expires_at > $2)
@@ -2765,10 +2767,24 @@ class PostgresTenantStore implements TenantStore {
                       UNION
                       SELECT gl.queue FROM ${this.t.groupLimits} gl WHERE gl.tenant_id = $3 AND gl.queue = ANY($1::text[])) AS limited,
                 ARRAY(SELECT q.name FROM ${this.t.queues} q WHERE q.tenant_id = $3 AND q.name = ANY($1::text[]) AND ${RATE_LIMITED}) AS rated,
-                ARRAY(SELECT q.name FROM ${this.t.queues} q WHERE q.tenant_id = $3 AND q.name = ANY($1::text[]) AND q.breaker_probes IS NOT NULL) AS guarded`,
+                ARRAY(SELECT q.name FROM ${this.t.queues} q WHERE q.tenant_id = $3 AND q.name = ANY($1::text[]) AND q.breaker_probes IS NOT NULL) AS guarded,
+                (SELECT json_object_agg(q.name, q.hours)::text FROM ${this.t.queues} q WHERE q.tenant_id = $3 AND q.name = ANY($1::text[]) AND q.hours IS NOT NULL AND NOT q.paused) AS timed`,
         [queues, p.now, this.tenantId, p.workerId],
       )
     ).rows[0]!;
+    // `timed`: the stored hours of the requested queues that have hours and aren't paused (paused
+    // comes first), by name; NULL when none has: a queue without hours costs no time zone work. A
+    // queue closed by its hours is left out of what follows; if all are, the claim ends here, with
+    // no transaction. Only a hint: the claim decides again under the locks.
+    if (hint.timed !== null) {
+      const timed = JSON.parse(hint.timed) as Record<string, string>;
+      const keep = queues.map((q) => timed[q] === undefined || openByStoredHours(timed[q], p.now));
+      hint.due = hint.due.filter((_, i) => keep[i]);
+      queues = queues.filter((_, i) => keep[i]);
+      hint.guarded = hint.guarded.filter((q) => queues.includes(q));
+      hint.rated = hint.rated.filter((q) => queues.includes(q));
+      if (queues.length === 0) return undefined;
+    }
     if (hint.due.every((top) => top === null)) return undefined;
     const dueOf = new Map(queues.map((q, i) => [q, hint.due[i] ?? null]));
     const grouped = new Set(queues.filter((_, i) => (hint.due[i] ?? "") !== ""));
@@ -2807,8 +2823,8 @@ class PostgresTenantStore implements TenantStore {
         const labels = me && validJson(me.labels) ? me.labels : null;
         // Read under the locks (a new statement, so it sees every claim that committed before).
         const settings = (
-          await tx.query<{ name: string; paused: boolean; keyed: boolean; concurrency: number; breaker_probes: number | null; rated: boolean; active: number; group_concurrency: number; group_rate_limit_max: number; group_rate_limit_interval_ms: number; aging_ms: number }>(
-            `SELECT q.name, q.paused, q.concurrency, q.breaker_probes, (${RATE_LIMITED}) AS rated, q.group_concurrency, q.group_rate_limit_max, q.group_rate_limit_interval_ms, q.aging_ms,
+          await tx.query<{ name: string; paused: boolean; keyed: boolean; concurrency: number; hours: string | null; breaker_probes: number | null; rated: boolean; active: number; group_concurrency: number; group_rate_limit_max: number; group_rate_limit_interval_ms: number; aging_ms: number }>(
+            `SELECT q.name, q.paused, q.concurrency, q.hours, q.breaker_probes, (${RATE_LIMITED}) AS rated, q.group_concurrency, q.group_rate_limit_max, q.group_rate_limit_interval_ms, q.aging_ms,
                     (SELECT count(*) FROM ${this.t.jobs} j WHERE j.tenant_id = q.tenant_id AND j.queue = q.name AND j.state = 'active') AS active,
                     false AS keyed
                FROM ${this.t.queues} q WHERE q.tenant_id = $2 AND q.name = ANY($1::text[])`,
@@ -2846,6 +2862,9 @@ class PostgresTenantStore implements TenantStore {
           settings
             .filter((s) => {
               const limit = gates.get(s.name);
+              // Paused or breaker-held (null), then closed by its hours at the claim's time (as the SQLite
+              // store decides it: openByStoredHours), then at its concurrency limit.
+              if (limit !== null && s.hours !== null && !openByStoredHours(s.hours, p.now)) return true;
               return limit === null || (limit !== undefined && limit > 0 && s.active >= limit);
             })
             .map((s) => s.name),
@@ -4678,8 +4697,8 @@ class PostgresTenantStore implements TenantStore {
       // No row yet: nothing else inserts one while this holds the queue's lock.
       await tx.query(
         `INSERT INTO ${this.t.queues} (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, tenant_id,
-           group_concurrency, group_rate_limit_max, group_rate_limit_interval_ms, aging_ms, default_expire_after_ms, ${breakerColumns.join(", ")})
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, ${breakerColumns.map((_, i) => `$${15 + i}`).join(", ")})`,
+           group_concurrency, group_rate_limit_max, group_rate_limit_interval_ms, aging_ms, default_expire_after_ms, hours, ${breakerColumns.join(", ")})
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, ${breakerColumns.map((_, i) => `$${16 + i}`).join(", ")})`,
         [
           name,
           after.paused,
@@ -4695,6 +4714,7 @@ class PostgresTenantStore implements TenantStore {
           after.groupRateLimitIntervalMs ?? 0,
           after.agingMs ?? 0,
           after.defaultExpireAfterMs ?? 0,
+          queueHoursText(after.hours),
           ...breakerColumnValues(after.breaker),
         ],
       );
@@ -4702,7 +4722,7 @@ class PostgresTenantStore implements TenantStore {
       const keys = patchedKeys(patch);
       const columns = [...keys.map((k) => QUEUE_COLUMNS[k]), ...(patch.breaker !== undefined ? breakerColumns : [])];
       // A per-group limit or aging that was cleared is absent from `after`: 0 in its column.
-      const values: unknown[] = [...keys.map((k) => after[k] ?? 0), ...(patch.breaker !== undefined ? breakerColumnValues(after.breaker) : [])];
+      const values: unknown[] = [...keys.map((k) => (k === "hours" ? queueHoursText(after.hours) : (after[k] ?? 0))), ...(patch.breaker !== undefined ? breakerColumnValues(after.breaker) : [])];
       const sets = [...columns.map((c, i) => `${c} = $${i + 1}`), `updated_at = $${columns.length + 1}`];
       await tx.query(`UPDATE ${this.t.queues} SET ${sets.join(", ")} WHERE name = $${columns.length + 2} AND tenant_id = $${columns.length + 3}`, [...values, now, name, this.tenantId]);
     }
@@ -4732,10 +4752,10 @@ class PostgresTenantStore implements TenantStore {
       await this.db.query(
         `SELECT name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at,
                 group_concurrency, group_rate_limit_max, group_rate_limit_interval_ms, aging_ms, default_expire_after_ms,
-                breaker_failure_rate, breaker_min_calls, breaker_window_ms, breaker_cooldown_ms, breaker_max_cooldown_ms, breaker_probes
+                breaker_failure_rate, breaker_min_calls, breaker_window_ms, breaker_cooldown_ms, breaker_max_cooldown_ms, breaker_probes, hours
            FROM ${this.t.queues} WHERE tenant_id = $1
          UNION ALL
-         SELECT j.queue, false, 0, 0, 0, 3, min(j.created_at), min(j.created_at), 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL
+         SELECT j.queue, false, 0, 0, 0, 3, min(j.created_at), min(j.created_at), 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL
            FROM ${this.t.jobs} j
           WHERE j.tenant_id = $1 AND NOT EXISTS (SELECT 1 FROM ${this.t.queues} q WHERE q.tenant_id = j.tenant_id AND q.name = j.queue)
           GROUP BY j.queue

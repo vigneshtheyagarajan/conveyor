@@ -662,6 +662,25 @@ force a breaker open (until reset), reset it, and turn it off.
   take options (`unrecoverable`, `metricsMaxQueues`); `updateQueue` takes `breakerMaxQueues`.
   Breaking also for code that builds `QueueSettings` (the new `breaker` field) or `ConveyorConfig`
   objects (the new `breakerMaxQueues`).
+Queue hours (schema version 42, both backends; design in docs/queue-hours.md): a queue setting
+`hours` (weekly ranges in an IANA time zone, and one-off blackouts) that limits when a queue hands
+out jobs, on SQLite and PostgreSQL: a claim leaves a queue closed at its time out (no
+attempt used, no rate-limit token taken; pause is checked first), and a worker whose queues are all
+closed sleeps until the first opens (at most `maxPollMs`, plus up to 250 ms of random delay).
+`Broker.claim` takes an optional third argument, `{ onClosed(opensAt) }`; `WorkerOptions.random`
+is new. New: `src/core/hours.ts` (`parseQueueHours`, `hoursAt`, `isOpen`, the limits),
+`QueueSettings.hours` (null when none; so the API's queue objects gain `"hours": null`) and
+`QueuePatch.hours`, stored and read by both stores.
+Migration 42 adds the nullable column `queues.hours` (catalog only). `conveyor import` also takes
+an export of schema version 41 (made before hours): its queues get no hours. API: `PUT
+/v1/queues/:name` takes `hours`; new `GET` and `DELETE /v1/queues/:name/hours` and `GET
+/v1/queues/:name/hours/preview`; queue views gain `open`, `closedBy`, `opensAt` and `closesAt`
+(worked out when read). CLI: `queue-hours`, `queue-hours-set`, `queue-hours-clear`,
+`queue-hours-preview`. Events: `queue.opened` and `queue.closed` (with the queue, the tenant and a
+`reason`, `hours` or `blackout`), recorded when a change of a queue's hours opens or closes it at
+that moment, in the change's transaction; not when the clock crosses an opening or a closing, and
+not delivered to webhooks (like `queue.paused`). Metrics: the gauge `conveyor_queue_hours_open`
+(per queue with hours, 1 or 0, worked out at scrape time).
 
 Tenants (schema version 11, both backends): every job, dependency edge, queue setting, schedule,
 webhook, flow verdict and API token belongs to a tenant; existing rows are the `default` tenant's.

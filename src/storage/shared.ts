@@ -80,6 +80,7 @@ import {
 
 /** Longest relative deadline a queue default can have: 100 years (MAX_DELAY_MS in Conveyor). */
 const MAX_DEADLINE_MS = 100 * 365.25 * 24 * 60 * 60 * 1000;
+import { hoursAt, isOpen, parseQueueHours, storedQueueHours, StoredHoursError } from "../core/hours.js";
 
 /** Largest page listJobs and listDependentJobs return. */
 export const MAX_PAGE = 500;
@@ -1191,10 +1192,24 @@ export function eventsFor(t: Transition): DomainEvent[] {
         { type: "schedule.fired", scheduleId: t.scheduleId, job: t.job, at: t.at },
       ];
     case "queue-update": {
+      const out: DomainEvent[] = [];
       const was = t.before?.paused ?? false;
-      const breaker = t.breaker ? [breakerEvent(t.tenantId, t.after.name, t.breaker, t.at)] : [];
-      if (t.patch.paused === undefined || t.after.paused === was) return breaker;
-      return [{ type: t.after.paused ? "queue.paused" : "queue.resumed", queue: t.after.name, tenantId: t.tenantId, at: t.at }, ...breaker];
+      if (t.patch.paused !== undefined && t.after.paused !== was) {
+        out.push({ type: t.after.paused ? "queue.paused" : "queue.resumed", queue: t.after.name, tenantId: t.tenantId, at: t.at });
+      }
+      // The change of hours opened or closed the queue at its own time (hours only: the pause has
+      // its own events). What the clock does later isn't recorded here.
+      if (t.patch.hours !== undefined) {
+        const before = hoursAt(t.before?.hours ?? null, t.at);
+        const after = hoursAt(t.after.hours, t.at);
+        if (before.open !== after.open) {
+          const closedBy = after.open ? before : after;
+          const reason = closedBy.open ? "hours" : closedBy.reason;
+          out.push({ type: after.open ? "queue.opened" : "queue.closed", queue: t.after.name, tenantId: t.tenantId, reason, at: t.at });
+        }
+      }
+      if (t.breaker) out.push(breakerEvent(t.tenantId, t.after.name, t.breaker, t.at));
+      return out;
     }
     case "batch-closed":
       // What closing decides (a finish) is added by recordEvents, which settles the batch.
@@ -1309,6 +1324,8 @@ export function eventRow(e: DomainEvent): EventRow {
       return { type: e.type, jobId: null, queue: e.queue, flowId: null, orderKey: `queue:${e.queue}`, data: JSON.stringify(data), traceparent: null, at: e.at };
     }
     case "queue.breaker_closed":
+    case "queue.opened":
+    case "queue.closed":
       return { type: e.type, jobId: null, queue: e.queue, flowId: null, orderKey: `queue:${e.queue}`, data: JSON.stringify({ queue: e.queue, reason: e.reason }), traceparent: null, at: e.at };
     case "schedule.fired":
       return {
@@ -1462,9 +1479,9 @@ export class EventOutsideTransactionError extends Error {
 // ---------------------------------------------------------------------------------------------
 // Queue settings
 
-/** A queue's settings when none are stored: no limits, not paused, no circuit breaker. */
+/** A queue's settings when none are stored: no limits, not paused, no hours, no circuit breaker. */
 export function defaultQueue(name: string, now: number): QueueSettings {
-  return { name, paused: false, concurrency: 0, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, breaker: null, createdAt: now, updatedAt: now };
+  return { name, paused: false, concurrency: 0, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, hours: null, breaker: null, createdAt: now, updatedAt: now };
 }
 
 /** The settings of QueuePatch that are one column each. */
@@ -1482,6 +1499,8 @@ export const QUEUE_COLUMNS: Record<QueueColumnKey, string> = {
   groupRateLimitIntervalMs: "group_rate_limit_interval_ms",
   agingMs: "aging_ms",
   defaultExpireAfterMs: "default_expire_after_ms",
+  // JSON text (queueHoursText), or NULL for none.
+  hours: "hours",
 };
 
 /** The per-group limits, each present only when set (0 = none). */
@@ -1512,9 +1531,12 @@ export function mergeQueueSettings(current: QueueSettings, patch: QueuePatch, no
   for (const key of Object.keys(patch)) {
     if (!(key in QUEUE_COLUMNS) && key !== "breaker" && key !== "breakerControl") throw new ValidationError(`unknown queue setting ${key}`);
   }
-  const { breaker, breakerControl, ...columns } = patch;
+  const { breaker, breakerControl, hours, ...columns } = patch;
   const defined = Object.fromEntries(Object.entries(columns).filter(([, v]) => v !== undefined));
   const next: QueueSettings = { ...current, ...defined, updatedAt: now };
+  // Checked only when given: hours already stored (with a blackout that has since ended, say)
+  // never stand in the way of changing another setting. Hours that close nothing are none (null).
+  if (hours !== undefined) next.hours = hours === null ? null : parseQueueHours(hours, now);
   // Whole numbers only: a fractional concurrency or rate limit has no meaning, and every
   // backend stores these in integer columns. 0 means "no limit" for the first three.
   for (const key of ["concurrency", "rateLimitMax", "rateLimitIntervalMs"] as const) {
@@ -1549,6 +1571,23 @@ export function mergeQueueSettings(current: QueueSettings, patch: QueuePatch, no
     if (next.breaker === null) throw new ValidationError(`queue ${current.name} has no circuit breaker to ${breakerControl === "reset" ? "reset" : "force open"}`);
   }
   return next;
+}
+
+/**
+ * Whether a queue whose stored hours are `text` is open at `now` (the claim's time): the decision
+ * every store's claim makes, after the pause and before the concurrency limit. Hours that don't
+ * read back close the queue (fail closed): a broken row must never open a queue its owner meant to
+ * keep shut. The broker reads the same row first and logs the fault (Broker.claim).
+ */
+export function openByStoredHours(text: string, now: number): boolean {
+  let hours;
+  try {
+    hours = storedQueueHours(text);
+  } catch (err) {
+    if (err instanceof StoredHoursError) return false;
+    throw err;
+  }
+  return isOpen(hours, now);
 }
 
 /** The patched one-column fields that are set (undefined means "leave it"). */
@@ -2336,6 +2375,8 @@ export function toQueue(r: Row): QueueSettings {
     // Only when the queue has one: a queue without looks as it did before deadlines.
     ...(Number(r.default_expire_after_ms ?? 0) > 0 ? { defaultExpireAfterMs: n(r.default_expire_after_ms) } : {}),
     breaker: toBreakerSettings(r),
+    // Absent from rows of statements that don't select it: none.
+    hours: r.hours === null || r.hours === undefined ? null : storedQueueHours(s(r.hours)),
     createdAt: n(r.created_at),
     updatedAt: n(r.updated_at),
     // Present only when set (0 = none), like a job's group.
@@ -2752,6 +2793,8 @@ export function queueChanges(before: QueueSettings | undefined, after: QueueSett
   const from = before ?? defaultQueue(after.name, after.createdAt);
   const changes: AuditChanges = {};
   for (const key of patchedKeys(patch)) {
+    // Hours are a document, not a number: the audit records that they changed (as queue.update), not how.
+    if (key === "hours") continue;
     // An unset default deadline is 0 (none), as the setting is stored, though queue bodies omit it.
     const unset = key === "defaultExpireAfterMs" ? 0 : null;
     const was = from[key] ?? unset;

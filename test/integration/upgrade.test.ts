@@ -205,7 +205,7 @@ describe.each(backends)("upgrading from schema version 9 (the last release) on $
       expect((await cli(["migrate", ...b.cli.args], b.cli.env)).code).toBe(0);
     } else {
       const status = await old.migrationStatus();
-      expect({ version: status.version, pending: status.pending.map((m) => m.version) }).toEqual({ version: 9, pending: [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41] });
+      expect({ version: status.version, pending: status.pending.map((m) => m.version) }).toEqual({ version: 9, pending: [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42] });
       expect(await old.migrate()).toBe(SCHEMA_VERSION);
     }
     if (b.name !== "PGlite") await old.close();
@@ -220,10 +220,10 @@ describe.each(backends)("upgrading from schema version 9 (the last release) on $
     vi.unstubAllEnvs();
   });
 
-  it("migrate --status and --dry-run show the thirty-two new steps before anything is changed", () => {
+  it("migrate --status and --dry-run show the thirty-three new steps before anything is changed", () => {
     if (!b.cli) return; // PGlite has no CLI; its pending steps are checked in beforeAll
-    expect(statusOut).toContain("schema version 9, this release: 41");
-    expect(statusOut).toMatch(/pending:\n\s+10 {2}token expiry and rotation, webhook secret rotation\s+[0-9a-f]{64}\n\s+11 {2}tenants\s+[0-9a-f]{64}\n\s+12 {2}event log\s+[0-9a-f]{64}\n\s+13 {2}rate limit buckets\s+[0-9a-f]{64}\n\s+14 {2}job groups\s+[0-9a-f]{64}\n\s+15 {2}per-group limits\s+[0-9a-f]{64}\n\s+16 {2}priority aging\s+[0-9a-f]{64}\n\s+17 {2}audited queue changes\s+[0-9a-f]{64}\n\s+18 {2}per-queue retention\s+[0-9a-f]{64}\n\s+19 {2}job archive\s+[0-9a-f]{64}\n\s+20 {2}audit details\s+[0-9a-f]{64}\n\s+21 {2}batches\s+[0-9a-f]{64}\n\s+22 {2}worker registry and job labels\s+[0-9a-f]{64}\n\s+23 {2}stale worker indexes\s+[0-9a-f]{64}\n\s+24 {2}worker drain and unroutable jobs\s+[0-9a-f]{64}\n\s+25 {2}worker details\s+[0-9a-f]{64}\n\s+26 {2}worker quotas\s+[0-9a-f]{64}\n\s+27 {2}worker retention indexes\s+[0-9a-f]{64}\n\s+28 {2}worker list index\s+[0-9a-f]{64}\n\s+29 {2}job deadlines\s+[0-9a-f]{64}\n\s+30 {2}concurrency groups\s+[0-9a-f]{64}\n\s+31 {2}schedule keys and held jobs\s+[0-9a-f]{64}\n\s+32 {2}job tags\s+[0-9a-f]{64}\n\s+33 {2}job tag indexes\s+[0-9a-f]{64}\n\s+34 {2}schedule tags\s+[0-9a-f]{64}\n\s+35 {2}webhook tag filters\s+[0-9a-f]{64}\n\s+36 {2}archive tags\s+[0-9a-f]{64}\n\s+37 {2}job logs\s+[0-9a-f]{64}\n\s+38 {2}job log level counts\s+[0-9a-f]{64}\n\s+39 {2}job log retention\s+[0-9a-f]{64}\n\s+40 {2}per-tenant job log caps and job log metrics\s+[0-9a-f]{64}\n\s+41 {2}circuit breakers\s+[0-9a-f]{64}/);
+    expect(statusOut).toContain("schema version 9, this release: 42");
+    expect(statusOut).toMatch(/pending:\n\s+10 {2}token expiry and rotation, webhook secret rotation\s+[0-9a-f]{64}\n\s+11 {2}tenants\s+[0-9a-f]{64}\n\s+12 {2}event log\s+[0-9a-f]{64}\n\s+13 {2}rate limit buckets\s+[0-9a-f]{64}\n\s+14 {2}job groups\s+[0-9a-f]{64}\n\s+15 {2}per-group limits\s+[0-9a-f]{64}\n\s+16 {2}priority aging\s+[0-9a-f]{64}\n\s+17 {2}audited queue changes\s+[0-9a-f]{64}\n\s+18 {2}per-queue retention\s+[0-9a-f]{64}\n\s+19 {2}job archive\s+[0-9a-f]{64}\n\s+20 {2}audit details\s+[0-9a-f]{64}\n\s+21 {2}batches\s+[0-9a-f]{64}\n\s+22 {2}worker registry and job labels\s+[0-9a-f]{64}\n\s+23 {2}stale worker indexes\s+[0-9a-f]{64}\n\s+24 {2}worker drain and unroutable jobs\s+[0-9a-f]{64}\n\s+25 {2}worker details\s+[0-9a-f]{64}\n\s+26 {2}worker quotas\s+[0-9a-f]{64}\n\s+27 {2}worker retention indexes\s+[0-9a-f]{64}\n\s+28 {2}worker list index\s+[0-9a-f]{64}\n\s+29 {2}job deadlines\s+[0-9a-f]{64}\n\s+30 {2}concurrency groups\s+[0-9a-f]{64}\n\s+31 {2}schedule keys and held jobs\s+[0-9a-f]{64}\n\s+32 {2}job tags\s+[0-9a-f]{64}\n\s+33 {2}job tag indexes\s+[0-9a-f]{64}\n\s+34 {2}schedule tags\s+[0-9a-f]{64}\n\s+35 {2}webhook tag filters\s+[0-9a-f]{64}\n\s+36 {2}archive tags\s+[0-9a-f]{64}\n\s+37 {2}job logs\s+[0-9a-f]{64}\n\s+38 {2}job log level counts\s+[0-9a-f]{64}\n\s+39 {2}job log retention\s+[0-9a-f]{64}\n\s+40 {2}per-tenant job log caps and job log metrics\s+[0-9a-f]{64}\n\s+41 {2}circuit breakers\s+[0-9a-f]{64}\n\s+42 {2}queue hours\s+[0-9a-f]{64}/);
 
     expect(dryRunOut).toMatch(/-- migration 10 \(token expiry and rotation, webhook secret rotation\), sha256 [0-9a-f]{64}/);
     expect(dryRunOut).toMatch(/-- migration 11 \(tenants\), sha256 [0-9a-f]{64}/);
@@ -257,6 +257,7 @@ describe.each(backends)("upgrading from schema version 9 (the last release) on $
     expect(dryRunOut).toMatch(/-- migration 39 \(job log retention\), sha256 [0-9a-f]{64}/);
     expect(dryRunOut).toMatch(/-- migration 40 \(per-tenant job log caps and job log metrics\), sha256 [0-9a-f]{64}/);
     expect(dryRunOut).toMatch(/-- migration 41 \(circuit breakers\), sha256 [0-9a-f]{64}/);
+    expect(dryRunOut).toMatch(/-- migration 42 \(queue hours\), sha256 [0-9a-f]{64}/);
     for (const step of ["CREATE TABLE", "tenants", "system_tokens", "audit_log", "tenant_id", "max_unfinished_jobs", "group_limits", "concurrency_key", "idx_jobs_tag_0", "queue_breakers"]) expect(dryRunOut).toContain(step);
   });
 

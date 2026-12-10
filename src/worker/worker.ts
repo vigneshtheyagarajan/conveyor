@@ -45,7 +45,15 @@ export interface WorkerOptions {
   registryHeartbeatMs?: number;
   /** How handlers' log lines (ctx.log) are batched and held; see DEFAULT_JOB_LOG_WRITER. */
   jobLogs?: Partial<JobLogWriterOptions>;
+  /** Source of the random delay added to a sleep until a queue opens (tests pass a fixed one). Default Math.random. */
+  random?: () => number;
 }
+
+/**
+ * At most this much random delay is added to a sleep until a queue opens, so that every loop of
+ * every worker doesn't claim in the same millisecond at the opening (docs/queue-hours.md).
+ */
+export const OPENING_JITTER_MS = 250;
 
 /** draining: told to by an operator, it takes no new job and stops once those it runs are done. */
 export type WorkerState = "idle" | "running" | "draining" | "stopping" | "stopped";
@@ -99,7 +107,8 @@ export class Worker {
   private readonly source: LeaseSource;
   /** The Broker, when the source is one: the worker registry and claim statistics need its Conveyor. */
   private readonly broker: Broker | undefined;
-  private readonly opts: Required<Omit<WorkerOptions, "id" | "name" | "labels" | "version" | "registryHeartbeatMs">>;
+  private readonly opts: Required<Omit<WorkerOptions, "id" | "name" | "labels" | "version" | "registryHeartbeatMs" | "random">>;
+  private readonly random: () => number;
   private processedCount = 0;
   /** Writes what this process's claims ran into (throttled, groups passed over) every few seconds. */
   private claimStats?: ClaimStatsFlusher;
@@ -138,6 +147,7 @@ export class Worker {
       jobLogs: { ...DEFAULT_JOB_LOG_WRITER, ...options.jobLogs },
     };
     checkJobLogWriterOptions(this.opts.jobLogs as JobLogWriterOptions);
+    this.random = options.random ?? Math.random;
     this.id = options.id ?? `${hostname()}:${process.pid}:${randomBytes(3).toString("hex")}`;
     if (options.name !== undefined || options.labels !== undefined) {
       if (!this.broker) throw new Error("name and labels register the worker in this process's Conveyor: they need a Broker as the source, not an HTTP lease source");
@@ -328,9 +338,11 @@ export class Worker {
     await this.registered;
     while (this.state === "running") {
       let lease: Lease | undefined;
+      // Set by the claim's onClosed (a callback, so declared wide: not narrowed to null).
+      let closedUntil = null as number | null;
       const storeWakes = this.storeWakes;
       try {
-        lease = await this.source.claim(this.opts.queues, this.id);
+          lease = await this.source.claim(this.opts.queues, this.id, { onClosed: (opensAt) => (closedUntil = opensAt) });
       } catch (err) {
         this.logger.error("claim failed", { err, loop: index });
       }
@@ -338,6 +350,13 @@ export class Worker {
         // Woken by the store while claiming: the claim may have looked before that work was
         // committed. Look again now rather than sleep through it.
         if (this.storeWakes !== storeWakes) continue;
+        // Every queue is closed by its hours: sleep until the first opens (no sooner: nothing
+        // can be claimed before), at most maxPollMs, plus a little random delay. Wake-ups still
+        // cut it short. The backoff is left as it was, for when the queues are open but empty.
+        if (closedUntil !== null) {
+          await this.idle(this.untilOpening(closedUntil));
+          continue;
+        }
         await this.idle(idleMs);
         idleMs = Math.min(idleMs * 2, this.opts.maxPollMs);
         continue;
@@ -352,6 +371,12 @@ export class Worker {
       idleMs = this.opts.pollMs;
       await this.execute(lease);
     }
+  }
+
+  /** How long to sleep when every queue is closed until `opensAt` (by the broker's clock, the claim's). */
+  private untilOpening(opensAt: number): number {
+    const wait = Math.min(this.opts.maxPollMs, Math.max(0, opensAt - this.source.now()));
+    return wait + Math.floor(this.random() * OPENING_JITTER_MS);
   }
 
   private idle(ms: number): Promise<void> {

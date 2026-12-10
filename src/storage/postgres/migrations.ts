@@ -1056,6 +1056,15 @@ CREATE TRIGGER queue_breakers_tenant_immutable BEFORE UPDATE OF tenant_id ON {{s
   FOR EACH ROW EXECUTE FUNCTION {{schema}}.tenant_id_immutable();
 `,
   },
+  {
+    // SQLite migration 42: queue hours (see there). A nullable column without a default: only the
+    // catalog changes, no row is rewritten and the lock is held only for that.
+    version: 42,
+    name: "queue hours",
+    sql: `
+ALTER TABLE {{schema}}.queues ADD COLUMN hours text;
+`,
+  },
 ]);
 
 /** Where the runner records applied migrations (the same columns as SQLite's). */

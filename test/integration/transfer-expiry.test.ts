@@ -149,7 +149,7 @@ describe.each(targets)("export and import of deadlines, into PostgreSQL ($name)"
     const header = JSON.parse(exported.split("\n")[0]!) as ExportHeader;
     const cols = (name: string) => header.tables.find((x) => x.name === name)!.columns;
     expect(cols("jobs").slice(-3)).toEqual(["expire_after_ms", "concurrency_key", "tags"]);
-    expect(cols("queues").slice(-7)).toEqual(["default_expire_after_ms", "breaker_failure_rate", "breaker_min_calls", "breaker_window_ms", "breaker_cooldown_ms", "breaker_max_cooldown_ms", "breaker_probes"]);
+    expect(cols("queues").slice(-8)).toEqual(["default_expire_after_ms", "breaker_failure_rate", "breaker_min_calls", "breaker_window_ms", "breaker_cooldown_ms", "breaker_max_cooldown_ms", "breaker_probes", "hours"]);
     expect(cols("audit_log").at(-1)).toBe("details");
     const target = await open();
     expect((await importPostgres(target, fromString(exported))).ok).toBe(true);

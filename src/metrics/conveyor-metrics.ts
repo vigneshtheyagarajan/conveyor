@@ -3,6 +3,7 @@ import type { WebhookDispatcher } from "../webhooks/dispatcher.js";
 import type { EventStreams } from "../api/event-stream.js";
 import { BATCH_STATES, JOB_STATES, WORKER_STATES, type BreakerStatus } from "../core/types.js";
 import { GONE_WORKERS_COUNTED, UNROUTABLE_SCAN } from "../storage/shared.js";
+import { hoursAt } from "../core/hours.js";
 import { MetricsRegistry } from "./registry.js";
 import { renderSamples, type MetricSample } from "./fold.js";
 import { MetricsFolder } from "./folder.js";
@@ -51,6 +52,10 @@ export function conveyorMetrics(
   const breakerState = reg.gauge(
     "conveyor_breaker_state",
     "A queue's circuit breaker, for each queue that has one: 0 closed, 1 half-open (its cool-down has passed), 2 open, 3 forced open",
+  );
+  const hoursOpen = reg.gauge(
+    "conveyor_queue_hours_open",
+    "Whether a queue's hours have it open now (1) or closed (0), worked out from the clock at scrape time; only queues with hours (pausing is separate)",
   );
   const backlogAge = reg.gauge("conveyor_event_consumer_backlog_seconds", "Age of an event consumer's oldest unprocessed event (0 if none), by consumer");
   // The worker registry. Labels are fixed sets (a worker's state); never a worker's id, name or
@@ -176,6 +181,8 @@ export function conveyorMetrics(
   reg.collect(async () => {
     depth.reset();
     breakerState.reset();
+    hoursOpen.reset();
+    const now = conveyor.clock.now();
     for (const q of await conveyor.store.listQueues()) {
       const counts = await conveyor.store.countJobs(q.name);
       for (const state of JOB_STATES) depth.set({ queue: q.name, state }, counts[state]);
@@ -185,6 +192,9 @@ export function conveyorMetrics(
         const view = await conveyor.breaker(q.name, q.breaker);
         if (view) breakerState.set({ queue: q.name }, BREAKER_STATE_VALUES[view.state]);
       }
+      // (`?? null`: a Store written before hours returns settings without them: no hours.)
+      const hours = q.hours ?? null;
+      if (hours !== null) hoursOpen.set({ queue: q.name }, hoursAt(hours, now).open ? 1 : 0);
     }
   });
   return reg;

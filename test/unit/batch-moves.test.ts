@@ -60,7 +60,7 @@ describe("batchMovesFor", () => {
       [DEFAULT_TENANT, "c", { blocked: -1, waiting: 1 }, at],
     ]);
     expect(moves({ kind: "batch-closed", batch: { tenantId: DEFAULT_TENANT, id: "b", name: "n", metadata: null, state: "running", callback: null, counts: counts({}), total: 0, createdAt: T, updatedAt: T, closedAt: T, finishedAt: null, cancelledAt: null }, at: T })).toEqual([]);
-    expect(moves({ kind: "queue-update", tenantId: DEFAULT_TENANT, before: undefined, after: { name: "q", paused: true, concurrency: 0, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, breaker: null, createdAt: T, updatedAt: T }, patch: { paused: true }, at: T })).toEqual([]);
+    expect(moves({ kind: "queue-update", tenantId: DEFAULT_TENANT, before: undefined, after: { name: "q", paused: true, concurrency: 0, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, hours: null, breaker: null, createdAt: T, updatedAt: T }, patch: { paused: true }, at: T })).toEqual([]);
   });
 
   it("a chain of steps of one job sums up: revived (cancelled -> blocked), then cancelled again, nets out but is still listed", () => {

@@ -36,6 +36,7 @@ import type {
   PurgeResult,
   ArchivePurgeOptions,
   RetentionUsage,
+  QueueOpenState,
   QueueStats,
 } from "./types.js";
 import { BATCH_STATES, BULK_ACTIONS, DEFAULT_BULK_BATCH, DEFAULT_PREVIEW_SAMPLE, FAILURE_POLICIES, LIBRARY_ACTOR, PREVIEW_COUNT_CAP, UNFINISHED_STATES, WORKER_STATES, type AuditAction, type AuditActor, type AuditInput, type BreakerControl, type BreakerSettings, type BreakerView, type BulkAction, type BulkFilter, type BulkSkips, type NewWorker, type WorkerRecord } from "./types.js";
@@ -53,6 +54,7 @@ import { checkConcurrencyKey, checkJsonSize, int, jobTags, LABEL_PATTERN, LABEL_
 import { canonicalFilter, checkBulkLimit, checkJobFilter, insertDeadline, isEmptyFilter } from "../storage/shared.js";
 import { importedQueue, parseSettingsImport, settingsExport, type QueueSettingsExport, type QueueSettingsImportResult } from "./queue-settings-transfer.js";
 import { normalizeTraceparent } from "../util/traceparent.js";
+import { DEFAULT_PREVIEW_CHANGES, hoursAt, hoursChanges, MAX_PREVIEW_CHANGES, type HoursChange, type QueueHours } from "./hours.js";
 import { effectiveJobLogCaps, jobLogCaps, prunedOf, type JobLogAttempt, type JobLogCaps, type JobLogPage, type JobLogPruned, type JobLogQuery, type JobLogSummary } from "./job-logs.js";
 import { TERMINAL_STATES } from "./types.js";
 import type { Json } from "../util/json.js";
@@ -104,6 +106,35 @@ const MAX_DEPENDENCY_PAGE = 500;
  * (the API renders times that way). Earliest is the Unix epoch.
  */
 export const MAX_RUN_AT = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
+
+/** A queue's hours and whether it is open at `at` (Conveyor.queueHours). */
+export interface QueueHoursView extends QueueOpenState {
+  queue: string;
+  hours: QueueHours | null;
+  paused: boolean;
+  /** The time the state was worked out for (the clock, when asked). */
+  at: number;
+}
+
+/** The next openings and closings of a queue's hours (Conveyor.previewQueueHours). */
+export interface QueueHoursPreview {
+  queue: string;
+  timezone: string | null;
+  /** Whether the queue is paused now: the preview is of its hours only. */
+  paused: boolean;
+  from: number;
+  /** Whether its hours have it open at `from`. */
+  open: boolean;
+  /** Each opening or closing, at `at` (ms) and as ISO 8601 (`iso`). */
+  changes: (HoursChange & { iso: string })[];
+}
+
+/** Whether a queue with these settings is open at `now`: paused first, then its hours (as a claim decides). */
+function openState(settings: QueueSettings, now: number): QueueOpenState {
+  if (settings.paused) return { open: false, closedBy: "paused", opensAt: null, closesAt: null };
+  const state = hoursAt(settings.hours, now);
+  return state.open ? { open: true, closedBy: null, opensAt: null, closesAt: state.closesAt } : { open: false, closedBy: state.reason, opensAt: state.opensAt, closesAt: null };
+}
 
 /**
  * Longest delay accepted anywhere a delay is given (delayMs, retryInMs, backoff settings):
@@ -884,6 +915,7 @@ export class Conveyor {
       rateLimitIntervalMs: 0,
       defaultMaxAttempts: 3,
       breaker: null,
+      hours: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -1370,8 +1402,47 @@ export class Conveyor {
     const settings = await this.queueSettings(name);
     return {
       ...settings,
+      ...openState(settings, this.clock.now()),
       counts: await this.store.countJobs(name),
       oldestWaitingAt: await this.store.oldestWaiting(name),
+    };
+  }
+
+  /** A queue's hours and whether it is open now (worked out from the clock, nothing stored). */
+  async queueHours(name: string): Promise<QueueHoursView> {
+    if (!NAME_PATTERN.test(name)) throw new ValidationError("invalid queue name");
+    const settings = await this.queueSettings(name);
+    const at = this.clock.now();
+    return { queue: name, hours: settings.hours, paused: settings.paused, at, ...openState(settings, at) };
+  }
+
+  /** Remove a queue's hours (audited as queue.update, like any change of its settings). */
+  async clearQueueHours(name: string, actor: AuditActor = LIBRARY_ACTOR): Promise<QueueHoursView> {
+    await this.updateQueue(name, { hours: null }, actor);
+    return this.queueHours(name);
+  }
+
+  /**
+   * The next `count` (1 to MAX_PREVIEW_CHANGES; DEFAULT_PREVIEW_CHANGES if not given) openings and
+   * closings of a queue's hours after `from` (default now), worked out with hoursAt in the hours'
+   * time zone. The pause isn't part of it (`paused` says whether the queue is paused now).
+   */
+  async previewQueueHours(name: string, opts: { from?: number; count?: number } = {}): Promise<QueueHoursPreview> {
+    const count = opts.count ?? DEFAULT_PREVIEW_CHANGES;
+    if (!Number.isInteger(count) || count < 1 || count > MAX_PREVIEW_CHANGES) {
+      throw new ValidationError(`count must be an integer from 1 to ${MAX_PREVIEW_CHANGES}`);
+    }
+    const from = opts.from ?? this.clock.now();
+    if (!Number.isSafeInteger(from) || from < 0 || from > MAX_RUN_AT) throw new ValidationError("from must be a time between 1970-01-01 and 9999-12-31T23:59:59.999Z");
+    if (!NAME_PATTERN.test(name)) throw new ValidationError("invalid queue name");
+    const settings = await this.queueSettings(name);
+    return {
+      queue: name,
+      timezone: settings.hours?.timezone ?? null,
+      paused: settings.paused,
+      from,
+      open: hoursAt(settings.hours, from).open,
+      changes: hoursChanges(settings.hours, from, count).map((c) => ({ ...c, iso: new Date(c.at).toISOString() })),
     };
   }
 

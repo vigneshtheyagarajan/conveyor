@@ -146,7 +146,7 @@ describe("row mappers", () => {
   ])("reads integers and booleans given as %s", (_label, five, yes) => {
     const q = toQueue({ name: "q", paused: yes, concurrency: five, rate_limit_max: five, rate_limit_interval_ms: five, default_max_attempts: five, default_expire_after_ms: five, created_at: five, updated_at: five });
     // No breaker: its columns are NULL (or, in a row from before them, absent).
-    expect(q).toEqual({ name: "q", paused: true, concurrency: 5, rateLimitMax: 5, rateLimitIntervalMs: 5, defaultMaxAttempts: 5, defaultExpireAfterMs: 5, breaker: null, createdAt: 5, updatedAt: 5 });
+    expect(q).toEqual({ name: "q", paused: true, concurrency: 5, rateLimitMax: 5, rateLimitIntervalMs: 5, defaultMaxAttempts: 5, hours: null, defaultExpireAfterMs: 5, breaker: null, createdAt: 5, updatedAt: 5 });
     expect(toQueue({ ...q, paused: yes === 1 ? 0 : false }).paused).toBe(false);
     const breakerColumns = { breaker_failure_rate: 0.5, breaker_min_calls: five, breaker_window_ms: five, breaker_cooldown_ms: five, breaker_max_cooldown_ms: five, breaker_probes: five };
     expect(toQueue({ name: "q", paused: yes, ...breakerColumns }).breaker).toEqual({ failureRate: 0.5, minCalls: 5, windowMs: 5, cooldownMs: 5, maxCooldownMs: 5, probes: 5 });

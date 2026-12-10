@@ -1086,6 +1086,12 @@ export const MIGRATIONS: string[] = [
   CREATE TRIGGER queue_breakers_tenant_immutable BEFORE UPDATE OF tenant_id ON queue_breakers WHEN NEW.tenant_id IS NOT OLD.tenant_id
     BEGIN SELECT RAISE(ABORT, 'queue_breakers.tenant_id can not change'); END;
   `,
+  // 42 - queue hours: when a queue hands out jobs (weekly ranges in a time zone, and blackouts),
+  // as JSON text written by queueHoursText (src/core/hours.ts); NULL, as for every existing queue,
+  // is none: always open. Adding a nullable column doesn't rewrite the table.
+  `
+  ALTER TABLE queues ADD COLUMN hours TEXT;
+  `,
 ];
 
 
@@ -1131,6 +1137,7 @@ const NAMES = [
   "job log retention",
   "per-tenant job log caps and job log metrics",
   "circuit breakers",
+  "queue hours",
 ];
 
 /** MIGRATIONS as the runner takes them, read at call time (tests append to MIGRATIONS). */

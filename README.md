@@ -18,7 +18,7 @@ TypeScript and backed by SQLite.
 - **Job deadlines**: a job can be given a deadline to start by (`expireAfterMs`, counted from when it becomes runnable, or `expiresAt`; queues can have a default); a job that hasn't started by then is never run and is marked `expired` (see [Enqueue options](#enqueue-options)).
 - **Job dependencies and flows**: a job can wait for other jobs, and a whole graph of jobs can be submitted at once; failures and cancellations propagate by policy.
 - **Batches**: many jobs submitted as one unit, with per-state counts, one `batch.completed` / `batch.failed` / `batch.cancelled` event per finish, an optional callback job, whole-batch cancel and retry, and per-tenant quotas (see [Batches](#batches)).
-- **Queue controls**: pause and resume, concurrency limits and token-bucket rate limits that hold across all processes, job groups (a customer, a source) that take turns, each with its own concurrency and rate limit, and priority aging. Operators: **[docs/fairness.md](docs/fairness.md)** has the settings, the claim order, the metrics and what to check.
+- **Queue controls**: pause and resume, concurrency limits and token-bucket rate limits that hold across all processes, job groups (a customer, a source) that take turns, each with its own concurrency and rate limit, and priority aging. Operators: **[docs/fairness.md](docs/fairness.md)** has the settings, the claim order, the metrics and what to check; and queue hours: weekly active hours in an IANA time zone plus one-off blackouts ([docs/queue-hours.md](docs/queue-hours.md)).
 - **Concurrency groups**: `concurrencyKey` puts a job in a group of its queue (one customer, one outside API); a group's limit caps how many of its jobs run at once, across processes, and a full group never blocks the rest of its queue.
 - **Webhooks**: job, flow, batch, worker and concurrency group lifecycle events, signed with HMAC-SHA256, with delivery history.
 - **HTTP API** with scoped API tokens, including a worker protocol so workers can be written in any language.
@@ -109,7 +109,7 @@ Jobs can depend on other jobs; see [Dependencies and flows](#dependencies-and-fl
 
 | Term | Meaning |
 | --- | --- |
-| Queue | A named stream of jobs. Created on first use; settings via `PUT /v1/queues/:name` (whole numbers: `concurrency`, `rateLimitMax` and `rateLimitIntervalMs` are 0 or more, `defaultMaxAttempts` 1 or more, `defaultExpireAfterMs` 0 (none) or more: the start deadline of jobs enqueued without one, copied onto each job). Its `concurrency` limit and its rate limit (`rateLimitMax` per `rateLimitIntervalMs`, a token bucket kept in the database) hold across all processes sharing the database. A throttled or full queue doesn't hold up the other queues of a claim. |
+| Queue | A named stream of jobs. Created on first use; settings via `PUT /v1/queues/:name` (whole numbers: `concurrency`, `rateLimitMax` and `rateLimitIntervalMs` are 0 or more, `defaultMaxAttempts` 1 or more, `defaultExpireAfterMs` 0 (none) or more: the start deadline of jobs enqueued without one, copied onto each job; `hours`, a document of weekly ranges and blackouts, or `null`: see [docs/queue-hours.md](docs/queue-hours.md)). Its `concurrency` limit and its rate limit (`rateLimitMax` per `rateLimitIntervalMs`, a token bucket kept in the database) hold across all processes sharing the database. A throttled or full queue doesn't hold up the other queues of a claim. |
 | Group | An optional `group` of a job within its queue (a customer, a source). A queue's ready jobs are taken in turns across its groups, the group served longest ago first (jobs without a group are one more group); priority and order apply inside a group. Per-group limits, optional queue settings applied to each group on its own: `groupConcurrency` (jobs of one group running at once) and `groupRateLimitMax` per `groupRateLimitIntervalMs` (a token bucket per group). A group at a limit is passed over for the next one in turn; jobs without a group are held to the queue's limits only. Settings without a value are left out of responses. Priority aging, also a queue setting: with `agingMs` (CLI `queue-set --aging 10m`, `0` or `none` turns it off), a job ready for that long counts as the highest priority in its group, oldest first, so a steady stream of higher-priority jobs can't hold it back forever. `GET /v1/queues/:name/groups` lists a queue's groups, each with `waiting`, `running`, `atConcurrencyLimit`, `atRateLimit` and `lastServedAt` (`?limit=` up to 500 and `?cursor=`, like the other lists). See [docs/fairness.md](docs/fairness.md). |
 | Job | `{queue, name, payload}` plus options. `name` selects the handler. |
 | Lease | Time-limited claim on a job by one worker, extended by heartbeats. |
@@ -540,6 +540,8 @@ anything else is replaced by a generated id.
 | GET | `/v1/queues/:name/breaker` | jobs:read |
 | PUT / DELETE | `/v1/queues/:name/breaker` | admin |
 | POST | `/v1/queues/:name/breaker/force-open` · `/reset` | admin |
+| GET | `/v1/queues/:name/hours` · `/hours/preview?from=&count=` | jobs:read |
+| DELETE | `/v1/queues/:name/hours` | admin |
 | POST | `/v1/leases` | workers |
 | POST | `/v1/jobs/:id/heartbeat` · `/progress` · `/complete` · `/fail` · `/release` | workers |
 | POST | `/v1/workers` (`{"id", "queues", "labels", "name", "version", "host", "concurrency"}`: register) | workers |
@@ -895,6 +897,7 @@ The counters cover the tenant's whole life: they don't go down when jobs are del
 Gauges are read from the database at scrape time: `conveyor_queue_jobs{queue,state}`,
 `conveyor_breaker_state{queue}` (each queue with a circuit breaker: 0 closed, 1 half-open, 2 open,
 3 forced open; as the API shows it),
+`conveyor_queue_hours_open{queue}` (1 open, 0 closed by its hours; only queues with hours),
 `conveyor_jobs_overdue{queue}` (waiting and delayed jobs past their deadline that the expiry sweep
 hasn't marked yet; read through the deadline index, so it costs only those jobs),
 `conveyor_jobs_expired_total{queue}`, `conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`,
@@ -966,6 +969,8 @@ conveyor queues-export [--out file] | queues-import <file|->   (a tenant's fairn
 conveyor schedules | schedule-add <name> --queue q --job j --cron "expr" [--tz zone] [--concurrency-key key] [--tags a,b] | schedule-rm <id>
 conveyor breaker <q> | breaker-set <q> [--failure-rate r] [--min-calls n] [--window ms] [--cooldown ms]
                  [--max-cooldown ms] [--probes n] | breaker-open <q> | breaker-reset <q> | breaker-off <q>
+conveyor queue-hours <q> | queue-hours-set <q> <file.json | -> | queue-hours-set <q> --tz zone [--weekly ...] [--blackout ...]
+conveyor queue-hours-clear <q> | queue-hours-preview <q> [--from time] [--count n]
 conveyor token-create <name> --scopes a,b [--expires-in 30d] | tokens | token-revoke <id>
 conveyor token-rotate <id> [--grace 1h] [--expires-in 30d]
 conveyor tenants [list] | tenants create <id> [--name n] [quota options] | tenants suspend <id> | tenants resume <id>

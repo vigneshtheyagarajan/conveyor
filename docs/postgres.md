@@ -47,7 +47,7 @@ The other settings (`CONVEYOR_LEASE_MS` and so on, in the README) mean the same 
 ## Migrations
 
 Both backends record every applied migration, with the SHA-256 of its SQL, in the schema's
-`schema_migrations` table, and share one schema version (40 today).
+`schema_migrations` table, and share one schema version (42 today).
 
 ```bash
 conveyor migrate              # apply what is pending
@@ -97,6 +97,8 @@ How it checks itself:
   a worker; a relative deadline not after the run time of a waiting or delayed job, missing, or
   already counted on a blocked one; a negative or fractional `expire_after_ms`; a queue default
   below 0; audit details that aren't JSON), naming the row, and imports nothing.
+  The one exception is an export of version 41, made before queue hours: it imports, and its queues
+  have none.
 - Everything is written in one transaction, with every table locked against other writers. Any
   failure part-way (a damaged or truncated file, a row PostgreSQL can't store) rolls it all back:
   the target stays empty.

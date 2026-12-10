@@ -1,4 +1,5 @@
 import type { TenantId } from "./tenant.js";
+import type { QueueHours } from "./hours.js";
 import type { BackoffStrategy } from "../util/backoff.js";
 import type { Json } from "../util/json.js";
 
@@ -478,6 +479,11 @@ export interface QueueSettings {
   defaultExpireAfterMs?: number;
   /** The queue's circuit breaker (see docs/circuit-breaker.md); null: none. */
   breaker: BreakerSettings | null;
+  /**
+   * When the queue hands out jobs: weekly ranges in a time zone, minus blackouts (see
+   * src/core/hours.ts and docs/queue-hours.md). Null: always (unless paused). Enforced by claims.
+   */
+  hours: QueueHours | null;
   createdAt: number;
   updatedAt: number;
   /**
@@ -816,7 +822,21 @@ export const BREAKER_CONTROLS: BreakerControl[] = ["force_open", "reset"];
 
 export type QueueCounts = Record<JobState, number>;
 
-export interface QueueStats extends QueueSettings {
+/**
+ * Whether a queue hands out jobs right now, worked out from the clock when asked (never stored):
+ * paused first, then its hours (hoursAt), as a claim decides.
+ */
+export interface QueueOpenState {
+  open: boolean;
+  /** Why it is closed: paused, outside its weekly hours, or in a blackout. Null when open. */
+  closedBy: "paused" | "hours" | "blackout" | null;
+  /** When it next opens by its hours (ms); null when open, paused, or no opening is known. */
+  opensAt: number | null;
+  /** When its hours next close it (ms); null when closed, or when they don't (no hours). */
+  closesAt: number | null;
+}
+
+export interface QueueStats extends QueueSettings, QueueOpenState {
   counts: QueueCounts;
   oldestWaitingAt: number | null;
 }

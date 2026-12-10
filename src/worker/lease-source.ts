@@ -2,7 +2,7 @@
 // or a Conveyor server over HTTP (HttpLeaseSource, src/worker/http-lease-source.ts). The worker's
 // loop, heartbeats, timeouts, shutdown and handler context (ctx.log included, with the same
 // JobLogWriter) are the same for both.
-import type { Broker, Lease } from "../broker/broker.js";
+import type { Broker, ClaimOptions, Lease } from "../broker/broker.js";
 import type { DependencyResult } from "../core/dependencies.js";
 import type { JobLogAppendResult, JobLogCaps, JobLogInput } from "../core/job-logs.js";
 import type { Logger } from "../core/logger.js";
@@ -31,7 +31,8 @@ export interface LeaseSource {
    * writer holds (an HTTP request's body is limited); undefined: no limit but the batch's lines.
    */
   readonly logBatchBytes?: number;
-  claim(queues: string[], workerId: string): Promise<Lease | undefined>;
+  /** `opts.onClosed`: heard when nothing was handed out because every queue is closed by its hours (Broker.claim). A source that can't tell ignores it. */
+  claim(queues: string[], workerId: string, opts?: ClaimOptions): Promise<Lease | undefined>;
   /** Extend the lease; returns the new expiry. LeaseLostError if the lease is gone. */
   heartbeat(jobId: string, token: string): Promise<number>;
   progress(jobId: string, token: string, value: number): Promise<void>;
@@ -59,7 +60,7 @@ export function brokerSource(broker: Broker): LeaseSource {
     tenantId: conveyor.tenant,
     logger: conveyor.logger,
     heartbeatMs: conveyor.config.heartbeatMs,
-    claim: (queues, workerId) => broker.claim(queues, workerId),
+    claim: (queues, workerId, opts) => broker.claim(queues, workerId, opts),
     heartbeat: (jobId, token) => broker.heartbeat(jobId, token),
     progress: (jobId, token, value) => broker.progress(jobId, token, value),
     complete: (jobId, token, result) => broker.complete(jobId, token, result),

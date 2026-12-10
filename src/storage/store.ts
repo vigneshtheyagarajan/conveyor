@@ -42,6 +42,7 @@ import { JOB_STATES, type Unscoped } from "../core/types.js";
 import type { RecordedEvent, WorkerReleaseReason } from "../core/events.js";
 import type { MetricSample } from "../metrics/fold.js";
 import type { RetryDeadline } from "./shared.js";
+import type { QueueHoursInput } from "../core/hours.js";
 import type { NewTenant, QuotaDefaults, Tenant, TenantId, TenantJobLogCaps, TenantQuotas, TenantStatus, TenantUsage } from "../core/tenant.js";
 import type { MigrationStatus } from "./migrate.js";
 import type { RetentionKey } from "./shared.js";
@@ -463,6 +464,11 @@ export type QueuePatch = Partial<
    * at its start. Refused (ValidationError) for a queue without a breaker.
    */
   breakerControl?: BreakerControl;
+  /**
+   * The queue's hours: replaces them as a whole (checked and normalized by parseQueueHours); null
+   * removes them.
+   */
+  hours?: QueueHoursInput | null;
 };
 
 /** Options of updateQueue. */
@@ -623,7 +629,7 @@ export interface StoredEvent {
  * (tables, columns, constraints) in every backend, so a migration that changes it is added to each
  * backend's list in the same change, and this number goes up by one. `migrate()` returns it.
  */
-export const SCHEMA_VERSION = 41;
+export const SCHEMA_VERSION = 42;
 
 /** A reader of the event log that keeps its place in the log (its cursor) in the database. */
 export interface EventConsumer {
@@ -799,7 +805,7 @@ export interface TenantStore {
   listGroups(queue: string, page: { after?: string; limit?: number; now: number }): Promise<Page<GroupStatus>>;
   /**
    * Lease the next job for a worker, atomically: picks the best waiting, due job in `queues`
-   * (highest priority, then earliest run_at, then id), skipping paused queues, queues at
+   * (highest priority, then earliest run_at, then id), skipping paused queues, queues closed by their hours at `now` (after the pause), queues at
    * their concurrency limit and queues with a rate limit and less than one token at `now`,
    * activates it, counts the attempt, takes one token from its queue's bucket (if the queue has a
    * rate limit) and records a "claimed" event. Safe against concurrent claims from any number of
