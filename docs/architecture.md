@@ -99,7 +99,8 @@ backend (`outbox-contract.ts`).
 | release | `job.released` (new) |
 | delayed job due (promoter) | `job.promoted` (new), one per job |
 | reconcile sweep | the jobs it settled, then verdicts |
-| queue settings | `queue.paused` / `queue.resumed`, only when `paused` was given and changed (decided from the locked row) |
+| queue settings | `queue.paused` / `queue.resumed`, only when `paused` was given and changed (decided from the locked row); then `queue.breaker_opened` (reason `forced`) or `queue.breaker_closed` (reason `reset`) for an operator's action that opened or closed the circuit breaker |
+| an outcome that opens or closes a circuit breaker | after the job's own events: `queue.breaker_opened` (reason `threshold` or `probe_failed`) or `queue.breaker_closed` (reason `probes_succeeded`) |
 
 A dependent's event carries the job that caused it (`cause`). `job.progress` is **not** recorded:
 progress changes too often to write each one, so it stays an in-process event of the process that
@@ -915,8 +916,8 @@ finishes.
 - **Rate limits are per process.** Each process has its own in-memory token buckets, so N
   processes can together claim up to N times `rateLimitMax` per interval. A limited queue does
   not block the other queues in the same claim.
-- **Wake-ups from other processes need PostgreSQL.** `job.enqueued` and `queue.resumed` are
-  in-process events. With SQLite, a worker notices work that appears through another process (for
+- **Wake-ups from other processes need PostgreSQL.** `job.enqueued`, `queue.resumed` and
+  `queue.breaker_closed` are in-process events. With SQLite, a worker notices work that appears through another process (for
   example `conveyor enqueue`, or the API of a separate `serve`) only by polling, within `pollMs` to
   `maxPollMs` (5s by default). With PostgreSQL, every change that can make a job claimable sends a
   NOTIFY on the schema's channel (payload: `<tenant>:<queue>`) in its own transaction, so it is delivered

@@ -32,7 +32,7 @@ import { makeDelivery, makeJob, makeQueue, makeSchedule, makeToken, makeWebhook,
 
 export const A = tenantId("acme");
 export const B = tenantId("bravo");
-const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "events", "event_consumers", "metric_samples"];
+const TENANT_TABLES = ["jobs", "job_dependencies", "queues", "schedules", "webhooks", "flow_events", "api_tokens", "events", "event_consumers", "metric_samples", "queue_breakers"];
 
 type MethodName = Exclude<keyof TenantStore, "tenantId">;
 
@@ -64,6 +64,10 @@ async function seed(store: Store, tenant: TenantId, p: "a" | "b"): Promise<void>
   const job = (over: Parameters<typeof makeJob>[0]) => makeJob({ tenantId: tenant, ...over });
   await v.updateQueue("emails", { concurrency: 5 }, T);
   await v.updateQueue("audited", { paused: true }, T, audit("queue.pause", "audited"));
+  // Circuit breakers: on a queue both tenants' jobs run in (an outcome counted in the wrong tenant
+  // would change the other's row), and on one only this tenant has, forced open.
+  await v.updateQueue("work", { breaker: { minCalls: 1 } }, T);
+  await v.updateQueue(`only-${p}`, { breaker: {}, breakerControl: "force_open" }, T);
   const parent = job({ id: `${p}-parent`, queue: "emails", uniqueKey: "k", priority: p === "a" ? 100 : 0, runAt: T + older, createdAt: T + older });
   await v.insertJobs([parent], [{ jobId: parent.id, type: "enqueued", data: null, at: T }]);
   await v.insertJobs([job({ id: `${p}-child`, queue: "emails", state: "blocked" })], [], [{ childId: `${p}-child`, parentId: parent.id, onFailure: "fail" }]);
@@ -79,6 +83,10 @@ async function seed(store: Store, tenant: TenantId, p: "a" | "b"): Promise<void>
   });
   await v.insertJob(job({ id: `${p}-v1`, queue: "work", state: "active", leaseToken: `${p}-vlease`, flowId: `${p}-vflow`, flowKey: "only" }));
   await v.completeJob(`${p}-v1`, `${p}-vlease`, null, T); // records the flow's verdict
+  // A breaker tripped by a failure: its state and its queue.breaker_opened event are this tenant's.
+  await v.updateQueue("trip", { breaker: { minCalls: 1 } }, T);
+  await v.insertJob(job({ id: `${p}-tripper`, queue: "trip", state: "active", leaseToken: `${p}-tlease`, leaseExpiresAt: T + 1000, attempts: 1, workerId: "w", startedAt: T }));
+  await v.scheduleRetry(`${p}-tripper`, `${p}-tlease`, "down", T + 1000, T);
   await v.insertSchedule(makeSchedule({ tenantId: tenant, id: `${p}-schedule`, name: "nightly", nextRunAt: T - 1 }));
   await v.insertSchedule(makeSchedule({ tenantId: tenant, id: `${p}-schedule2`, name: `only-${p}` }));
   await v.insertWebhook(makeWebhook({ tenantId: tenant, id: `${p}-hook` }));
@@ -135,6 +143,7 @@ const CASES: Record<MethodName, (b: TenantStore) => Promise<unknown>> = {
   getQueue: (b) => b.getQueue("emails"),
   updateQueue: async (b) => (await b.updateQueue("emails", { paused: true }, T + 5)).after,
   listQueues: (b) => b.listQueues(),
+  getBreaker: (b) => b.getBreaker("only-a"),
   // schedules
   insertSchedule: (b) => b.insertSchedule(makeSchedule({ tenantId: B, id: "b-s3", name: "only-a" })),
   updateSchedule: (b) => b.updateSchedule("a-schedule", { enabled: false, updatedAt: T + 5 }, audit("schedule.update", "a-schedule")),

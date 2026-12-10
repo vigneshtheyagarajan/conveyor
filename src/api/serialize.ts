@@ -1,7 +1,26 @@
-import type { ApiToken, AuditEntry, Flow, Job, LinkedJob, Schedule, Webhook, WebhookDelivery } from "../core/types.js";
+import type { ApiToken, AuditEntry, BreakerView, Flow, Job, LinkedJob, QueueSettings, Schedule, Webhook, WebhookDelivery } from "../core/types.js";
 import type { Tenant } from "../core/tenant.js";
+import type { Conveyor } from "../core/conveyor.js";
 
 const iso = (ms: number | null) => (ms == null ? null : new Date(ms).toISOString());
+
+/**
+ * A queue's settings (and stats) as the API and the CLI show them, with its circuit breaker (null
+ * if it has none): its settings and its state as it is now (Conveyor.breaker).
+ */
+export function queueView<T extends QueueSettings>(q: T, breaker: BreakerView | null): Omit<T, "breaker"> & { breaker: BreakerView | null } {
+  return { ...q, breaker };
+}
+
+/** A queue's settings (or stats) with its breaker as it is now (read only for a queue that has one). */
+export async function withBreaker<T extends QueueSettings>(conveyor: Pick<Conveyor, "breaker">, q: T) {
+  return queueView(q, q.breaker ? await conveyor.breaker(q.name, q.breaker) : null);
+}
+
+/** A queue's circuit breaker as the API and the CLI show it (GET /v1/queues/:name/breaker). */
+export function breakerBody(queue: string, view: BreakerView) {
+  return { queue, ...view };
+}
 
 export function jobView(j: Job) {
   return {

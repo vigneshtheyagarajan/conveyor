@@ -45,7 +45,8 @@ and there is no sequencer.
 Every change to a job, a queue or a flow records its events in the `events` table: `job.enqueued`,
 `job.claimed`, `job.completed`, `job.failed`, `job.retrying`, `job.dead`, `job.cancelled`,
 `job.reaped`, `job.unblocked`, `job.released`, `job.promoted`, `queue.paused`, `queue.resumed`,
-`schedule.fired`, `flow.completed`, `flow.failed` (not `job.progress`, which stays in-process).
+`queue.breaker_opened`, `queue.breaker_closed`, `schedule.fired`, `flow.completed`, `flow.failed`
+(not `job.progress`, which stays in-process).
 A simple job makes three (enqueued, claimed, completed); each retry adds a few. An event row is
 the job's state as JSON (no payload; the result on `job.completed`), typically under a kilobyte.
 
@@ -169,6 +170,8 @@ They are in the database, so they survive restarts and don't reset when a serve 
 | `conveyor_job_duration_seconds`: from start to completion | histogram | `queue` |
 | `conveyor_job_blocked_seconds`: waiting on dependencies | histogram | `queue` |
 | `conveyor_webhook_delivery_seconds`: from the event to a successful delivery | histogram | `queue` (the event's; none for flow verdicts) |
+| `conveyor_breaker_opened_total`: a queue's circuit breaker opened | counter | `queue`, `reason` (`threshold`, `probe_failed`, `forced`) |
+| `conveyor_breaker_probes_total`: outcomes of its probes (jobs claimed while half-open) | counter | `queue`, `outcome` (`succeeded`, `failed`) |
 
 Histograms have fixed buckets, so `histogram_quantile(0.95, rate(conveyor_job_wait_seconds_bucket[5m]))`
 works (wrapped in `max without (instance)` if several serves are scraped). Each scrape folds what
@@ -179,8 +182,10 @@ queues first seen after that are counted under `queue="other"`. On PostgreSQL th
 passed by a few labels when new queues appear at the same moment.
 
 **Gauges** are read from the database at scrape time, so they are also the same in every serve:
-`conveyor_queue_jobs{queue,state}`, `conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`,
-`conveyor_event_consumer_backlog*`.
+`conveyor_queue_jobs{queue,state}`, `conveyor_breaker_state{queue}` (only queues with a circuit
+breaker: 0 closed, 1 half-open, 2 open, 3 forced open, as the API and the CLI show it),
+`conveyor_webhook_deliveries{status}`, `conveyor_event_log_*`, `conveyor_event_consumer_backlog*`.
+Alert on a breaker holding a queue with `conveyor_breaker_state >= 2`.
 
 **Per-process metrics** describe the serve being scraped (these you can sum):
 `conveyor_webhook_attempts_total{outcome}`, `conveyor_event_streams`,

@@ -19,8 +19,8 @@ Not covered: `src/storage/transfer.ts` (`conveyor export` / `import`, an operato
 
 | Backend | tenant | parent | lock-key | control | exempt | gap | total |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| sqlite | 90 | 8 | 0 | 11 | 46 | 0 | 155 |
-| postgres | 94 | 10 | 4 | 2 | 51 | 0 | 161 |
+| sqlite | 95 | 8 | 0 | 11 | 46 | 0 | 160 |
+| postgres | 105 | 10 | 4 | 2 | 51 | 0 | 172 |
 
 Gaps: 0. Stale exemptions: 0. Stray SQL literals: 0.
 
@@ -28,9 +28,9 @@ Gaps: 0. Stale exemptions: 0. Stray SQL literals: 0.
 
 | Table | sqlite | postgres |
 |---|---|---|
-| `jobs` | tenant 42, parent 2, exempt 7 | tenant 43, parent 3, exempt 6 |
+| `jobs` | tenant 42, parent 2, exempt 7 | tenant 44, parent 3, exempt 6 |
 | `job_dependencies` | tenant 7, exempt 2 | tenant 8, exempt 3 |
-| `queues` | tenant 6 | tenant 8 |
+| `queues` | tenant 8 | tenant 11 |
 | `schedules` | tenant 9, exempt 1 | tenant 9, exempt 1 |
 | `webhooks` | tenant 6, parent 6, exempt 4 | tenant 6, parent 7, exempt 4 |
 | `flow_events` | tenant 3, exempt 1 | tenant 3, exempt 1 |
@@ -39,10 +39,11 @@ Gaps: 0. Stale exemptions: 0. Stray SQL literals: 0.
 | `events` | tenant 1, exempt 9 | tenant 2, exempt 8 |
 | `event_consumers` | tenant 8, exempt 3 | tenant 9, exempt 5 |
 | `metric_samples` | tenant 3, exempt 1 | tenant 2, exempt 2 |
+| `queue_breakers` | tenant 3 | tenant 7 |
 | `job_events` | parent 2 | parent 3 |
 | `webhook_deliveries` | parent 6, exempt 5 | parent 7, exempt 4 |
 | `event_sequence` | exempt 1 | exempt 1 |
-| `tenants` | tenant 1, exempt 16 | tenant 2, exempt 16 |
+| `tenants` | tenant 1, exempt 16 | tenant 3, exempt 16 |
 | `system_tokens` | exempt 5 | exempt 5 |
 | `audit_retention` | exempt 1 | exempt 1 |
 | `schema_migrations` | exempt 2 | exempt 2 |
@@ -152,7 +153,7 @@ Gaps: 0. Stale exemptions: 0. Stray SQL literals: 0.
 | `oldestWaiting#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT MIN(run_at) AS t FROM jobs WHERE tenant_id = ? AND queue = ? AND state = 'waiting'` |
 | `claimNext#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'active', attempts = attempts + 1, worker_id = ?, lease_token = ?, lease_expires_at = ?, started_at = ?, updated_at = ?, progress = 0 WHERE id = ? AND state = 'waiting' AND tenant_id = ? RETURNING *` |
 | `pickClaimable#1` | jobs | **tenant**: tenant_id ← this.tenantId (bound) | `SELECT id FROM jobs WHERE tenant_id = ? AND queue IN (‹queues.map(() => "?").join(", ")›) AND state = 'waiting' AND run_at <= ? ORDER BY priority DESC, run_at ASC, id ASC LIMIT 1` |
-| `hasRoom#1` | queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT paused, concurrency FROM queues WHERE tenant_id = ? AND name = ?` |
+| `hasRoom#1` | queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT paused, concurrency, breaker_probes FROM queues WHERE tenant_id = ? AND name = ?` |
 | `extendLease#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET lease_expires_at = ?, updated_at = ? WHERE id = ? AND state = 'active' AND lease_token = ? AND tenant_id = ?` |
 | `updateProgress#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET progress = ?, updated_at = ? WHERE id = ? AND state = 'active' AND lease_token = ? AND tenant_id = ?` |
 | `completeJob#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'completed', result = ?, finished_at = ?, updated_at = ?, progress = 1, lease_token = NULL, lease_expires_at = NULL, last_error = NULL WHERE id = ? AND state = 'active' AND lease_token = ? AND tenant_id = ?` |
@@ -182,9 +183,14 @@ Gaps: 0. Stale exemptions: 0. Stray SQL literals: 0.
 | `listJobEvents#1` | jobs, job_events | **parent**: via jobs: tenant_id ← this.tenantId (checked) | `SELECT e.* FROM job_events e JOIN jobs j ON j.id = e.job_id WHERE e.job_id = ? AND j.tenant_id = ? ORDER BY e.id` |
 | `getQueue#1` | queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM queues WHERE tenant_id = ? AND name = ?` |
 | `updateQueue#1` | queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM queues WHERE tenant_id = ? AND name = ?` |
-| `updateQueue#2` | queues | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)` |
+| `updateQueue#2` | queues | **tenant**: tenant_id ← this.tenantId (bound) | `INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, ‹breakerColumns.join(", ")›, created_at, updated_at, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ‹breakerColumns.map(() => "?").join(", ")›, ?, ?, ?)` |
 | `updateQueue#3` | queues | **tenant**: tenant_id ← this.tenantId (bound) | `UPDATE queues SET updated_at = ? WHERE name = ? AND tenant_id = ?` |
-| `listQueues#1` | jobs, queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT q.name, q.paused, q.concurrency, q.rate_limit_max, q.rate_limit_interval_ms, q.default_max_attempts, q.created_at, q.updated_at FROM queues q WHERE q.tenant_id = ? UNION ALL SELECT j.queue AS name, 0, 0, 0, 0, 3, MIN(j.created_at), MIN(j.created_at) FROM jobs j WHERE j.tenant_id = ? AND NOT EXISTS (SELECT 1 FROM queues q WHERE q.tenant_id = j.tenant_id AND q.name = j.queue) GROUP BY j.queue ORDER BY name` |
+| `updateQueue#4` | queue_breakers | **tenant**: tenant_id ← this.tenantId (checked) | `DELETE FROM queue_breakers WHERE tenant_id = ? AND queue = ?` |
+| `updateQueue#5` | queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT count(*) AS n FROM queues WHERE tenant_id = ? AND breaker_failure_rate IS NOT NULL` |
+| `listQueues#1` | jobs, queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT q.name, q.paused, q.concurrency, q.rate_limit_max, q.rate_limit_interval_ms, q.default_max_attempts, q.breaker_failure_rate, q.breaker_min_calls, q.breaker_window_ms, q.breaker_cooldown_ms, q.breaker_max_cooldown_ms, q.breaker_probes, q.created_at, q.updated_at FROM queues q WHERE q.tenant_id = ? UNION ALL SELECT j.queue AS name, 0, 0, 0, 0, 3, NULL, NULL, NULL, NULL, NULL, NULL, MIN(j.created_at), MIN(j.created_at) FROM jobs j WHERE j.tenant_id = ? AND NOT EXISTS (SELECT 1 FROM queues q WHERE q.tenant_id = j.tenant_id AND q.name = j.queue) GROUP BY j.queue ORDER BY name` |
+| `breakerRow#1` | queue_breakers | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM queue_breakers WHERE tenant_id = ? AND queue = ?` |
+| `writeBreaker#1` | queue_breakers | **tenant**: tenant_id ← this.tenantId (bound) | `INSERT INTO queue_breakers (tenant_id, ‹BREAKER_STATE_COLUMNS.join(", ")›) VALUES (?, ‹BREAKER_STATE_COLUMNS.map(() => "?").join(", ")›) ON CONFLICT (tenant_id, queue) DO UPDATE SET ‹BREAKER_STATE_COLUMNS.filter((c) => c !== "queue").map((c) => `${c} = excluded.${c}`).join(", ")›` |
+| `countForBreaker#1` | queues | **tenant**: tenant_id ← this.tenantId (bound) | `SELECT ‹Object.values(BREAKER_COLUMNS).join(", ")› FROM queues WHERE tenant_id = ? AND name = ?` |
 | `insertScheduleRow#1` | schedules | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO schedules (id, name, queue, job_name, payload, cron, timezone, enabled, overlap, next_run_at, last_run_at, last_job_id, created_at, updated_at, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` |
 | `updateSchedule#1` | schedules | **tenant**: tenant_id ← this.tenantId (bound) | `UPDATE schedules SET {? ‹SCHEDULE_COLUMNS[key]› = ? } WHERE id = ? AND tenant_id = ?` |
 | `fireSchedule#1` | schedules | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT overlap FROM schedules WHERE id = ? AND enabled = 1 AND next_run_at = ? AND cron = ? AND timezone = ? AND tenant_id = ?` |
@@ -330,15 +336,18 @@ Helpers that pass their caller's SQL on (their callers' statements are listed ab
 | `countJobs#2` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT state, count(*) AS n FROM jobs WHERE tenant_id = $1 GROUP BY state` |
 | `countActive#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT count(*) AS n FROM jobs WHERE tenant_id = $1 AND queue = $2 AND state = 'active'` |
 | `oldestWaiting#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT min(run_at) AS t FROM jobs WHERE tenant_id = $1 AND queue = $2 AND state = 'waiting'` |
-| `claimNext#1` | jobs, queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT EXISTS (SELECT 1 FROM jobs WHERE tenant_id = $3 AND queue = ANY($1::text[]) AND state = 'waiting' AND run_at <= $2) AS due, ARRAY(SELECT name FROM queues WHERE tenant_id = $3 AND name = ANY($1::text[]) AND concurrency > 0) AS limited` |
-| `claimNext#2` | jobs, queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT q.name, q.paused, q.concurrency, (SELECT count(*) FROM jobs j WHERE j.tenant_id = q.tenant_id AND j.queue = q.name AND j.state = 'active') AS active FROM queues q WHERE q.tenant_id = $2 AND q.name = ANY($1::text[])` |
+| `claimNext#1` | jobs, queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT EXISTS (SELECT 1 FROM jobs WHERE tenant_id = $3 AND queue = ANY($1::text[]) AND state = 'waiting' AND run_at <= $2) AS due, ARRAY(SELECT CASE WHEN breaker_probes IS NULL THEN name ELSE '*' \|\| name END FROM queues WHERE tenant_id = $3 AND name = ANY($1::text[]) AND (concurrency > 0 OR breaker_probes IS NOT NULL)) AS limited` |
+| `claimNext#2` | jobs, queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT q.name, q.paused, q.concurrency, q.breaker_probes, (SELECT count(*) FROM jobs j WHERE j.tenant_id = q.tenant_id AND j.queue = q.name AND j.state = 'active') AS active FROM queues q WHERE q.tenant_id = $2 AND q.name = ANY($1::text[])` |
 | `claimNext#3` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `WITH next AS ( SELECT id FROM jobs WHERE tenant_id = $6 AND queue = ANY($1::text[]) AND state = 'waiting' AND run_at <= $2 ORDER BY priority DESC, run_at, id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED) UPDATE jobs j SET state = 'active', attempts = j.attempts + 1, worker_id = $3, lease_token = $4, lease_expires_at = $5, started_at = $2, updated_at = $2, progress = 0 FROM next WHERE j.id = next.id AND j.state = 'waiting' AND j.tenant_id = $6 RETURNING j.*` |
+| `guardedLook#1` | queues, queue_breakers | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT q.name, q.paused, q.concurrency, q.breaker_probes, b.state, b.open_until FROM queues q LEFT JOIN queue_breakers b ON b.tenant_id = q.tenant_id AND b.queue = q.name WHERE q.tenant_id = $1 AND q.name = ANY($2::text[])` |
+| `guardedLook#2` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT EXISTS (SELECT 1 FROM jobs WHERE tenant_id = $3 AND queue = ANY($1::text[]) AND state = 'waiting' AND run_at <= $2) AS due` |
+| `breakerGates#1` | queue_breakers | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT queue, state, open_until FROM queue_breakers WHERE tenant_id = $1 AND queue = ANY($2::text[])` |
 | `lockQueue#1` | - | **lock-key**: no table; binds this.tenantId | `SELECT ‹exclusive ? "pg_advisory_xact_lock" : "pg_advisory_xact_lock_shared"›(hashtext('conveyor:queue'), hashtext($1 \|\| chr(1) \|\| $2 \|\| chr(1) \|\| $3))` |
 | `extendLease#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET lease_expires_at = $1, updated_at = $2 WHERE id = $3 AND state = 'active' AND lease_token = $4 AND tenant_id = $5` |
 | `updateProgress#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET progress = $1, updated_at = $2 WHERE id = $3 AND state = 'active' AND lease_token = $4 AND tenant_id = $5` |
-| `completeJob#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'completed', result = $1, finished_at = $2, updated_at = $2, progress = 1, lease_token = NULL, lease_expires_at = NULL, last_error = NULL WHERE id = $3 AND state = 'active' AND lease_token = $4 AND tenant_id = $5 RETURNING *, ‹this.queueConcurrencySql›` |
-| `scheduleRetry#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'delayed', run_at = $1, last_error = $2, updated_at = $3, worker_id = NULL, lease_token = NULL, lease_expires_at = NULL WHERE id = $4 AND state = 'active' AND lease_token = $5 AND tenant_id = $6 RETURNING *, ‹this.queueConcurrencySql›` |
-| `markDead#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'dead', last_error = $1, finished_at = $2, updated_at = $2, lease_token = NULL, lease_expires_at = NULL WHERE id = $3 AND state = 'active' AND lease_token = $4 AND tenant_id = $5 RETURNING *, ‹this.queueConcurrencySql›` |
+| `completeJob#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'completed', result = $1, finished_at = $2, updated_at = $2, progress = 1, lease_token = NULL, lease_expires_at = NULL, last_error = NULL WHERE id = $3 AND state = 'active' AND lease_token = $4 AND tenant_id = $5 RETURNING *, ‹this.queueConcurrencySql›, ‹this.queueBreakerSql›` |
+| `scheduleRetry#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'delayed', run_at = $1, last_error = $2, updated_at = $3, worker_id = NULL, lease_token = NULL, lease_expires_at = NULL WHERE id = $4 AND state = 'active' AND lease_token = $5 AND tenant_id = $6 RETURNING *, ‹this.queueConcurrencySql›, ‹this.queueBreakerSql›` |
+| `markDead#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'dead', last_error = $1, finished_at = $2, updated_at = $2, lease_token = NULL, lease_expires_at = NULL WHERE id = $3 AND state = 'active' AND lease_token = $4 AND tenant_id = $5 RETURNING *, ‹this.queueConcurrencySql›, ‹this.queueBreakerSql›` |
 | `expireLease#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'dead', last_error = $1, finished_at = $2, updated_at = $3, lease_token = NULL, lease_expires_at = NULL WHERE id = $4 AND state = 'active' AND lease_token IS NOT DISTINCT FROM $5::text AND lease_expires_at = $6 AND tenant_id = $7 RETURNING *` |
 | `expireLease#2` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'delayed', run_at = $1, last_error = $2, updated_at = $3, worker_id = NULL, lease_token = NULL, lease_expires_at = NULL WHERE id = $4 AND state = 'active' AND lease_token IS NOT DISTINCT FROM $5::text AND lease_expires_at = $6 AND tenant_id = $7 RETURNING *` |
 | `cancelJob#1` | jobs | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE jobs SET state = 'cancelled', finished_at = $1, updated_at = $1, lease_token = NULL, lease_expires_at = NULL WHERE id = $2 AND tenant_id = $3 RETURNING *` |
@@ -361,10 +370,18 @@ Helpers that pass their caller's SQL on (their callers' statements are listed ab
 | `insertEvent#1` | jobs, job_events | **parent**: via jobs: tenant_id ← this.tenantId (checked) | `INSERT INTO job_events (job_id, type, data, at) SELECT id, $2::text, $3::text, $4::bigint FROM jobs WHERE id = $1 AND tenant_id = $5` |
 | `listJobEvents#1` | jobs, job_events | **parent**: via jobs: tenant_id ← this.tenantId (checked) | `SELECT e.* FROM job_events e JOIN jobs j ON j.id = e.job_id WHERE e.job_id = $1 AND j.tenant_id = $2 ORDER BY e.id` |
 | `getQueue#1` | queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM queues WHERE tenant_id = $1 AND name = $2` |
-| `updateQueue#1` | queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM queues WHERE tenant_id = $1 AND name = $2 FOR UPDATE` |
-| `updateQueue#2` | queues | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)` |
-| `updateQueue#3` | queues | **tenant**: tenant_id ← this.tenantId (bound) | `UPDATE queues SET updated_at = $‹keys.length›‹1› WHERE name = $‹keys.length›‹2› AND tenant_id = $‹keys.length›‹3›` |
-| `listQueues#1` | jobs, queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at FROM queues WHERE tenant_id = $1 UNION ALL SELECT j.queue, false, 0, 0, 0, 3, min(j.created_at), min(j.created_at) FROM jobs j WHERE j.tenant_id = $1 AND NOT EXISTS (SELECT 1 FROM queues q WHERE q.tenant_id = j.tenant_id AND q.name = j.queue) GROUP BY j.queue ORDER BY name` |
+| `updateQueue#1` | tenants | **tenant**: its own tenants row: id ← this.tenantId (checked) | `SELECT id FROM tenants WHERE id = $1 FOR UPDATE` |
+| `updateQueue#2` | queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM queues WHERE tenant_id = $1 AND name = $2 FOR UPDATE` |
+| `updateQueue#3` | queues | **tenant**: tenant_id ← this.tenantId (bound) | `INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, ‹breakerColumns.join(", ")›, created_at, updated_at, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)` |
+| `updateQueue#4` | queues | **tenant**: tenant_id ← this.tenantId (bound) | `UPDATE queues SET updated_at = $‹columns.length›‹1› WHERE name = $‹columns.length›‹2› AND tenant_id = $‹columns.length›‹3›` |
+| `updateQueue#5` | queue_breakers | **tenant**: tenant_id ← this.tenantId (checked) | `DELETE FROM queue_breakers WHERE tenant_id = $1 AND queue = $2` |
+| `updateQueue#6` | queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT count(*) AS n FROM queues WHERE tenant_id = $1 AND breaker_failure_rate IS NOT NULL` |
+| `listQueues#1` | jobs, queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, breaker_failure_rate, breaker_min_calls, breaker_window_ms, breaker_cooldown_ms, breaker_max_cooldown_ms, breaker_probes, created_at, updated_at FROM queues WHERE tenant_id = $1 UNION ALL SELECT j.queue, false, 0, 0, 0, 3, NULL, NULL, NULL, NULL, NULL, NULL, min(j.created_at), min(j.created_at) FROM jobs j WHERE j.tenant_id = $1 AND NOT EXISTS (SELECT 1 FROM queues q WHERE q.tenant_id = j.tenant_id AND q.name = j.queue) GROUP BY j.queue ORDER BY name` |
+| `getBreaker#1` | queue_breakers | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM queue_breakers WHERE tenant_id = $1 AND queue = $2` |
+| `lockedBreaker#1` | queue_breakers | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT * FROM queue_breakers WHERE tenant_id = $1 AND queue = $2 FOR UPDATE` |
+| `writeBreaker#1` | queue_breakers | **tenant**: tenant_id ← this.tenantId (bound) | `INSERT INTO queue_breakers (tenant_id, ‹BREAKER_STATE_COLUMNS.join(", ")›) VALUES ($1, ‹BREAKER_STATE_COLUMNS.map((_, i) => `$${i + 2}`).join(", ")›) ON CONFLICT (tenant_id, queue) DO UPDATE SET ‹BREAKER_STATE_COLUMNS.filter((c) => c !== "queue").map((c) => `${c} = EXCLUDED.${c}`).join(", ")›` |
+| `countForBreaker#1` | queues | **tenant**: tenant_id ← this.tenantId (checked) | `SELECT ‹Object.values(BREAKER_COLUMNS).join(", ")› FROM queues WHERE tenant_id = $1 AND name = $2` |
+| `countForBreaker#2` | queue_breakers | **tenant**: tenant_id ← this.tenantId (bound) | `INSERT INTO queue_breakers (tenant_id, ‹BREAKER_STATE_COLUMNS.join(", ")›) VALUES ($1, ‹BREAKER_STATE_COLUMNS.map((_, i) => `$${i + 2}`).join(", ")›) ON CONFLICT (tenant_id, queue) DO NOTHING` |
 | `insertWebhook#1` | webhooks | **tenant**: tenant_id ← this.tenantId (checked) | `INSERT INTO webhooks (id, url, secret, events, queues, enabled, created_at, previous_secret, previous_secret_expires_at, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)` |
 | `insertWebhook#2` | event_consumers | **tenant**: tenant_id ← this.tenantId (bound) | `INSERT INTO event_consumers (tenant_id, name, position, updated_at) SELECT $1, $2, ‹this.log.lastPositionSql›, $3 ON CONFLICT (tenant_id, name) DO NOTHING` |
 | `rotateWebhookSecret#1` | webhooks | **tenant**: tenant_id ← this.tenantId (checked) | `UPDATE webhooks SET previous_secret = CASE WHEN $1::bigint IS NULL THEN NULL ELSE secret END, previous_secret_expires_at = $1, secret = $2 WHERE id = $3 AND tenant_id = $4 RETURNING *` |

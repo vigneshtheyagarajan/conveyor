@@ -10,7 +10,7 @@ export const T = Date.UTC(2026, 0, 5, 12, 0, 0);
 /**
  * A SQLite database with one of everything, made through Conveyor: jobs in every state (a
  * blocked flow job among them), history, dependencies, a finished flow with its verdict, queues,
- * a schedule, webhooks, deliveries and tokens. Returns what the tests look for afterwards.
+ * a schedule, webhooks, deliveries and tokens, and a queue with a circuit breaker (forced open). Returns what the tests look for afterwards.
  */
 export async function richSource(file: string) {
   const store = new SqliteStore(file);
@@ -18,7 +18,8 @@ export async function richSource(file: string) {
   const conveyor = new Conveyor({ store, clock });
   await conveyor.init();
   const broker = new Broker(conveyor, { random: () => 0.5 });
-  await conveyor.updateQueue("emails", { concurrency: 3, rateLimitMax: 10, rateLimitIntervalMs: 1000, paused: true });
+  // With a circuit breaker, forced open: its settings travel, its state doesn't (every breaker starts closed).
+  await conveyor.updateQueue("emails", { concurrency: 3, rateLimitMax: 10, rateLimitIntervalMs: 1000, paused: true, breaker: { failureRate: 0.25, minCalls: 2, probes: 1 }, breakerControl: "force_open" });
   const waiting = await conveyor.enqueue({ queue: "q", name: "x", payload: { ünïcode: "✓", n: [1, 2.5] }, uniqueKey: "user:1", priority: 7 });
   const delayed = await conveyor.enqueue({ queue: "q", name: "x", delayMs: 60_000 });
   // A flow half done: its first job completed, the second waiting, the last blocked on it.

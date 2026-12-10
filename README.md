@@ -85,6 +85,7 @@ Jobs can depend on other jobs; see [Dependencies and flows](#dependencies-and-fl
 | Job | `{queue, name, payload}` plus options. `name` selects the handler. |
 | Lease | Time-limited claim on a job by one worker, extended by heartbeats. |
 | Dependency | A job that must finish before another can run. The waiting job is `blocked`. |
+| Circuit breaker | Optional, per queue: when its jobs' failure rate over a window is too high, the queue stops handing out jobs for a cool-down (they wait, keeping their attempts), then lets a few probe jobs through, and closes once they succeed. Set with `PUT /v1/queues/:name/breaker` or `conveyor breaker-set`. See [docs/circuit-breaker.md](docs/circuit-breaker.md). |
 | Reaper | Ends leases that expired (crashed or stalled worker). This counts as a failed attempt: the job is retried after its backoff, or goes to dead once it has no attempts left. Safe to run in any number of processes. |
 | Schedule | A cron expression that enqueues a job each time it fires. |
 
@@ -372,6 +373,9 @@ anything else is replaced by a generated id.
 | PUT | `/v1/queues/:name` | admin |
 | POST | `/v1/queues/:name/pause` · `/resume` | admin |
 | POST | `/v1/queues/:name/retry-dead` | jobs:write |
+| GET | `/v1/queues/:name/breaker` | jobs:read |
+| PUT / DELETE | `/v1/queues/:name/breaker` | admin |
+| POST | `/v1/queues/:name/breaker/force-open` · `/reset` | admin |
 | POST | `/v1/leases` | workers |
 | POST | `/v1/jobs/:id/heartbeat` · `/progress` · `/complete` · `/fail` · `/release` | workers |
 | GET/POST | `/v1/schedules` | jobs:read / admin |
@@ -403,11 +407,41 @@ creating a schedule with the same name at once get one 201 and one 409.
 
 `examples/http-worker.mjs` is a complete worker that uses only the HTTP protocol.
 
+### Circuit breakers
+
+A queue's circuit breaker ([docs/circuit-breaker.md](docs/circuit-breaker.md)) is its own resource
+under the queue. Every change is audited as `queue.update`.
+
+- `PUT /v1/queues/:name/breaker` turns it on or changes some of its settings. The body is any of
+  `failureRate` (over 0, at most 1), `minCalls`, `windowMs`, `cooldownMs`, `maxCooldownMs`
+  (at least `cooldownMs`) and `probes`; those not given are kept, or take their defaults for a
+  new breaker (0.5, 20, 60000, 30000, 600000, 3). An unknown or out-of-range setting, a body that
+  isn't a JSON object, or a name that isn't a queue name gets 400 and changes nothing; the message
+  shows at most 64 characters of a refused value.
+- A tenant may have at most `CONVEYOR_BREAKER_MAX_QUEUES` (1000) queues with a breaker: one more
+  gets 409 (`conflict`), and turning one off frees its slot.
+- `GET /v1/queues/:name/breaker` shows it, and so do the queue routes, in their `breaker` field
+  (`null` for a queue without one).
+- `POST /v1/queues/:name/breaker/force-open` holds it open until `POST …/reset` closes it.
+- `DELETE /v1/queues/:name/breaker` turns it off (a queue without one is left as it is: 204).
+- `GET`, `force-open` and `reset` get 404 for a queue without a breaker.
+
+The breaker shows `{"queue", "settings", "state", "since", "openUntil", "cooldownMs", "window":
+{"calls", "failures", "failureRate"}, "probeSuccesses"}`, with times in milliseconds since the
+epoch. `state` is `closed`, `open`, `half_open` (worked out from the clock once the cool-down has
+passed) or `forced_open`.
+
+It records `queue.breaker_opened` (`reason`: `threshold`, `probe_failed` or `forced`, with
+`failureRate`, `calls`, `failures` and `openUntil`) and `queue.breaker_closed` (`reason`:
+`probes_succeeded`, `reset`, or `turned_off`: turned off while open or forced open) with the
+change, in the same transaction. They go to the event stream, to webhooks and to the in-process
+event bus.
+
 ### Webhook signatures
 
 Webhooks can subscribe to `job.enqueued`, `job.completed`, `job.failed`,
-`job.retrying`, `job.dead`, `job.cancelled`, `flow.completed` and `flow.failed`, or `*` for
-all of them.
+`job.retrying`, `job.dead`, `job.cancelled`, `flow.completed`, `flow.failed`,
+`queue.breaker_opened` and `queue.breaker_closed`, or `*` for all of them.
 
 Each delivery carries `conveyor-signature: t=<unix>,v1=<hex>`, where `v1` is the lowercase hex
 HMAC-SHA256 of `"<t>.<raw body>"` using the webhook secret. Verify it with
@@ -509,6 +543,8 @@ Each scrape first folds what is new, so they are up to date when scraped.
 | `conveyor_job_duration_seconds` | histogram | from a job's start to its completion, by `queue` |
 | `conveyor_job_blocked_seconds` | histogram | time blocked on dependencies before release, by `queue` |
 | `conveyor_webhook_delivery_seconds` | histogram | from an event to its successful webhook delivery, by the event's `queue` (none for flow verdicts) |
+| `conveyor_breaker_opened_total` | counter | times a queue's circuit breaker opened, by `queue` and `reason` (`threshold`, `probe_failed`, `forced`) |
+| `conveyor_breaker_probes_total` | counter | circuit breaker probes (jobs claimed while half-open), by `queue` and `outcome` (`succeeded`, `failed`) |
 
 The histograms have fixed buckets (`_bucket{le=...}`, `_sum`, `_count`), so they aggregate and
 `histogram_quantile()` works on them: 5 ms to an hour for wait and duration, 0.1 s to a day for
@@ -519,6 +555,8 @@ At most `CONVEYOR_METRICS_MAX_QUEUES` (100) queues get their own `queue` label; 
 queues seen after that are counted under `queue="other"`.
 
 Gauges are read from the database at scrape time: `conveyor_queue_jobs{queue,state}`,
+`conveyor_breaker_state{queue}` (each queue with a circuit breaker: 0 closed, 1 half-open, 2 open,
+3 forced open; as the API shows it),
 `conveyor_webhook_deliveries{status}`, `conveyor_event_log_*` and
 `conveyor_event_consumer_backlog*`. A few describe the serve process itself:
 `conveyor_webhook_attempts_total{outcome}` (attempts it made), `conveyor_event_streams`,
@@ -542,6 +580,8 @@ conveyor enqueue <queue> <name> [--payload json] [--delay ms] [--priority n] [--
 conveyor flow-submit <file.json | -> | flow <id> | flow-cancel <id>
 conveyor jobs [--queue q] [--state s] | job <id> | cancel <id> | retry <id>
 conveyor queues | pause <q> | resume <q> | queue-set <q> [...] | dlq <q> [--retry]
+conveyor breaker <q> | breaker-set <q> [--failure-rate r] [--min-calls n] [--window ms] [--cooldown ms]
+                 [--max-cooldown ms] [--probes n] | breaker-open <q> | breaker-reset <q> | breaker-off <q>
 conveyor schedules | schedule-add <name> --queue q --job j --cron "expr" [--tz zone] | schedule-rm <id>
 conveyor token-create <name> --scopes a,b [--expires-in 30d] | tokens | token-revoke <id>
 conveyor token-rotate <id> [--grace 1h] [--expires-in 30d]
@@ -582,6 +622,7 @@ Environment variables (see `.env.example`):
 | `CONVEYOR_EVENT_BACKLOG_WARN_MS` | 10 minutes. Warn when an event consumer's oldest unprocessed event is older than this (with only workers running, nothing consumes), or when events wait this long for their position. `0`: never |
 | `CONVEYOR_STREAM_MAX_CONNECTIONS` / `CONVEYOR_STREAM_MAX_BUFFER_BYTES` / `CONVEYOR_STREAM_HEARTBEAT_MS` | `100` / `1048576` / `15000`. Event streams (`GET /v1/events`) per serve process, the unsent bytes after which a stream's client counts as too slow and is disconnected, and the heartbeat interval |
 | `CONVEYOR_METRICS_MAX_QUEUES` | `100`. Queues that get their own `queue` label in the folded metrics; later ones are counted as `queue="other"` (see [Metrics and tracing](#metrics-and-tracing)) |
+| `CONVEYOR_BREAKER_MAX_QUEUES` | `1000`. Queues with a circuit breaker each tenant may have (1 to 1000000); one more is refused with 409 (see [Circuit breakers](#circuit-breakers)) |
 | `CONVEYOR_MAX_PAYLOAD_BYTES` | `262144` |
 | `CONVEYOR_MAX_RESULT_BYTES` | `262144`: the largest result a job may complete with |
 | `CONVEYOR_INSECURE_DISABLE_AUTH` | `false`. Development only: no API authentication. Refused unless `CONVEYOR_HOST` is a loopback address |

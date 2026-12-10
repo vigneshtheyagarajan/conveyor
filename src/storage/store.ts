@@ -18,6 +18,9 @@ import type {
   AuditAction,
   AuditEntry,
   AuditInput,
+  BreakerControl,
+  BreakerSettings,
+  BreakerState,
 } from "../core/types.js";
 import { JOB_STATES, type Unscoped } from "../core/types.js";
 import type { RecordedEvent } from "../core/events.js";
@@ -61,6 +64,23 @@ export interface FireScheduleParams {
  */
 /** "quota": the slot is passed over (the schedule moves on) because the tenant is at a job quota. */
 export type FireOutcome = "fired" | "skipped" | "stale" | "quota";
+
+/** Options of the transitions that count an outcome for a circuit breaker (completeJob, scheduleRetry, markDead). */
+export interface TransitionOptions {
+  /**
+   * The cap on a tenant's queue labels (config.metricsMaxQueues) for the probe outcome it may add to
+   * conveyor_breaker_probes_total. Default DEFAULT_MAX_QUEUE_LABELS.
+   */
+  metricsMaxQueues?: number;
+}
+
+export interface MarkDeadOptions extends TransitionOptions {
+  /**
+   * The job failed for reasons of its own (UnrecoverableError, or a worker's `unrecoverable`): the
+   * queue's circuit breaker doesn't count it.
+   */
+  unrecoverable?: boolean;
+}
 
 export interface ExpireLeaseParams {
   id: string;
@@ -183,7 +203,32 @@ export interface FireResult extends Recorded {
 }
 
 /** The queue settings updateQueue can change. Only the given ones are written. */
-export type QueuePatch = Partial<Pick<QueueSettings, "concurrency" | "rateLimitMax" | "rateLimitIntervalMs" | "defaultMaxAttempts" | "paused">>;
+export type QueuePatch = Partial<Pick<QueueSettings, "concurrency" | "rateLimitMax" | "rateLimitIntervalMs" | "defaultMaxAttempts" | "paused">> & {
+  /**
+   * The circuit breaker: settings to change (the others are kept; a queue without a breaker gets
+   * DEFAULT_BREAKER's for those not given, and starts closed), or null to turn it off (its state
+   * is deleted).
+   */
+  breaker?: Partial<BreakerSettings> | null;
+  /**
+   * An operator's action on the breaker, applied after `breaker`: `force_open` holds it open
+   * (counting nothing) until `reset`; `reset` closes it with an empty window and the cool-down back
+   * at its start. Refused (ValidationError) for a queue without a breaker.
+   */
+  breakerControl?: BreakerControl;
+};
+
+/** Options of updateQueue. */
+export interface UpdateQueueOptions {
+  /**
+   * The most queues with a circuit breaker the tenant may have (config.breakerMaxQueues; default
+   * DEFAULT_BREAKER_MAX_QUEUES). A patch that turns one on past it is refused with a ConflictError,
+   * changing nothing. Counted in the same transaction, after the write (PostgreSQL: under the
+   * tenant's row lock, so that two at once can't both take the last slot). Changing, forcing,
+   * resetting or turning off an existing breaker is never refused by it.
+   */
+  breakerMaxQueues?: number;
+}
 
 /** A queue's settings before and after updateQueue (before: undefined if it had none stored). */
 export interface QueueUpdate extends Recorded {
@@ -212,7 +257,7 @@ export interface StoredEvent {
  * (tables, columns, constraints) in every backend, so a migration that changes it is added to each
  * backend's list in the same change, and this number goes up by one. `migrate()` returns it.
  */
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 /** A reader of the event log that keeps its place in the log (its cursor) in the database. */
 export interface EventConsumer {
@@ -380,10 +425,13 @@ export interface TenantStore {
   oldestWaiting(queue: string): Promise<number | null>;
   /**
    * Lease the next job for a worker, atomically: picks the best waiting, due job in `queues`
-   * (highest priority, then earliest run_at, then id), skipping paused queues and queues at
-   * their concurrency limit, activates it, counts the attempt and records a "claimed" event.
-   * Safe against concurrent claims from any number of connections and processes: a job is
-   * leased to one worker at a time and a queue never exceeds its concurrency limit.
+   * (highest priority, then earliest run_at, then id), skipping paused queues, queues at their
+   * concurrency limit, and queues whose circuit breaker is open or forced open (claimLimit in
+   * shared.ts); a half-open breaker's queue is limited to its `probes` active jobs (or its
+   * concurrency limit, if lower). Activates the job, counts the attempt and records a "claimed"
+   * event. Safe against concurrent claims from any number of connections and processes: a job is
+   * leased to one worker at a time and a queue never exceeds its concurrency limit, nor a half-open
+   * breaker its probes. Jobs already running are not affected by a breaker opening.
    */
   claimNext(params: ClaimParams): Promise<ClaimResult | undefined>;
 
@@ -393,6 +441,12 @@ export interface TenantStore {
   extendLease(id: string, leaseToken: string, leaseExpiresAt: number, now: number): Promise<boolean>;
   updateProgress(id: string, leaseToken: string, progress: number, now: number): Promise<boolean>;
 
+  // Circuit breakers (docs/circuit-breaker.md). completeJob counts a success, and scheduleRetry
+  // and markDead (unless `unrecoverable`) a failure, for the job's queue's breaker if it has one,
+  // in their own transaction; nothing else does (expireLease, releaseLease, cancelJob, retryJob).
+  // A probe's outcome is also added to conveyor_breaker_probes_total in that transaction.
+  // The breaker's state row is locked for that, after every job row the transition locks.
+
   // Transitions. Each one checks the state it expects (and, for a leased job, the lease token),
   // then writes the change, its history entry and the effect on dependents in one transaction.
   // It returns undefined, and changes nothing, if the job isn't in that state, doesn't hold that
@@ -401,15 +455,15 @@ export interface TenantStore {
   // other is unfinished.
 
   /** active (holding `leaseToken`) -> completed. Unblocks dependents whose parents have all settled. */
-  completeJob(id: string, leaseToken: string, result: Json | null, now: number): Promise<TransitionResult | undefined>;
+  completeJob(id: string, leaseToken: string, result: Json | null, now: number, opts?: TransitionOptions): Promise<TransitionResult | undefined>;
   /** active (holding `leaseToken`) -> delayed until `runAt`, for another attempt. */
-  scheduleRetry(id: string, leaseToken: string, error: string, runAt: number, now: number): Promise<TransitionResult | undefined>;
+  scheduleRetry(id: string, leaseToken: string, error: string, runAt: number, now: number, opts?: TransitionOptions): Promise<TransitionResult | undefined>;
   /**
    * active (holding `leaseToken`) -> dead, and the dependents' failure policies applied. Every
    * path that ends a job as dead goes through the store's dead transition (the reaper too, in
    * expireLease), so propagation can't be skipped.
    */
-  markDead(id: string, leaseToken: string, error: string, now: number): Promise<TransitionResult | undefined>;
+  markDead(id: string, leaseToken: string, error: string, now: number, opts?: MarkDeadOptions): Promise<TransitionResult | undefined>;
   /**
    * End an expired lease and record a "lease_expired" event, but only if the job is still active
    * with the same lease token and expiry as when it was read. The job goes to delayed (retry),
@@ -454,8 +508,13 @@ export interface TenantStore {
    * audit entry. queue.paused or queue.resumed is recorded when `paused` is patched and changes.
    * Throws a ValidationError, changing nothing, for settings that don't make sense.
    */
-  updateQueue(name: string, patch: QueuePatch, now: number, audit?: AuditInput): Promise<QueueUpdate>;
+  updateQueue(name: string, patch: QueuePatch, now: number, audit?: AuditInput, opts?: UpdateQueueOptions): Promise<QueueUpdate>;
   listQueues(): Promise<QueueSettings[]>;
+  /**
+   * The stored state of a queue's circuit breaker; undefined when none is stored (no breaker, or
+   * one that has counted nothing since it was imported: it is closed).
+   */
+  getBreaker(queue: string): Promise<BreakerState | undefined>;
 
   // schedules
   /** Throws a ConflictError if another schedule has the name (the unique constraint decides, so two creates at once can't both succeed). */

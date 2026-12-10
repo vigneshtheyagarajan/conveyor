@@ -1,12 +1,14 @@
 import type { Conveyor } from "../core/conveyor.js";
 import type { WebhookDispatcher } from "../webhooks/dispatcher.js";
 import type { EventStreams } from "../api/event-stream.js";
-import { JOB_STATES } from "../core/types.js";
+import { JOB_STATES, type BreakerStatus } from "../core/types.js";
 import { MetricsRegistry } from "./registry.js";
 import { renderSamples, type MetricSample } from "./fold.js";
 import { MetricsFolder } from "./folder.js";
 
-/**
+/** The values of conveyor_breaker_state. */
+export const BREAKER_STATE_VALUES: Record<BreakerStatus, number> = { closed: 0, half_open: 1, open: 2, forced_open: 3 };
+
 /**
  * The metrics of /metrics for one tenant (the Conveyor's): the counters and histograms folded from
  * the event log (the same in every process: src/metrics/fold.ts; only this tenant's samples),
@@ -33,6 +35,10 @@ export function conveyorMetrics(
   const streamsOpen = reg.gauge("conveyor_event_streams", "Event streams (GET /v1/events) open in this process");
   const streamBytes = reg.counter("conveyor_event_stream_bytes_total", "Bytes this process wrote to event streams");
   const streamsSlow = reg.counter("conveyor_event_streams_closed_slow_total", "Event streams this process closed because their client didn't keep up");
+  const breakerState = reg.gauge(
+    "conveyor_breaker_state",
+    "A queue's circuit breaker, for each queue that has one: 0 closed, 1 half-open (its cool-down has passed), 2 open, 3 forced open",
+  );
   const backlogAge = reg.gauge("conveyor_event_consumer_backlog_seconds", "Age of an event consumer's oldest unprocessed event (0 if none), by consumer");
 
   let folded: MetricSample[] = [];
@@ -81,9 +87,16 @@ export function conveyorMetrics(
 
   reg.collect(async () => {
     depth.reset();
+    breakerState.reset();
     for (const q of await conveyor.store.listQueues()) {
       const counts = await conveyor.store.countJobs(q.name);
       for (const state of JOB_STATES) depth.set({ queue: q.name, state }, counts[state]);
+      // Only a queue with a breaker: as Conveyor.breaker shows it (the API's and the CLI's view),
+      // half-open worked out from the same clock.
+      if (q.breaker) {
+        const view = await conveyor.breaker(q.name, q.breaker);
+        if (view) breakerState.set({ queue: q.name }, BREAKER_STATE_VALUES[view.state]);
+      }
     }
   });
   return reg;

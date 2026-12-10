@@ -192,6 +192,7 @@ describe.each(backends)("PostgreSQL on $name", ({ setup }) => {
         "job_events",
         "jobs",
         "metric_samples",
+        "queue_breakers",
         "queues",
         "schedules",
         "schema_migrations",

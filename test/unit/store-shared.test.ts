@@ -10,6 +10,7 @@ import {
   decideFlowVerdict,
   decideRelease,
   errorText,
+  toBreakerState,
   toJob,
   toQueue,
   toSchedule,
@@ -140,8 +141,14 @@ describe("row mappers", () => {
     ["bigints", 5n, true],
   ])("reads integers and booleans given as %s", (_label, five, yes) => {
     const q = toQueue({ name: "q", paused: yes, concurrency: five, rate_limit_max: five, rate_limit_interval_ms: five, default_max_attempts: five, created_at: five, updated_at: five });
-    expect(q).toEqual({ name: "q", paused: true, concurrency: 5, rateLimitMax: 5, rateLimitIntervalMs: 5, defaultMaxAttempts: 5, createdAt: 5, updatedAt: 5 });
+    // No breaker: its columns are NULL (or, in a row from before them, absent).
+    expect(q).toEqual({ name: "q", paused: true, concurrency: 5, rateLimitMax: 5, rateLimitIntervalMs: 5, defaultMaxAttempts: 5, breaker: null, createdAt: 5, updatedAt: 5 });
     expect(toQueue({ ...q, paused: yes === 1 ? 0 : false }).paused).toBe(false);
+    const breakerColumns = { breaker_failure_rate: 0.5, breaker_min_calls: five, breaker_window_ms: five, breaker_cooldown_ms: five, breaker_max_cooldown_ms: five, breaker_probes: five };
+    expect(toQueue({ name: "q", paused: yes, ...breakerColumns }).breaker).toEqual({ failureRate: 0.5, minCalls: 5, windowMs: 5, cooldownMs: 5, maxCooldownMs: 5, probes: 5 });
+    expect(toQueue({ name: "q", ...breakerColumns, breaker_failure_rate: null }).breaker).toBeNull();
+    const state = { queue: "q", state: "open", since: five, open_until: five, cooldown_ms: null, window_start: five, calls: five, failures: five, prev_calls: five, prev_failures: five, probe_successes: five, updated_at: five };
+    expect(toBreakerState(state)).toEqual({ queue: "q", state: "open", since: 5, openUntil: 5, cooldownMs: null, windowStart: 5, calls: 5, failures: 5, prevCalls: 5, prevFailures: 5, probeSuccesses: 5, updatedAt: 5 });
     expect(toWebhook({ id: "w", url: "u", secret: "s", events: "[]", queues: "[]", enabled: yes, created_at: five, tenant_id: "default" }).enabled).toBe(true);
   });
 

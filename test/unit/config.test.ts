@@ -51,6 +51,7 @@ describe("loadConfig", () => {
       httpMaxConnections: 1000,
       cursorSecret: null,
       auditRetentionMs: 90 * 24 * 60 * 60 * 1000,
+      breakerMaxQueues: 1000,
     });
   });
 
@@ -96,6 +97,7 @@ describe("loadConfig", () => {
       CONVEYOR_HTTP_MAX_CONNECTIONS: "50",
       CONVEYOR_CURSOR_SECRET: "0123456789abcdef0123456789abcdef",
       CONVEYOR_AUDIT_RETENTION_MS: "0",
+      CONVEYOR_BREAKER_MAX_QUEUES: "250",
     });
     expect(config).toEqual({
       dbPath: "/data/q.db",
@@ -139,6 +141,7 @@ describe("loadConfig", () => {
       httpMaxConnections: 50,
       cursorSecret: "0123456789abcdef0123456789abcdef",
       auditRetentionMs: 0,
+      breakerMaxQueues: 250,
     });
   });
 

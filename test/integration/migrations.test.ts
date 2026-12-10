@@ -193,6 +193,35 @@ function seed(db: DatabaseSync, version: number) {
     });
     db.prepare("UPDATE webhooks SET previous_secret = 'whsec_old', previous_secret_expires_at = ? WHERE id = 'hook-1'").run(T + 1000);
   }
+  if (version >= 13) {
+    insertRow(db, "queues", {
+      tenant_id: "default",
+      name: "guarded",
+      created_at: T - 7000,
+      updated_at: T - 7000,
+      breaker_failure_rate: 0.25,
+      breaker_min_calls: 10,
+      breaker_window_ms: 30_000,
+      breaker_cooldown_ms: 5_000,
+      breaker_max_cooldown_ms: 60_000,
+      breaker_probes: 2,
+    });
+    insertRow(db, "queue_breakers", {
+      tenant_id: "default",
+      queue: "guarded",
+      state: "open",
+      since: T - 100,
+      open_until: T + 4_900,
+      cooldown_ms: 5_000,
+      window_start: T - 100,
+      calls: 0,
+      failures: 0,
+      prev_calls: 0,
+      prev_failures: 0,
+      probe_successes: 0,
+      updated_at: T - 100,
+    });
+  }
 }
 
 /** Check that everything seed(version) wrote reads back correctly through the Store. */
@@ -209,9 +238,16 @@ async function expectSeededData(store: SqliteStore, version: number) {
       rateLimitMax: 10,
       rateLimitIntervalMs: 1000,
       defaultMaxAttempts: 6,
+      // Migration 13: every queue that existed has no circuit breaker.
+      breaker: null,
       createdAt: T - 9000,
       updatedAt: T - 8000,
     });
+    expect(await store.forTenant(DEFAULT_TENANT).getBreaker("emails")).toBeUndefined();
+  }
+  if (version >= 13) {
+    expect((await store.forTenant(DEFAULT_TENANT).getQueue("guarded"))?.breaker).toEqual({ failureRate: 0.25, minCalls: 10, windowMs: 30_000, cooldownMs: 5_000, maxCooldownMs: 60_000, probes: 2 });
+    expect(await store.forTenant(DEFAULT_TENANT).getBreaker("guarded")).toMatchObject({ state: "open", openUntil: T + 4_900, cooldownMs: 5_000 });
   }
   if (version >= 3) {
     // The migrated job still holds its unique key: enqueueing the key again gives it back.
@@ -316,7 +352,7 @@ describe("migrations", () => {
   });
 
   it("has one entry per schema version, ending at the version every backend shares", () => {
-    expect(LATEST).toBe(12);
+    expect(LATEST).toBe(13);
     expect(LATEST).toBe(SCHEMA_VERSION);
     for (const m of MIGRATIONS) expect(m.trim().length).toBeGreaterThan(0);
   });

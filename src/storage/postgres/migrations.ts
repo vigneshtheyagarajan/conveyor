@@ -405,6 +405,39 @@ UPDATE {{schema}}.flow_events SET dispatched_at = at WHERE dispatched_at IS NULL
 DROP INDEX {{schema}}.idx_flow_events_pending;
 `,
   },
+  {
+    // Circuit breakers (SQLite migration 13): the settings on queues (all NULL: no breaker), the
+    // state in a row of its own, which every counted outcome locks and updates.
+    version: 13,
+    name: "circuit breakers",
+    sql: `
+ALTER TABLE {{schema}}.queues
+  ADD COLUMN breaker_failure_rate double precision,
+  ADD COLUMN breaker_min_calls bigint,
+  ADD COLUMN breaker_window_ms bigint,
+  ADD COLUMN breaker_cooldown_ms bigint,
+  ADD COLUMN breaker_max_cooldown_ms bigint,
+  ADD COLUMN breaker_probes bigint;
+CREATE TABLE {{schema}}.queue_breakers (
+  tenant_id text COLLATE "C" NOT NULL CONSTRAINT queue_breakers_tenant_id_not_empty CHECK (tenant_id <> ''),
+  queue text COLLATE "C" NOT NULL,
+  state text COLLATE "C" NOT NULL CONSTRAINT queue_breakers_state_check CHECK (state IN ('closed', 'open', 'forced_open')),
+  since bigint NOT NULL,
+  open_until bigint,
+  cooldown_ms bigint,
+  window_start bigint NOT NULL,
+  calls bigint NOT NULL,
+  failures bigint NOT NULL,
+  prev_calls bigint NOT NULL,
+  prev_failures bigint NOT NULL,
+  probe_successes bigint NOT NULL,
+  updated_at bigint NOT NULL,
+  PRIMARY KEY (tenant_id, queue)
+);
+CREATE TRIGGER queue_breakers_tenant_immutable BEFORE UPDATE OF tenant_id ON {{schema}}.queue_breakers
+  FOR EACH ROW EXECUTE FUNCTION {{schema}}.tenant_id_immutable();
+`,
+  },
 ]);
 
 /** Where the runner records applied migrations (the same columns as SQLite's). */

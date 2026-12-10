@@ -50,8 +50,11 @@ const JOB_EVENTS = [
 
 const FLOW_EVENTS = ["flow.completed", "flow.failed"] as const satisfies readonly EventName[];
 
+/** A queue's circuit breaker opening and closing (queue.paused / queue.resumed are not delivered). */
+const BREAKER_EVENTS = ["queue.breaker_opened", "queue.breaker_closed"] as const satisfies readonly EventName[];
+
 /** The events a webhook can subscribe to (or "*" for all of them). */
-export const WEBHOOK_EVENTS: readonly EventName[] = [...JOB_EVENTS, ...FLOW_EVENTS];
+export const WEBHOOK_EVENTS: readonly EventName[] = [...JOB_EVENTS, ...FLOW_EVENTS, ...BREAKER_EVENTS];
 
 /** The header with the event's stable id: the same for every delivery (and redelivery) of an event. */
 export const EVENT_ID_HEADER = "conveyor-event-id";
@@ -549,6 +552,12 @@ export function deliveryBody(e: StoredEvent, flows: Map<string, Job[]>): string 
         jobs: jobs.map((j) => ({ id: j.id, key: j.flowKey, queue: j.queue, name: j.name, state: j.state })),
       },
     });
+  }
+  if (e.type === "queue.breaker_opened" || e.type === "queue.breaker_closed") {
+    // The event as recorded (queue, reason; opened: failureRate, calls, failures, openUntil), with
+    // openUntil as an ISO time like every time in a delivery.
+    const d = e.data as { openUntil?: number | null };
+    return JSON.stringify({ ...base, data: { ...(e.data as object), ...(d.openUntil !== undefined ? { openUntil: d.openUntil === null ? null : iso(d.openUntil) } : {}) } });
   }
   const { job } = e.data as unknown as { job: Job };
   return JSON.stringify({

@@ -132,7 +132,7 @@ export class Broker {
     // No owned() read first: completeJob is conditional on the lease, and only a completion that
     // changed nothing reads the job, to tell a lost lease from an unknown job. One round trip less
     // on the path every job takes.
-    const res = await this.store.completeJob(jobId, token, result, this.clock.now());
+    const res = await this.store.completeJob(jobId, token, result, this.clock.now(), { metricsMaxQueues: this.conveyor.config.metricsMaxQueues });
     if (!res) throw await this.leaseError(jobId);
     this.conveyor.publish(res.events);
     return res.job;
@@ -149,14 +149,15 @@ export class Broker {
     // `job` is only read to decide between retry and dead; the write below checks the lease
     // again, so nothing that happened in between is overwritten.
     if (unrecoverable || job.attempts >= job.maxAttempts) {
-      const res = await this.store.markDead(jobId, token, message, now);
+      // An unrecoverable failure is the job's own: its queue's circuit breaker doesn't count it.
+      const res = await this.store.markDead(jobId, token, message, now, { unrecoverable, metricsMaxQueues: this.conveyor.config.metricsMaxQueues });
       if (!res) throw await this.leaseError(jobId);
       this.conveyor.publish(res.events);
       return res.job;
     }
 
     const delay = retryInMs ?? backoffDelay(job.backoff ?? DEFAULT_BACKOFF, job.attempts, this.random);
-    const res = await this.store.scheduleRetry(jobId, token, message, now + delay, now);
+    const res = await this.store.scheduleRetry(jobId, token, message, now + delay, now, { metricsMaxQueues: this.conveyor.config.metricsMaxQueues });
     if (!res) throw await this.leaseError(jobId);
     this.conveyor.publish(res.events);
     return res.job;

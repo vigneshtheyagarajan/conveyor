@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { ConflictError, NotFoundError, ValidationError } from "../core/errors.js";
 import { domainEventTenant, type DomainEvent, type RecordedEvent } from "../core/events.js";
-import { capQueues, type MetricSample } from "../metrics/fold.js";
+import { capQueues, DEFAULT_MAX_QUEUE_LABELS, probeSample, type MetricSample } from "../metrics/fold.js";
+import { DEFAULT_BREAKER_MAX_QUEUES } from "../core/breaker.js";
 import type {
   ApiToken,
   Dependency,
@@ -17,6 +18,8 @@ import type {
   Page,
   QueueCounts,
   QueueSettings,
+  BreakerChange,
+  BreakerState,
   Schedule,
   Unscoped,
   Webhook,
@@ -46,6 +49,18 @@ import {
   mergeQueueSettings,
   patchedKeys,
   QUEUE_COLUMNS,
+  BREAKER_COLUMNS,
+  BREAKER_STATE_COLUMNS,
+  breakerAfterUpdate,
+  breakerLimitReached,
+  breakerColumnValues,
+  breakerStateValues,
+  claimLimit,
+  closedBreaker,
+  breakerDecision,
+  toBreakerSettings,
+  toBreakerState,
+  type BreakerOutcome,
   toConsumer,
   toStoredEvent,
   checkSynchronous,
@@ -100,6 +115,9 @@ import {
   type InsertFlowResult,
   type InsertOptions,
   type InsertResult,
+  type MarkDeadOptions,
+  type TransitionOptions,
+  type UpdateQueueOptions,
   type PromoteResult,
   type QueuePatch,
   type QueueUpdate,
@@ -1327,7 +1345,7 @@ class SqliteTenantStore implements TenantStore {
   async claimNext(p: ClaimParams): Promise<ClaimResult | undefined> {
     checkClaim(p);
     // A cheap look without the write lock first, so that idle workers polling empty (or full,
-    // or paused) queues don't queue up for it. Only a hint: the decision is made again below,
+    // paused, or breaker-held) queues don't queue up for it. Only a hint: the decision is made again below,
     // inside the transaction, where nothing can change under it.
     if (this.pickClaimable(p) === undefined) return undefined;
     return this.tx(() => {
@@ -1357,7 +1375,7 @@ class SqliteTenantStore implements TenantStore {
 
   /** The id of the job claimNext would lease right now, if any. */
   private pickClaimable(p: ClaimParams): string | undefined {
-    const queues = [...new Set(p.queues)].filter((q) => !p.exclude?.includes(q) && this.hasRoom(q));
+    const queues = [...new Set(p.queues)].filter((q) => !p.exclude?.includes(q) && this.hasRoom(q, p.now));
     if (queues.length === 0) return undefined;
     const placeholders = queues.map(() => "?").join(", ");
     const row = this.get(
@@ -1372,12 +1390,22 @@ class SqliteTenantStore implements TenantStore {
     return row ? String(row.id) : undefined;
   }
 
-  /** Whether a queue may start another job: not paused, and below its concurrency limit (0 = none). */
-  private hasRoom(queue: string): boolean {
-    const q = this.get("SELECT paused, concurrency FROM queues WHERE tenant_id = ? AND name = ?", this.tenantId, queue);
+  /**
+   * Whether a queue may start another job at `now` (claimLimit): not paused, its circuit breaker
+   * not open, and below its concurrency limit (0 = none), or half-open and below its probes. The
+   * queue's row is read as before; only a queue with a breaker (breaker_probes is NULL for one
+   * without: the breaker's columns are written together) also reads its breaker's state.
+   */
+  private hasRoom(queue: string, now: number): boolean {
+    const q = this.get("SELECT paused, concurrency, breaker_probes FROM queues WHERE tenant_id = ? AND name = ?", this.tenantId, queue);
     if (!q) return true; // never configured: defaults, no limits
-    if (Number(q.paused) === 1) return false;
-    const limit = Number(q.concurrency);
+    const probes = q.breaker_probes === null || q.breaker_probes === undefined ? null : Number(q.breaker_probes);
+    const breaker = probes === null ? undefined : this.breakerRow(queue);
+    const limit = claimLimit(
+      { paused: Number(q.paused) === 1, concurrency: Number(q.concurrency), breakerProbes: probes, breakerState: breaker?.state ?? null, breakerOpenUntil: breaker?.openUntil ?? null },
+      now,
+    );
+    if (limit === null) return false;
     return limit <= 0 || this.activeIn(queue) < limit;
   }
 
@@ -1411,7 +1439,7 @@ class SqliteTenantStore implements TenantStore {
     return this.c.changed(sql, ...params);
   }
 
-  async completeJob(id: string, leaseToken: string, result: Json | null, now: number): Promise<TransitionResult | undefined> {
+  async completeJob(id: string, leaseToken: string, result: Json | null, now: number, opts: TransitionOptions = {}): Promise<TransitionResult | undefined> {
     return this.tx(() => {
       const res = this.run(
         `UPDATE jobs SET state = 'completed', result = ?, finished_at = ?, updated_at = ?,
@@ -1427,11 +1455,12 @@ class SqliteTenantStore implements TenantStore {
       if (Number(res.changes) === 0) return undefined;
       this.insertEventRow(id, "completed", null, now);
       const changed = this.transitioned(id, "active", this.settleDependents(id, now), now);
-      return this.withEvents(changed, { kind: "complete", ...changed, at: now });
+      const breaker = this.countForBreaker(changed.job, "success", now, opts);
+      return this.withEvents(changed, { kind: "complete", ...changed, at: now, breaker });
     });
   }
 
-  async scheduleRetry(id: string, leaseToken: string, rawError: string, runAt: number, now: number): Promise<TransitionResult | undefined> {
+  async scheduleRetry(id: string, leaseToken: string, rawError: string, runAt: number, now: number, opts: TransitionOptions = {}): Promise<TransitionResult | undefined> {
     const error = errorText(rawError);
     return this.tx(() => {
       const res = this.run(
@@ -1448,11 +1477,12 @@ class SqliteTenantStore implements TenantStore {
       if (Number(res.changes) === 0) return undefined;
       this.insertEventRow(id, "retry_scheduled", { error, delayMs: runAt - now }, now);
       const changed = this.transitioned(id, "active", []);
-      return this.withEvents(changed, { kind: "retry-scheduled", job: changed.job, error, delayMs: runAt - now, at: now });
+      const breaker = this.countForBreaker(changed.job, "failure", now, opts);
+      return this.withEvents(changed, { kind: "retry-scheduled", job: changed.job, error, delayMs: runAt - now, at: now, breaker });
     });
   }
 
-  async markDead(id: string, leaseToken: string, rawError: string, now: number): Promise<TransitionResult | undefined> {
+  async markDead(id: string, leaseToken: string, rawError: string, now: number, opts: MarkDeadOptions = {}): Promise<TransitionResult | undefined> {
     const error = errorText(rawError);
     return this.tx(() => {
       const res = this.run(
@@ -1470,7 +1500,8 @@ class SqliteTenantStore implements TenantStore {
       const attempts = Number(this.get("SELECT attempts FROM jobs WHERE id = ? AND tenant_id = ?", id, this.tenantId)!.attempts);
       this.insertEventRow(id, "dead", { error, attempts }, now);
       const changed = this.transitioned(id, "active", this.settleDependents(id, now), now);
-      return this.withEvents(changed, { kind: "dead", ...changed, error, at: now });
+      const breaker = opts.unrecoverable ? undefined : this.countForBreaker(changed.job, "failure", now, opts);
+      return this.withEvents(changed, { kind: "dead", ...changed, error, at: now, breaker });
     });
   }
 
@@ -1811,35 +1842,52 @@ class SqliteTenantStore implements TenantStore {
   /**
    * Read, merge, check and write in one BEGIN IMMEDIATE transaction: nothing can commit between
    * the read and the write (KB-28 was a read in one call and a write of every setting in another).
-   * Only the patched columns are written.
+   * Only the patched columns are written; then the breaker's state, if the patch turned it on or
+   * off or was an operator's action on it (breakerAfterUpdate).
    */
-  async updateQueue(name: string, patch: QueuePatch, now: number, audit?: AuditInput): Promise<QueueUpdate> {
+  async updateQueue(name: string, patch: QueuePatch, now: number, audit?: AuditInput, opts: UpdateQueueOptions = {}): Promise<QueueUpdate> {
     return this.tx(() => {
       const row = this.get("SELECT * FROM queues WHERE tenant_id = ? AND name = ?", this.tenantId, name);
       const before = row ? toQueue(row) : undefined;
       const after = mergeQueueSettings(before ?? defaultQueue(name, now), patch, now);
       const keys = patchedKeys(patch);
+      const breakerColumns = Object.values(BREAKER_COLUMNS);
       if (!before) {
         this.run(
-          `INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, created_at, updated_at, tenant_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO queues (name, paused, concurrency, rate_limit_max, rate_limit_interval_ms, default_max_attempts, ${breakerColumns.join(", ")}, created_at, updated_at, tenant_id)
+           VALUES (?, ?, ?, ?, ?, ?, ${breakerColumns.map(() => "?").join(", ")}, ?, ?, ?)`,
           name,
           after.paused ? 1 : 0,
           after.concurrency,
           after.rateLimitMax,
           after.rateLimitIntervalMs,
           after.defaultMaxAttempts,
+          ...breakerColumnValues(after.breaker),
           after.createdAt,
           after.updatedAt,
           this.tenantId,
         );
       } else {
-        const sets = [...keys.map((k) => `${QUEUE_COLUMNS[k]} = ?`), "updated_at = ?"];
-        const values = keys.map((k) => (k === "paused" ? (after.paused ? 1 : 0) : after[k]));
+        const withBreaker = patch.breaker !== undefined;
+        const sets = [...keys.map((k) => `${QUEUE_COLUMNS[k]} = ?`), ...(withBreaker ? breakerColumns.map((c) => `${c} = ?`) : []), "updated_at = ?"];
+        const values = [...keys.map((k) => (k === "paused" ? (after.paused ? 1 : 0) : after[k])), ...(withBreaker ? breakerColumnValues(after.breaker) : [])];
         this.run(`UPDATE queues SET ${sets.join(", ")} WHERE name = ? AND tenant_id = ?`, ...values, now, name, this.tenantId);
       }
+      let breaker: BreakerChange | undefined;
+      if (patch.breaker !== undefined || patch.breakerControl !== undefined) {
+        const change = breakerAfterUpdate(before, after, patch, this.breakerRow(name), now);
+        if (change.kind === "delete") this.run("DELETE FROM queue_breakers WHERE tenant_id = ? AND queue = ?", this.tenantId, name);
+        if (change.kind === "write") this.writeBreaker(change.state);
+        if (change.kind !== "keep") breaker = change.change ?? undefined;
+      }
+      // Turned on: within the tenant's limit, this one counted (the write lock keeps others out).
+      if (!before?.breaker && after.breaker) {
+        const max = opts.breakerMaxQueues ?? DEFAULT_BREAKER_MAX_QUEUES;
+        const n = Number(this.get("SELECT count(*) AS n FROM queues WHERE tenant_id = ? AND breaker_failure_rate IS NOT NULL", this.tenantId)!.n);
+        if (n > max) throw new ConflictError(breakerLimitReached(name, max));
+      }
       if (audit) this.writeAudit(audit);
-      return { before, after, events: this.recordEvents({ kind: "queue-update", tenantId: this.tenantId, before, after, patch, at: now }) };
+      return { before, after, events: this.recordEvents({ kind: "queue-update", tenantId: this.tenantId, before, after, patch, at: now, breaker }) };
     });
   }
 
@@ -1847,10 +1895,11 @@ class SqliteTenantStore implements TenantStore {
     // include queues that only exist implicitly via jobs
     const rows = this.all(
       `SELECT q.name, q.paused, q.concurrency, q.rate_limit_max, q.rate_limit_interval_ms, q.default_max_attempts,
+              q.breaker_failure_rate, q.breaker_min_calls, q.breaker_window_ms, q.breaker_cooldown_ms, q.breaker_max_cooldown_ms, q.breaker_probes,
               q.created_at, q.updated_at
          FROM queues q WHERE q.tenant_id = ?
        UNION ALL
-       SELECT j.queue AS name, 0, 0, 0, 0, 3, MIN(j.created_at), MIN(j.created_at)
+       SELECT j.queue AS name, 0, 0, 0, 0, 3, NULL, NULL, NULL, NULL, NULL, NULL, MIN(j.created_at), MIN(j.created_at)
          FROM jobs j
         WHERE j.tenant_id = ? AND NOT EXISTS (SELECT 1 FROM queues q WHERE q.tenant_id = j.tenant_id AND q.name = j.queue)
         GROUP BY j.queue
@@ -1859,6 +1908,45 @@ class SqliteTenantStore implements TenantStore {
       this.tenantId,
     );
     return rows.map(toQueue);
+  }
+
+  async getBreaker(queue: string): Promise<BreakerState | undefined> {
+    return this.breakerRow(queue);
+  }
+
+  private breakerRow(queue: string): BreakerState | undefined {
+    const row = this.get("SELECT * FROM queue_breakers WHERE tenant_id = ? AND queue = ?", this.tenantId, queue);
+    return row ? toBreakerState(row) : undefined;
+  }
+
+  /** Insert or replace a breaker's state row. */
+  private writeBreaker(state: BreakerState): void {
+    this.run(
+      `INSERT INTO queue_breakers (tenant_id, ${BREAKER_STATE_COLUMNS.join(", ")}) VALUES (?, ${BREAKER_STATE_COLUMNS.map(() => "?").join(", ")})
+       ON CONFLICT (tenant_id, queue) DO UPDATE SET ${BREAKER_STATE_COLUMNS.filter((c) => c !== "queue").map((c) => `${c} = excluded.${c}`).join(", ")}`,
+      this.tenantId,
+      ...breakerStateValues(state),
+    );
+  }
+
+  /**
+   * Count a finished attempt for its queue's circuit breaker, if the queue has one
+   * (breakerDecision), at once: inside the transition's transaction, after the job's change, under
+   * the write lock, so the read and the write of the state can't interleave with another
+   * outcome's. A breaker with no state row (imported) is closed, counting every job. A probe's
+   * outcome is added to conveyor_breaker_probes_total in the same transaction. Returns the change
+   * if it opened or closed the breaker: the transition records its event.
+   */
+  private countForBreaker(job: Job, outcome: BreakerOutcome, now: number, opts: TransitionOptions): BreakerChange | undefined {
+    const q = this.get(`SELECT ${Object.values(BREAKER_COLUMNS).join(", ")} FROM queues WHERE tenant_id = ? AND name = ?`, this.tenantId, job.queue);
+    const settings = q ? toBreakerSettings(q) : null;
+    if (!settings) return undefined;
+    const current = this.breakerRow(job.queue) ?? closedBreaker(job.queue, now, 0);
+    const next = breakerDecision(settings, current, outcome, job.startedAt, now);
+    if (!next) return undefined;
+    this.writeBreaker(next.state);
+    if (next.probe) this.c.addMetricSamples({ samples: [probeSample(this.tenantId, job.queue, next.probe)], maxQueues: opts.metricsMaxQueues ?? DEFAULT_MAX_QUEUE_LABELS });
+    return next.change ?? undefined;
   }
 
   async insertSchedule(s: Unscoped<Schedule>, audit?: AuditInput): Promise<void> {

@@ -53,7 +53,7 @@ async function dump(store: Store): Promise<unknown> {
 }
 
 /** Make every insert of an event of `type` fail, in the database itself. */
-async function failEventsOf(store: Store, type: string): Promise<void> {
+export async function failEventsOf(store: Store, type: string): Promise<void> {
   if (store instanceof SqliteStore) {
     store.db.exec(`CREATE TRIGGER fail_event BEFORE INSERT ON events WHEN NEW.type = '${type}' BEGIN SELECT RAISE(ABORT, 'forced event failure'); END`);
   } else if (store instanceof PostgresStore) {
@@ -64,7 +64,7 @@ async function failEventsOf(store: Store, type: string): Promise<void> {
   }
 }
 
-async function stopFailing(store: Store): Promise<void> {
+export async function stopFailing(store: Store): Promise<void> {
   if (store instanceof SqliteStore) store.db.exec("DROP TRIGGER IF EXISTS fail_event");
   else if (store instanceof PostgresStore) await store.db.exec(`DROP FUNCTION IF EXISTS "${store.schema}".fail_event() CASCADE`);
 }

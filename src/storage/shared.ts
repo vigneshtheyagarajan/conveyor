@@ -19,8 +19,15 @@ import type {
   AuditAction,
   AuditActorKind,
   AuditEntry,
+  BreakerChange,
+  BreakerSettings,
+  BreakerState,
+  BreakerStatus,
+  BreakerView,
+  StoredBreakerState,
 } from "../core/types.js";
-import { UNFINISHED_STATES } from "../core/types.js";
+import { BREAKER_CONTROLS, UNFINISHED_STATES } from "../core/types.js";
+import { BREAKER_KEYS, mergeBreakerSettings } from "../core/breaker.js";
 import type { DomainEvent, JobDomainEvent } from "../core/events.js";
 import type { BackoffStrategy } from "../util/backoff.js";
 import { safeParse, type Json } from "../util/json.js";
@@ -186,11 +193,11 @@ export type Transition =
   /** Jobs inserted (insertJob, insertJobs, insertFlow), and those settled in the same transaction. */
   | { kind: "insert"; inserted: Job[]; settled: JobTransition[]; firedSchedule?: string }
   | { kind: "claim"; job: Job; workerId: string; at: number }
-  | ({ kind: "complete"; at: number } & Changed)
+  | ({ kind: "complete"; at: number } & Changed & BreakerNote)
   /** Broker.fail with attempts left: the attempt failed and the job waits for its retry. */
-  | { kind: "retry-scheduled"; job: Job; error: string; delayMs: number; at: number }
+  | ({ kind: "retry-scheduled"; job: Job; error: string; delayMs: number; at: number } & BreakerNote)
   /** Broker.fail without attempts left (or unrecoverable). */
-  | ({ kind: "dead"; error: string; at: number } & Changed)
+  | ({ kind: "dead"; error: string; at: number } & Changed & BreakerNote)
   /** The reaper ended an expired lease: a failed attempt, retried after `delayMs` or (null) dead. */
   | ({ kind: "reaped"; error: string; delayMs: number | null; at: number } & Changed)
   | ({ kind: "cancel"; at: number } & Changed)
@@ -201,7 +208,24 @@ export type Transition =
   | { kind: "promote"; jobs: Job[]; at: number }
   | { kind: "reconcile"; jobs: JobTransition[]; flowOutcomes: FlowOutcome[]; at: number }
   | { kind: "schedule-fire"; scheduleId: string; job: Job; at: number }
-  | { kind: "queue-update"; tenantId: TenantId; before: QueueSettings | undefined; after: QueueSettings; patch: QueuePatch; at: number };
+  | ({ kind: "queue-update"; tenantId: TenantId; before: QueueSettings | undefined; after: QueueSettings; patch: QueuePatch; at: number } & BreakerNote);
+
+/** A change of the queue's circuit breaker made in the same transaction: it records its event. */
+interface BreakerNote {
+  breaker?: BreakerChange;
+}
+
+/** The event of a breaker's change. */
+function breakerEvent(tenantId: TenantId, queue: string, change: BreakerChange, at: number): DomainEvent {
+  if (change.kind === "opened") {
+    const { kind: _k, ...opened } = change;
+    return { type: "queue.breaker_opened", queue, tenantId, ...opened, at };
+  }
+  return { type: "queue.breaker_closed", queue, tenantId, reason: change.reason, at };
+}
+
+/** The breaker's event of a job transition, if it changed its queue's breaker (after the job's own events). */
+const breakerOf = (t: BreakerNote & { job: Job; at: number }): DomainEvent[] => (t.breaker ? [breakerEvent(t.job.tenantId, t.job.queue, t.breaker, t.at)] : []);
 
 /** The events a transition records, in order. Pure: the stores call it inside their transactions. */
 export function eventsFor(t: Transition): DomainEvent[] {
@@ -220,16 +244,18 @@ export function eventsFor(t: Transition): DomainEvent[] {
     case "claim":
       return [{ type: "job.claimed", job: t.job, from: "waiting", cause: null, workerId: t.workerId, at: t.at }];
     case "complete":
-      return [{ type: "job.completed", job: t.job, from: t.from, cause: null, at: t.at }, ...consequences(t, t.at)];
+      return [{ type: "job.completed", job: t.job, from: t.from, cause: null, at: t.at }, ...breakerOf(t), ...consequences(t, t.at)];
     case "retry-scheduled":
       return [
         { type: "job.failed", job: t.job, from: "active", cause: null, error: t.error, at: t.at },
         { type: "job.retrying", job: t.job, from: "active", cause: null, error: t.error, delayMs: t.delayMs, at: t.at },
+        ...breakerOf(t),
       ];
     case "dead":
       return [
         { type: "job.failed", job: t.job, from: t.from, cause: null, error: t.error, at: t.at },
         { type: "job.dead", job: t.job, from: t.from, cause: null, error: t.error, at: t.at },
+        ...breakerOf(t),
         ...consequences(t, t.at),
       ];
     case "reaped": {
@@ -263,8 +289,9 @@ export function eventsFor(t: Transition): DomainEvent[] {
       ];
     case "queue-update": {
       const was = t.before?.paused ?? false;
-      if (t.patch.paused === undefined || t.after.paused === was) return [];
-      return [{ type: t.after.paused ? "queue.paused" : "queue.resumed", queue: t.after.name, tenantId: t.tenantId, at: t.at }];
+      const breaker = t.breaker ? [breakerEvent(t.tenantId, t.after.name, t.breaker, t.at)] : [];
+      if (t.patch.paused === undefined || t.after.paused === was) return breaker;
+      return [{ type: t.after.paused ? "queue.paused" : "queue.resumed", queue: t.after.name, tenantId: t.tenantId, at: t.at }, ...breaker];
     }
   }
 }
@@ -320,6 +347,12 @@ export function eventRow(e: DomainEvent): EventRow {
     case "queue.paused":
     case "queue.resumed":
       return { type: e.type, jobId: null, queue: e.queue, flowId: null, orderKey: `queue:${e.queue}`, data: JSON.stringify({ queue: e.queue }), traceparent: null, at: e.at };
+    case "queue.breaker_opened": {
+      const data = { queue: e.queue, reason: e.reason, failureRate: e.failureRate, calls: e.calls, failures: e.failures, openUntil: e.openUntil };
+      return { type: e.type, jobId: null, queue: e.queue, flowId: null, orderKey: `queue:${e.queue}`, data: JSON.stringify(data), traceparent: null, at: e.at };
+    }
+    case "queue.breaker_closed":
+      return { type: e.type, jobId: null, queue: e.queue, flowId: null, orderKey: `queue:${e.queue}`, data: JSON.stringify({ queue: e.queue, reason: e.reason }), traceparent: null, at: e.at };
     case "schedule.fired":
       return {
         type: e.type,
@@ -405,19 +438,37 @@ export class EventOutsideTransactionError extends Error {
 // ---------------------------------------------------------------------------------------------
 // Queue settings
 
-/** A queue's settings when none are stored: no limits, not paused. */
+/** A queue's settings when none are stored: no limits, not paused, no circuit breaker. */
 export function defaultQueue(name: string, now: number): QueueSettings {
-  return { name, paused: false, concurrency: 0, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, createdAt: now, updatedAt: now };
+  return { name, paused: false, concurrency: 0, rateLimitMax: 0, rateLimitIntervalMs: 0, defaultMaxAttempts: 3, breaker: null, createdAt: now, updatedAt: now };
 }
 
-/** The settings columns, by field, that updateQueue can write. */
-export const QUEUE_COLUMNS: Record<keyof QueuePatch, string> = {
+/** The settings of QueuePatch that are one column each. */
+export type QueueColumnKey = Exclude<keyof QueuePatch, "breaker" | "breakerControl">;
+
+/** The settings columns, by field, that updateQueue can write (the breaker's: BREAKER_COLUMNS). */
+export const QUEUE_COLUMNS: Record<QueueColumnKey, string> = {
   paused: "paused",
   concurrency: "concurrency",
   rateLimitMax: "rate_limit_max",
   rateLimitIntervalMs: "rate_limit_interval_ms",
   defaultMaxAttempts: "default_max_attempts",
 };
+
+/** The circuit breaker's settings columns on queues, in BREAKER_KEYS order: all NULL for a queue without one. */
+export const BREAKER_COLUMNS: Record<keyof BreakerSettings, string> = {
+  failureRate: "breaker_failure_rate",
+  minCalls: "breaker_min_calls",
+  windowMs: "breaker_window_ms",
+  cooldownMs: "breaker_cooldown_ms",
+  maxCooldownMs: "breaker_max_cooldown_ms",
+  probes: "breaker_probes",
+};
+
+/** The values of BREAKER_COLUMNS for these settings (NULLs for none), in BREAKER_KEYS order. */
+export function breakerColumnValues(b: BreakerSettings | null): (number | null)[] {
+  return BREAKER_KEYS.map((k) => (b ? b[k] : null));
+}
 
 /**
  * `current` with `patch` applied, checked. Called by updateQueue inside its transaction, with
@@ -426,9 +477,10 @@ export const QUEUE_COLUMNS: Record<keyof QueuePatch, string> = {
  */
 export function mergeQueueSettings(current: QueueSettings, patch: QueuePatch, now: number): QueueSettings {
   for (const key of Object.keys(patch)) {
-    if (!(key in QUEUE_COLUMNS)) throw new ValidationError(`unknown queue setting ${key}`);
+    if (!(key in QUEUE_COLUMNS) && key !== "breaker" && key !== "breakerControl") throw new ValidationError(`unknown queue setting ${key}`);
   }
-  const defined = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
+  const { breaker, breakerControl, ...columns } = patch;
+  const defined = Object.fromEntries(Object.entries(columns).filter(([, v]) => v !== undefined));
   const next: QueueSettings = { ...current, ...defined, updatedAt: now };
   // Whole numbers only: a fractional concurrency or rate limit has no meaning, and every
   // backend stores these in integer columns. 0 means "no limit" for the first three.
@@ -442,18 +494,267 @@ export function mergeQueueSettings(current: QueueSettings, patch: QueuePatch, no
     throw new ValidationError("rateLimitIntervalMs is required when rateLimitMax is set");
   }
   if (typeof next.paused !== "boolean") throw new ValidationError("paused must be true or false");
+  if (breaker !== undefined) next.breaker = breaker === null ? null : mergeBreakerSettings(current.breaker, breaker);
+  if (breakerControl !== undefined) {
+    if (!BREAKER_CONTROLS.includes(breakerControl)) throw new ValidationError(`breakerControl must be one of ${BREAKER_CONTROLS.join(", ")}`);
+    if (next.breaker === null) throw new ValidationError(`queue ${current.name} has no circuit breaker to ${breakerControl === "reset" ? "reset" : "force open"}`);
+  }
   return next;
 }
 
-/** The patched fields that are set (undefined means "leave it"). */
-export function patchedKeys(patch: QueuePatch): (keyof QueuePatch)[] {
-  return (Object.keys(QUEUE_COLUMNS) as (keyof QueuePatch)[]).filter((k) => patch[k] !== undefined);
+/** The patched one-column fields that are set (undefined means "leave it"). */
+export function patchedKeys(patch: QueuePatch): QueueColumnKey[] {
+  return (Object.keys(QUEUE_COLUMNS) as QueueColumnKey[]).filter((k) => patch[k] !== undefined);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Circuit breakers (docs/circuit-breaker.md)
+
+/** What a finished attempt was, for its queue's breaker. */
+export type BreakerOutcome = "success" | "failure";
+
+/**
+ * A closed breaker with an empty window, counting the outcomes of jobs claimed from `since` on:
+ * one just turned on, reset, or closed by its probes (`since` = now), or one with no stored state
+ * (`since` = 0: every job counts; see getBreaker).
+ */
+export function closedBreaker(queue: string, now: number, since = now): BreakerState {
+  return { queue, state: "closed", since, openUntil: null, cooldownMs: null, windowStart: now, calls: 0, failures: 0, prevCalls: 0, prevFailures: 0, probeSuccesses: 0, updatedAt: now };
+}
+
+/** A breaker opened at `now` for `cooldownMs`. */
+function openedBreaker(queue: string, now: number, cooldownMs: number): BreakerState {
+  return { ...closedBreaker(queue, now), state: "open", openUntil: now + cooldownMs, cooldownMs };
+}
+
+/** A breaker an operator forced open: it counts nothing until reset. */
+export function forcedOpenBreaker(queue: string, now: number): BreakerState {
+  return { ...closedBreaker(queue, now), state: "forced_open" };
+}
+
+/** The state as seen at `now`: an open breaker whose cool-down has ended is half-open. */
+export function breakerStatus(state: Pick<BreakerState, "state" | "openUntil">, now: number): BreakerStatus {
+  if (state.state === "open" && now >= state.openUntil!) return "half_open";
+  return state.state;
+}
+
+/** What claims read of a queue: its settings, and its breaker's state if it has a breaker. */
+export interface ClaimGate {
+  paused: boolean;
+  concurrency: number;
+  /** The breaker's `probes`; null: the queue has no breaker (everything below is then ignored). */
+  breakerProbes: number | null;
+  /** The breaker's stored state; null: none stored (closed). */
+  breakerState: StoredBreakerState | null;
+  breakerOpenUntil: number | null;
+}
+
+/**
+ * How a claim may take a job from a queue at `now`: `null`, not at all (paused, or its breaker open
+ * or forced open); otherwise while fewer than the returned number of its jobs are active, 0 meaning
+ * no limit. Half-open, that is the breaker's `probes`, or the concurrency limit if lower: the
+ * queue's active jobs (probes, and any job still running from before the breaker opened) count
+ * against it. A limit (> 0) is only exact where the count and the claim can't interleave
+ * (PostgreSQL: under the queue's exclusive lock).
+ */
+export function claimLimit(q: ClaimGate, now: number): number | null {
+  if (q.paused) return null;
+  if (q.breakerProbes === null || q.breakerState === null) return q.concurrency;
+  const status = breakerStatus({ state: q.breakerState, openUntil: q.breakerOpenUntil }, now);
+  if (status === "open" || status === "forced_open") return null;
+  if (status === "half_open") return q.concurrency > 0 ? Math.min(q.concurrency, q.breakerProbes) : q.breakerProbes;
+  return q.concurrency;
+}
+
+/**
+ * The window moved on to the bucket `now` falls in. Buckets are `windowMs` long and start at
+ * `windowStart` plus a whole number of windows: the bucket before becomes the previous one, or
+ * both are emptied when more than a window has gone by. A `now` before `windowStart` (another
+ * process's clock, a little behind) stays in the current bucket.
+ */
+function rolledWindow(st: BreakerState, windowMs: number, now: number): Pick<BreakerState, "windowStart" | "calls" | "failures" | "prevCalls" | "prevFailures"> {
+  const w = { windowStart: st.windowStart, calls: st.calls, failures: st.failures, prevCalls: st.prevCalls, prevFailures: st.prevFailures };
+  if (now < w.windowStart + windowMs) return w;
+  const elapsed = Math.floor((now - w.windowStart) / windowMs);
+  return {
+    windowStart: w.windowStart + elapsed * windowMs,
+    calls: 0,
+    failures: 0,
+    prevCalls: elapsed === 1 ? w.calls : 0,
+    prevFailures: elapsed === 1 ? w.failures : 0,
+  };
+}
+
+/**
+ * Calls and failures over the last `windowMs` (a sliding window approximated with two buckets):
+ * the current bucket's, plus the previous bucket's weighted by how much of it is still within
+ * the window.
+ */
+export function breakerWindow(st: Pick<BreakerState, "windowStart" | "calls" | "failures" | "prevCalls" | "prevFailures">, windowMs: number, now: number): { calls: number; failures: number } {
+  const into = Math.min(Math.max(now - st.windowStart, 0), windowMs);
+  const weight = 1 - into / windowMs;
+  return { calls: st.calls + st.prevCalls * weight, failures: st.failures + st.prevFailures * weight };
+}
+
+/** A number as events and views show window counts: rounded to 2 decimals. */
+const round2 = (x: number) => Math.round(x * 100) / 100;
+/** A failure rate as events and views show it: failures / calls, rounded to 4 decimals; null without calls. */
+const rateOf = (failures: number, calls: number) => (calls > 0 ? Math.round((failures / calls) * 10_000) / 10_000 : null);
+
+/** What an outcome or an operator did to a breaker: its new state, and the change that records an event (null: none). */
+export interface BreakerDecision {
+  state: BreakerState;
+  change: BreakerChange | null;
+  /** The outcome was a probe's (a job claimed in the half-open period): counted in conveyor_breaker_probes_total. */
+  probe?: BreakerOutcome;
+}
+
+/**
+ * What one counted outcome does to a breaker: the new state to store, or undefined when it changes
+ * nothing (breakerDecision without the event). See breakerDecision.
+ */
+export function decideBreaker(settings: BreakerSettings, st: BreakerState, outcome: BreakerOutcome, startedAt: number | null, now: number): BreakerState | undefined {
+  return breakerDecision(settings, st, outcome, startedAt, now)?.state;
+}
+
+/**
+ * What one counted outcome does to a breaker: its new state and, if it opened or closed, the
+ * change (which records queue.breaker_opened or queue.breaker_closed); undefined when nothing
+ * changes. `startedAt` is when the job's attempt was claimed: an outcome only counts for the
+ * period in which its job was claimed, so jobs that were running when the breaker opened don't
+ * push its cool-down on, aren't taken for probes, and don't trip it again just after it closed.
+ *
+ * - closed: counted in the window if claimed at or after `since`; opens (for cooldownMs, reason
+ *   `threshold`) once the window holds at least minCalls calls and failures make up at least
+ *   failureRate of them.
+ * - open: only the outcomes of jobs claimed at or after `openUntil` count (the probes). A probe's
+ *   failure opens it again (`probe_failed`) for twice the last cool-down, at most maxCooldownMs
+ *   (and never less than cooldownMs); `probes` successes close it (`probes_succeeded`), with an
+ *   empty window.
+ * - forced_open: nothing counts.
+ */
+export function breakerDecision(settings: BreakerSettings, st: BreakerState, outcome: BreakerOutcome, startedAt: number | null, now: number): BreakerDecision | undefined {
+  // No claim time (not a job that ran): nothing to attribute it to.
+  if (startedAt === null) return undefined;
+  switch (st.state) {
+    case "forced_open":
+      return undefined;
+    case "open": {
+      if (startedAt < st.openUntil!) return undefined;
+      if (outcome === "failure") {
+        const doubled = Math.min((st.cooldownMs ?? settings.cooldownMs) * 2, settings.maxCooldownMs);
+        const state = openedBreaker(st.queue, now, Math.max(doubled, settings.cooldownMs));
+        const calls = st.probeSuccesses + 1;
+        return { state, change: { kind: "opened", reason: "probe_failed", failureRate: rateOf(1, calls), calls, failures: 1, openUntil: state.openUntil }, probe: "failure" };
+      }
+      const probeSuccesses = st.probeSuccesses + 1;
+      if (probeSuccesses >= settings.probes) return { state: closedBreaker(st.queue, now), change: { kind: "closed", reason: "probes_succeeded" }, probe: "success" };
+      return { state: { ...st, probeSuccesses, updatedAt: now }, change: null, probe: "success" };
+    }
+    case "closed": {
+      if (startedAt < st.since) return undefined;
+      const w = rolledWindow(st, settings.windowMs, now);
+      w.calls++;
+      if (outcome === "failure") w.failures++;
+      const { calls, failures } = breakerWindow(w, settings.windowMs, now);
+      if (calls >= settings.minCalls && failures / calls >= settings.failureRate) {
+        const state = openedBreaker(st.queue, now, settings.cooldownMs);
+        return { state, change: { kind: "opened", reason: "threshold", failureRate: rateOf(failures, calls), calls: round2(calls), failures: round2(failures), openUntil: state.openUntil } };
+      }
+      return { state: { ...st, ...w, updatedAt: now }, change: null };
+    }
+  }
+}
+
+/**
+ * What updateQueue does to the breaker's stored state, given the settings before and after the
+ * patch and the state stored now: nothing (`keep`), `delete` it (the breaker was turned off:
+ * queue.breaker_closed, reason `turned_off`, if it was open or forced open), or `write` this one,
+ * with the change it records an event for, if any. An operator's
+ * `breakerControl` wins: `force_open` (queue.breaker_opened, reason `forced`, unless it was forced
+ * open already), `reset` (queue.breaker_closed, reason `reset`, if it was open or forced open). A
+ * breaker just turned on starts closed, counting jobs claimed from now on. Changing the settings
+ * of a breaker leaves its state as it is.
+ */
+export function breakerAfterUpdate(
+  before: QueueSettings | undefined,
+  after: QueueSettings,
+  patch: QueuePatch,
+  stored: BreakerState | undefined,
+  now: number,
+): { kind: "keep" } | { kind: "delete"; change: BreakerChange | null } | ({ kind: "write" } & BreakerDecision) {
+  // Turned off: its state goes. If it was holding the queue (open or forced open), that is a close.
+  if (after.breaker === null) {
+    if (!stored) return { kind: "keep" };
+    return { kind: "delete", change: stored.state === "closed" ? null : { kind: "closed", reason: "turned_off" } };
+  }
+  if (patch.breakerControl === "force_open") {
+    if (stored?.state === "forced_open") return { kind: "write", state: forcedOpenBreaker(after.name, now), change: null };
+    // The window of a closed breaker (or one with no state stored: closed), as it stands now.
+    const open = stored !== undefined && stored.state !== "closed";
+    const { calls, failures } = open || !stored ? { calls: 0, failures: 0 } : breakerWindow(rolledWindow(stored, after.breaker.windowMs, now), after.breaker.windowMs, now);
+    return {
+      kind: "write",
+      state: forcedOpenBreaker(after.name, now),
+      change: { kind: "opened", reason: "forced", failureRate: rateOf(failures, calls), calls: round2(calls), failures: round2(failures), openUntil: null },
+    };
+  }
+  if (patch.breakerControl === "reset") {
+    const wasOpen = stored !== undefined && stored.state !== "closed";
+    return { kind: "write", state: closedBreaker(after.name, now), change: wasOpen ? { kind: "closed", reason: "reset" } : null };
+  }
+  if (!before?.breaker) return { kind: "write", state: closedBreaker(after.name, now), change: null };
+  return { kind: "keep" };
+}
+
+/**
+ * A breaker as seen at `now` (the API's and the CLI's view): its settings, and its stored state
+ * with half-open worked out from the clock; closed with an empty window when none is stored.
+ */
+export function breakerView(settings: BreakerSettings, stored: BreakerState | undefined, now: number): BreakerView {
+  const st = stored ?? closedBreaker("", now, 0);
+  const status = breakerStatus(st, now);
+  const w = status === "closed" ? breakerWindow(rolledWindow(st, settings.windowMs, now), settings.windowMs, now) : { calls: 0, failures: 0 };
+  return {
+    settings,
+    state: status,
+    since: stored ? stored.since : null,
+    openUntil: st.openUntil,
+    cooldownMs: st.cooldownMs,
+    window: { calls: round2(w.calls), failures: round2(w.failures), failureRate: rateOf(w.failures, w.calls) },
+    probeSuccesses: st.probeSuccesses,
+  };
+}
+
+/** The columns of queue_breakers written with a state, after tenant_id, in order. */
+export const BREAKER_STATE_COLUMNS = [
+  "queue",
+  "state",
+  "since",
+  "open_until",
+  "cooldown_ms",
+  "window_start",
+  "calls",
+  "failures",
+  "prev_calls",
+  "prev_failures",
+  "probe_successes",
+  "updated_at",
+] as const;
+
+/** A state's values for BREAKER_STATE_COLUMNS, in order. */
+export function breakerStateValues(b: BreakerState): (string | number | null)[] {
+  return [b.queue, b.state, b.since, b.openUntil, b.cooldownMs, b.windowStart, b.calls, b.failures, b.prevCalls, b.prevFailures, b.probeSuccesses, b.updatedAt];
 }
 
 // ---------------------------------------------------------------------------------------------
 // Error texts
 
 export const dependencyNotFound = (parentId: string) => `dependency ${parentId} not found`;
+
+/** Why a queue's breaker can't be turned on: the tenant has as many as it may (breakerMaxQueues). */
+export const breakerLimitReached = (queue: string, max: number) =>
+  `queue ${queue} can't have a circuit breaker: this tenant has the most queues with one it may have (${max}); turn one off first`;
 
 export const dependencyAlreadyFailed = (parentId: string, state: JobState) => `dependency ${parentId} is already ${state}`;
 
@@ -556,7 +857,38 @@ export function toQueue(r: Row): QueueSettings {
     rateLimitMax: n(r.rate_limit_max),
     rateLimitIntervalMs: n(r.rate_limit_interval_ms),
     defaultMaxAttempts: n(r.default_max_attempts),
+    breaker: toBreakerSettings(r),
     createdAt: n(r.created_at),
+    updatedAt: n(r.updated_at),
+  };
+}
+
+/** A queue's breaker settings from its row (BREAKER_COLUMNS); null when they are NULL (no breaker: the stores write them together). */
+export function toBreakerSettings(r: Row): BreakerSettings | null {
+  if (r.breaker_failure_rate === null || r.breaker_failure_rate === undefined) return null;
+  return {
+    failureRate: n(r.breaker_failure_rate),
+    minCalls: n(r.breaker_min_calls),
+    windowMs: n(r.breaker_window_ms),
+    cooldownMs: n(r.breaker_cooldown_ms),
+    maxCooldownMs: n(r.breaker_max_cooldown_ms),
+    probes: n(r.breaker_probes),
+  };
+}
+
+export function toBreakerState(r: Row): BreakerState {
+  return {
+    queue: s(r.queue),
+    state: s(r.state) as StoredBreakerState,
+    since: n(r.since),
+    openUntil: nn(r.open_until),
+    cooldownMs: nn(r.cooldown_ms),
+    windowStart: n(r.window_start),
+    calls: n(r.calls),
+    failures: n(r.failures),
+    prevCalls: n(r.prev_calls),
+    prevFailures: n(r.prev_failures),
+    probeSuccesses: n(r.probe_successes),
     updatedAt: n(r.updated_at),
   };
 }

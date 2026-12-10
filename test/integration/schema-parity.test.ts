@@ -184,7 +184,10 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
     // and never changes (a trigger, like the rows' above); a consumer's may be empty (a system
     // consumer: the metrics folder); folded samples are per tenant (never empty).
     const EVENT_TABLES = ["event_consumers", "events", "metric_samples"];
-    const WITH_TENANT = [...TENANT_TABLES, "audit_log", ...EVENT_TABLES].sort();
+    // The circuit breakers' state (schema version 13), like the events: a tenant never empty (a
+    // CHECK on both) that never changes (a trigger).
+    const BREAKER_TABLES = ["queue_breakers"];
+    const WITH_TENANT = [...TENANT_TABLES, "audit_log", ...EVENT_TABLES, ...BREAKER_TABLES].sort();
     const NOT_EMPTY = WITH_TENANT.filter((t) => t !== "event_consumers");
     const APPEND_ONLY = "audit_log: audit_log_append_only";
     // The other guards, the same on both: the audit log's deletes only by retention (and its
@@ -213,7 +216,7 @@ describe("schema parity: SQLite and PostgreSQL at SCHEMA_VERSION", () => {
 
     it("guards every tenant-scoped table with the same triggers: no row changes tenant, on either", () => {
       const immutable = (s: Schema) => s.triggers.filter((t) => t.endsWith("_tenant_immutable"));
-      expect(immutable(sqlite)).toEqual([...TENANT_TABLES, "events"].sort().map((t) => `${t}: ${t}_tenant_immutable`));
+      expect(immutable(sqlite)).toEqual([...TENANT_TABLES, "events", ...BREAKER_TABLES].sort().map((t) => `${t}: ${t}_tenant_immutable`));
       expect(immutable(postgres)).toEqual(immutable(sqlite));
       // Every trigger is one of these, the audit log's (or SQLite's "required" below): none unaccounted for.
       expect(postgres.triggers).toEqual([...immutable(postgres), ...OTHER_GUARDS].sort());

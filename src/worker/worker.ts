@@ -118,7 +118,8 @@ export class Worker {
     if (this.state !== "idle") throw new Error(`worker is ${this.state}`);
     this.state = "running";
     // Wake every idle loop when there may be new work: a job enqueued into, unblocked in, or a
-    // resume of, one of our queues. Each loop tries to claim; those that find nothing go back to
+    // resume of, or the circuit breaker closing on (its probes succeeded, or it was reset), one of
+    // our queues. Each loop tries to claim; those that find nothing go back to
     // sleep. (These are in-process events: work appearing through another process is found by
     // polling.)
     // Only this worker's tenant's events: another tenant's queue of the same name is not ours.
@@ -130,6 +131,7 @@ export class Worker {
       events.on("job.enqueued", (job) => wakeFor(job.queue)),
       events.on("job.unblocked", (job) => wakeFor(job.queue)),
       events.on("queue.resumed", (queue) => wakeFor(queue)),
+      events.on("queue.breaker_closed", (queue) => wakeFor(queue)),
     ];
     // From other processes, where the store can tell (PostgreSQL's LISTEN/NOTIFY): a hint to
     // look, for one of our queues, or for all of them after the store's connection came back

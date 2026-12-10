@@ -493,6 +493,36 @@ export const MIGRATIONS: string[] = [
   -- Only the old way of delivering verdicts looked for undelivered ones.
   DROP INDEX idx_flow_events_pending;
   `,
+  // 13 - circuit breakers (docs/circuit-breaker.md). A queue's breaker settings are columns of
+  // queues, all NULL for a queue without one (so every existing queue has none). Its state, which
+  // changes with every counted outcome, is a row of its own in queue_breakers, from the moment it
+  // is turned on until it is turned off; a breaker with no row is closed.
+  `
+  ALTER TABLE queues ADD COLUMN breaker_failure_rate REAL;
+  ALTER TABLE queues ADD COLUMN breaker_min_calls INTEGER;
+  ALTER TABLE queues ADD COLUMN breaker_window_ms INTEGER;
+  ALTER TABLE queues ADD COLUMN breaker_cooldown_ms INTEGER;
+  ALTER TABLE queues ADD COLUMN breaker_max_cooldown_ms INTEGER;
+  ALTER TABLE queues ADD COLUMN breaker_probes INTEGER;
+  CREATE TABLE queue_breakers (
+    tenant_id TEXT NOT NULL CHECK (tenant_id <> ''),
+    queue TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('closed', 'open', 'forced_open')),
+    since INTEGER NOT NULL,
+    open_until INTEGER,
+    cooldown_ms INTEGER,
+    window_start INTEGER NOT NULL,
+    calls INTEGER NOT NULL,
+    failures INTEGER NOT NULL,
+    prev_calls INTEGER NOT NULL,
+    prev_failures INTEGER NOT NULL,
+    probe_successes INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, queue)
+  );
+  CREATE TRIGGER queue_breakers_tenant_immutable BEFORE UPDATE OF tenant_id ON queue_breakers WHEN NEW.tenant_id IS NOT OLD.tenant_id
+    BEGIN SELECT RAISE(ABORT, 'queue_breakers.tenant_id can not change'); END;
+  `,
 ];
 
 const NAMES = [
@@ -508,6 +538,7 @@ const NAMES = [
   "token expiry and rotation, webhook secret rotation",
   "tenants",
   "event log",
+  "circuit breakers",
 ];
 
 /** MIGRATIONS as the runner takes them, read at call time (tests append to MIGRATIONS). */
